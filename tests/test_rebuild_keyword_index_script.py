@@ -25,8 +25,18 @@ from scripts import rebuild_keyword_index as script
 pytest_plugins = ("pytest_asyncio",)
 
 
-def _client(monkeypatch: pytest.MonkeyPatch, *, aliases: dict, exists: bool) -> dict[str, Any]:
-    """把 `Elasticsearch` 换成记录器：返回它收到的删除调用。"""
+def _client(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    aliases: dict,
+    exists: bool,
+    siblings: list[str] | None = None,
+) -> dict[str, Any]:
+    """把 `Elasticsearch` 换成记录器：返回它收到的删除调用。
+
+    ``siblings`` 是 ``<名字>__v*`` 那一族孤儿索引（老部署每次切版本留下的），脚本会额外
+    扫一遍把它们删掉（见 `_stale_siblings`）。
+    """
 
     calls: dict[str, Any] = {"deleted": []}
 
@@ -47,8 +57,21 @@ def _client(monkeypatch: pytest.MonkeyPatch, *, aliases: dict, exists: bool) -> 
         @property
         def indices(self) -> Any:  # pragma: no cover - 只在本替身的简单用法下走
             class _Indices:
-                def get_alias(self, *, name: str, ignore_unavailable: bool = True) -> dict:
+                def get_alias(
+                    self,
+                    *,
+                    name: str | None = None,
+                    index: str | None = None,
+                    ignore_unavailable: bool = True,
+                ) -> dict:
+                    if index is not None:
+                        return {item: {} for item in (siblings or [])}
                     return aliases
+
+                def exists_alias(self, *, name: str) -> bool:
+                    # 真实客户端对「名字是普通索引」时给 False（不抛）——脚本靠它分流，
+                    # 否则会撞 `get_alias` 的 404 `alias [...] missing`。
+                    return bool(aliases)
 
                 def exists(self, *, index: str) -> bool:
                     return exists
@@ -91,6 +114,48 @@ def test_a_plain_physical_index_is_deleted_directly(monkeypatch: pytest.MonkeyPa
     script._clear_index()
 
     assert calls["deleted"] == ["rag_chunks"]
+
+
+def test_orphan_versioned_siblings_are_swept_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`<名字>__v1..__vN` 是老版本留下的孤儿索引：没有别名指向它们，删名字不会碰到。
+
+    老实现的别名只指向最新那一版，历史版本各自留着数据。升级后新代码只认 `<名字>`，那些
+    兄弟既没人读也没人删——不扫一遍它们就一直占着盘，还会让排障的人以为「有好几份索引在
+    服务」。现场真见过：删完别名 + 重建之后，`_cat/indices` 里还躺着 7 张 `rag_chunks__vN`。
+    """
+
+    calls = _client(
+        monkeypatch,
+        aliases={},
+        exists=True,
+        siblings=["rag_chunks__v7", "rag_chunks__v1", "rag_chunks__v3"],
+    )
+
+    script._clear_index()
+
+    assert calls["deleted"] == [
+        "rag_chunks",
+        "rag_chunks__v1",
+        "rag_chunks__v3",
+        "rag_chunks__v7",
+    ], "先删主索引，再按名字顺序删掉全部孤儿兄弟"
+
+
+def test_the_alias_branch_also_sweeps_orphans(monkeypatch: pytest.MonkeyPatch) -> None:
+    """别名分支同样要扫：只删别名目标的话，别的历史版本还留着。"""
+
+    calls = _client(
+        monkeypatch,
+        aliases={"rag_chunks__v4": ["rag_chunks"]},
+        exists=True,
+        siblings=["rag_chunks__v2", "rag_chunks__v4"],
+    )
+
+    script._clear_index()
+
+    assert calls["deleted"] == ["rag_chunks__v4", "rag_chunks__v2", "rag_chunks__v4"], (
+        "别名目标删一次、孤儿扫到再删一次（重复删同一张是幂等的，ES 那边 ignore_unavailable）"
+    )
 
 
 def test_a_missing_index_is_not_an_error(monkeypatch: pytest.MonkeyPatch) -> None:

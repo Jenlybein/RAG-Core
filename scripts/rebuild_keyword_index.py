@@ -79,20 +79,40 @@ async def _plan() -> tuple[list[tuple[str, str, str]], int]:
     return rows, len(rows)
 
 
-def _clear_index() -> None:
-    """删掉 `ELASTICSEARCH_INDEX` 指向的东西，并说明它原来是索引还是别名。
+def _stale_siblings(name: str, *, client: object) -> list[str]:
+    """``<名字>__vN`` 这一族孤儿索引（老部署每次切版本留下的物理索引）。
 
-    这一步刻意区分两种情况：老部署里它是**别名**（指向 `<名字>__vN`），删别名只会让那个
+    **为什么要单独扫它们**：老实现的别名指向最新那一版，历史版本 `__v1..__vN` 各自留着
+    一份数据。升级后新代码只认 `<名字>`，这些孤儿既没人读、也没人删——它们是纯占盘，而且
+    会让排障的人误以为「索引有好几份、是不是有一份在服务」。删别名/删 `<名字>` 都不会
+    碰到它们（它们是**同名前缀的兄弟**，不是别名目标）。
+    """
+
+    from elasticsearch import Elasticsearch
+
+    assert isinstance(client, Elasticsearch)
+    matches = client.indices.get_alias(index=f"{name}__v*", ignore_unavailable=True)
+    return sorted(str(index) for index in matches)
+
+
+def _clear_index() -> None:
+    """删掉 `ELASTICSEARCH_INDEX` 指向的东西 + 同名前缀的孤儿索引，并说明各自原来是哪一种。
+
+    这一步刻意区分三种情况：老部署里它是**别名**（指向 `<名字>__vN`），删别名只会让那个
     名字消失、物理索引还在、新代码又不会重建它——于是关键词路**永久空**。所以：
-    先看它是不是别名，是别名就连它指向的物理索引一起删掉。
+    先看它是不是别名，是别名就连它指向的物理索引一起删掉；然后无论哪种情况，都再扫一遍
+    `<名字>__v*` 兄弟（见 :func:`_stale_siblings`），否则那一族孤儿会一直留在磁盘上。
     """
 
     from elasticsearch import Elasticsearch
 
     client = Elasticsearch([settings.ELASTICSEARCH_URL])
     name = settings.ELASTICSEARCH_INDEX
-    aliases = client.indices.get_alias(name=name, ignore_unavailable=True)
-    if aliases:
+    # 必须先问「它是不是别名」，不能直接 `get_alias(name=...)`：那个调用在**名字是普通
+    # 物理索引**时抛 404 `alias [...] missing`（现场踩到过一次，脚本直接崩在删索引之前）。
+    # `exists_alias` 对「不存在 / 是索引 / 是别名」三种情况都安静地给一个是非。
+    if client.indices.exists_alias(name=name):
+        aliases = client.indices.get_alias(name=name, ignore_unavailable=True)
         # 别名：它下面可能挂着好几张物理索引（历史版本），全删。
         for physical in aliases:
             print(f"  [别名] {name} → 物理索引 {physical}")
@@ -103,6 +123,10 @@ def _clear_index() -> None:
         client.indices.delete(index=name, ignore_unavailable=True)
     else:
         print(f"  [缺失] {name} 不存在，无需删除")
+
+    for sibling in _stale_siblings(name, client=client):
+        print(f"  [孤儿] {sibling}（老版本的物理索引，没有别名指向它，删）")
+        client.indices.delete(index=sibling, ignore_unavailable=True)
     client.close()
 
 
