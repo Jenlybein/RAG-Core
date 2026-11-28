@@ -185,7 +185,8 @@ class UpdateKBSettingsData(BaseModel):
     section_part_max_chars: int
     #: 本次真的投进队列的篇数（``prepare_for_indexing`` 抢不到的篇不计）。
     documents_dispatched: int
-    #: 库里可重建的总篇数；大于 ``documents_dispatched`` 说明超过单次上限，再点一次继续。
+    #: **产物落后的篇数**（与单次上限无关）；大于 ``documents_dispatched`` 只表示这次没投完
+    #: （撞上限或 CAS 抢不到），再点一次会接着投剩下的落后篇。
     documents_total: int
 
 
@@ -193,8 +194,9 @@ class RebuildKBData(BaseModel):
     """重建一个库的回执：**按篇投递**的结果（设置没变，所以不回吐设置）。
 
     进度不再由服务端记账：前端看每篇自己的 ``status``。回执里两个数回答「这一批投了多少、
-    库里一共有多少」——**两个数都不对**：`documents_total` 是「产物落后的篇数」，
-    两者不等只表示这次没投完（撞上限或抢不到），投完就投完了。
+    还有多少篇落后」——但**两个数都不是字面那个意思**：`documents_total` 是「产物落后的
+    篇数」，不是「库里一共有多少」；`dispatched < total` 只表示这次没投完（撞上限或 CAS
+    抢不到），投完就投完了，不是「还差几次」。
     """
 
     kb_id: str

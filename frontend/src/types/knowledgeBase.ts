@@ -76,14 +76,14 @@ export interface UpdateKbSettingsRequest {
  * 重建一个库的回执。
  *
  * 语义已经不是「起一个构建」而是**按篇投递**：后端不做整库构建账本了，也没有单次请求
- * 无上限地投整个库——超过上限时分批，回执里两个数告诉你「这批投了多少、库里一共有多少」，
- * 两者不等就是碰到了上限，再点一次继续。
+ * 无上限地投整个库——超过上限时分批，回执里两个数告诉你「这批投了多少、还有多少篇落后」，
+ * 两者不等只表示这次没投完（撞上限或 CAS 抢不到），再点一次会接着投剩下的落后篇。
  */
 export interface RebuildKbReceipt {
   kb_id: string
   /** 本次真的投进队列的篇数（抢不到的篇不计）。 */
   documents_dispatched: number
-  /** 库里可重建的总篇数；大于 `documents_dispatched` 说明超过单次上限，再点一次继续。 */
+  /** 产物落后的篇数；大于 `documents_dispatched` 只表示这次没投完（撞上限或抢不到），再点一次会接着投剩下的落后篇。 */
   documents_total: number
 }
 

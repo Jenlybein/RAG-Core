@@ -97,7 +97,7 @@ def _clear_index() -> None:
         for physical in aliases:
             print(f"  [别名] {name} → 物理索引 {physical}")
             client.indices.delete(index=physical, ignore_unavailable=True)
-        print(f"  [别名] {name} 保留为空别名（下次写入会自动建索引）")
+        print(f"  [别名] {name} 随物理索引一起消失（下一次写入由 ensure_index 建出同名物理索引）")
     elif client.indices.exists(index=name):
         print(f"  [索引] {name}（物理索引，直接删）")
         client.indices.delete(index=name, ignore_unavailable=True)
@@ -126,6 +126,10 @@ async def _apply(rows: Sequence[tuple[str, str, str]]) -> int:
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     request_id=None,
+                    # 走 `build` 队列：这是**批量重建**，不该把常规队列占满、让上传与单篇重建
+                    # 排在它后面（ADR-0034 决策八的隔离；`deploy/` 的 `worker-build` 是消费者）。
+                    # 代价：部署里没有 `worker-build` 时消息会留在 broker 里等着（不丢，但也不动）。
+                    queue="build",
                 )
                 dispatched += 1
     return dispatched

@@ -132,8 +132,16 @@ class _RecordingPublisher:
     def __init__(self) -> None:
         self.calls: list[dict[str, object]] = []
 
-    def apply_async(self, *, kwargs: dict[str, Any], task_id: str) -> None:
-        self.calls.append({"kwargs": dict(kwargs), "task_id": task_id})
+    def apply_async(
+        self, *, kwargs: dict[str, Any], task_id: str, queue: str | None = None
+    ) -> None:
+        # ``queue`` 是可选的：``enqueue_document`` 只在**真的换队列**时才带这个关键字，
+        # 不带时这里收到 ``None``——记账时把它原样记下来，用例才能断言「默认队列」与
+        # 「批量重建走 build」这两种投递形状的区别。
+        record: dict[str, object] = {"kwargs": dict(kwargs), "task_id": task_id}
+        if queue is not None:
+            record["queue"] = queue
+        self.calls.append(record)
 
 
 @pytest.fixture(autouse=True)

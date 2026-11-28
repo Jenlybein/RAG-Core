@@ -509,11 +509,13 @@ async function rebuildKb(kb: KbSummary): Promise<void> {
   rebuildingKbId.value = kb.kb_id
   try {
     const receipt = await rebuildKbConsole(kb.kb_id)
-    // 回执只剩「这批投了多少、库里一共多少」——没有构建行、没有版本号。
-    // 两个数不等就是碰到单次上限：说清「再点一次继续」，否则用户会以为漏了一部分文档。
+    // 回执只剩「这批投了多少、还有多少篇落后」——没有构建行、没有版本号。
+    // `documents_total` 是**产物落后的篇数**，不是「库里一共有多少」；两个数不等只表示
+    // 这次没投完（撞单次上限，或个别篇刚被别处投走、CAS 抢不到），投完就投完了，不是
+    // 「还差几次」。所以说清「再点一次会接着投剩下的落后篇」，否则用户会以为漏了一部分文档。
     const dispatchedNote =
       receipt.documents_dispatched < receipt.documents_total
-        ? `（超过单次上限，完成后再点一次继续）`
+        ? `（这次没投完，再点一次会接着投剩下的落后篇）`
         : ''
     ElMessage.success(
       `已开始重建：这次投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇，` +
@@ -540,7 +542,7 @@ function confirmAction(): void {
   if (action.kind === 'deleteKb') deleteKbMutation.mutate(action.kb)
   else if (action.kind === 'deleteDoc') deleteDocMutation.mutate(action.document)
   else if (action.kind === 'rebuild') {
-    // 整库重建要过确认框：它一次覆盖全库（旧版本会被归档，新版本跑完自动接管）。
+    // 整库重建要过确认框：它一次覆盖全库（上一稿会被归档，重建这一稿后按当前代生效（旧代按保留策略留着供对比））。
     closeDialog()
     void rebuildKb(action.kb)
   } else reindexMutation.mutate(action.document)

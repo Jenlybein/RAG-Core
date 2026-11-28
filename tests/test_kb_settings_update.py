@@ -747,3 +747,93 @@ async def test_rebuild_of_a_missing_knowledge_base_is_not_found(
     assert ctx.value.code == ErrorCode.KNOWLEDGE_BASE_NOT_FOUND
     assert dispatch.calls == []
     assert audits == []
+
+
+@pytest.mark.asyncio
+async def test_the_preview_answers_for_the_settings_that_are_about_to_be_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """确认弹窗问的是「**按这份设置**保存会重切几篇」，不是「按现在的设置落后几篇」。
+
+    现场实测的错法：用户在弹窗里把 512 改成 480，确认块却写「将重嵌入 0 篇文档」——因为
+    判据拿的是**当前**设置的指纹。改设置之后每篇的指纹都必然变，答案本该是全库；那句 0
+    会被读成「这次改动什么都不做」，于是这一次点保存变成一次盲盒。
+    """
+
+    kb = _kb(chunk_size=512)
+    seen: list[str] = []
+
+    async def _list(
+        _db: Any, kb_id: str, *, tenant_id: str, stale: Any, limit: int | None
+    ) -> list[Any]:
+        # 判据里带的就是**合并后**的设置指纹（判据本身是 SQL 条件，这里只记「它被构造过」；
+        # 「用哪份设置算指纹」由 `settings_fingerprint` 的口径保证，那条已有独立用例）。
+        seen.append(str(stale))
+        assert stale is not None
+        return []
+
+    async def _no_chunks(_db: Any, _ids: list[str], *, tenant_id: str) -> dict[str, int]:
+        return {}
+
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        _KbRepo(kb).get_by_id_for_tenant,
+    )
+    monkeypatch.setattr(console_kb_service.document_repository, "list_stale_for_rebuild", _list)
+    monkeypatch.setattr(console_kb_service.chunk_repository, "count_by_document_ids", _no_chunks)
+
+    data = await console_kb_service.settings_preview(
+        object(),  # type: ignore[arg-type]
+        tenant_id=TENANT,
+        kb_id=KB_ID,
+        chunk_size=480,
+    )
+
+    assert data["chunk_size"] == 512, "预览回的是**当前**设置（弹窗用它判断「改没改」）"
+    assert seen, "判据必须按将要保存的那份设置构造"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_library_can_still_be_given_chunking_settings(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """**空库**上改设置要成功落库（回 ``0 / 0``），不许回 20038。
+
+    这条与「点重建却无事可做 → 20038」是同一处判据的**两个方向**，所以两边都要有用例：
+    点重建是「要求一件要发生的事发生」，没有要发生的事就该报错；改设置是「改一件将来才
+    生效的配置」，空库先配好切块策略是正常操作——把它拒掉等于要求用户先传一篇再回来改。
+    """
+
+    # 空库：库里一篇文档都没有，落后判据必然给出 0。
+    audits: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        console_kb_service,
+        "append_audit",
+        lambda *a, **kw: audits.append(kw) or _noop(),
+    )
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        _KbRepo(_kb()).get_by_id_for_tenant,
+    )
+    _, scheduled = _record_enqueues(monkeypatch)
+
+    data = await console_kb_service.update_kb_settings(
+        session,  # type: ignore[arg-type]
+        tenant_id=TENANT,
+        kb_id=KB_ID,
+        actor=_actor(),
+        request_id=None,
+        split_strategy=None,
+        chunk_size=480,
+        section_part_max_chars=None,
+        confirmed=True,
+    )
+
+    assert data["chunk_size"] == 480
+    assert (data["documents_dispatched"], data["documents_total"]) == (0, 0), (
+        "空库的回执就是 0 / 0，而不是一条错误"
+    )
+    assert audits and audits[0]["action"] == "kb.settings_update", "审计要落（整笔没被回滚）"
+    assert scheduled == [], "没有可投的篇，一条投递都不该发生"

@@ -94,7 +94,7 @@ from app.services import (
 )
 from app.services import chunk_ledger, static_quota
 from app.services.chunk_store import build_chunk_stores
-from app.services.generation_sweep import _stale_predicate
+from app.repositories.document_repository import stale_documents_filter
 from app.services.index_generation import settings_fingerprint
 from app.services.console_service import append_audit
 from app.services.document_ingestion import prepare_document_content
@@ -455,7 +455,8 @@ REBUILD_QUEUE: Final[str] = "build"
 #:
 #: 与「投递 0 / 0 篇」的回执相比，这个码给了用户一个原因与下一步；前端已有 20038 的翻译。
 MSG_KB_NOTHING_TO_REBUILD: Final[str] = (
-    "这个库里没有需要重建的文档：没有一篇的产物落后于当前设置"
+    "这个库里没有需要重建的文档：每一篇的产物都已经是最新一代（改过切块设置、或有篇还没"
+    "建成时才会需要）；如果刚点过重建，它的那批可能还在队列里跑"
 )
 
 
@@ -470,7 +471,7 @@ def _stale_filter_of(kb: KnowledgeBase) -> ColumnElement[bool]:
     返回值是 SQLAlchemy 条件，由仓储层原样拼进 ``WHERE``（仓储不做判据）。
     """
 
-    return _stale_predicate(settings_fingerprint(build_params_of(kb)))
+    return stale_documents_filter(settings_fingerprint(build_params_of(kb)))
 
 
 async def _stale_rebuild_targets(
@@ -498,7 +499,7 @@ async def _dispatch_kb_rebuild(
 ) -> tuple[int, int]:
     """把该库**产物落后**的篇逐篇投进索引队列，返回 ``(已投篇数, 落后篇总数)``。
 
-    ## 判据是「产物是不是最新一代」（与夜间清扫器同一份）
+    ## 判据是「产物是不是最新一代」（与夜间清扫器同一份，定义在 `document_repository.stale_documents_filter`）
 
     不再是「库里所有 ``SUCCESS`` 的篇」：那样第二次点击会重新选中同一批最新的篇——它们跑完
     回到 ``SUCCESS`` 之后，又原样落在「最新 300 篇」里，第 301 篇之后永远轮不到；而已建好的
@@ -614,17 +615,33 @@ async def _stale_documents_of(
     )
 
 
-async def settings_preview(db: AsyncSession, *, tenant_id: str, kb_id: str) -> dict[str, Any]:
+async def settings_preview(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_id: str,
+    split_strategy: str | None = None,
+    chunk_size: int | None = None,
+    section_part_max_chars: int | None = None,
+) -> dict[str, Any]:
     """确认弹窗要的那份事实：当前设置 + **这次重建的量**（第 16 步 #207）。
 
     为什么要单独一次读：确认弹窗里必须写清「这次会重建多少篇、多少片」。让人对着一个
     「确定要重建吗？」点「确定」，等于把一次可能几十分钟的 Worker 变成盲盒——而误点的
     代价是服务器和钱，不是一次刷新。
 
+    ## 「将要保存的那份设置」是可选参数，而且必须默认用它算
+
+    确认弹窗问的是「我**按这份设置**保存，会重切几篇」。所以调用方可以把用户刚改出来的
+    值传进来：判据按**合并后的**设置算（`current` 打底 + 本次要改的那几项覆盖）。
+    不传就是「当前设置」——那种调用只该用来说「现在库里已经落后几篇」，不能拿它回答
+    「保存会重切几篇」：改设置之后每篇的指纹都必然变，答案会是全库，而按当前设置算出来
+    是 0（现场实测：弹窗上写「将重嵌入 0 篇文档」，正是这条错误）。
+
     ## 两个数用的是哪份判据（与点下去之后的回执同一个）
 
     ``documents_to_rebuild`` 与 ``_dispatch_kb_rebuild`` 回执里的 ``documents_total`` 是
-    **同一个数**：**产物落后**的篇数（判据见 :func:`_stale_filter_of`，与夜间清扫器同一份）。
+    **同一个数**：**产物落后**的篇数（判据见 :func:`_stale_filter_of`，与夜间清扫器同一份，定义在 `document_repository.stale_documents_filter`）。
     用「库里所有 ``SUCCESS`` 篇」会多报——已建好、指纹对齐的篇会被算进「将重建 N 篇」，
     而点下去它们一篇都不会投。预览与回执一旦各算各的，用户就会看到「说 12 篇、投 5 篇」，
     然后不再相信这个弹窗。
@@ -641,11 +658,27 @@ async def settings_preview(db: AsyncSession, *, tenant_id: str, kb_id: str) -> d
     if kb is None:
         raise AppError(ErrorCode.KNOWLEDGE_BASE_NOT_FOUND)
 
+    # 合并后的参数：当前打底，本次要改的那几项覆盖。键集与 `build_params_of` **逐字一样**
+    # （策略 + 片大小 + 节段上限）：只多算一个键，预览与回执就会给出两个数。
+    current = build_params_of(kb)
+    proposed = {
+        "split_strategy": current["split_strategy"]
+        if split_strategy is None
+        else split_strategy,
+        "chunk_size": current["chunk_size"] if chunk_size is None else chunk_size,
+        "section_part_max_chars": (
+            current["section_part_max_chars"]
+            if section_part_max_chars is None
+            else section_part_max_chars
+        ),
+    }
     documents = await document_repository.list_stale_for_rebuild(
         db,
         str(kb.id),
         tenant_id=tenant_id,
-        stale=_stale_filter_of(kb),
+        # 判据按**将要保存的那份设置**算：改设置之后每篇的指纹都必然变，答案就是全库；
+        # 按当前设置算会得到 0（现场实测弹窗写着「将重嵌入 0 篇文档」，正是这条错）。
+        stale=stale_documents_filter(settings_fingerprint(proposed)),
         limit=None,
     )
     counts = await chunk_repository.count_by_document_ids(

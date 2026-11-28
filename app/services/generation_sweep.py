@@ -13,12 +13,18 @@
 变成一次不可控的批量提交（一次点错就是整库重算，而且没有回手的余地）。放在**夜间**清扫
 里则是：一次最多 `limit` 篇、每次跑完再说，反悔的窗口留到下一次运行。
 
-## 判据比「N 篇待更新」多一条
+## 两条判据同源
 
-`count_stale_generations` 只比指纹（那是给界面看的数）；这里还数
-`current_index_generation IS NULL` 的篇——它们**一片产物都没有**，检索时被跳过。只按指纹
-算会把它们漏掉：一篇从来没建成的 `SUCCESS` 文档，指纹可能恰好等于库当前设置（例如迁移
-回填时按生效版本参数算的指纹），于是它永远不在「待更新」里，也永远不出现在检索结果里。
+「这篇的产物是不是最新一代」是同一组三条件：`settings_hash` 从没记过 /
+`current_index_generation IS NULL`（**一片产物都没有**，检索时被跳过）/ 指纹与**库当前设置**
+不一致。界面上的「N 篇待更新」（`count_stale_generations`）与这里的判据指的就是这一组——
+判据同源，定义在仓储层 `document_repository.stale_documents_filter`；本模块只负责另外两件事：
+**什么时候跑**（夜间清扫）与**投给谁**（按单篇重建那条路重投）。
+
+两处各写一份时，改一处漏一处不会报错——症状是界面说「都建好了」、夜里却重投一批，或者
+界面说「12 篇」、点重建只投 5 篇。尤其 `current_index_generation IS NULL` 那一格是后来补上
+的：一篇从没建成的 `SUCCESS` 文档，指纹可能恰好等于库当前设置（迁移回填时按生效版本参数
+算的指纹），判据只比指纹的话它既不在「待更新」里，也永远不出现在检索结果里。
 
 ## 代价
 
@@ -38,6 +44,7 @@ from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase, build_params_of
 from app.repositories import document_repository
 from app.services.index_generation import settings_fingerprint
+from app.repositories.document_repository import stale_documents_filter
 from app.services.index_dispatch import enqueue_document
 from app.utils.status import DocumentStatus
 
@@ -45,15 +52,6 @@ logger = structlog.get_logger(__name__)
 
 #: 夜间一次最多重投多少篇（理由见模块文档的「代价」）。
 MAX_STALE_REDISPATCH_PER_NIGHT = 50
-
-
-def _stale_predicate(fingerprint: str | None):
-    """「这一篇的产物不是最新一代」的判据（库级指纹 + 有没有产物）。"""
-
-    stale = (Document.settings_hash.is_(None)) | (Document.current_index_generation.is_(None))
-    if fingerprint is not None:
-        stale = stale | (Document.settings_hash != fingerprint)
-    return stale
 
 
 async def redispatch_stale_documents(
@@ -86,7 +84,7 @@ async def redispatch_stale_documents(
                     Document.kb_id == str(kb.id),
                     Document.tenant_id == str(kb.tenant_id),
                     Document.status == DocumentStatus.SUCCESS,
-                    _stale_predicate(fingerprint),
+                    stale_documents_filter(fingerprint),
                 )
                 .order_by(Document.updated_at)
                 .limit(remaining)

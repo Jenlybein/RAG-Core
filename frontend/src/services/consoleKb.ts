@@ -47,8 +47,33 @@ export function kbSettingsPath(kbId: string): string {
 }
 
 /** 确认弹窗前读的那份事实：当前设置、生效参数、这次重建的量。 */
-export function fetchKbSettingsPreview(kbId: string): Promise<KbSettingsPreview> {
-  return consoleHttp.get<KbSettingsPreview>(`${kbSettingsPath(kbId)}/preview`)
+export function fetchKbSettingsPreview(
+  kbId: string,
+  /**
+   * **将要保存的那份设置**。带上它，回答的是「按这份设置保存会重切几篇」；不带就是
+   * 「按现在的设置，库里已经落后几篇」。
+   *
+   * 确认弹窗必须带：改设置之后每篇的指纹都必然变，所以按当前设置算出来是 0，而那个 0
+   * 会被读成「这次改动什么都不做」（现场实测就是这句）。
+   */
+  proposed?: {
+    split_strategy?: string
+    chunk_size?: number
+    section_part_max_chars?: number
+  },
+): Promise<KbSettingsPreview> {
+  const query: string[] = []
+  if (proposed?.split_strategy !== undefined) {
+    query.push(`split_strategy=${encodeURIComponent(proposed.split_strategy)}`)
+  }
+  if (proposed?.chunk_size !== undefined) {
+    query.push(`chunk_size=${proposed.chunk_size}`)
+  }
+  if (proposed?.section_part_max_chars !== undefined) {
+    query.push(`section_part_max_chars=${proposed.section_part_max_chars}`)
+  }
+  const suffix = query.length > 0 ? `?${query.join('&')}` : ''
+  return consoleHttp.get<KbSettingsPreview>(`${kbSettingsPath(kbId)}/preview${suffix}`)
 }
 
 /** 改设置并自动重建。`confirm=false` 时后端回 20002（不确认就不动）。 */

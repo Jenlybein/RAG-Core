@@ -175,13 +175,26 @@ async def list_knowledge_base_documents(
 )
 async def knowledge_base_settings_preview(
     kb_id: str = Path(..., min_length=1),
+    split_strategy: str | None = Query(None, min_length=1),
+    chunk_size: int | None = Query(None),
+    section_part_max_chars: int | None = Query(None),
     identity: ConsoleIdentity = Depends(require_console_tenant),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[KBSettingsPreviewData]:
-    """确认弹窗要的那份事实。只读，不改任何东西。"""
+    """确认弹窗要的那份事实。只读，不改任何东西。
+
+    三个可选查询参数是**将要保存的那份设置**：带上它们，回答的是「按这份设置保存，会
+    重切几篇」；不带就是「按现在的设置，库里已经落后几篇」。确认弹窗必须带——改设置之后
+    每篇的指纹都必然变，按当前设置算出来是 0，而那个 0 会被用户读成「这次改动什么都不做」。
+    """
 
     data = await console_kb_service.settings_preview(
-        db, tenant_id=tenant_id_of(identity), kb_id=kb_id
+        db,
+        tenant_id=tenant_id_of(identity),
+        kb_id=kb_id,
+        split_strategy=split_strategy,
+        chunk_size=chunk_size,
+        section_part_max_chars=section_part_max_chars,
     )
     return ok(KBSettingsPreviewData.model_validate(data))
 
@@ -232,7 +245,7 @@ async def rebuild_knowledge_base(
     db: AsyncSession = Depends(get_async_db),
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[RebuildKBData]:
-    """不改设置，只按**当前**设置把库里每篇成功的文档各投一条重建任务。
+    """不改设置，只按**当前**设置把库里**产物落后**的篇逐篇投一条重建任务。
 
     库级构建（版本行、激活、别名切换）已经整层删除：这个入口现在就是「逐篇投递」，单次
     最多 ``MAX_REBUILD_DOCUMENTS_PER_REQUEST`` 篇、分批可重复点。进度看每篇自己的

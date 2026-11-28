@@ -38,6 +38,9 @@ const preview = ref<KbSettingsPreview | null>(null)
 const loading = ref(false)
 const saving = ref(false)
 const confirming = ref(false)
+/** 按**将要保存的那份设置**算出来的预览（确认弹窗上那几个数字用它，不用打开时那份）。 */
+const confirmPreview = ref<KbSettingsPreview | null>(null)
+
 const errors = ref<string[]>([])
 
 const form = ref({
@@ -66,6 +69,7 @@ watch(
     }
     open.value = true
     confirming.value = false
+    confirmPreview.value = null
     errors.value = []
     await load(kbId)
   },
@@ -88,10 +92,26 @@ async function load(kbId: string): Promise<void> {
   }
 }
 
-function requestConfirm(): void {
+async function requestConfirm(): Promise<void> {
   errors.value = []
   if (!changed.value) {
     errors.value = ['设置没有变化']
+    return
+  }
+  const kbId = props.kbId
+  if (kbId === null) return
+  // 确认弹窗上的数字必须是「按**这份**设置保存会重切几篇」：改设置之后每篇的指纹都必然
+  // 变，按打开时那份（当前设置）算出来是 0，而 0 会被读成「这次改动什么都不做」。
+  // 取不到就退回打开时那份，并说明原因——不知情的确认比多一次请求更危险。
+  try {
+    confirmPreview.value = await fetchKbSettingsPreview(kbId, {
+      split_strategy: form.value.splitStrategy,
+      chunk_size: form.value.chunkSize,
+      section_part_max_chars: form.value.sectionPartMaxChars,
+    })
+  } catch (error) {
+    confirmPreview.value = null
+    errors.value = [`取不到「这次会重切多少」：${errorText(error)}`]
     return
   }
   confirming.value = true
@@ -111,10 +131,12 @@ async function submit(): Promise<void> {
       confirm: true,
     })
     // 回执里没有「构建版本」：改设置现在也是按篇投递重切，只说投了多少、还差多少。
-    // 两个数不等就是碰到单次上限——说清「再点一次继续」，否则用户会以为剩下的篇被漏了。
+    // ``documents_total`` 是**产物落后的篇数**，两个数不等只表示这次没投完（撞上限，或个别篇
+    // 刚被别处投走）——说清「再点一次会接着投」，否则用户会以为剩下的篇被漏了，
+    // 或者以为还要点若干次。
     const remainingNote =
       receipt.documents_dispatched < receipt.documents_total
-        ? '，剩余篇请再点一次「重建」继续'
+        ? '，这次没投完，再点一次「重建」会接着投剩下的落后篇'
         : ''
     ElMessage.success(
       `已保存，重建已按篇排队：投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇${remainingNote}`,
@@ -146,7 +168,7 @@ const strategyHint = computed(() =>
           <el-radio value="structure">structure</el-radio>
           <el-radio value="size">size</el-radio>
         </el-radio-group>
-        <p class="mt-1 text-xs text-muted">{{ strategyHint }}</p>
+        <p class="mt-1 w-full text-xs text-muted">{{ strategyHint }}</p>
       </el-form-item>
 
       <el-form-item label="切块窗口（token）">
@@ -158,7 +180,7 @@ const strategyHint = computed(() =>
           controls-position="right"
           :disabled="confirming"
         />
-        <p class="mt-1 text-xs text-muted">
+        <p class="mt-1 w-full text-xs text-muted">
           默认 512 token ≈ 768–983 个汉字。structure 策略下它只是**上限**，改小可能看不出变化。
         </p>
       </el-form-item>
@@ -172,7 +194,7 @@ const strategyHint = computed(() =>
           controls-position="right"
           :disabled="confirming"
         />
-        <p class="mt-1 text-xs text-muted">
+        <p class="mt-1 w-full text-xs text-muted">
           一个 h2 超过这个字数就在片边界切成若干「节段」。它是「一条结果不会上万字」的根，
           默认 2000。
         </p>
@@ -193,9 +215,9 @@ const strategyHint = computed(() =>
     <!-- 第二步：确认。这里才出现「会重建多少」——第一步不该被这堆数字淹没。 -->
     <div v-if="confirming" class="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3">
       <p class="text-sm font-semibold text-amber-800">改设置会触发全库重切</p>
-      <p class="mt-1 text-xs leading-relaxed text-amber-700">
-        将重嵌入 {{ preview?.documents_to_rebuild ?? 0 }} 篇文档、重写
-        {{ preview?.chunks_to_rebuild ?? 0 }} 个切片；重建期间旧索引继续服务，新产物逐篇建成后生效。
+      <p class="mt-1 w-full text-xs leading-relaxed text-amber-700">
+        将重嵌入 {{ confirmPreview?.documents_to_rebuild ?? 0 }} 篇文档、重写
+        {{ confirmPreview?.chunks_to_rebuild ?? 0 }} 个切片；重建期间旧索引继续服务，新产物逐篇建成后生效。
         某一篇失败不影响其它篇，设置会留着（不回滚）。
       </p>
     </div>

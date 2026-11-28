@@ -252,6 +252,33 @@ def set_content(db: Session, document_id: str, content: str) -> None:
     db.flush()
 
 
+def stale_documents_filter(fingerprint: str | None) -> ColumnElement[bool]:
+    """「这一篇的产物不是最新一代」的判据——**全仓只有这一处**定义。
+
+    三条并集：
+
+    * ``settings_hash IS NULL``：从没记过切块参数指纹（第一批上线前的存量篇）；
+    * ``current_index_generation IS NULL``：一片产物都没有（建过但没落定）；
+    * ``settings_hash != 指纹``：改过设置没重建（``fingerprint`` 为 ``None`` 表示库的当前
+      设置读不到，此时**不做**全库推断——那种状态下真正的问题是「这个库不见了」）。
+
+    ## 为什么放在这一层
+
+    它同时被三处用：控制面「N 篇待更新」、全库重建「这次投哪几篇」、夜间清扫器「哪些篇
+    要重投」。三处各写一份的话，改判据时漏一处不会报错——症状是界面上说「都建好了」、
+    点重建却投出去一批（或者反过来：说 12 篇、投 5 篇）。判据在仓储层，服务层只 import，
+    依赖方向仍然是「服务 → 仓储」。
+    """
+
+    stale: ColumnElement[bool] = or_(
+        Document.settings_hash.is_(None),
+        Document.current_index_generation.is_(None),
+    )
+    if fingerprint is not None:
+        stale = or_(stale, Document.settings_hash != fingerprint)
+    return stale
+
+
 async def count_stale_generations(
     db: AsyncSession, kb_id: str, *, tenant_id: str, settings_hash: str | None
 ) -> int:
@@ -264,9 +291,12 @@ async def count_stale_generations(
     「点重建」却按落后判据投出去一批——两处数字对不上，用户在界面上看到的是自相矛盾。
     「库里 N 篇待更新」与回执里的 ``documents_total`` 必须是同一个数。
 
-    ``settings_hash`` 传 ``None``（库不存在 / 跨租户读不到）时**只数「从没记过」的那批**，
-    不做「全库待更新」的推断：那种状态下真正的问题不是「设置变了」而是「这个库不见了」，
-    界面另有提示；而在异常态里把整库标红，只会教会人忽略这条提示——它平时是对的。
+    ``settings_hash`` 传 ``None``（库不存在 / 跨租户读不到）时**不做「设置变了」的推断**：
+    仍然数「从没记过指纹」与「压根没有产物（``current_index_generation IS NULL``）」两批——
+    这两条判据与指纹无关，本来不需要库的当前设置；但不再加「与当前设置不一致」那一条。
+    这样在异常态里只标出「确实没记过 / 确实没产物」的篇，不做「全库待更新」的推断：那种
+    状态下真正的问题不是「设置变了」而是「这个库不见了」，界面另有提示；而在异常态里把
+    整库标红，只会教会人忽略这条提示——它平时是对的。
 
     只数 ``SUCCESS`` 的篇：正在跑、排队、失败的篇本来就会被别的机制处理，混进来会让数字
     跳动而无法据此行动。
@@ -275,14 +305,7 @@ async def count_stale_generations(
     原样**之后还要不要重算（答案是不用，而版本号会说要）。
     """
 
-    # 「没记过指纹」永远算待更新；「压根没有产物」也永远算；指纹说得出时才再加一条
-    # 「与当前不一致」。
-    stale: ColumnElement[bool] = or_(
-        Document.settings_hash.is_(None),
-        Document.current_index_generation.is_(None),
-    )
-    if settings_hash is not None:
-        stale = or_(stale, Document.settings_hash != settings_hash)
+    stale = stale_documents_filter(settings_hash)
     statement = (
         select(func.count())
         .select_from(Document)

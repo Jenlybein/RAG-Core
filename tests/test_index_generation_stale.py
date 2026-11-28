@@ -208,7 +208,10 @@ async def test_the_tree_count_agrees_with_the_rebuild_targets(
     """同一批数据：树上的「N 篇待更新」与「点重建会投几篇」必须是同一个数。"""
 
     from app.repositories.document_repository import count_stale_for_rebuild
-    from app.services.generation_sweep import _stale_predicate
+
+    # 判据的定义只有一处（仓储层），三处调用方都 import 它——这条用例正好利用这一点：
+    # 树上的数与重建目标数是同一份 WHERE 的两个读数。
+    from app.repositories.document_repository import stale_documents_filter
 
     await _add(session, "doc-ok", settings_hash=CURRENT)
     await _add(session, "doc-empty", settings_hash=CURRENT, generation=None)
@@ -216,6 +219,6 @@ async def test_the_tree_count_agrees_with_the_rebuild_targets(
 
     tree = await _count(session, CURRENT)
     rebuild = await count_stale_for_rebuild(
-        session, KB, tenant_id=TENANT, stale=_stale_predicate(CURRENT)
+        session, KB, tenant_id=TENANT, stale=stale_documents_filter(CURRENT)
     )
     assert tree == rebuild == 2, (tree, rebuild)
