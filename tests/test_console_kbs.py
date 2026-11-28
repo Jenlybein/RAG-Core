@@ -135,7 +135,6 @@ class _RecordingStore:
         document_id: str,
         *,
         tenant_id: str,
-        index_version: str | None = None,
         doc_version: int | None = None,
         generation: int | None = None,
     ) -> None:
@@ -231,9 +230,6 @@ def _kb(kb_id: str, tenant_id: str) -> KnowledgeBase:
         allowed_formats=["markdown"],
         settings={"chunk_size": 512, "section_part_max_chars": 2000},
         created_at=datetime(2026, 1, 1, 9, 0, 0),
-        # 计数口径要「生效版本 × 当前稿」两轴（#227）：库行必须给出生效版本，
-        # 否则树里那条分组计数会拿到 None 而回落 0——用例看到的就是「全 0 片」。
-        active_index_version="v1",
     )
 
 
@@ -453,6 +449,18 @@ def kbs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
     ) -> dict[str, int]:
         return _count_chunks(_db, document_ids, tenant_id=tenant_id)
 
+    # 「全库重建」取的是**产物落后**的篇（判据在 generation_sweep，SQL 由仓储落地）；
+    # 世界里的文档替身没有 settings_hash / current_index_generation 两列，所以直接说
+    # 「一篇都不落后」——这一层的判据本身在 test_kb_settings_update.py 的真 SQLite 用例里
+    # 验，这里验的是「没有落后篇时端点回什么」。
+    async def _count_stale(_db: Any, kb_id: str, *, tenant_id: str, stale: Any) -> int:
+        return 0
+
+    async def _list_stale(
+        _db: Any, kb_id: str, *, tenant_id: str, stale: Any, limit: int | None
+    ) -> list[Any]:
+        return []
+
     monkeypatch.setattr(settings, "DOCUMENT_STORAGE_PATH", str(uploads_dir))
     # 控制面的读与写都已经在异步栈上（票 #130）：被替换的仓储函数因此**只有一个面**，
     # 全部是 ``async`` 的那份（``_async`` 后缀只在同步版还活着时才留）。
@@ -461,6 +469,8 @@ def kbs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
     monkeypatch.setattr(document_repository, "list_by_kb_async", _list_documents_async)
     monkeypatch.setattr(document_repository, "count_by_kb", _count_documents_async)
     monkeypatch.setattr(document_repository, "prepare_for_indexing_async", _prepare_async)
+    monkeypatch.setattr(document_repository, "count_stale_for_rebuild", _count_stale)
+    monkeypatch.setattr(document_repository, "list_stale_for_rebuild", _list_stale)
     monkeypatch.setattr(chunk_repository, "count_by_document_ids", _count_chunks_async)
     monkeypatch.setattr(console_kb_service, "get_vector_store", lambda: store)
     monkeypatch.setattr(console_kb_service, "enqueue_document", _enqueue)
@@ -593,11 +603,10 @@ def test_tree_returns_all_kbs_with_documents_and_grouped_chunk_counts(
         "split_strategy",
         "allowed_formats",
         "chunk_size",
-        # 第 16 步 #207：切块设置的回显 + 「这一版参数与当前设置不一致」的提示。
+        # 第 16 步 #207：切块设置的回显。
         "section_part_max_chars",
-        "needs_rebuild",
-        # 第 17 步 #216：进行中的构建进度与未入新版本的明细（没有构建时是 null）。
-        "build_progress",
+        # 现场九·第三步：「N 篇待更新」——库级唯一还活着的「该重建」信号。
+        "stale_documents",
         # 第 17 步 #221：库级 token 容量占用「已用 / 上限」（用户故事 #13）。
         "token_usage",
         "documents",
@@ -606,10 +615,9 @@ def test_tree_returns_all_kbs_with_documents_and_grouped_chunk_counts(
     assert populated["allowed_formats"] == ["markdown"]
     assert populated["chunk_size"] == 512
     assert populated["section_part_max_chars"] == 2000
-    # 没有构建在跑时必须是 null，不是空对象：前端按「null 才不轮询」判定。
-    assert populated["build_progress"] is None
-    # 假行没有生效版本行 → 按「需要重建」处理（宁可多提示一次，也不要少提示）。
-    assert populated["needs_rebuild"] is True
+    # 夹具的计数替身回 0（它不模拟 settings_hash 比较）；判据本身在真 SQL 用例
+    # ``test_console_kb_read_model_sql.py`` 与 ``test_index_generation_stale.py`` 里验。
+    assert populated["stale_documents"] == 0
 
     documents = populated["documents"]
     assert [doc["document_id"] for doc in documents] == [DOC_ALPHA_DONE, DOC_ALPHA_FAILED]
@@ -1047,6 +1055,29 @@ def test_reindex_of_another_tenant_or_missing_document_is_not_found(
     assert kbs.prepares == []
     assert kbs.enqueued == []
     assert kbs.audit_entries() == []
+
+
+# ──────────────────────────────── 全库重建：没有落后篇时要说清「没什么可重建」
+
+REBUILD_PATH = f"{CREATE_PATH}/{{kb_id}}/rebuild"
+
+
+def test_rebuild_with_no_stale_documents_is_nothing_to_rebuild(kbs: _Harness) -> None:
+    """可投 0 篇 → ``20038`` + 一句人话；不是「200 + 投递 0 / 0 篇」。
+
+    那个空回执在界面上只会变成「这次投递 0 / 0 篇」，没有原因也没有下一步——评审把它叫做
+    「点了没反应」。错误码与前端的翻译都在，缺的就是后端这个抛出点。
+    """
+
+    assert kbs.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    response = kbs.client.post(REBUILD_PATH.format(kb_id=KB_ALPHA_ONE), headers=WRITE_HEADERS)
+
+    body = response.json()
+    assert body["code"] == ErrorCode.KB_NOTHING_TO_REBUILD
+    assert "没有需要重建" in body["msg"], "错误码之外还要给出一句「为什么、下一步」"
+    assert kbs.enqueued == [], "没有落后篇就一篇都不投"
+    assert kbs.audit_entries() == [], "一次没投出去的点击不写 kb.rebuild 账本"
 
 
 # ─────────────────────────────────────────────────────────────────────── 删除文档

@@ -20,7 +20,7 @@
 向量侧的默认召回带 ``current_draft_filter``（``chunks.doc_version =
 documents.current_version``，唯一的「当前稿」谓词）。历史稿的切片与指针不相等，所以直查
 必须走 :meth:`VectorStore.similarity_search_document_version` —— 那条路按
-``(document_id, doc_version, index_version)`` 收窄、不带当前稿谓词。**默认路径的语义一个字
+``(document_id, doc_version, generation)`` 收窄、不带当前稿谓词。**默认路径的语义一个字
 没改**：不传稿号时检索仍只看当前稿。
 
 ## 只走向量路（边界，写在这里免得被误解）
@@ -86,8 +86,8 @@ async def search_document_version(
     1. **按 ``(id, tenant_id)`` 取文档**：缺失与跨租户统一「不存在」（20016），不泄露存在性；
     2. **这一稿存在吗**：版本行读不到就是「稿不存在」（20030）。保留策略物理删除过的稿
        也走这一条——不做墓碑，所以「查一个删掉的稿」与「查一个从没存在过的稿号」同一个答案；
-    3. **索引版本**：直查也要落在**线上那一版**上（旧索引版本的行还在库里），版本由库行
-       解析、不是请求参数；
+    3. **产物代**：这一稿**现存最高的代**从切片表算出来（同一稿可能有旧代残留），不是
+       请求参数——库级「生效版本」那一层已经删除，可见性只剩「篇级当前代 × 当前稿」；
     4. **向量路召回**：一次嵌入 + 一次锁定稿号的查询。
 
     回包带 ``is_current``：调用方要能一眼看出「查的这稿是不是当前稿」。它不是权限也不是
@@ -108,7 +108,6 @@ async def search_document_version(
             document_id=document_id,
             version=version,
             kb_id=None,
-            index_version=None,
             chunk_ids=(),
             latency_ms=_elapsed_ms(started_at),
             code=ErrorCode.NOT_FOUND,
@@ -123,7 +122,6 @@ async def search_document_version(
             document_id=document_id,
             version=version,
             kb_id=doc.kb_id,
-            index_version=None,
             chunk_ids=(),
             latency_ms=_elapsed_ms(started_at),
             code=ErrorCode.DOCUMENT_VERSION_NOT_FOUND,
@@ -161,7 +159,6 @@ async def search_document_version(
                 document_id=document_id,
                 version=version,
                 kb_id=doc.kb_id,
-                index_version=None,
                 chunk_ids=(),
                 latency_ms=_elapsed_ms(started_at),
                 code=exc.code,
@@ -182,7 +179,6 @@ async def search_document_version(
                 document_id=document_id,
                 version=version,
                 kb_id=doc.kb_id,
-                index_version=None,
                 chunk_ids=(),
                 latency_ms=_elapsed_ms(started_at),
                 code=ErrorCode.RETRIEVAL_FAILED,
@@ -196,9 +192,9 @@ async def search_document_version(
         document_id=document_id,
         version=version,
         kb_id=doc.kb_id,
-        # 归属索引记的是「哪次构建」；现在没有库级答案可记（按稿直查不落在某一版构建上），
-        # 第二支迁移把这一列改成 ``{document_id: 代数}`` 时会写这篇的那一代。
-        index_version=None,
+        # 归属索引的 ``index_generations`` 留空映射（理由见 :func:`record_version_search`）；
+        # ``chunk_ids`` 照写：排查要能回答「这次命中了哪几片」，它进的是归属索引的
+        # ``chunk_ids`` 那一列。
         chunk_ids=chunk_ids,
         latency_ms=_elapsed_ms(started_at),
         code=0,
@@ -234,7 +230,6 @@ async def record_version_search(
     document_id: str,
     version: int,
     kb_id: str | None,
-    index_version: str | None,
     chunk_ids: Sequence[str],
     latency_ms: int,
     code: int,
@@ -245,8 +240,10 @@ async def record_version_search(
     没有任何一行能回答「谁在拿 Key 白用它」。它**不扣任何额度**——三本账全 0、也不过配额
     门禁——所以把它记成一次 ``retrieve`` 才会污染统计；记成自己的 ``version_search`` 不会。
 
-    ``index_versions`` 与 ``doc_versions`` 各一格：直查的语义就是「落在本次**某个构建**的
-    **某一稿**上」，这两项正是排查结论的依据（哪一版的数据、哪一稿的切片）。
+    归属索引的 ``index_generations`` 留**空映射**：直查落在「该稿现存最高的代」上——当前稿时
+    它恰好等于当前代，历史稿时却是最后一回算出它的那一代。把后者写进
+    ``index_generations`` 会让读侧把它当「这一篇的当前代」，那是静默错归因；要查「查了哪一稿」
+    读 ``doc_versions`` 那一列。
 
     失败也要记：``code`` 是这次的真实结局（``0`` = 成功，其余是业务码）。写账走
     ``record_retrieval_trace`` 的独立短事务，任何失败只降级成一条 warning——账本坏了
@@ -266,9 +263,13 @@ async def record_version_search(
         meter_rr=0,
         meter_llm=0,
         kb_ids=[kb_id] if kb_id else [],
-        index_versions={kb_id: index_version} if kb_id and index_version else {},
+        # 空映射的理由见上：直查的代数轴是「该稿现存最高代」，不是「篇的当前代」。
+        index_generations={},
         doc_versions={document_id: version},
         chunk_ids=list(chunk_ids),
+        # 缺代计数是**检索范围**的事（「范围内有几篇还没有产物」），而直查的范围是**一篇**、
+        # 且答案恒定（能查到稿就说明这一篇有产物）。所以这一列恒 0，也不发那条计数查询。
+        missing_generation_documents=0,
         top_k=VERSION_SEARCH_TOP_K,
         latency_ms=latency_ms,
         degraded_reason=None,

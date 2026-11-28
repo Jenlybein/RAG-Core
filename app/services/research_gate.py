@@ -13,7 +13,7 @@ HTTP 入口（本票）与 MCP 工具 ``rag_research``（#151）写的是**同�
 3  参数解析    复用这套集成的检索参数（模式 / 条数 / 重排 / 折叠）
 4  秒级限流    Key 级 → 租户级                       → 20005（该退避重试）
 5  日配额      Key 级 → 租户级                       → 20014（该提额或换套餐）
-6  范围解析    kb_id → 生效版本（一次调用一次）
+6  范围解析    库 id 列表（一次调用一次；没有版本轴，每篇自己的当前代决定可见性）
 7  身份        log_id → trace_id（派生，先于任何一次写库尝试）
 8  状态机      注入的内核 + 两个模型角色 → 固定五步
 9  归属索引    一次 Research = **一行**（chunk_ids 存最终证据的节；子检索不写行）
@@ -86,7 +86,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import KeyContext
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
-from app.models.index_version import resolve_index_versions
 from app.models.key_policy import KeyPolicySnapshot
 from app.models.plan import PlanSpec
 from app.observability.stage_timing import StageTimer
@@ -105,7 +104,11 @@ from app.services.research import Clock, LLMFactory, SearchCallable, run_researc
 from app.services.research_limits import PLAN_NAME
 from app.services.retrieval.kernel import retrieve_kernel
 from app.services.retrieval_options import RetrievalOptions
-from app.services.retrieval_trace import record_retrieval_trace
+from app.services.retrieval_trace import (
+    delivered_generations,
+    missing_generation_count,
+    record_retrieval_trace,
+)
 from app.services.usage_meter import ENDPOINT_RESEARCH, current_key, current_key_id, record_refusal
 from app.services.trace_identity import (
     delivered_chunk_ids,
@@ -320,11 +323,10 @@ async def _gated_research(
     # 第 5.5 步：重排额度用尽 → 子检索跳过重排 + 记原因，整单照跑（ADR-0032）。
     # 「一次可选优化没额度」不该让一次 30 秒的 Research 白等之后失败。
     options = await degrade_rerank_if_exhausted(options, key)
-    visible_kbs = [
-        await ensure_visible(db, tenant_id=key.tenant_id, kb_id=kb_id) for kb_id in kb_ids
-    ]
-    index_versions = resolve_index_versions(visible_kbs)
-
+    for kb_id in kb_ids:
+        # 可见性守卫（缺失 / 跨租户 / 不在 Key 的数据范围 → 20008）；返回值不承载版本信息，
+        # 库级版本层删除后也没有别的值要读。
+        await ensure_visible(db, tenant_id=key.tenant_id, kb_id=kb_id)
     # 第 7 步：身份先于旁路。``log_id`` / ``trace_id`` 在任何一次写库尝试之前就有值：
     # 那一次写入是旁路（失败只留 warning），而响应里的 ``trace_id`` 是契约的一部分。
     log_id = new_retrieval_log_id()
@@ -359,6 +361,21 @@ async def _gated_research(
     # 第 9 步：归属索引——**一次 Research 一行**。放在这里而不是更早，是因为它要记「这一
     # 次的结局」；而 ``trace_id`` 早在第 7 步就派生好了，所以这次写入失败不影响响应。
     # 耗时用状态机自己那份（``duration_ms``）：库里那一行与回给调用方的那个数字必须同一个。
+    #
+    # 映射取自**最终证据**那一批交付单元（三列严格同源）：代从 ``documents`` 的当前代指针
+    # 读（关键词路没有代这一维，两路形状必须一致）；子检索各自命中的代不在这里记——
+    # 它们不单独成行。Research 不产出 ``empty_reason``，所以「结果不足」只看材料条数。
+    generations = await delivered_generations(
+        db, outcome.materials, tenant_id=key.tenant_id
+    )
+    missing_generation_documents = await missing_generation_count(
+        db,
+        tenant_id=key.tenant_id,
+        kb_ids=kb_ids,
+        delivered_count=len(outcome.materials),
+        top_k=options.top_k,
+        empty_reason=None,
+    )
     await record_retrieval_trace(
         log_id=log_id,
         trace_id=trace_id,
@@ -372,11 +389,12 @@ async def _gated_research(
         meter_rr=rerank_count,
         meter_llm=outcome.model_calls,
         kb_ids=list(kb_ids),
-        index_versions=dict(index_versions),
+        index_generations=generations,
         # 一次 Research = 一行归属索引（ADR-0028）：稿号同样取**最终证据**那些单元上的
-        # 真实列（#179）。子检索各自命中的稿不在这里记——它们不单独成行。
+        # 真实列（#179）。
         doc_versions=delivered_doc_versions(outcome.materials),
         chunk_ids=delivered_chunk_ids(outcome.materials),
+        missing_generation_documents=missing_generation_documents,
         top_k=options.top_k,
         latency_ms=outcome.duration_ms,
         degraded_reason=_degraded_reason_of(outcome),
