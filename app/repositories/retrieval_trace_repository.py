@@ -13,10 +13,17 @@
 「异步读 + 同步写」的过渡态没有留下来。
 """
 
+from typing import Final
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.usage_event import UsageEvent
+
+#: 切片计量行的端点标记（与 `chunk_ledger.INDEX_ENDPOINT` 同一个字面量）。
+#: 这里是仓储层，不 import 服务层：两处各写一个常量比在仓储里 import 服务更轻，
+#: 而它们的取值由一条用例钉住（`tests/test_trace_recent_listing.py`）。
+INDEX_ENDPOINT: Final[str] = "index"
 
 
 async def create(db: AsyncSession, trace: UsageEvent) -> UsageEvent:
@@ -84,11 +91,24 @@ async def list_recent_for_tenant(
 
     只返回结构字段（`id` / `trace_id` / 时间 / 耗时 / 结局），**没有任何原文**：这张表本来
     就没有原文可返回（ADR-0021 决策 1），列表页因此不需要额外脱敏。
+
+    ## 为什么排除 ``endpoint = "index"`` 的行
+
+    这张表里还躺着**切片计量行**（`chunk_ledger` 在每次索引成功时记一条，用来算「今日切块
+    额度」）。它们不是一次检索，语义上终端是 ``index``：``top_k=0``、``latency_ms=0``、
+    ``kb_ids=[]``（那三列是检索侧的读数，在索引行上「不成立」，所以填 0/空，理由写在
+    `chunk_ledger` 里）。把它们列进「最近检索」，界面上就是一片「0 库 / 0 ms」——
+
+    真实撞见过：一次批量重建之后，检索记录页被十条计量行刷满，人以为检索全坏了。用量页读
+    的是另一套聚合（`console_usage`），少这几行不影响任何口径。
     """
 
     statement = (
         select(UsageEvent)
-        .where(UsageEvent.tenant_id == tenant_id)
+        .where(
+            UsageEvent.tenant_id == tenant_id,
+            UsageEvent.endpoint != INDEX_ENDPOINT,
+        )
         .order_by(UsageEvent.created_at.desc())
         .limit(limit)
     )
