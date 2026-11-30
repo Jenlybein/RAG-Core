@@ -172,9 +172,16 @@ async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_pa
     summary_json = json.loads((out_dir / "ladder_summary.json").read_text(encoding="utf-8"))
     assert "Stage 3 vs Stage 4" in report
     assert "small2big" in report
+    assert "full_hit@5" in report
+    assert "@delivered" in report
+    assert "R@delivered" in report
+    assert "full_hit@delivered" in report
     assert "run-ladder --select stage0,stage1,stage2,stage3,stage4,stage5,stage6" in report
     assert "run-stage --stage stage4 --dataset-id ladder-demo" in report
     assert len(summary_json["stages"]) == 7
+    s6_detail = next(d for d in summary_json["stages_detail"] if d["stage"] == "stage6")
+    assert "delivered_summary" in s6_detail
+    assert "delivered_metrics" in s6_detail
     assert (out_dir / "stage0" / "report.md").is_file()
     assert (out_dir / "stage6" / "report.md").is_file()
 

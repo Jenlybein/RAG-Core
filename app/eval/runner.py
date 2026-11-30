@@ -33,6 +33,7 @@ from app.eval.scoring import (
     ScoreSummary,
     score_case,
     score_cases,
+    score_cases_delivered,
 )
 from app.models.knowledge_base import DEFAULT_CHUNK_SIZE, SPLIT_SIZE, SPLIT_STRUCTURE
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
@@ -174,6 +175,8 @@ class StageRunResult:
     operational: dict[str, Any]
     environment: dict[str, Any]
     output_dir: Path | None = None
+    delivered_summary: ScoreSummary | None = None
+    delivered_metrics: dict[str, Any] | None = None
 
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
@@ -437,6 +440,37 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
+def render_delivered_comparison_section(
+    *,
+    summary: ScoreSummary,
+    delivered_summary: ScoreSummary,
+    delivered_metrics: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """渲染 Stage 6 ``@k=5``（公平预算）vs ``@delivered``（完整去重交付）对照表。"""
+    k = summary.k
+    dm = delivered_metrics or {}
+    hit_deliv = dm.get("hit_at_delivered", delivered_summary.hit_at_k)
+    full_hit_deliv = dm.get("full_hit_at_delivered", delivered_summary.full_hit_at_k)
+    recall_deliv = dm.get("recall_at_delivered", delivered_summary.recall_at_k)
+    avg_chunks_deliv = dm.get("avg_delivered_chunks")
+    avg_chars_deliv = dm.get("avg_delivered_chars", delivered_summary.avg_delivered_chars)
+    avg_tokens_deliv = dm.get("avg_delivered_tokens", delivered_summary.avg_delivered_tokens)
+    avg_chunks_topk = dm.get("avg_top_k_chunks")
+
+    return [
+        f"## Stage 6 `@k={k}` vs `@delivered` 对照表",
+        "",
+        f"| 指标 | `@k={k}`（主阶梯公平预算） | `@delivered`（完整去重交付） | 完整交付指标名 |",
+        "| --- | --- | --- | --- |",
+        f"| 命中率 (`hit`) | {format_metric(summary.hit_at_k)} | {format_metric(hit_deliv)} | `hit@delivered` |",
+        f"| 全要点覆盖率 (`full_hit`) | {format_metric(summary.full_hit_at_k)} | {format_metric(full_hit_deliv)} | `full_hit@delivered` |",
+        f"| 答案单元召回率 (`R`) | {format_metric(summary.recall_at_k)} | {format_metric(recall_deliv)} | `R@delivered` |",
+        f"| 平均交付切片数 | {format_metric(avg_chunks_topk, digits=2) if avg_chunks_topk is not None else f'≤ {k}'} | {format_metric(avg_chunks_deliv, digits=2)} | `avg_delivered_chunks` |",
+        f"| 平均交付字符数 | {format_metric(summary.avg_delivered_chars, digits=1)} | {format_metric(avg_chars_deliv, digits=1)} | `avg_delivered_chars` |",
+        f"| 平均交付 Token 数 | {format_metric(summary.avg_delivered_tokens, digits=1)} | {format_metric(avg_tokens_deliv, digits=1)} | `avg_delivered_tokens` |",
+    ]
+
+
 def render_stage_report(
     *,
     spec: StageSpec,
@@ -444,6 +478,8 @@ def render_stage_report(
     summary: ScoreSummary,
     operational: Mapping[str, Any],
     environment: Mapping[str, Any],
+    delivered_summary: ScoreSummary | None = None,
+    delivered_metrics: Mapping[str, Any] | None = None,
 ) -> str:
     """渲染单阶段评测 Markdown 归档报告。"""
     k = summary.k
@@ -461,28 +497,62 @@ def render_stage_report(
         "| --- | --- | --- | --- |",
         f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
         f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
+        f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
         f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
         f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
         f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
         f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
         f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
         f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
-        "",
-        "## 性能与运行成本",
-        "",
-        f"- 有效计分题数：`{summary.count}` / 总题数：`{summary.total_cases}`",
-        f"- 延迟：`P50 = {format_metric(operational.get('p50_ms'), digits=1)} ms`，`P95 = {format_metric(operational.get('p95_ms'), digits=1)} ms`，`avg = {format_metric(operational.get('avg_ms'), digits=1)} ms`",
-        f"- 降级率：`{format_metric(operational.get('degraded_rate'))}`（`{operational.get('degraded_count', 0)}` 次）",
-        f"- 模型调用：`embedding={operational.get('model_calls', {}).get('embedding', 0)}`，`rerank={operational.get('model_calls', {}).get('rerank', 0)}`，`llm={operational.get('model_calls', {}).get('llm', 0)}`",
-        f"- 预估费用：`${format_metric(operational.get('estimated_cost_usd'), digits=6)}`",
-        "",
-        "## 复现命令",
-        "",
-        "```bash",
-        f"uv run python -m app.eval run-stage --stage {spec.stage} --dataset-id {dataset_id}",
-        "```",
-        "",
     ]
+
+    if delivered_summary is not None:
+        lines.append("")
+        lines.extend(
+            render_delivered_comparison_section(
+                summary=summary,
+                delivered_summary=delivered_summary,
+                delivered_metrics=delivered_metrics,
+            )
+        )
+
+    if summary.by_type:
+        lines.extend(
+            [
+                "",
+                "## 分题型明细",
+                "",
+                f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for q_type, stats in summary.by_type.items():
+            lines.append(
+                f"| `{q_type}` | {stats.get('count', 0)} | "
+                f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
+                f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
+                f"{format_metric(stats.get('recall_at_k'))} |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 性能与运行成本",
+            "",
+            f"- 有效计分题数：`{summary.count}` / 总题数：`{summary.total_cases}`",
+            f"- 延迟：`P50 = {format_metric(operational.get('p50_ms'), digits=1)} ms`，`P95 = {format_metric(operational.get('p95_ms'), digits=1)} ms`，`avg = {format_metric(operational.get('avg_ms'), digits=1)} ms`",
+            f"- 降级率：`{format_metric(operational.get('degraded_rate'))}`（`{operational.get('degraded_count', 0)}` 次）",
+            f"- 模型调用：`embedding={operational.get('model_calls', {}).get('embedding', 0)}`，`rerank={operational.get('model_calls', {}).get('rerank', 0)}`，`llm={operational.get('model_calls', {}).get('llm', 0)}`",
+            f"- 预估费用：`${format_metric(operational.get('estimated_cost_usd'), digits=6)}`",
+            "",
+            "## 复现命令",
+            "",
+            "```bash",
+            f"uv run python -m app.eval run-stage --stage {spec.stage} --dataset-id {dataset_id}",
+            "```",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -554,7 +624,21 @@ async def run_stage(
                 options: RetrievalOptions,
                 index_name: str,
                 on_rerank: Callable[[], None] | None = None,
+                write_trace: bool = False,
             ) -> dict[str, Any]:
+                sig_params = inspect.signature(decompose_gate.decompose_retrieve).parameters
+                extra_kwargs: dict[str, Any] = {}
+                if "write_trace" in sig_params:
+                    extra_kwargs["write_trace"] = write_trace
+                if "max_sub_queries" in sig_params:
+                    extra_kwargs["max_sub_queries"] = 4
+                elif "decompose_max_sub_queries" in sig_params:
+                    extra_kwargs["decompose_max_sub_queries"] = 4
+                if "per_sub_top_k" in sig_params:
+                    extra_kwargs["per_sub_top_k"] = 3
+                elif "decompose_per_sub_top_k" in sig_params:
+                    extra_kwargs["decompose_per_sub_top_k"] = 3
+
                 with pinned_eval_index(index_name):
                     return await decompose_gate.decompose_retrieve(
                         db,
@@ -563,11 +647,16 @@ async def run_stage(
                         query=query,
                         options=options,
                         on_rerank=on_rerank,
+                        **extra_kwargs,
                     )
 
             active_decompose: DecomposeCallable = _default_decompose
         else:
             active_decompose = decompose_fn
+        decompose_params = inspect.signature(active_decompose).parameters
+        decompose_accepts_write_trace = "write_trace" in decompose_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in decompose_params.values()
+        )
     else:
         if retrieve_fn is None:
             if db is None:
@@ -632,14 +721,17 @@ async def run_stage(
         case_error: str | None = None
         try:
             if spec.decompose:
-                resp = await active_decompose(
-                    tenant_id=scope.tenant_id,
-                    kb_ids=[scope.kb_id],
-                    query=question.query,
-                    options=options,
-                    index_name=scope.index_name,
-                    on_rerank=_on_rerank,
-                )
+                decompose_kwargs: dict[str, Any] = {
+                    "tenant_id": scope.tenant_id,
+                    "kb_ids": [scope.kb_id],
+                    "query": question.query,
+                    "options": options,
+                    "index_name": scope.index_name,
+                    "on_rerank": _on_rerank,
+                }
+                if decompose_accepts_write_trace:
+                    decompose_kwargs["write_trace"] = False
+                resp = await active_decompose(**decompose_kwargs)
             else:
                 resp = await active_retrieve(
                     tenant_id=scope.tenant_id,
@@ -663,10 +755,27 @@ async def run_stage(
 
         if spec.decompose:
             decomp_meta = retrieval_meta.get("decomposition") or {}
-            sub_queries = decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
-            sub_count = len(sub_queries) if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes)) else 1
+            sub_queries: Any = None
+            if isinstance(decomp_meta, Mapping):
+                sub_queries = decomp_meta.get("queries")
+                if sub_queries is None:
+                    sub_queries = decomp_meta.get("sub_queries")
+            sub_count = (
+                len(sub_queries)
+                if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes))
+                else 1
+            )
             embedding_calls += max(1, sub_count)
-            rerank_calls += question_rerank_calls
+
+            rerank_meta = retrieval_meta.get("rerank")
+            if isinstance(rerank_meta, Mapping):
+                raw_calls = rerank_meta.get("calls")
+                if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
+                    rerank_calls += max(0, raw_calls)
+                else:
+                    rerank_calls += question_rerank_calls
+            else:
+                rerank_calls += question_rerank_calls
             llm_calls += 1
         else:
             q_opt = retrieval_meta.get("query_optimization")
@@ -732,9 +841,29 @@ async def run_stage(
         q_opt_meta = retrieval_meta.get("query_optimization")
         if isinstance(q_opt_meta, Mapping):
             case_record["query_optimization"] = copy.deepcopy(dict(q_opt_meta))
+        decomp_meta_raw = retrieval_meta.get("decomposition")
+        if isinstance(decomp_meta_raw, Mapping):
+            case_record["decomposition"] = copy.deepcopy(dict(decomp_meta_raw))
         case_records.append(case_record)
 
     summary = score_cases(cases, k=resolved_top_k, min_overlap=min_overlap)
+    delivered_summary: ScoreSummary | None = None
+    delivered_metrics: dict[str, Any] | None = None
+    if spec.decompose:
+        delivered_summary, delivered_metrics = score_cases_delivered(
+            cases, min_k=resolved_top_k, min_overlap=min_overlap
+        )
+        from app.eval.scoring import EXCLUDED_QUESTION_TYPES
+
+        case_by_id = {c.id: c for c in cases}
+        main_top_k_chunks = [
+            cs.cp_denominator
+            for cs in case_scores
+            if cs.type not in EXCLUDED_QUESTION_TYPES and case_by_id[cs.id].relevant
+        ]
+        delivered_metrics["avg_top_k_chunks"] = (
+            (sum(main_top_k_chunks) / len(main_top_k_chunks)) if main_top_k_chunks else None
+        )
     total_q = len(dataset.questions)
     estimated_cost = round(
         estimate_cost_from_calls(embedding_calls, rerank_calls, llm_calls), 6
@@ -791,19 +920,25 @@ async def run_stage(
     }
 
     if output_dir is not None:
-        results_payload = {
+        results_payload: dict[str, Any] = {
             "stage": spec.stage,
             "dataset_id": dataset_id,
             "summary": summary.to_dict(),
             "operational": operational,
             "cases": case_records,
         }
+        if delivered_summary is not None:
+            results_payload["delivered_summary"] = delivered_summary.to_dict()
+        if delivered_metrics is not None:
+            results_payload["delivered_metrics"] = delivered_metrics
         report_md = render_stage_report(
             spec=spec,
             dataset_id=dataset_id,
             summary=summary,
             operational=operational,
             environment=environment,
+            delivered_summary=delivered_summary,
+            delivered_metrics=delivered_metrics,
         )
         _archive_run_artifacts(
             output_dir,
@@ -823,4 +958,6 @@ async def run_stage(
         operational=operational,
         environment=environment,
         output_dir=output_dir,
+        delivered_summary=delivered_summary,
+        delivered_metrics=delivered_metrics,
     )
