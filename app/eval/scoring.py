@@ -1,0 +1,363 @@
+"""跨粒度区间算分内核：纯函数、零 PG/ES/LLM 依赖（ADR-0038）。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.utils.tokenizer import token_count
+
+#: 不进主平均的题型（与 scripts/eval_gate.py 保持同一口径）。
+EXCLUDED_QUESTION_TYPES: frozenset[str] = frozenset({"absent", "false_premise"})
+
+
+@dataclass(frozen=True, slots=True)
+class CharSpan:
+    """文档内左闭右开字符区间 ``[start, end)``。"""
+
+    start: int
+    end: int
+
+    def __post_init__(self) -> None:
+        if self.start < 0 or self.end <= self.start:
+            raise ValueError(f"无效字符区间: [{self.start}, {self.end})")
+
+    @property
+    def length(self) -> int:
+        return self.end - self.start
+
+
+@dataclass(frozen=True, slots=True)
+class AnswerUnit:
+    """评测题目的单个金标答案单元，绑定文档与原文字符区间。"""
+
+    document: str
+    start: int
+    end: int
+    heading_path: str = ""
+
+    @property
+    def span(self) -> CharSpan:
+        return CharSpan(self.start, self.end)
+
+
+@dataclass(frozen=True, slots=True)
+class RetrievedChunk:
+    """检索返回的单个切片及其原文区间信息。"""
+
+    chunk_id: str
+    document: str
+    text: str
+    start: int | None = None
+    end: int | None = None
+    chunk_type: str = "text"
+    parent_span: tuple[int, int] | None = None
+    heading_path: str = ""
+
+    def effective_span(self) -> CharSpan | None:
+        """返回用于跨粒度判定的原文区间；``table_row`` 继承所属整表区间。"""
+        if self.chunk_type == "table_row" and self.parent_span is not None:
+            return CharSpan(self.parent_span[0], self.parent_span[1])
+        if self.start is not None and self.end is not None:
+            return CharSpan(self.start, self.end)
+        if self.parent_span is not None:
+            return CharSpan(self.parent_span[0], self.parent_span[1])
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class EvalCase:
+    """单道评测题及其检索返回切片。"""
+
+    id: str
+    type: str
+    relevant: tuple[AnswerUnit, ...]
+    returned: tuple[RetrievedChunk, ...]
+    trap: tuple[AnswerUnit, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CaseScore:
+    """单道题的跨粒度算分结果。"""
+
+    id: str
+    type: str
+    k: int
+    hit_at_1: float
+    hit_at_k: float
+    reciprocal_rank: float
+    recall_at_k: float
+    cp_at_k: float | None
+    cr_at_k: float | None
+    cp_denominator: int
+    cr_denominator: int
+    delivered_chars: int
+    delivered_tokens: int
+    matched_unit_indices: tuple[int, ...] = ()
+    trap_at_1: bool = False
+    trap_in_top_k: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ScoreSummary:
+    """一组题目的聚合算分结果，同时包含直观排序指标、集合门禁指标与交付上下文体积。"""
+
+    count: int
+    total_cases: int
+    k: int
+    hit_at_1: float | None
+    hit_at_k: float | None
+    mrr: float | None
+    recall_at_k: float | None
+    cp_at_k: float | None
+    cr_at_k: float | None
+    cp_denominator_note: str
+    cr_denominator_note: str
+    avg_delivered_chars: float | None
+    avg_delivered_tokens: float | None
+    excluded_counts: dict[str, int] = field(default_factory=dict)
+    by_type: dict[str, dict[str, Any]] = field(default_factory=dict)
+    absent_report: dict[str, Any] = field(default_factory=dict)
+    trap_report: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "count": self.count,
+            "total_cases": self.total_cases,
+            "k": self.k,
+            "ranking": {
+                "hit_at_1": self.hit_at_1,
+                f"hit_at_{self.k}": self.hit_at_k,
+                "mrr": self.mrr,
+                f"recall_at_{self.k}": self.recall_at_k,
+            },
+            "set_gate": {
+                f"cp_at_{self.k}": self.cp_at_k,
+                f"cr_at_{self.k}": self.cr_at_k,
+                "cp_denominator_note": self.cp_denominator_note,
+                "cr_denominator_note": self.cr_denominator_note,
+            },
+            "delivered_volume": {
+                "avg_delivered_chars": self.avg_delivered_chars,
+                "avg_delivered_tokens": self.avg_delivered_tokens,
+            },
+            "excluded_counts": self.excluded_counts,
+            "by_type": self.by_type,
+            "absent_report": self.absent_report,
+            "trap_report": self.trap_report,
+        }
+
+
+def span_overlap_ratio(a: CharSpan, b: CharSpan) -> float:
+    """计算两个区间的重叠系数：``|a ∩ b| / min(|a|, |b|)``。"""
+    intersection = max(0, min(a.end, b.end) - max(a.start, b.start))
+    if intersection == 0:
+        return 0.0
+    return intersection / min(a.length, b.length)
+
+
+def chunk_matches_unit(
+    chunk: RetrievedChunk,
+    unit: AnswerUnit,
+    *,
+    min_overlap: float = 0.3,
+) -> bool:
+    """判定检索切片是否命中金标答案单元。"""
+    if chunk.document != unit.document:
+        return False
+    chunk_span = chunk.effective_span()
+    if chunk_span is None:
+        return False
+    return span_overlap_ratio(chunk_span, unit.span) >= min_overlap
+
+
+def _dedup_prefix(returned: Sequence[RetrievedChunk], k: int) -> tuple[RetrievedChunk, ...]:
+    """取前 k 条并按 ``chunk_id`` 去重保序，避免多路召回重复返回同一片虚高 CP。"""
+    seen: set[str] = set()
+    unique: list[RetrievedChunk] = []
+    for chunk in returned[:k]:
+        if chunk.chunk_id in seen:
+            continue
+        seen.add(chunk.chunk_id)
+        unique.append(chunk)
+    return tuple(unique)
+
+
+def score_case(
+    case: EvalCase,
+    *,
+    k: int = 5,
+    min_overlap: float = 0.3,
+    token_counter: Callable[[str], int] = token_count,
+) -> CaseScore:
+    """对单道题按跨粒度区间重叠算分。"""
+    if k < 1:
+        raise ValueError("k 必须大于等于 1")
+
+    prefix = _dedup_prefix(case.returned, k)
+    delivered_chars = sum(len(chunk.text) for chunk in prefix)
+    delivered_tokens = sum(token_counter(chunk.text) for chunk in prefix)
+
+    matched_units: set[int] = set()
+    hit_chunks = 0
+    first_hit_rank: int | None = None
+
+    for rank, chunk in enumerate(prefix, start=1):
+        chunk_matched_any = False
+        for idx, unit in enumerate(case.relevant):
+            if chunk_matches_unit(chunk, unit, min_overlap=min_overlap):
+                matched_units.add(idx)
+                chunk_matched_any = True
+        if chunk_matched_any:
+            hit_chunks += 1
+            if first_hit_rank is None:
+                first_hit_rank = rank
+
+    trap_at_1 = False
+    trap_in_top_k = False
+    if case.trap and prefix:
+        trap_at_1 = any(
+            chunk_matches_unit(prefix[0], trap_unit, min_overlap=min_overlap)
+            for trap_unit in case.trap
+        )
+        trap_in_top_k = any(
+            chunk_matches_unit(chunk, trap_unit, min_overlap=min_overlap)
+            for chunk in prefix
+            for trap_unit in case.trap
+        )
+
+    rel_count = len(case.relevant)
+    ret_count = len(prefix)
+    hit_at_1 = 1.0 if first_hit_rank == 1 else 0.0
+    hit_at_k = 1.0 if first_hit_rank is not None else 0.0
+    mrr = 0.0 if first_hit_rank is None else 1.0 / first_hit_rank
+    recall_at_k = (len(matched_units) / rel_count) if rel_count else 0.0
+    cp_at_k = (hit_chunks / ret_count) if (rel_count and ret_count) else (None if not ret_count else 0.0)
+    cr_at_k = (len(matched_units) / rel_count) if rel_count else None
+
+    return CaseScore(
+        id=case.id,
+        type=case.type,
+        k=k,
+        hit_at_1=hit_at_1,
+        hit_at_k=hit_at_k,
+        reciprocal_rank=mrr,
+        recall_at_k=recall_at_k,
+        cp_at_k=cp_at_k,
+        cr_at_k=cr_at_k,
+        cp_denominator=ret_count,
+        cr_denominator=rel_count,
+        delivered_chars=delivered_chars,
+        delivered_tokens=delivered_tokens,
+        matched_unit_indices=tuple(sorted(matched_units)),
+        trap_at_1=trap_at_1,
+        trap_in_top_k=trap_in_top_k,
+    )
+
+
+def _mean(values: Iterable[float | None]) -> float | None:
+    items = [float(v) for v in values if v is not None]
+    return sum(items) / len(items) if items else None
+
+
+def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
+    if not scores:
+        return {
+            "count": 0,
+            "hit_at_1": None,
+            "hit_at_k": None,
+            "mrr": None,
+            "recall_at_k": None,
+            "cp_at_k": None,
+            "cr_at_k": None,
+            "avg_delivered_chars": None,
+            "avg_delivered_tokens": None,
+        }
+    return {
+        "count": len(scores),
+        "hit_at_1": _mean(s.hit_at_1 for s in scores),
+        "hit_at_k": _mean(s.hit_at_k for s in scores),
+        "mrr": _mean(s.reciprocal_rank for s in scores),
+        "recall_at_k": _mean(s.recall_at_k for s in scores),
+        "cp_at_k": _mean(s.cp_at_k for s in scores),
+        "cr_at_k": _mean(s.cr_at_k for s in scores),
+        "avg_delivered_chars": _mean(s.delivered_chars for s in scores),
+        "avg_delivered_tokens": _mean(s.delivered_tokens for s in scores),
+    }
+
+
+def score_cases(
+    cases: Sequence[EvalCase],
+    *,
+    k: int = 5,
+    min_overlap: float = 0.3,
+    token_counter: Callable[[str], int] = token_count,
+) -> ScoreSummary:
+    """批量算分并汇总主平均、分题型、``absent`` 误召与 ``trap`` 报告。"""
+    all_scores = [
+        score_case(case, k=k, min_overlap=min_overlap, token_counter=token_counter)
+        for case in cases
+    ]
+
+    excluded_counts: Counter[str] = Counter()
+    main_scores: list[CaseScore] = []
+    absent_scores: list[CaseScore] = []
+    trap_candidates: list[CaseScore] = []
+
+    case_by_id = {c.id: c for c in cases}
+    for s in all_scores:
+        if s.type == "absent":
+            absent_scores.append(s)
+        if s.type in EXCLUDED_QUESTION_TYPES or not case_by_id[s.id].relevant:
+            excluded_counts[s.type] += 1
+        else:
+            main_scores.append(s)
+            if case_by_id[s.id].trap:
+                trap_candidates.append(s)
+
+    main_agg = _aggregate_group(main_scores)
+    grouped: dict[str, list[CaseScore]] = {}
+    for s in main_scores:
+        grouped.setdefault(s.type, []).append(s)
+    by_type = {t: _aggregate_group(grouped[t]) for t in sorted(grouped)}
+
+    absent_total = len(absent_scores)
+    fp_count = sum(1 for s in absent_scores if s.cp_denominator > 0)
+    absent_report = {
+        "total": absent_total,
+        "empty_count": absent_total - fp_count,
+        "false_positive_count": fp_count,
+        "false_positive_rate": (fp_count / absent_total) if absent_total else None,
+    }
+
+    trap_total = len(trap_candidates)
+    trap_1 = sum(1 for s in trap_candidates if s.trap_at_1)
+    trap_k = sum(1 for s in trap_candidates if s.trap_in_top_k)
+    trap_report = {
+        "total": trap_total,
+        "trap_at_1_count": trap_1,
+        "trap_in_top_k_count": trap_k,
+        "trap_at_1_rate": (trap_1 / trap_total) if trap_total else None,
+    }
+
+    return ScoreSummary(
+        count=int(main_agg["count"]),
+        total_cases=len(cases),
+        k=k,
+        hit_at_1=main_agg["hit_at_1"],
+        hit_at_k=main_agg["hit_at_k"],
+        mrr=main_agg["mrr"],
+        recall_at_k=main_agg["recall_at_k"],
+        cp_at_k=main_agg["cp_at_k"],
+        cr_at_k=main_agg["cr_at_k"],
+        cp_denominator_note="unique_returned_chunks_in_top_k",
+        cr_denominator_note="golden_answer_units_count",
+        avg_delivered_chars=main_agg["avg_delivered_chars"],
+        avg_delivered_tokens=main_agg["avg_delivered_tokens"],
+        excluded_counts=dict(sorted(excluded_counts.items())),
+        by_type=by_type,
+        absent_report=absent_report,
+        trap_report=trap_report,
+    )

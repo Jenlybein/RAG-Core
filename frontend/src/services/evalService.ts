@@ -1,0 +1,258 @@
+import { consoleHttp } from '../lib/consoleHttp'
+
+export interface EvalDatasetItem {
+  id: string
+  name: string
+  version: string
+  description?: string | null
+  k: number
+  question_count: number
+  corpus_hash: string
+  validation_stats?: Record<string, unknown> | null
+  source: string
+  created_by?: string | null
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface DatasetImportRequest {
+  id: string
+  name: string
+  version?: string
+  description?: string | null
+  source?: string
+  payload: Record<string, unknown>
+}
+
+export interface DatasetImportResponse {
+  dataset: EvalDatasetItem
+  validation: {
+    ok: boolean
+    problems: string[]
+    warnings: string[]
+    stats: Record<string, unknown>
+  }
+}
+
+export interface FeedbackExportRequest {
+  max_score?: number
+  days?: number
+  limit?: number
+  k?: number
+  kb_ids?: string[]
+  tenant_id?: string
+}
+
+export interface FeedbackDraftPayload {
+  draft: {
+    k: number
+    questions: Array<Record<string, unknown>>
+    meta: {
+      source: string
+      max_score: number
+      days: number
+      matched_rows: number
+      exported_count: number
+    }
+  }
+}
+
+export interface StageBudgetEstimate {
+  stage: string
+  question_count: number
+  embedding_calls: number
+  rerank_calls: number
+  llm_calls: number
+  total_calls: number
+  estimated_cost_usd: number
+}
+
+export interface BudgetEstimate {
+  stages: StageBudgetEstimate[]
+  question_count: number
+  avg_sub_queries: number
+  total_embedding_calls: number
+  total_rerank_calls: number
+  total_llm_calls: number
+  total_calls: number
+  estimated_cost_usd: number
+  exceeded_reasons: string[]
+  requires_confirmation: boolean
+}
+
+export interface StageSummaryDetail {
+  stage: string
+  stage_name: string
+  split_strategy: string
+  summary: {
+    count: number
+    total_cases: number
+    k: number
+    ranking: Record<string, number | null>
+    set_gate: Record<string, number | string | null>
+    delivered_volume: {
+      avg_delivered_chars: number | null
+      avg_delivered_tokens: number | null
+    }
+  }
+  operational: {
+    p50_ms: number | null
+    p95_ms: number | null
+    avg_ms: number | null
+    degraded_count: number
+    degraded_rate: number
+    model_calls: {
+      embedding: number
+      rerank: number
+      llm: number
+    }
+    estimated_cost_usd: number
+  }
+}
+
+export interface EvalRunItem {
+  id: string
+  dataset_id: string
+  run_type: 'stage' | 'ladder' | 'suite_r' | string
+  stages: string[]
+  status: 'queued' | 'running' | 'ok' | 'failed' | string
+  config_snapshot: Record<string, unknown>
+  comparability_key: Record<string, unknown>
+  budget_estimate?: BudgetEstimate | null
+  progress?: {
+    done: number
+    total: number
+    current_stage?: string | null
+  } | null
+  summary_metrics?: {
+    partial?: boolean
+    stages_detail?: StageSummaryDetail[]
+    small2big_delta?: Record<string, number | null> | null
+    suite?: string
+    conditions?: string[]
+    summary?: Record<string, number | null>
+    operational?: Record<string, unknown>
+  } | null
+  artifact_path?: string | null
+  is_baseline: boolean
+  error?: string | null
+  created_by?: string | null
+  created_at?: string | null
+  started_at?: string | null
+  finished_at?: string | null
+}
+
+export function fetchEvalDatasets(): Promise<{ items: EvalDatasetItem[] }> {
+  return consoleHttp.get<{ items: EvalDatasetItem[] }>('/console/eval/datasets')
+}
+
+export function importEvalDataset(body: DatasetImportRequest): Promise<DatasetImportResponse> {
+  return consoleHttp.post<DatasetImportResponse>('/console/eval/datasets', body)
+}
+
+export function exportFeedbackDraft(
+  body: FeedbackExportRequest = {},
+): Promise<FeedbackDraftPayload> {
+  return consoleHttp.post<FeedbackDraftPayload>('/console/eval/datasets/export-feedback', body)
+}
+
+export function estimateEvalRun(body: {
+  dataset_id?: string
+  run_type?: 'stage' | 'ladder' | 'suite_r'
+  select?: string | string[]
+  conditions?: string[]
+  dry_run?: boolean
+  avg_sub_queries?: number
+}): Promise<BudgetEstimate> {
+  return consoleHttp.post<BudgetEstimate>('/console/eval/runs/estimate', body)
+}
+
+export function triggerEvalRun(body: {
+  dataset_id?: string
+  run_type?: 'stage' | 'ladder' | 'suite_r'
+  select?: string | string[]
+  conditions?: string[]
+  dry_run?: boolean
+  top_k?: number | null
+  min_overlap?: number
+  rebuild?: boolean
+  avg_sub_queries?: number
+  confirm_budget?: boolean
+}): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>('/console/eval/runs', body)
+}
+
+export function fetchEvalRuns(limit = 20): Promise<{ items: EvalRunItem[]; limit: number }> {
+  return consoleHttp.get<{ items: EvalRunItem[]; limit: number }>('/console/eval/runs', {
+    params: { limit },
+  })
+}
+
+export function fetchEvalRun(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.get<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}`)
+}
+
+export interface EvalCompareSummarySide {
+  stage: string
+  is_baseline: boolean
+  metrics: Record<string, number | null>
+}
+
+export interface EvalCompareStageDelta {
+  stage: string
+  base_stage: string
+  target_stage: string
+  base: Record<string, number | null>
+  target: Record<string, number | null>
+  delta: Record<string, number | null>
+  by_type_delta: Record<string, Record<string, number | null>>
+}
+
+export interface EvalCompareResult {
+  base_run_id: string
+  target_run_id: string
+  comparable: boolean
+  reasons: string[]
+  comparability: {
+    comparable: boolean
+    reasons: string[]
+    base: Record<string, unknown>
+    target: Record<string, unknown>
+  }
+  base_summary?: EvalCompareSummarySide | null
+  target_summary?: EvalCompareSummarySide | null
+  overall_delta?: Record<string, number | null> | null
+  by_type_delta: Record<string, Record<string, number | null>>
+  stage_deltas: EvalCompareStageDelta[]
+}
+
+export interface EvalRunReportPayload {
+  run_id: string
+  filename: string
+  report: string
+  content: string
+}
+
+export function compareEvalRuns(baseRunId: string, targetRunId: string): Promise<EvalCompareResult> {
+  return consoleHttp.get<EvalCompareResult>('/console/eval/compare', {
+    params: { base_run_id: baseRunId, target_run_id: targetRunId },
+  })
+}
+
+export function setEvalRunBaseline(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/baseline`)
+}
+
+export function resumeEvalRun(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/resume`)
+}
+
+export function cancelEvalRun(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/cancel`)
+}
+
+export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
+  return consoleHttp.get<EvalRunReportPayload>(
+    `/console/eval/runs/${encodeURIComponent(runId)}/report`,
+  )
+}

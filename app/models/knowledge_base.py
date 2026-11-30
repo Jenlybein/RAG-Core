@@ -3,9 +3,9 @@
 切块配置（策略 / 白名单 / 窗口）挂在这里而不是文档上：同一个库里混用两种
 切法会让片长分布不一致，检索时「片长」会变成与内容无关的排序因素。
 
-策略同时是**准入规则**：它决定这个库收哪些格式。structure 的全部能力都建立在
-Markdown 标题语法上，收 pdf/docx 只会让切块器退化成窗口硬切、白拿不到章节路径，
-所以宁可在上传时拒绝，也不要入库之后产出一批「看着像结构切、其实不是」的切片。
+解析层统一将所有受支持的非 Markdown 格式规范化为 Markdown（#234 / ADR-0014 修订），
+因此 ``structure`` 与 ``size`` 两种切块策略默认均放行全部五种已支持格式，用户仍可按
+知识库需要显式收窄 ``allowed_formats`` 白名单。
 """
 
 from datetime import datetime
@@ -34,11 +34,10 @@ FORMAT_MARKDOWN: Final[FormatKind] = "markdown"
 # 少一层就少一处会漂移的地方。
 ALL_FORMATS: Final[tuple[FormatKind, ...]] = ("markdown", "text", "docx", "pdf", "html")
 
-# 策略 → 白名单默认值。structure 只收 markdown；size 不依赖结构，所以全收。
-# 值类型写成 tuple[str, ...] 而不是 tuple[FormatKind, ...]：调用方（校验与读取）
-# 一律按 list[str] 处理，避免让字面量类型漏进接口签名。
+# 策略 → 白名单默认值（#234）：所有非 md 格式均在解析层规范化为 Markdown，
+# 因此 structure 与 size 均默认五种全开；值类型写成 tuple[str, ...] 供调用方统一按 list[str] 处理。
 DEFAULT_FORMATS_BY_STRATEGY: Final[dict[str, tuple[str, ...]]] = {
-    SPLIT_STRUCTURE: (FORMAT_MARKDOWN,),
+    SPLIT_STRUCTURE: ALL_FORMATS,
     SPLIT_SIZE: ALL_FORMATS,
 }
 
@@ -54,7 +53,7 @@ DEFAULT_CHUNK_SIZE = 512
 MIN_CHUNK_SIZE = 200
 MAX_CHUNK_SIZE = 2000
 
-#: 一个**节段**的字数上限（第 16 步 #207）：超长 h2 会在片边界被切成若干段。
+#: 一个**节段**的字数上限（第 16 步 #207）：超长章节（h1～h3）会在片边界被切成若干段。
 #: 下界 500 是为了不让一个「段」比几片还短（那样等于关掉折叠）；上界 10000
 #: 是「再大就没有意义」的界线——它已经超过检索期那条硬上限的常识取值。
 DEFAULT_SECTION_PART_MAX_CHARS = 2000
@@ -75,12 +74,11 @@ class KnowledgeBase(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 切块策略是**知识库级**属性，建库时必须显式选择、没有默认值：它同时决定
-    # 这个库收哪些格式（见 allowed_formats）。本步不支持改。
+    # 切块策略是**知识库级**属性，建库时必须显式选择、没有默认值；
+    # 两种策略均默认放行全部五种已支持格式（#234），允许按需收窄 allowed_formats。
     split_strategy: Mapped[str] = mapped_column(String(32), nullable=False)
-    # 允许上传的格式白名单。与策略的一致性由 resolve_formats 保证，**不在数据库
-    # 加 CHECK**：JSONB 的包含判断写进约束后报错不友好，也表达不出
-    # 「structure 必须恰好是 [markdown]」这种形状。
+    # 允许上传的格式白名单。校验与默认补全由 resolve_formats 保证，**不在数据库
+    # 加 CHECK**：JSONB 数组元素校验写进约束后报错不友好，也难表达去重与枚举提示。
     allowed_formats: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     # chunk_size 存在 settings 里，读取统一走 settings_of()。
     settings: Mapped[dict] = mapped_column(JSONB, default=dict)
@@ -91,15 +89,11 @@ class KnowledgeBase(Base):
 def resolve_formats(strategy: str, formats: Sequence[str] | None) -> list[str]:
     """按策略补全并校验白名单；非法组合抛 ``ValueError``。
 
-    建库时的唯一判定点：把请求补成最终值，并拒绝矛盾组合。写成纯函数，是为了在
+    建库时的唯一判定点：把请求补成最终值，并拒绝非法白名单。写成纯函数，是为了在
     没有数据库、没有 HTTP 的情况下也能把全部分支测完。
 
-    上传侧**不再调用它**：读库时由 :func:`formats_of` 按策略强制（`structure` 一律
-    返回 `[markdown]`，不看列里存了什么）。两道防线的分工是——建库挡住写入，
-    读取挡住「列被手工改坏」；只靠哪一道都会留一个洞。
-
-    六种非法情形都拒绝，而不是挑一个凑合：策略名不认识、格式名拼错、空白名单、
-    重复项、structure 配了非 markdown、以及「不传」以外的任何歧义。
+    ``structure`` 与 ``size`` 均默认全开五种格式（#234），也均允许按需收窄为任意非空
+    去重子集；仍拒绝未知策略名、未知格式名、空白名单与重复项。
     """
 
     if strategy not in SPLIT_STRATEGIES:
@@ -114,8 +108,6 @@ def resolve_formats(strategy: str, formats: Sequence[str] | None) -> list[str]:
         raise ValueError("白名单里有重复的格式")
     if not formats:
         raise ValueError("白名单不能为空")
-    if strategy == SPLIT_STRUCTURE and set(formats) != {FORMAT_MARKDOWN}:
-        raise ValueError("structure 策略只接受 markdown：它的能力都建立在标题语法上")
 
     return list(formats)
 
@@ -123,18 +115,14 @@ def resolve_formats(strategy: str, formats: Sequence[str] | None) -> list[str]:
 def formats_of(kb: KnowledgeBase | None) -> list[str]:
     """取该库允许的上传格式。
 
-    **策略是唯一决策者**：`structure` 永远返回 `[markdown]`，不看列里存了什么。
-    这一条是准入的第二道防线——`resolve_formats` 只在建库时把关，而列可以被手工改
-    成 `["pdf"]`。若这里照着列原样返回，那个库就会悄悄收下 pdf 并退化成窗口硬切，
-    正是本次要消除的现象。
-
-    `size` 侧仍按列取值（它允许收窄），脏值按策略默认兜底，与 ``settings_of`` 同一
-    口径：白名单被改坏时带着默认值继续，好过让整篇文档永远进不了库。
+    无论 ``structure`` 还是 ``size`` 均按库上存储的 ``allowed_formats`` 过滤有效格式
+    返回；若列为空或全为脏值，则回落到该策略的默认全开列表（与 ``settings_of`` 同一
+    口径：配置被改坏时带着默认值继续，好过让整篇文档永远进不了库）。
     """
 
     strategy = (kb.split_strategy if kb is not None else None) or SPLIT_STRUCTURE
-    if strategy == SPLIT_STRUCTURE:
-        return [FORMAT_MARKDOWN]
+    if strategy not in DEFAULT_FORMATS_BY_STRATEGY:
+        strategy = SPLIT_STRUCTURE
     raw = (kb.allowed_formats if kb is not None else None) or []
     formats: list[str] = [item for item in raw if item in ALL_FORMATS]
     if not formats:

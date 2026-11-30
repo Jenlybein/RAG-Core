@@ -1692,6 +1692,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="配合 --update-baseline：允许覆盖「重排开关不同」的既有基线（会换掉冻结读数）",
     )
     run.add_argument("--run-id", default=None, help="覆盖 run id（缺省 UTC 时间戳）")
+    run.add_argument(
+        "--stage",
+        default=None,
+        help="委托统一评测引擎执行指定阶段（stage0 ~ stage6）",
+    )
     _add_env_file(run)
     run.set_defaults(handler=cmd_run)
 
@@ -1721,6 +1726,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "run" and getattr(args, "stage", None):
+        from app.eval.cli import main as eval_cli_main
+
+        return int(eval_cli_main(["run-stage", "--stage", str(args.stage)]))
     if args.command == "run" and not args.api_key:
         args.api_key = os.environ.get("EVAL_API_KEY") or None
     try:

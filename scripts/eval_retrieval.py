@@ -210,13 +210,16 @@ def _eval_index_name() -> str:
 
 
 def _assert_eval_index(name: str) -> None:
-    """防手滑：只允许动名字里带 eval 的索引。"""
+    """防手滑：只允许动名字里带 eval 的索引（委托 app.eval.isolation）。"""
+    from app.eval.isolation import assert_eval_index
 
-    if "eval" not in name:
+    try:
+        assert_eval_index(name)
+    except ValueError as exc:
         raise SystemExit(
             f"refusing to touch an index without 'eval' in its name: {name!r}. "
             "本脚本只清理评测专用索引。"
-        )
+        ) from exc
 
 
 # ─────────────────────────────────────────────────────────────── 环境预检与隔离
@@ -2351,8 +2354,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=SPLIT_STRUCTURE,
         help=(
             "chunking strategy for the evaluation knowledge bases (required by the API, "
-            f"default {SPLIT_STRUCTURE}). 'structure' also pins the format whitelist to "
-            "[markdown]; 'size' produces no heading_path, so the question labels cannot be "
+            f"default {SPLIT_STRUCTURE}). Both strategies accept all supported formats by "
+            "default (#234); 'size' produces no heading_path, so the question labels cannot be "
             "resolved"
         ),
     )
@@ -2366,11 +2369,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="delete the evaluation rows in PostgreSQL and the evaluation ES index",
     )
+    parser.add_argument(
+        "--stage",
+        default=None,
+        help="delegate to app.eval.cli run-stage (stage0 ~ stage6)",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if getattr(args, "stage", None):
+        from app.eval.cli import main as eval_cli_main
+
+        return int(eval_cli_main(["run-stage", "--stage", str(args.stage)]))
     # 事件循环策略必须钉（票 #157）：psycopg 的异步连接在 Windows 缺省的
     # ``ProactorEventLoop`` 上直接拒绝工作（``Psycopg cannot use the
     # 'ProactorEventLoop' to run in async mode``）。离线套件不会跑到这一行，所以漏了

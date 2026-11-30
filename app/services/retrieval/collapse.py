@@ -7,15 +7,16 @@
 三件事在这里一次做完，顺序不能换：
 
 1. **回查**：先按 ``(kb_id, chunk_id)`` 取这批命中的 ``meta``（章节路径、类型、表格行号），
-   再按章节路径取回整个单元的全部切片。单元 id 由路径算出来（``sha256(前两段)``），
-   所以不需要新增列，重建索引前后都稳定。
+   再按精确 ``(heading_path, section_part)`` 取回整个叶子节段的全部切片。单元 id 由规范化后的
+   完整叶子节路径算出来（``sha256(unit_path_of(heading_path))``，#236），所以不需要新增列，
+   重建索引前后都稳定。
 2. **折叠算法**本身在 ``result_collapse`` 里——**评测调同一个函数**，口径不会再和生产分叉。
 3. **补定位字段**（页码 / 稿号 / 切块策略）：引用要能说清「哪一页、哪一稿、怎么切的」。
 
 **折叠被关掉时还有第四件**（#144 / ADR-0027 决策 7）：交付单元此时小于「节」，于是补一次
 **父节自己的**正文（``parent_content``）。它只附加内容——不改分数、不改排名、不替换
-``content``：小片读不懂的原因是缺上下文，不是缺一条新名次。折叠开着时不补：折叠已经
-把整节给了，再补一份父节就是材料量翻倍。
+``content``：小片读不懂的原因是缺上下文，不是缺一条新名次。折叠开着时不另挂 ``parent_content``：
+折叠已完整交付叶子节段，并在命中 ``h3`` 时按预算把父 ``h2`` 引言前置到 ``content``。
 
 **哪一代的正文由 SQL 按文档行求值，不是调用方传进来的常量**（现场九·第四步）：折叠取
 整节、补父节这两处都走 :func:`app.models.chunk.current_generation_filter`。改造前按
@@ -94,31 +95,40 @@ async def collapse_results(
     )
 
     hits: list[result_collapse.Hit] = []
+    untitled_targets: list[tuple[str, str, int]] = []
     for chunk in chunks:
         meta = _meta_of(chunk, metas)
-        hits.append(
-            result_collapse.Hit(
-                chunk_id=str(chunk.get("chunk_id") or ""),
-                document_id=str(chunk.get("document_id") or ""),
-                score=float(chunk.get("score") or 0.0),
-                content=str(chunk.get("content") or ""),
-                chunk_type=str(meta.get("chunk_type") or ""),
-                section_id=str(meta.get("section_id") or ""),
-                parent_section_id=str(meta.get("parent_section_id") or ""),
-                table_part=int(meta.get("table_part") or 0),
-                # 老索引没有这个键：缺省 0 = 整节，与切段之前完全一致。
-                section_part=int(meta.get("section_part") or 0),
-                heading_path=str(meta.get("heading_path") or ""),
-                kb_id=chunk.get("kb_id"),
-            )
+        hit = result_collapse.Hit(
+            chunk_id=str(chunk.get("chunk_id") or ""),
+            document_id=str(chunk.get("document_id") or ""),
+            score=float(chunk.get("score") or 0.0),
+            content=str(chunk.get("content") or ""),
+            chunk_type=str(meta.get("chunk_type") or ""),
+            section_id=str(meta.get("section_id") or ""),
+            parent_section_id=str(meta.get("parent_section_id") or ""),
+            table_part=int(meta.get("table_part") or 0),
+            # 老索引没有这个键：缺省 0 = 整节，与切段之前完全一致。
+            section_part=int(meta.get("section_part") or 0),
+            heading_path=str(meta.get("heading_path") or ""),
+            kb_id=chunk.get("kb_id"),
         )
+        hits.append(hit)
+        # 只有真在库里回查到 meta（带整数 chunk_index，排除 bool 与 table_row）且无标题路径的
+        # 切片才走 ±1 窗口；已被替换的过期切片 meta 为空，绝不回查当前稿正文；无标题 table_row
+        # 在 expand_table_rows=False 时需守住精确单行契约，也不应混入整表 + 行级片重复。
+        raw_chunk_index = meta.get("chunk_index")
+        if (
+            not hit.heading_path
+            and hit.chunk_type != result_collapse.CHUNK_TABLE_ROW
+            and hit.document_id
+            and hit.chunk_id
+            and isinstance(raw_chunk_index, int)
+            and not isinstance(raw_chunk_index, bool)
+        ):
+            untitled_targets.append((hit.document_id, hit.chunk_id, raw_chunk_index))
 
-    # 一次查出这些单元（h2 级章节**的某一节段**）下的全部切片，含挂在该节自己身上的片。
-    # 用路径前缀而不是 parent_section_id：后者是上一级，对 h2 级的切片会指到 h1，
-    # 按它归组会把整篇文档并成一个单元（这个坑真踩过）。
-    #
-    # 键是 (路径, 节段号)：一个超长的 h2 在索引期被切成若干段（第 16 步 #207），
-    # 段与段是**不同的节**——只按路径取会把整节的片又拼回来，等于没切。
+    # 一次查出命中叶子节（精确 heading_path + section_part）下的全部切片（#236）。
+    # 绝不按 h2 前缀把兄弟 h3 拉出来：零兄弟节噪音，零覆盖 Bug。
     unit_keys = sorted(
         {
             (result_collapse.unit_path_of(hit.heading_path), hit.section_part)
@@ -134,36 +144,94 @@ async def collapse_results(
             await chunk_repository.fetch_unit_rows(
                 db,
                 tenant_id=tenant_id,
-                document_ids=[str(c["document_id"]) for c in chunks if c.get("document_id")],
+                document_ids=document_ids,
                 units=unit_keys,
             )
         )
 
-    # 一个单元键 = (种类, 文档, 单元 id[, table_part][, 节段号])。单元 id 由路径算出来
-    # （sha256(前两段)），所以不需要新增列，重建索引前后都稳定。
-    sections: dict[result_collapse.UnitKey, result_collapse.SectionRows] = {}
+    # 按 (document_id, unit_id, section_part) 严格累积并按 chunk_index 升序排序，
+    # 绝不再用 `=` 覆盖同键下先到的行（消灭多 h3 / 同键覆盖 Bug）。
+    section_buckets: dict[result_collapse.UnitKey, list[tuple[int, str, str]]] = {}
+    seen_chunk_ids: dict[result_collapse.UnitKey, set[str]] = {}
     tables: dict[result_collapse.UnitKey, str] = {}
     for (document_id, path, section_part), rows in raw_rows.items():
         unit_id = result_collapse.unit_id_of(path)
         if not unit_id:
             continue
-        sections[
-            result_collapse.UnitKey(
-                result_collapse.UNIT_SECTION, document_id, unit_id, "", section_part
-            )
-        ] = tuple((index, content, chunk_id) for index, content, chunk_id, _type, _part in rows)
-        for _index, content, _chunk_id, chunk_type, table_part in rows:
-            if chunk_type == "table":
+        sec_key = result_collapse.UnitKey(
+            result_collapse.UNIT_SECTION, document_id, unit_id, "", section_part
+        )
+        bucket = section_buckets.setdefault(sec_key, [])
+        seen = seen_chunk_ids.setdefault(sec_key, set())
+        for index, content, chunk_id, chunk_type, table_part in rows:
+            if chunk_type == result_collapse.CHUNK_TABLE:
                 tables[
                     result_collapse.UnitKey(
                         result_collapse.UNIT_TABLE, document_id, unit_id, str(table_part)
                     )
                 ] = content
+            # table_row 只是整表的检索投影，不重复拼进节正文；其余片去重后累积。
+            if chunk_type != result_collapse.CHUNK_TABLE_ROW and chunk_id not in seen:
+                seen.add(chunk_id)
+                bucket.append((index, content, chunk_id))
+
+    sections: dict[result_collapse.UnitKey, result_collapse.SectionRows] = {
+        key: tuple(sorted(rows, key=lambda item: (item[0], item[2])))
+        for key, rows in section_buckets.items()
+    }
+
+    # 命中 h3 子节时，回查其父 h2（非 h1 文档标题）的精确引言正文，作为背景前置。
+    parent_targets: dict[result_collapse.UnitKey, tuple[str, str]] = {}
+    for hit in hits:
+        if hit.chunk_type == result_collapse.CHUNK_TABLE_ROW:
+            continue
+        parent_path = result_collapse.parent_intro_path_of(hit.heading_path)
+        if not parent_path or not hit.document_id:
+            continue
+        key = result_collapse.unit_key(hit, merge_table_rows=expand_table_rows)
+        if key.kind == result_collapse.UNIT_SECTION:
+            parent_targets[key] = (hit.document_id, parent_path)
+
+    parent_intros: dict[result_collapse.UnitKey, str] = {}
+    if parent_targets:
+        parent_rows = await chunk_repository.fetch_parent_rows(
+            db,
+            tenant_id=tenant_id,
+            document_ids=sorted({doc_id for doc_id, _ in parent_targets.values()}),
+            heading_paths=sorted({path for _, path in parent_targets.values()}),
+        )
+        for key, (doc_id, parent_path) in parent_targets.items():
+            intro_pieces = parent_rows.get((doc_id, parent_path))
+            if intro_pieces:
+                parent_intros[key] = "\n\n".join(intro_pieces)
+
+    # 无标题 / size 固定切块：开启折叠时按文档顺序取 ±1 相邻切片，优雅降级为滑动窗口。
+    if untitled_targets:
+        neighbor_rows = await chunk_repository.fetch_neighbor_rows(
+            db,
+            tenant_id=tenant_id,
+            targets=[(doc_id, idx) for doc_id, _cid, idx in untitled_targets],
+        )
+        for doc_id, chunk_id, chunk_index in untitled_targets:
+            doc_rows = neighbor_rows.get(doc_id)
+            if not doc_rows:
+                continue
+            window = tuple(
+                sorted(
+                    (row for row in doc_rows if abs(row[0] - chunk_index) <= 1),
+                    key=lambda item: (item[0], item[2]),
+                )
+            )
+            if window:
+                sections[result_collapse.UnitKey(result_collapse.UNIT_CHUNK, doc_id, chunk_id)] = (
+                    window
+                )
 
     units = result_collapse.collapse(
         hits,
         sections=sections,
         tables=tables if expand_table_rows else None,
+        parent_intros=parent_intros,
         top_k=top_k,
         merge_table_rows=expand_table_rows,
         max_unit_chars=max_unit_chars,

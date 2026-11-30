@@ -2,8 +2,8 @@
 
 这层没有 IO，所以每个场景都能用手写数据钉死。改折叠规则时会立刻有一条测试红。
 
-**单元由 `heading_path` 的前两段决定**（见 `unit_path_of`）——不是 `parent_section_id`。
-后者是上一级，对 h2 级的切片会指到 h1，按它归组会把整篇文档并成一个单元。
+**单元由完整叶子节 `heading_path` 与 `section_part` 决定**（ADR-0013 叶子节修订）——
+不再强行按 `h2` 前两段归组，避免同一 `h2` 下多个 `h3` 兄弟子节互相覆盖或混入无关噪音。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from app.services.result_collapse import (
     UNIT_SECTION,
     UNIT_TABLE,
     UnitKey,
+    parent_intro_path_of,
     unit_id_of,
     unit_key,
     unit_path_of,
@@ -86,22 +87,30 @@ def test_three_pieces_of_one_unit_collapse_into_one_result() -> None:
     assert units[0].source_chunk_ids == ("c-1", "c-2", "c-3")
 
 
-def test_two_h3_sections_of_one_h2_share_one_unit() -> None:
-    """同一个 h2 下的两个 h3 属于同一个交付单元——这是折叠的意义所在。
+def test_two_h3_sections_of_one_h2_are_separate_units() -> None:
+    """同一 h2 下的两个 h3 各自成独立交付单元，绝不互相覆盖或混入兄弟子节。"""
 
-    用「整篇文档一个单元」或「每个 h3 一个单元」都不对：前者吞掉主题，
-    后者等于没折。
-    """
-
+    head_h3_a = "指南 > 上架 > 机架款"
+    head_h3_b = "指南 > 上架 > 壁挂款"
+    uid_a = unit_id_of(head_h3_a)
+    uid_b = unit_id_of(head_h3_b)
     hits = [
-        _hit("a-1", 0.9, heading="指南 > 上架 > 机架款"),
-        _hit("a-2", 0.8, heading="指南 > 上架 > 壁挂款"),
-        _hit("b-1", 0.7, heading="指南 > 供电"),
+        _hit("a-1", 0.9, heading=head_h3_a),
+        _hit("a-2", 0.8, heading=head_h3_b),
+        _hit("b-1", 0.7, heading=HEAD_B),
     ]
+    sections = {
+        UnitKey(UNIT_SECTION, DOC, uid_a): _rows((0, "机架款安装说明。", "a-1")),
+        UnitKey(UNIT_SECTION, DOC, uid_b): _rows((1, "壁挂款安装说明。", "a-2")),
+        UnitKey(UNIT_SECTION, DOC, UNIT_B): _rows((2, "供电说明。", "b-1")),
+    }
 
-    units = collapse(hits)
+    units = collapse(hits, sections=sections)
 
-    assert [unit.section_id for unit in units] == [UNIT_A, UNIT_B]
+    assert [unit.section_id for unit in units] == [uid_a, uid_b, UNIT_B]
+    assert [unit.heading_path for unit in units] == [head_h3_a, head_h3_b, HEAD_B]
+    assert "机架款安装说明" in units[0].content
+    assert "壁挂款" not in units[0].content
 
 
 def test_two_h2_sections_of_one_document_are_separate_units() -> None:
@@ -114,23 +123,19 @@ def test_two_h2_sections_of_one_document_are_separate_units() -> None:
     assert len(units) == 2
 
 
-def test_deep_h3_and_its_h2_land_in_the_same_unit() -> None:
-    """h3 很深的片与它所在 h2 直挂的片，归到同一个单元。"""
+def test_h3_and_its_parent_h2_are_separate_units() -> None:
+    """h3 子节与父 h2 引言正文是不同叶子路径，各自成单元。"""
 
     hits = [
-        _hit("deep", 0.9, heading="指南 > 上架 > 供电 > 空开"),
+        _hit("deep", 0.9, heading="指南 > 上架 > 机架款"),
         _hit("flat", 0.8, heading="指南 > 上架"),
     ]
 
-    assert unit_key(hits[0]) == unit_key(hits[1])
+    assert unit_key(hits[0]) != unit_key(hits[1])
 
 
-def test_multiple_pieces_of_one_unit_give_the_covering_window() -> None:
-    """同一单元命中多片时给**覆盖区间 + 两侧各一片**，不再给整节（第 16 步 #207）。
-
-    整节没有上限：一个 h2 上万字时，返回它就等于把响应撑爆。所以给多少改成由
-    「命中片的覆盖区间」决定，超出预算再从两端收缩。
-    """
+def test_multiple_pieces_of_one_unit_deliver_whole_section_part() -> None:
+    """同一叶子节段命中多片时完整交付该节段（索引期已按 section_part 封顶）。"""
 
     rows = _rows(
         (0, "第零片。", "c-0"),
@@ -139,18 +144,17 @@ def test_multiple_pieces_of_one_unit_give_the_covering_window() -> None:
         (3, "第三片。", "c-3"),
         (4, "第四片。", "c-4"),
     )
-    # 命中第 1、3 片 → 覆盖区间 1..3，两侧各扩一片 → 0..4。
     hits = [_hit("c-1", 0.9), _hit("c-3", 0.8)]
 
     units = collapse(hits, sections={UnitKey(UNIT_SECTION, DOC, UNIT_A): rows})
 
-    assert units[0].expansion == EXPANSION_NEIGHBORS
+    assert units[0].expansion == EXPANSION_PARENT
     assert units[0].content == "第零片。\n\n第一片。\n\n第二片。\n\n第三片。\n\n第四片。"
     assert units[0].truncated is False
 
 
-def test_single_hit_gets_the_neighbour_window() -> None:
-    """只命中一片时给「该片 + 前后各一片」，不返回整节。"""
+def test_single_hit_in_leaf_section_delivers_whole_section_part() -> None:
+    """叶子节段内命中一片时交付整段上下文（不再因 ±1 窗口丢掉本段其余片）。"""
 
     rows = _rows(
         (0, "第零片。", "c-0"),
@@ -162,9 +166,9 @@ def test_single_hit_gets_the_neighbour_window() -> None:
 
     units = collapse(hits, sections={UnitKey(UNIT_SECTION, DOC, UNIT_A): rows})
 
-    assert units[0].expansion == EXPANSION_NEIGHBORS
-    assert units[0].content == "第零片。\n\n第一片。\n\n第二片。"
-    assert "第三片" not in units[0].content
+    assert units[0].expansion == EXPANSION_PARENT
+    assert units[0].content == "第零片。\n\n第一片。\n\n第二片。\n\n第三片。"
+    assert units[0].truncated is False
 
 
 def test_rows_of_one_table_collapse_into_one_unit() -> None:
@@ -227,7 +231,7 @@ def test_hits_across_two_units_each_get_their_own_window() -> None:
     units = collapse(hits, sections=sections)
 
     assert len(units) == 2
-    assert all(unit.expansion == EXPANSION_NEIGHBORS for unit in units)
+    assert all(unit.expansion == EXPANSION_PARENT for unit in units)
     assert units[0].content == "甲节第零片。\n\n甲节第一片。"
     assert units[1].content == "乙节正文。"
 
@@ -342,14 +346,32 @@ def test_unit_key_rules(hit: Hit, expected: tuple) -> None:
     ("heading", "expected"),
     [
         ("指南 > 上架", "指南 > 上架"),
-        ("指南 > 上架 > 机架款", "指南 > 上架"),
-        ("指南 > 上架 > 供电 > 空开", "指南 > 上架"),
+        ("指南 > 上架 > 机架款", "指南 > 上架 > 机架款"),
+        ("指南 > 上架 > 供电 > 空开", "指南 > 上架 > 供电 > 空开"),
+        ("  指南  >  上架  >  机架款  ", "指南 > 上架 > 机架款"),
         ("只管一章", "只管一章"),
         ("", ""),
     ],
 )
-def test_unit_path_of_truncates_to_two_segments(heading: str, expected: str) -> None:
+def test_unit_path_of_preserves_full_leaf_path(heading: str, expected: str) -> None:
     assert unit_path_of(heading) == expected
+
+
+@pytest.mark.parametrize(
+    ("heading", "expected"),
+    [
+        ("指南 > 上架 > 机架款", "指南 > 上架"),
+        # 即使历史索引遗留 4 段路径，也纵深防御只指向父 h2（前两段）
+        ("指南 > 上架 > 供电 > 空开", "指南 > 上架"),
+        ("指南 > 上架", None),
+        ("只管一章", None),
+        ("", None),
+    ],
+)
+def test_parent_intro_path_of_only_returns_non_h1_parent(
+    heading: str, expected: str | None
+) -> None:
+    assert parent_intro_path_of(heading) == expected
 
 
 # ─────────────────────────────────────────── 硬上限（第 16 步 #207）
@@ -439,3 +461,116 @@ def test_two_parts_of_one_section_are_two_units() -> None:
     assert [unit.section_part for unit in units] == [0, 1]
     assert units[0].content == "第一段正文。"
     assert units[1].content == "第二段正文。"
+
+
+# ─────────────────────────────────────── 叶子节父 h2 引言与无标题 ±1 滑动窗口（#236）
+
+
+def test_parent_h2_intro_is_prepended_when_within_budget() -> None:
+    """命中 h3 且预算充足时，父 h2 引言正文拼在叶子节正文之前。"""
+
+    head_h3 = "指南 > 上架 > 机架款"
+    key = UnitKey(UNIT_SECTION, DOC, unit_id_of(head_h3))
+    hits = [_hit("h3-1", 0.9, heading=head_h3)]
+    sections = {key: _rows((1, "机架款需要双人抬装。", "h3-1"))}
+    parent_intros = {key: "本节介绍设备上架前的通用准备。"}
+
+    units = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=200)
+
+    assert len(units) == 1
+    assert units[0].heading_path == head_h3
+    assert units[0].content == "本节介绍设备上架前的通用准备。\n\n机架款需要双人抬装。"
+    assert units[0].truncated is False
+
+
+def test_parent_h2_intro_is_trimmed_before_section_chunks() -> None:
+    """超预算时严格按「命中片 > 本节其余片 > 父 h2 引言」收缩：先裁/舍弃父引言。"""
+
+    head_h3 = "指南 > 上架 > 机架款"
+    key = UnitKey(UNIT_SECTION, DOC, unit_id_of(head_h3))
+    hits = [_hit("h3-1", 0.9, heading=head_h3)]
+    # 命中片 10 字 + 兄弟片 10 字 + "\n\n"(2) = 22 字；父引言 30 字。
+    sections = {
+        key: _rows(
+            (1, "机架款命中片内容一。", "h3-1"),
+            (2, "机架款同节兄弟片二。", "h3-2"),
+        )
+    }
+    parent_intros = {key: "父引言很长" * 6}
+
+    # 预算 24 字：刚好容纳整节（22 字），不够放父引言 + 分隔符 → 完整保住本节两片，省略父引言，
+    # 且叶子节正文完整交付，不误报 truncated。
+    units = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=24)
+
+    assert len(units[0].content) <= 24
+    assert "机架款命中片内容一。" in units[0].content
+    assert "机架款同节兄弟片二。" in units[0].content
+    assert "父引言" not in units[0].content
+    assert units[0].truncated is False
+
+    # 预算 30 字：剩余 6 字（< 16 最小可读长度）→ 不拼接残缺父引言碎片，叶子节完整交付且 truncated=False。
+    units_tiny_gap = collapse(
+        hits, sections=sections, parent_intros=parent_intros, max_unit_chars=30
+    )
+    assert units_tiny_gap[0].content == "机架款命中片内容一。\n\n机架款同节兄弟片二。"
+    assert units_tiny_gap[0].truncated is False
+
+    # 预算 44 字：本节 22 字 + 分隔符 2 字，剩余 20 字（>= 16）→ 拼接父引言前缀，叶子节仍完整故 truncated=False。
+    units_partial = collapse(
+        hits, sections=sections, parent_intros=parent_intros, max_unit_chars=44
+    )
+    assert len(units_partial[0].content) <= 44
+    assert units_partial[0].content.endswith("机架款命中片内容一。\n\n机架款同节兄弟片二。")
+    assert units_partial[0].content.startswith("父引言")
+    assert units_partial[0].truncated is False
+
+    # 预算 15 字：连本节兄弟片都装不下 → 优先保住命中片，裁掉同节兄弟片与父引言，此时叶子节被裁故 truncated=True。
+    units_tight = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=15)
+    assert units_tight[0].content == "机架款命中片内容一。"
+    assert units_tight[0].truncated is True
+
+
+def test_tiny_parent_intro_stub_is_skipped_without_marking_intact_leaf_truncated() -> None:
+    """父引言含标题行且剩余预算仅够残缺标记（如 '## '）时直接跳过，绝不拼残片且不误置 truncated。"""
+
+    head_h3 = "指南 > 上架 > 机架款"
+    key = UnitKey(UNIT_SECTION, DOC, unit_id_of(head_h3))
+    leaf_text = "机架款安装步骤正文说明。"  # 12 字
+    hits = [_hit("h3-1", 0.9, heading=head_h3, content=leaf_text)]
+    sections = {key: _rows((1, leaf_text, "h3-1"))}
+    parent_intros = {key: "## 上架通用准备\n\n本节介绍安装前必备工具与接地检查规范。"}
+
+    # 剩余预算 = 18 - 12 - 2 = 4 字（若不拦截会拼出 "## 上"）
+    units = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=18)
+
+    assert len(units) == 1
+    assert units[0].content == leaf_text
+    assert "## " not in units[0].content
+    assert units[0].truncated is False
+
+
+def test_untitled_chunk_expands_with_plus_minus_one_neighbors_within_budget() -> None:
+    """无标题 / size 固定切块在开启折叠时，以命中片 ±1 滑动窗口扩展并受预算约束。"""
+
+    hits = [_hit("c-2", 0.9, heading="", section_id="")]
+    key = UnitKey(UNIT_CHUNK, DOC, "c-2")
+    sections = {
+        key: _rows(
+            (1, "前一片正文。", "c-1"),
+            (2, "命中片正文。", "c-2"),
+            (3, "后一片正文。", "c-3"),
+        )
+    }
+
+    units = collapse(hits, sections=sections, max_unit_chars=200)
+
+    assert len(units) == 1
+    assert units[0].expansion == EXPANSION_NEIGHBORS
+    assert units[0].section_id == ""
+    assert units[0].content == "前一片正文。\n\n命中片正文。\n\n后一片正文。"
+    assert units[0].truncated is False
+
+    # 预算只够保住命中片时，裁掉两侧邻居。
+    units_capped = collapse(hits, sections=sections, max_unit_chars=8)
+    assert units_capped[0].content == "命中片正文。"
+    assert units_capped[0].truncated is True

@@ -1,0 +1,505 @@
+"""评测管理台控制面 HTTP 路由、鉴权边界、预算校验与反馈导出集成单测（#231）。"""
+
+from __future__ import annotations
+
+import importlib
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.core.config import settings
+from app.core.passwords import hash_password
+from app.db.session_factory import set_async_session_factory
+from app.models.account import Account
+from app.models.eval_dataset import EvalDataset
+from app.models.eval_run import EvalRun
+from app.models.retrieval_feedback import RetrievalFeedback
+from app.models.usage_event import UsageEvent
+from app.core.runtime_settings_cache import reset_settings_cache, set_settings_cache
+from app.services import eval_dispatch, runtime_settings
+from tests.fake_db import AsyncRecordingSession, RecordingSession, override_all_db
+
+
+class _MemorySettingsCache:
+    def __init__(self) -> None:
+        self._data: dict[str, Any] = {}
+
+    def get(self, key: str) -> Any:
+        return self._data.get(key)
+
+    def set(self, key: str, value: Any) -> None:
+        self._data[key] = value
+
+    def delete(self, key: str) -> None:
+        self._data.pop(key, None)
+
+
+def _world() -> dict[type, list[Any]]:
+    return {
+        Account: [
+            Account(
+                id="acc-admin",
+                username="admin",
+                password_hash=hash_password("AdminPass123!"),
+                role="admin",
+                tenant_id=None,
+                status="active",
+            ),
+            Account(
+                id="acc-user",
+                username="tenant-user",
+                password_hash=hash_password("UserPass123!"),
+                role="user",
+                tenant_id="t1",
+                status="active",
+            ),
+        ],
+        EvalDataset: [],
+        EvalRun: [],
+    }
+
+
+@pytest.fixture
+def console_env(monkeypatch: pytest.MonkeyPatch) -> Any:
+    main = importlib.import_module("app.main")
+    console_deps = importlib.import_module("app.api.console_deps")
+
+    saved = settings.model_dump()
+    runtime_settings.reset_runtime_state()
+    db = RecordingSession(rows=_world())
+    cache = _MemorySettingsCache()
+    set_settings_cache(cache)
+    runtime_settings.set_session_factory(lambda: db)
+    set_async_session_factory(lambda: AsyncRecordingSession(rows=db._rows))
+    override_all_db(main.app, db)
+    main.app.dependency_overrides[console_deps.get_runtime_settings_cache] = lambda: cache
+
+    dispatched: list[dict[str, Any]] = []
+
+    class _FakePublisher:
+        def apply_async(self, *, kwargs: dict[str, Any], task_id: str, **_rest: Any) -> None:
+            dispatched.append({"kwargs": kwargs, "task_id": task_id})
+
+    eval_dispatch.set_eval_publisher(_FakePublisher())
+
+    try:
+        with TestClient(main.app) as client:
+            yield client, db, dispatched
+    finally:
+        eval_dispatch.set_eval_publisher(None)
+        main.app.dependency_overrides.clear()
+        runtime_settings.reset_runtime_state()
+        runtime_settings.set_session_factory(None)
+        set_async_session_factory(None)
+        reset_settings_cache()
+        for key, value in saved.items():
+            setattr(settings, key, value)
+
+
+def _login(client: TestClient, username: str, password: str) -> None:
+    resp = client.post("/console/login", json={"username": username, "password": password})
+    assert resp.status_code == 200
+    assert resp.json()["code"] == 0
+
+
+def test_eval_admin_endpoints_reject_unauthenticated_and_non_admin(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    client, _db, _dispatched = console_env
+
+    # 未登录 -> 20010
+    assert client.get("/console/eval/datasets").json()["code"] == 20010
+    assert client.post("/console/eval/datasets", json={}).json()["code"] == 20010
+    assert client.post("/console/eval/datasets/export-feedback", json={}).json()["code"] == 20010
+    assert client.post("/console/eval/runs/estimate", json={}).json()["code"] == 20010
+    assert client.post("/console/eval/runs", json={}).json()["code"] == 20010
+    assert client.get("/console/eval/runs").json()["code"] == 20010
+    assert client.get("/console/eval/runs/run-1").json()["code"] == 20010
+    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20010
+    assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20010
+    assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20010
+
+    # 普通租户用户 -> 20011
+    _login(client, "tenant-user", "UserPass123!")
+    assert client.get("/console/eval/datasets").json()["code"] == 20011
+    assert client.post("/console/eval/datasets", json={}).json()["code"] == 20011
+    assert client.post("/console/eval/datasets/export-feedback", json={}).json()["code"] == 20011
+    assert client.post("/console/eval/runs/estimate", json={}).json()["code"] == 20011
+    assert client.post("/console/eval/runs", json={}).json()["code"] == 20011
+    assert client.get("/console/eval/runs").json()["code"] == 20011
+    assert client.get("/console/eval/runs/run-1").json()["code"] == 20011
+    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20011
+    assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20011
+    assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20011
+
+
+def test_admin_dataset_import_validation_and_list(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import console_eval
+
+    client, _db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    corpus = {"doc1": "# 标题\n\n退款将在 3 个工作日内原路退回。\n"}
+    monkeypatch.setattr(console_eval, "_load_eval_corpus", lambda: corpus)
+
+    # 非法题库（越界 span）应被拒绝
+    bad_resp = client.post(
+        "/console/eval/datasets",
+        json={
+            "id": "ds-bad",
+            "name": "坏数据集",
+            "payload": {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "q1",
+                        "type": "fact",
+                        "query": "退款多久？",
+                        "relevant": [{"document": "doc1", "start": 0, "end": 9999}],
+                    }
+                ],
+            },
+        },
+    )
+    assert bad_resp.json()["code"] != 0
+
+    # 合法题库导入成功并可列出
+    good_resp = client.post(
+        "/console/eval/datasets",
+        json={
+            "id": "ds-good",
+            "name": "好数据集",
+            "version": "v1",
+            "payload": {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "q1",
+                        "type": "fact",
+                        "query": "退款多久？",
+                        "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+                    }
+                ],
+            },
+        },
+    )
+    body = good_resp.json()
+    assert body["code"] == 0
+    assert body["data"]["dataset"]["id"] == "ds-good"
+    assert body["data"]["dataset"]["question_count"] == 1
+    assert body["data"]["validation"]["ok"] is True
+
+    list_resp = client.get("/console/eval/datasets").json()
+    assert list_resp["code"] == 0
+    assert any(item["id"] == "ds-good" for item in list_resp["data"]["items"])
+
+
+def test_admin_budget_estimate_and_run_dispatch(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    client, db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    # 预置一个 200 题的数据集，使 stage6 触发预算超限确认（200 * 1 = 200 LLM calls > 150）
+    db._rows[EvalDataset].append(
+        EvalDataset(
+            id="ds-large",
+            name="大题库",
+            version="v1",
+            k=5,
+            question_count=200,
+            corpus_hash="hash200",
+            payload_json={"k": 5, "questions": []},
+            source="custom",
+        )
+    )
+
+    est_resp = client.post(
+        "/console/eval/runs/estimate",
+        json={"dataset_id": "ds-large", "select": "stage6"},
+    ).json()
+    assert est_resp["code"] == 0
+    assert est_resp["data"]["requires_confirmation"] is True
+    assert est_resp["data"]["total_llm_calls"] == 200
+
+    # 未确认预算 -> 被拦截且不投递 Celery
+    blocked = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "ds-large", "select": "stage6", "confirm_budget": False},
+    ).json()
+    assert blocked["code"] != 0
+    assert len(dispatched) == 0
+
+    # 显式确认后 -> 创建 EvalRun 并投递 Celery
+    ok_resp = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "ds-large", "select": "stage6", "confirm_budget": True},
+    ).json()
+    assert ok_resp["code"] == 0
+    run_id = ok_resp["data"]["id"]
+    assert ok_resp["data"]["status"] == "queued"
+    assert len(dispatched) == 1
+    assert dispatched[0]["kwargs"] == {"run_id": run_id}
+    assert dispatched[0]["task_id"] == f"eval:{run_id}"
+
+    # 列表与详情可读
+    runs_list = client.get("/console/eval/runs").json()
+    assert runs_list["code"] == 0
+    assert any(r["id"] == run_id for r in runs_list["data"]["items"])
+
+    run_detail = client.get(f"/console/eval/runs/{run_id}").json()
+    assert run_detail["code"] == 0
+    assert run_detail["data"]["id"] == run_id
+    assert run_detail["data"]["stages"] == ["stage6"]
+
+
+def test_admin_export_feedback_draft(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.api.routes import console_eval
+
+    client, _db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    async def _fake_export(_db: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "k": 5,
+            "questions": [
+                {
+                    "id": "fb-1",
+                    "type": "candidate",
+                    "query": "低分问题",
+                    "relevant": [],
+                    "trap": [],
+                    "note": "score=1",
+                }
+            ],
+            "meta": {"source": "retrieval_feedback", "exported_count": 1},
+        }
+
+    monkeypatch.setattr(console_eval, "export_low_score_feedback_draft", _fake_export)
+    resp = client.post(
+        "/console/eval/datasets/export-feedback",
+        json={"max_score": 2, "days": 7, "limit": 20},
+    ).json()
+    assert resp["code"] == 0
+    assert resp["data"]["draft"]["meta"]["exported_count"] == 1
+    assert resp["data"]["draft"]["questions"][0]["id"] == "fb-1"
+
+
+def _seed_eval_run(
+    run_id: str,
+    *,
+    dataset_id: str = "ds-v1",
+    dataset_version: str = "v1",
+    corpus_hash: str = "hash-a",
+    hit_at_1: float = 0.6,
+    is_baseline: bool = False,
+) -> EvalRun:
+    return EvalRun(
+        id=run_id,
+        dataset_id=dataset_id,
+        run_type="stage",
+        stages=["stage3"],
+        status="ok",
+        is_baseline=is_baseline,
+        config_snapshot={"top_k": 5, "min_overlap": 0.3},
+        comparability_key={
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "corpus_hash": corpus_hash,
+            "k": 5,
+            "min_overlap": 0.3,
+            "scoring_criterion": "span_overlap",
+        },
+        summary_metrics={
+            "stages_detail": [
+                {
+                    "stage": "stage3",
+                    "stage_name": "Stage 3",
+                    "split_strategy": "structure",
+                    "summary": {
+                        "count": 10,
+                        "total_cases": 10,
+                        "k": 5,
+                        "ranking": {
+                            "hit_at_1": hit_at_1,
+                            "hit_at_5": 0.85,
+                            "mrr": 0.72,
+                            "recall_at_5": 0.8,
+                        },
+                        "set_gate": {"cp_at_5": 0.2, "cr_at_5": 0.8},
+                        "delivered_volume": {
+                            "avg_delivered_chars": 1200.0,
+                            "avg_delivered_tokens": 300.0,
+                        },
+                        "by_type": {
+                            "fact": {
+                                "count": 10,
+                                "hit_at_1": hit_at_1,
+                                "hit_at_k": 0.85,
+                                "mrr": 0.72,
+                                "recall_at_k": 0.8,
+                                "cp_at_k": 0.2,
+                                "cr_at_k": 0.8,
+                                "avg_delivered_chars": 1200.0,
+                                "avg_delivered_tokens": 300.0,
+                            }
+                        },
+                    },
+                    "operational": {"p50_ms": 100.0, "p95_ms": 200.0},
+                }
+            ]
+        },
+    )
+
+
+def test_admin_compare_runs_baseline_and_report(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    client, db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    r1 = _seed_eval_run("run-1", hit_at_1=0.6, is_baseline=True)
+    r2 = _seed_eval_run("run-2", hit_at_1=0.75, is_baseline=False)
+    r3 = _seed_eval_run("run-3", corpus_hash="hash-different", hit_at_1=0.9)
+    db._rows[EvalRun].extend([r1, r2, r3])
+
+    # 可比对比
+    cmp_ok = client.get("/console/eval/compare?base_run_id=run-1&target_run_id=run-2").json()
+    assert cmp_ok["code"] == 0
+    assert cmp_ok["data"]["comparable"] is True
+    assert cmp_ok["data"]["overall_delta"]["hit_at_1"] == 0.15
+    assert "fact" in cmp_ok["data"]["by_type_delta"]
+
+    # 不可比阻断
+    cmp_bad = client.get("/console/eval/compare?base_run_id=run-1&target_run_id=run-3").json()
+    assert cmp_bad["code"] == 0
+    assert cmp_bad["data"]["comparable"] is False
+    assert cmp_bad["data"]["overall_delta"] is None
+    assert len(cmp_bad["data"]["reasons"]) >= 1
+
+    # 切换基线
+    bl_resp = client.post("/console/eval/runs/run-2/baseline").json()
+    assert bl_resp["code"] == 0
+    assert bl_resp["data"]["is_baseline"] is True
+    assert r1.is_baseline is False
+    assert r2.is_baseline is True
+
+    # 下载/读取 Markdown 评测效果报告
+    rep_json = client.get("/console/eval/runs/run-2/report").json()
+    assert rep_json["code"] == 0
+    assert "阶段指标总览" in rep_json["data"]["report"]
+    assert "stage3" in rep_json["data"]["report"]
+    assert "hit@1" in rep_json["data"]["report"]
+
+    rep_dl = client.get("/console/eval/runs/run-2/report?download=true")
+    assert rep_dl.status_code == 200
+    assert "text/markdown" in rep_dl.headers["content-type"]
+    assert "attachment" in rep_dl.headers.get("content-disposition", "")
+
+
+def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    """空库下自动列出内置 137 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
+    client, _db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    # 空库下 GET /console/eval/datasets 自动补齐 golden-v1
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    golden = next((item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1"), None)
+    assert golden is not None
+    assert golden["question_count"] == 137
+    assert golden["corpus_hash"]
+
+    # estimate 省略 dataset_id 时默认使用 golden-v1，并支持 suite_r
+    est_resp = client.post(
+        "/console/eval/runs/estimate",
+        json={"run_type": "suite_r", "conditions": ["A", "B"]},
+    ).json()
+    assert est_resp["code"] == 0
+    assert est_resp["data"]["question_count"] == 137
+    assert est_resp["data"]["total_llm_calls"] == 137 * 2
+
+    # 触发 suite_r（超阈值需 confirm_budget=True）
+    trig_resp = client.post(
+        "/console/eval/runs",
+        json={"run_type": "suite_r", "conditions": ["A", "B"], "confirm_budget": True},
+    ).json()
+    assert trig_resp["code"] == 0
+    assert trig_resp["data"]["run_type"] == "suite_r"
+    assert trig_resp["data"]["dataset_id"] == "golden-v1"
+    assert trig_resp["data"]["stages"] == ["A", "B"]
+    assert len(dispatched) == 1
+    assert dispatched[0]["kwargs"] == {"run_id": trig_resp["data"]["id"]}
+
+
+def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """触发 / 续跑 / 中断评测均通过 asyncio.to_thread 卸载阻塞的 Celery Broker I/O。"""
+    import asyncio
+
+    from app.api.routes import console_eval
+
+    client, db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    revoked: list[str] = []
+    monkeypatch.setattr(console_eval, "revoke_eval_run", lambda *, run_id: revoked.append(run_id))
+
+    # 1) trigger_eval_run
+    db._rows[EvalDataset].append(
+        EvalDataset(
+            id="ds-small",
+            name="小题库",
+            version="v1",
+            k=5,
+            question_count=2,
+            corpus_hash="hash2",
+            payload_json={"k": 5, "questions": []},
+            source="custom",
+        )
+    )
+    trig = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "ds-small", "select": "stage1"},
+    ).json()
+    assert trig["code"] == 0
+    run_id = trig["data"]["id"]
+    assert dispatched[-1]["kwargs"] == {"run_id": run_id}
+
+    # 2) cancel_eval_run
+    cancel = client.post(f"/console/eval/runs/{run_id}/cancel").json()
+    assert cancel["code"] == 0
+    assert cancel["data"]["status"] == "failed"
+    assert revoked == [run_id]
+
+    # 3) resume_eval_run（失败态允许续跑）
+    resume = client.post(f"/console/eval/runs/{run_id}/resume").json()
+    assert resume["code"] == 0
+    assert resume["data"]["status"] == "queued"
+    assert dispatched[-1]["kwargs"] == {"run_id": run_id, "resume": True}
+
+    assert len(to_thread_calls) == 3
+
+
+

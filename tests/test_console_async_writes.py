@@ -59,6 +59,11 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("PATCH", "/console/model-configs/{config_id}"),
     ("DELETE", "/console/model-configs/{config_id}"),
     ("GET", "/console/model-configs/{config_id}/secret"),
+    ("POST", "/console/eval/datasets"),
+    ("POST", "/console/eval/runs"),
+    ("POST", "/console/eval/runs/{run_id}/baseline"),
+    ("POST", "/console/eval/runs/{run_id}/resume"),
+    ("POST", "/console/eval/runs/{run_id}/cancel"),
 )
 
 #: 仓库根（``tests/`` 的上一级）。
@@ -67,7 +72,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 #: 用 POST 但不写库的控制面路由：``POST /console/eval/side-evidence`` 只投递一次 Celery
 #: 跑批，没有任何数据库写入——它不该被要求声明事务依赖，也不该被那张清单漏掉后无声通过。
 NON_DB_WRITE_ROUTES: frozenset[tuple[str, str]] = frozenset(
-    {("POST", "/console/eval/side-evidence")}
+    {
+        ("POST", "/console/eval/side-evidence"),
+        ("POST", "/console/eval/datasets/export-feedback"),
+        ("POST", "/console/eval/runs/estimate"),
+    }
 )
 
 

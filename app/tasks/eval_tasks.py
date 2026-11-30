@@ -1,0 +1,360 @@
+"""Celery 阶梯评测异步任务（#231）：执行单阶段或渐进式阶梯并实时更新进度。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+import structlog
+
+from app.celery_app import celery_app
+from app.core.config import settings
+from app.db.async_session import AsyncSessionLocal
+from app.db.base import now
+from app.db.transaction import async_commit_now
+from app.db.worker_loop import run_in_worker_loop
+from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
+from app.eval.isolation import EvalIsolationBackend
+from app.eval.ladder import compute_small2big_delta, render_ladder_report
+from app.eval.runner import DecomposeCallable, RetrieveCallable, StageRunResult, get_stage_spec, run_stage
+from app.eval.scoring import AnswerUnit, ScoreSummary
+from app.eval.suite_r import JudgeCallable, build_suite_r_cases_from_payload, run_suite_r
+from app.models.eval_dataset import EvalDataset as EvalDatasetModel
+from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+from app.services.eval_manifest import REPO_ROOT
+
+logger = structlog.get_logger(__name__)
+
+#: 阶梯评测逐题归档目录，锚在仓库根。
+EVAL_RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "subsystem"
+DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
+
+
+def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
+    payload = row.payload_json or {}
+    questions: list[EvalQuestion] = []
+    for item in payload.get("questions", []):
+        relevant = tuple(
+            AnswerUnit(
+                document=str(entry["document"]),
+                start=int(entry["start"]),
+                end=int(entry["end"]),
+                heading_path=str(entry.get("heading_path") or ""),
+            )
+            for entry in item.get("relevant", [])
+        )
+        trap = tuple(
+            AnswerUnit(
+                document=str(entry["document"]),
+                start=int(entry["start"]),
+                end=int(entry["end"]),
+                heading_path=str(entry.get("heading_path") or ""),
+            )
+            for entry in item.get("trap", [])
+        )
+        questions.append(
+            EvalQuestion(
+                id=str(item["id"]),
+                type=str(item["type"]),
+                query=str(item["query"]),
+                relevant=relevant,
+                trap=trap,
+                note=str(item.get("note") or ""),
+            )
+        )
+    return EvalDataset(
+        k=int(payload.get("k") or row.k),
+        questions=tuple(questions),
+        corpus_hash=row.corpus_hash or "",
+    )
+
+
+def _load_completed_stage_result(
+    stage_dir: Path, stage_key: str, *, dataset_id: str
+) -> StageRunResult | None:
+    """续跑时从磁盘归档恢复已完成阶段的结果，避免重复调用模型。"""
+
+    results_path = stage_dir / "results.json"
+    if not results_path.is_file():
+        return None
+    try:
+        payload = json.loads(results_path.read_text(encoding="utf-8"))
+        summary_raw = payload.get("summary") or {}
+        ranking = summary_raw.get("ranking") or {}
+        set_gate = summary_raw.get("set_gate") or {}
+        volume = summary_raw.get("delivered_volume") or {}
+        spec = get_stage_spec(stage_key)
+        k_val = int(summary_raw.get("k") or 5)
+        summary = ScoreSummary(
+            count=int(summary_raw.get("count") or 0),
+            total_cases=int(summary_raw.get("total_cases") or 0),
+            k=k_val,
+            hit_at_1=float(ranking.get("hit_at_1") or 0.0),
+            hit_at_k=float(ranking.get("hit_at_k") or ranking.get(f"hit_at_{k_val}") or 0.0),
+            mrr=float(ranking.get("mrr") or 0.0),
+            recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
+            cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
+            cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
+            cp_denominator_note=str(
+                set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
+            ),
+            cr_denominator_note=str(
+                set_gate.get("cr_denominator_note") or "golden_answer_units_count"
+            ),
+            avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
+            avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
+            excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
+            by_type=dict(summary_raw.get("by_type") or {}),
+            absent_report=dict(summary_raw.get("absent_report") or {}),
+            trap_report=dict(summary_raw.get("trap_report") or {}),
+        )
+        env_path = stage_dir / "environment.json"
+        env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
+        return StageRunResult(
+            stage=spec.stage,
+            stage_name=spec.name,
+            dataset_id=dataset_id,
+            split_strategy=spec.split_strategy,
+            prepared_scope=None,
+            summary=summary,
+            case_scores=(),
+            operational=dict(payload.get("operational") or {}),
+            environment=env_data,
+            output_dir=stage_dir,
+        )
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
+        return None
+
+
+async def execute_eval_run(
+    run_id: str,
+    *,
+    resume: bool = False,
+    session_factory: Callable[[], Any] | None = None,
+    isolation_backend: EvalIsolationBackend | None = None,
+    retrieve_fn: RetrieveCallable | None = None,
+    decompose_fn: DecomposeCallable | None = None,
+    judge_fn: JudgeCallable | None = None,
+    corpus: Mapping[str, str] | None = None,
+    output_root: Path | None = None,
+) -> dict[str, Any]:
+    """在 Worker 异步会话中执行单阶段、阶梯或 Suite R 评测并回写状态、进度与汇总指标。"""
+
+    factory = session_factory or AsyncSessionLocal
+    root_dir = output_root or EVAL_RUNS_ROOT
+    run_dir = root_dir / run_id
+
+    async with factory() as db:
+        run_row = await db.get(EvalRun, run_id)
+        if run_row is None:
+            logger.warning("eval run not found", run_id=run_id)
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": "eval run not found"}
+
+        stages = [str(s) for s in (run_row.stages or ())]
+        if not stages:
+            run_row.status = EvalRunStatus.FAILED
+            run_row.error = "stages 不能为空"
+            run_row.finished_at = now()
+            await async_commit_now(db)
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id}
+
+        dataset_row = await db.get(EvalDatasetModel, run_row.dataset_id)
+        if dataset_row is None:
+            run_row.status = EvalRunStatus.FAILED
+            run_row.error = f"评测集不存在: {run_row.dataset_id}"
+            run_row.finished_at = now()
+            await async_commit_now(db)
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id}
+
+        is_suite_r = run_row.run_type == EvalRunType.SUITE_R
+        dataset = _dataset_from_model(dataset_row)
+        total_q = max(1, len(dataset.questions))
+        total_steps = total_q if is_suite_r else len(stages) * total_q
+
+        run_row.status = EvalRunStatus.RUNNING
+        run_row.started_at = now()
+        run_row.error = None
+        run_row.progress = {
+            "done": 0,
+            "total": total_steps,
+            "current_stage": "suite_r" if is_suite_r else stages[0],
+        }
+        await async_commit_now(db)
+
+        try:
+            resolved_corpus = corpus if corpus is not None else load_corpus(DEFAULT_CORPUS_DIR)
+            corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
+            cfg = run_row.config_snapshot or {}
+
+            if is_suite_r:
+                conditions = tuple(str(c).upper() for c in stages) or ("A", "B", "C")
+                dry_run = bool(cfg.get("dry_run", False))
+                cases = build_suite_r_cases_from_payload(
+                    dataset_row.payload_json or {},
+                    resolved_corpus,
+                    conditions=conditions,
+                    fallback_to_query=True,
+                )
+                sr_res = await run_suite_r(
+                    cases,
+                    resolved_corpus,
+                    dataset_id=run_row.dataset_id,
+                    conditions=conditions,
+                    output_dir=run_dir,
+                    judge_fn=judge_fn,
+                    dry_run=dry_run,
+                )
+                run_row.status = EvalRunStatus.OK
+                run_row.progress = {
+                    "done": len(cases),
+                    "total": max(1, len(cases)),
+                    "current_stage": None,
+                }
+                run_row.summary_metrics = {
+                    "suite": "suite_r",
+                    "conditions": list(sr_res.conditions),
+                    "summary": sr_res.summary.to_dict(),
+                    "operational": sr_res.operational,
+                }
+                run_row.artifact_path = str(run_dir)
+                run_row.finished_at = now()
+                await async_commit_now(db)
+                return {"status": EvalRunStatus.OK, "run_id": run_id}
+
+            top_k = int(cfg.get("top_k") or dataset.k)
+            min_overlap = float(cfg.get("min_overlap", 0.3))
+            rebuild = bool(cfg.get("rebuild", False))
+
+            stage_results: list[StageRunResult] = []
+            for stage_idx, stage_key in enumerate(stages):
+                base_done = stage_idx * total_q
+                stage_dir = run_dir / stage_key
+                if resume:
+                    cached_res = _load_completed_stage_result(
+                        stage_dir, stage_key, dataset_id=run_row.dataset_id
+                    )
+                    if cached_res is not None:
+                        stage_results.append(cached_res)
+                        run_row.progress = {
+                            "done": (stage_idx + 1) * total_q,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
+                        await async_commit_now(db)
+                        continue
+
+                run_row.progress = {
+                    "done": base_done,
+                    "total": total_steps,
+                    "current_stage": stage_key,
+                }
+                await async_commit_now(db)
+
+                async def _on_progress(q_done: int, _q_total: int) -> None:
+                    # 每 5 题或阶段末题落库一次，平衡实时性与写库开销；同时检测管理员中断信号
+                    if q_done == _q_total or q_done % 5 == 0:
+                        scalar_fn = getattr(db, "scalar", None)
+                        if callable(scalar_fn):
+                            from sqlalchemy import select as sa_select
+
+                            latest_status = await scalar_fn(
+                                sa_select(EvalRun.status).where(EvalRun.id == run_id)
+                            )
+                            if latest_status == EvalRunStatus.FAILED:
+                                raise RuntimeError("run cancelled by admin")
+                        run_row.progress = {
+                            "done": base_done + q_done,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
+                        await async_commit_now(db)
+                    else:
+                        run_row.progress = {
+                            "done": base_done + q_done,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
+
+                res = await run_stage(
+                    stage_key,
+                    dataset,
+                    resolved_corpus,
+                    dataset_id=run_row.dataset_id,
+                    tenant_id=settings.DEV_TENANT_ID,
+                    top_k=top_k,
+                    min_overlap=min_overlap,
+                    rebuild=rebuild,
+                    output_dir=stage_dir,
+                    db=db,
+                    isolation_backend=isolation_backend,
+                    retrieve_fn=retrieve_fn,
+                    decompose_fn=decompose_fn,
+                    on_progress=_on_progress,
+                )
+                stage_results.append(res)
+
+            small2big_delta = compute_small2big_delta(stage_results)
+            summary_metrics: dict[str, Any] = {
+                "stages_detail": [
+                    {
+                        "stage": r.stage,
+                        "stage_name": r.stage_name,
+                        "split_strategy": r.split_strategy,
+                        "summary": r.summary.to_dict(),
+                        "operational": r.operational,
+                    }
+                    for r in stage_results
+                ],
+                "small2big_delta": small2big_delta,
+            }
+
+            if len(stages) > 1 or run_row.run_type == EvalRunType.LADDER:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                report_md = render_ladder_report(
+                    dataset_id=run_row.dataset_id,
+                    corpus_hash=corpus_hash,
+                    stages=tuple(stages),
+                    stage_results=stage_results,
+                    comparability=run_row.comparability_key or {},
+                    small2big_delta=small2big_delta,
+                )
+                (run_dir / "ladder_summary.json").write_text(
+                    json.dumps(summary_metrics, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+                (run_dir / "report.md").write_text(report_md, encoding="utf-8")
+
+            run_row.status = EvalRunStatus.OK
+            run_row.progress = {
+                "done": total_steps,
+                "total": total_steps,
+                "current_stage": None,
+            }
+            run_row.summary_metrics = summary_metrics
+            run_row.artifact_path = str(run_dir)
+            run_row.finished_at = now()
+            await async_commit_now(db)
+            return {"status": EvalRunStatus.OK, "run_id": run_id}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("eval run failed", run_id=run_id)
+            run_row.status = EvalRunStatus.FAILED
+            run_row.error = f"{type(exc).__name__}: {exc}"[:1000]
+            run_row.finished_at = now()
+            await async_commit_now(db)
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": run_row.error}
+
+
+@celery_app.task(bind=True, max_retries=0)
+def run_eval_task(self, *, run_id: str, resume: bool = False) -> dict[str, Any]:
+    """Celery 任务入口：在 Worker 常驻事件循环中执行评测跑批。"""
+
+    from app.providers.llm import set_role_resolver
+    from app.services import model_config_service, runtime_settings
+
+    # Worker 进程不经过 FastAPI 中间件与 lifespan，必须同步加载控制台保存的运行时配置与模型角色解析器。
+    runtime_settings.ensure_runtime_overrides()
+    set_role_resolver(model_config_service.role_endpoint)
+    return run_in_worker_loop(lambda: execute_eval_run(run_id=run_id, resume=resume))

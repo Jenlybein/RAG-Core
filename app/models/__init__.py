@@ -20,6 +20,8 @@ from app.models.chunk import Chunk
 from app.models.console_session import ConsoleSession
 from app.models.document import Document
 from app.models.document_version import DocumentVersion
+from app.models.eval_dataset import EvalDataset
+from app.models.eval_run import EvalRun
 from app.models.key_policy import KeyPolicy
 from app.models.knowledge_base import KnowledgeBase
 from app.models.model_config import ModelConfig
@@ -38,6 +40,8 @@ __all__ = [
     "ConsoleSession",
     "Document",
     "DocumentVersion",
+    "EvalDataset",
+    "EvalRun",
     "KeyPolicy",
     "KnowledgeBase",
     "ModelConfig",

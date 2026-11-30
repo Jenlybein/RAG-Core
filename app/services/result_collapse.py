@@ -58,7 +58,7 @@ class UnitKey(NamedTuple):
     document_id: str
     section_id: str
     table_part: str = ""
-    #: 节段号（第 16 步 #207）。同一个 h2 被切成多段时，段与段是**不同的单元**。
+    #: 节段号（第 16 步 #207）。同一个叶子章节（h1～h3）被切成多段时，段与段是**不同的单元**。
     section_part: int = 0
 
 
@@ -72,7 +72,7 @@ EXPANSION_PARENT = "parent"
 EXPANSION_NEIGHBORS = "neighbors"
 EXPANSION_CHUNK = "chunk"
 
-# 单元键：``(种类, 文档 ID, 节 ID[, table_part])``。用元组而不是字符串，
+# 单元键：``(种类, 文档 ID, 节 ID[, table_part, section_part])``。用元组而不是字符串，
 # 避免把 ID 拼进字符串再猜分隔符。
 
 # 去重后条数会变少，所以召回要多取几倍。因子是常量而不是配置项：15 道题的
@@ -82,6 +82,9 @@ OVERFETCH_FACTOR = 3
 #: 一条结果 `content` 的硬上限（字符）。默认值与库阈值同值（#207 定稿）：正常情况下
 #: 节段 ≤ 库阈值 ≤ 上限，永不触发；只有历史索引 / 表格 / 片边界超阈值时才裁。
 MAX_UNIT_CHARS_DEFAULT = 2000
+
+#: 父 h2 引言裁剪后的最小可用字符数：剩余预算低于此值时直接跳过父引言，避免拼出 `"## "` 这类残缺碎片。
+_MIN_PARENT_INTRO_CHARS = 16
 
 # 同节切片的行形态：(序号, 正文, chunk_id)。序号是文档级 chunk_index。
 SectionRows = tuple[tuple[int, str, str], ...]
@@ -130,25 +133,34 @@ class Unit:
 
 
 def unit_path_of(heading_path: str) -> str:
-    """把任意深度的章节路径截到**单元层级**：前两段（文档 > 大节）。
+    """规范化并返回最深语义叶子节的完整章节路径（#236 / ADR-0013 修订）。
 
-    为什么是前两段：折叠的语义是「一条结果代表一节」，而这里的「节」是 h2 级——
-    再细就是切片，再粗就跨了内容主题。
-
-    **不能用 `parent_section_id`**（上一级）来代替：对 h2 级的切片（这个节下面
-    没有 h3），它的上一级是 h1，按它归组会把整篇文档折成一个单元。这个坑真踩过：
-    40 个 h2 小节的文档被折成 1 条结果，交付口径的分数因此虚高。
+    不再强行截断到前两段（h2 级）：同一 h2 下含多个 h3 子节时，按 h2 归组既会混入
+    无关兄弟子节噪音，也会让返回的 ``heading_path`` 与交付正文覆盖范围脱节。
     """
 
     segments = [part.strip() for part in heading_path.split(">") if part.strip()]
+    return " > ".join(segments)
+
+
+def parent_intro_path_of(heading_path: str) -> str | None:
+    """返回 h3（及历史遗留更深路径）对应的父 h2 标题路径；若父级只是 h1 文档标题或无父级则返回 ``None``。
+
+    命中 h3 子节时，附带其父 h2 的独立引言正文可补足背景；即使库里仍存在历史 4 段路径，
+    也纵深防御只取前两段（父 h2 路径），避免指向不存在的深层路径。
+    """
+
+    segments = [part.strip() for part in heading_path.split(">") if part.strip()]
+    if len(segments) < 3:
+        return None
     return " > ".join(segments[:2])
 
 
 def unit_id_of(heading_path: str) -> str:
-    """单元 id = ``sha256(单元路径)``。
+    """单元 id = ``sha256(规范化后的完整叶子节路径)``。
 
-    与 ``section_id`` 同一套算法（见「父块」词条），好处是**不需要新增列**：
-    从每个切片已有的 ``heading_path`` 就能算出来，重建索引前后都稳定。
+    不需要新增列：从每个切片已有的 ``heading_path`` 就能算出来，重建索引前后都稳定；
+    同一 h2 下的不同 h3 子节拥有各自独立的单元 id，绝不互相覆盖。
     """
 
     path = unit_path_of(heading_path)
@@ -158,9 +170,9 @@ def unit_id_of(heading_path: str) -> str:
 def unit_key(hit: Hit, *, merge_table_rows: bool = True) -> UnitKey:
     """算出这条命中属于哪个单元。
 
-    * 行级表片 → 它所属的那张表（同一张表的多行只占一个名额）；
-    * 其余 → 它所属的**父节**（``parent_section_id`` 优先，退到 ``section_id``）；
-    * 没有章节路径（无标题文档）→ 自己成单元，不造一个假父节。
+    * 行级表片 → 它所属叶子节的那张表（同一张表的多行只占一个名额）；
+    * 其余有标题片 → 它所属的最深语义叶子节 + 节段号 ``(UNIT_SECTION, doc, unit_id, "", section_part)``；
+    * 没有章节路径（无标题文档 / ``size`` 固定切块）→ 自己成单元，开启折叠时走 ``±1`` 滑动窗口。
 
     ``merge_table_rows=False`` 时行级片各自成单元——留给「只要精确引用」的调用方。
     """
@@ -174,7 +186,7 @@ def unit_key(hit: Hit, *, merge_table_rows: bool = True) -> UnitKey:
         return UnitKey(UNIT_CHUNK, hit.document_id, hit.chunk_id)
     if unit_id:
         return UnitKey(UNIT_SECTION, hit.document_id, unit_id, "", hit.section_part)
-    # 只有真的没有章节路径（无标题文档）才各自成单元。
+    # 只有真的没有章节路径（无标题文档 / size 固定切块）才各自成单元。
     return UnitKey(UNIT_CHUNK, hit.document_id, hit.chunk_id)
 
 
@@ -183,6 +195,7 @@ def collapse(
     *,
     sections: Mapping[UnitKey, SectionRows] | None = None,
     tables: Mapping[UnitKey, str] | None = None,
+    parent_intros: Mapping[UnitKey, str] | None = None,
     top_k: int | None = None,
     merge_table_rows: bool = True,
     max_unit_chars: int = MAX_UNIT_CHARS_DEFAULT,
@@ -192,9 +205,6 @@ def collapse(
     前置条件：``hits`` 已按最终排序分**降序**排列。折叠后的顺序取「该单元内最高
     分那片」在列表中的首次出现位置——也就是沿用调用方排好的顺序，不重新排序，
     免得打乱融合层定好的次序（ADR-0010 的确定性要求）。
-
-    跨单元的判定沿用改造前的口径：本次命中落在 ≥2 个单元上时，每个单元都给整节
-    ——跨节的题本来就需要多节上下文。
     """
 
     if not hits:
@@ -204,7 +214,6 @@ def collapse(
     for hit in hits:
         groups.setdefault(unit_key(hit, merge_table_rows=merge_table_rows), []).append(hit)
 
-    cross_unit = len(groups) >= 2
     units: list[Unit] = []
     for key, group in groups.items():
         # 组内代表片 = 分最高那片。hits 已降序，所以组内第一个就是它；
@@ -217,7 +226,11 @@ def collapse(
             expansion = EXPANSION_TABLE
         else:
             content, expansion, truncated = _section_content(
-                key, group, sections=sections, cross_unit=cross_unit, max_chars=max_unit_chars
+                key,
+                group,
+                sections=sections,
+                parent_intro=(parent_intros or {}).get(key, ""),
+                max_chars=max_unit_chars,
             )
         units.append(
             Unit(
@@ -230,7 +243,7 @@ def collapse(
                 expansion=expansion,
                 truncated=truncated,
                 section_part=key.section_part,
-                heading_path=best.heading_path,
+                heading_path=unit_path_of(best.heading_path),
                 kb_id=best.kb_id,
             )
         )
@@ -241,11 +254,9 @@ def collapse(
 def _unit_section_id(key: UnitKey, best: Hit) -> str:
     """单元的身份。
 
-    表格单元取它的所属章节；节单元取键的最后一段（父节的 id）。
-
-    第三种情况——单片自成单元（无标题文档，或关掉行级片合并）——身份只能是它
-    自己所属的那个节；**绝不能把 chunk_id 填进 section_id**，那会让调用方以为
-    拿到的是节。真有文档没有章节时返回空串，由响应层落成 null。
+    表格单元与叶子节单元取键里的 ``section_id``（完整叶子路径哈希）；
+    单片自成单元（无标题文档，或关掉行级片合并）取它自己所属的节，**绝不把 chunk_id
+    填进 section_id**；真的没有章节时返回空串，由响应层落成 null。
     """
 
     if key.kind in (UNIT_TABLE, UNIT_SECTION):
@@ -258,32 +269,92 @@ def _section_content(
     group: list[Hit],
     *,
     sections: Mapping[UnitKey, SectionRows] | None,
-    cross_unit: bool,
+    parent_intro: str = "",
     max_chars: int,
 ) -> tuple[str, str, bool]:
-    """决定这一节给多大范围：覆盖窗口，再按预算从两端收缩。
+    """决定这一单元给多大范围，并严格遵守预算收缩优先级。
+
+    * 叶子节单元（``UNIT_SECTION``）：完整交付该 ``(section_id, section_part)`` 节段，
+      若提供了父 ``h2`` 引言则拼在前面；超预算时严格按
+      「命中片 → 本节其余片 → 父 h2 引言」顺序收缩。
+    * 无标题 / ``size`` 单片单元（``UNIT_CHUNK``）：若有相邻行，按命中片 ``±1`` 滑动窗口
+      扩展并受预算约束（优先保住命中片）；拿不到相邻行时回落命中片自身。
 
     返回 ``(正文, expansion, 是否裁过)``。
     """
 
     rows = (sections or {}).get(key)
     if not rows:
-        # 拿不到同节内容（比如文档刚被删）时用命中片自身拼。宁可少上下文，
+        # 拿不到同节/邻居内容（比如文档刚被删）时用命中片自身拼。宁可少上下文，
         # 也不能让这条结果变成空——空结果比短结果更糟。
-        return _capped("\n\n".join(hit.content for hit in group), max_chars), EXPANSION_CHUNK, False
+        raw = "\n\n".join(hit.content for hit in group)
+        section_text, section_truncated = _capped(raw, max_chars), len(raw) > max_chars
+        if key.kind == UNIT_SECTION and parent_intro:
+            text, truncated = _attach_parent_intro(
+                section_text, section_truncated, parent_intro, max_chars
+            )
+            return text, EXPANSION_CHUNK, truncated
+        return section_text, EXPANSION_CHUNK, section_truncated
 
     hit_ids = {hit.chunk_id for hit in group}
     positions = [index for index, (_, _, cid) in enumerate(rows) if cid in hit_ids]
-    if not positions:
-        text, truncated = _shrink(rows, 0, len(rows) - 1, 0, len(rows) - 1, max_chars)
-        return text, EXPANSION_PARENT, truncated
 
-    # 命中片覆盖区间 + 两侧各一片：**连续的一段**，不造缺口。
-    span_first, span_last = min(positions), max(positions)
-    first = max(0, span_first - 1)
-    last = min(len(rows) - 1, span_last + 1)
-    text, truncated = _shrink(rows, first, last, span_first, span_last, max_chars)
-    return text, EXPANSION_NEIGHBORS, truncated
+    if key.kind == UNIT_CHUNK:
+        if not positions:
+            text, truncated = _shrink(rows, 0, len(rows) - 1, 0, len(rows) - 1, max_chars)
+            return text, EXPANSION_NEIGHBORS, truncated
+        span_first, span_last = min(positions), max(positions)
+        first = max(0, span_first - 1)
+        last = min(len(rows) - 1, span_last + 1)
+        text, truncated = _shrink(rows, first, last, span_first, span_last, max_chars)
+        return text, EXPANSION_NEIGHBORS, truncated
+
+    # UNIT_SECTION：索引期已按 section_part_max_chars 切段，默认完整交付该叶子节段，
+    # 超预算时保留命中片覆盖区间，再从两端收缩同节兄弟片，最后裁/舍弃父 h2 引言。
+    if not positions:
+        span_first, span_last = 0, len(rows) - 1
+    else:
+        span_first, span_last = min(positions), max(positions)
+    section_text, section_truncated = _shrink(
+        rows, 0, len(rows) - 1, span_first, span_last, max_chars
+    )
+    text, truncated = _attach_parent_intro(
+        section_text, section_truncated, parent_intro, max_chars
+    )
+    return text, EXPANSION_PARENT, truncated
+
+
+def _attach_parent_intro(
+    section_text: str,
+    section_truncated: bool,
+    intro: str,
+    max_chars: int,
+) -> tuple[str, bool]:
+    """把父 h2 引言拼在叶子节正文之前；预算不足时先裁/舍弃父引言，绝不挤占本节正文。
+
+    ``truncated`` 只表达「交付的叶子节正文自身是否被裁」：当叶子节正文完整装入、
+    仅父引言因预算过紧被裁剪或跳过时，保持 ``truncated=False``。若剩余预算不足以容纳
+    有意义的引言片段（不足 16 字或连首行 Markdown 标题都装不下），则跳过拼接，
+    绝不拼出 `"## "` 这类残缺碎片。
+    """
+
+    cleaned_intro = intro.strip()
+    if not cleaned_intro:
+        return section_text, section_truncated
+    if section_truncated:
+        return section_text, True
+    combined = f"{cleaned_intro}\n\n{section_text}"
+    if len(combined) <= max_chars:
+        return combined, False
+    remaining = max_chars - len(section_text) - 2
+    first_line = cleaned_intro.splitlines()[0].strip()
+    is_heading_lead = first_line.startswith("#")
+    min_usable = max(_MIN_PARENT_INTRO_CHARS, len(first_line) + 2 if is_heading_lead else 0)
+    if remaining >= min_usable:
+        prefix = cleaned_intro[:remaining].rstrip()
+        if len(prefix) >= _MIN_PARENT_INTRO_CHARS and not (is_heading_lead and "\n" not in prefix):
+            return f"{prefix}\n\n{section_text}", False
+    return section_text, False
 
 
 def _length(rows: SectionRows, first: int, last: int) -> int:

@@ -4,7 +4,7 @@
 或控制面那条把「建库 + 审计」圈进同一笔的路由依赖）。仓储只 ``flush``，服务只写，
 全仓唯一的提交点在 :mod:`app.db.transaction`。
 
-策略与白名单在这里一次性定下来：``resolve_formats`` 既补默认值也拒绝矛盾组合。
+策略与白名单在这里一次性定下来：``resolve_formats`` 补全默认白名单（#234 起两种策略均默认五种格式全开）并拒绝未知策略或非法格式。
 把校验放服务层而不是路由：将来若有第二个建库入口（CLI、导入），它同样受约束。
 
 静态配额（库数）也在这里，理由同上：它是「这个租户买得起几个库」，必须落在写路径上，
@@ -55,7 +55,7 @@ async def create_kb(
     try:
         formats = resolve_formats(split_strategy, allowed_formats)
     except ValueError as exc:
-        # 矛盾组合（structure 配 pdf）与拼错的格式名都是调用方的参数问题，不是系统故障。
+        # 非法策略名、空白名单、重复或未知格式名都是调用方的参数问题，不是系统故障。
         raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
     # 套餐校验在构造行之前：被拒的请求不生成 id、不落行（建第 N+1 个库是 20014）。

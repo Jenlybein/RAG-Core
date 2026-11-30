@@ -176,13 +176,12 @@ _Avoid_: 文档原文, 原始文本（指整篇时）
 
 **markdown 文档（markdown document）**：
 用户上传的 `.md` / `.markdown` 文件，或 JSON 上传入口传进来的正文——即 `source_type = markdown` 的那一类输入。
-它是**输入格式**的概念，与内容长什么样无关。
+它是**输入格式**的概念，用于标识原始来源；自 [ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订（#234）起，它不再是 `structure` 知识库的独占准入条件。
 _Avoid_: md 文件（模糊）, 结构化文档
 
 **markdown 化文本（markdownized text）**：
-解析器把任意格式转成的那种带 `#` 标题与 `|` 表格的文本，是切块器的输入形态。
-pdf / docx / html 进来之后都变成它，但它们**不是 markdown 文档**。
-两者的区别决定了准入：`structure` 库只收 markdown 文档，不收「虽然是 markdown 化文本、但标题是版式猜出来的」那种。
+解析器把任意已支持格式（PDF / DOCX / HTML / TXT）统一规整后产出的规范化 Markdown 文本（保留标题、表格、代码围栏与列表，清除控制字符与多余空行），是切块器的统一输入形态。
+它们的 `source_type` 仍记录原始格式（不是 `markdown`），但均可直接进入 `structure` 或 `size` 知识库进行切块与索引（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
 _Avoid_: 解析文本, md 内容（与 markdown 文档混淆）
 
 **固定切块（size chunking）**：
@@ -194,7 +193,7 @@ _Avoid_: 朴素切块（评测里的对照变体另有其名）, 字符切块
 
 **结构化切块（structure chunking）**：
 按 Markdown 标题层级切，把正文 / 表格 / 代码当作原子块分别处理。
-它要求输入**真的带结构**，所以只对 markdown 文档有意义——这是 `structure` 库只收 markdown 的原因。
+它消费解析层统一产出的规范化 Markdown 文本（既包括 `markdown 文档`，也包括由 PDF / DOCX / HTML / TXT 转换而来的 `markdown 化文本`）；遇到无标题纯文本时平稳退化为单节窗口切分（`heading_path == ""`），不报错。
 **结构由我们自己判断**（标题栈、章节路径、表格整组）；**原子块内部的再切分**交给通用的
 递归切分器，按段落与句末标点回退。
 _Avoid_: 智能切块, 语义切块
@@ -211,7 +210,7 @@ _Avoid_: 基线切块, 对照组
 
 **切块策略（split strategy）**：
 知识库级配置，只有 `structure` / `size` 两种，建库时必填、无默认值。
-它同时是一份**语料准入**：`structure` 只收 markdown，`size` 默认收全部格式。
+两种策略决定切块方式（结构化 vs 固定窗口），但不再绑定格式准入——默认均放行全部五种已支持格式，用户可按库单独收窄 `allowed_formats`（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
 _Avoid_: 切块模式, 分词策略
 
 **语料准入（admission）**：
@@ -376,17 +375,20 @@ _Avoid_: 空原因, 无结果原因（口语）
 **父块（parent section）**：
 上下文恢复里「拼回去」的那个目标块。切块先分成节（h1/h2/h3），再在节内按正文 / 表格 / 代码拆片；片是小块，节是父块。每个切片都带 `section_id`（自己所属的节，h3 级）与 `parent_section_id`（上一级节，h2 级），**两者都是溯源元数据**。
 节的身份证（#143，[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 决策五）是 `stable_hash(文档 id : 标题路径)`：**带文档 id**，所以两份文档的同名章节是两个 id（不带就会跨文档撞）；**不含版本**，所以重建后同一节仍是同一个 id（否则新旧构建无法逐节对比）。版本由引用方的数据范围表达，不进 id。父 id 用同一份算法、同一个文档 id 算「上一级路径」，于是父节自己有正文时它等于父节那一片的 `section_id`；父节只有标题、正文全在子节里时，父节不产切片，那个 id 在本版本里没有切片与之对应（切块器的既有行为，核对脚本按这一档单独统计）。
-折叠的归组键**不是** `parent_section_id`，而是 `unit_path_of(heading_path)` 取**章节路径前两段**：`parent_section_id` 是「上一级」，对 h2 级切片会指到 h1，按它归组会把整篇折成 1 条（实测踩过）。`section_id` 在响应里是单元身份，由这个前缀派生，不是库里存的那个 id。见 [ADR-0013](docs/adr/0013-collapse-to-sections.md) 决策 1。
+折叠的归组键**不是** `parent_section_id`，而是规范化后的**最深语义叶子节完整路径 + `section_part`**（`unit_path_of(heading_path)`，#236 修订）：不再截断到 `h2` 前两段，避免同一 `h2` 下多个 `h3` 互相覆盖或混入无关兄弟子节。`section_id` 在折叠响应里是该叶子节的单元身份（`unit_id_of(heading_path)`）。见 [ADR-0013](docs/adr/0013-collapse-to-sections.md)「后续修订（#236）」。
 _Avoid_: 大块, 母块, 上级切片
 
 **上下文恢复**：
-TopK 确定**之后**，把命中的小块拼回其所属章节的步骤，即 small-to-big：检索用小块求准，返回用大块求全。它不改排名。粒度分三档：同一单元只命中 1 片时给「该片 + 前后各一片」（`neighbors`），同一单元命中 ≥2 片时给整节（`parent`），跨 ≥2 个单元时各节都取整节。
+TopK 确定**之后**，把命中的小块拼回其所属交付单元的步骤，即 small-to-big：检索用小块求准，返回用大块求全。它不改排名。叶子节按 `(document_id, section_id, section_part)` 完整交付该节段（`parent`），命中 `h3` 子节时前置父 `h2` 独立引言（预算紧张时按「命中片 > 本节其余片 > 父引言」顺序收缩）；表格行级片折回整表（`table`）；无标题或 `size` 固定切块退回命中片 `±1` 滑动窗口（`neighbors`）。
 第 3 步增补起它不再只是「附加字段」：折叠把这一节直接变成一条结果（ADR-0013），所以阅读顺序是「算排名 → 折叠成单元 → 组装交付内容」。
 _Avoid_: 上下文扩展, 父块回溯
 
 **交付单元（delivery unit）**：
-一条检索结果所代表的东西。切块产物是切片（小），交付单元是折叠后的一节或一张表（大）——两者粒度不同，所以「命中了几片」与「返回了几条」不是一回事。
-折叠规则：行级表片归到它所属的整表（同一张表的多行只占一个名额）；其余按 `heading_path` **前两段**（文档 > 大节）归组，同一节的多个片只占一个名额。归组键不是 `parent_section_id`，理由见「父块」条与 [ADR-0013](docs/adr/0013-collapse-to-sections.md)。
+一条检索结果所代表的东西。切块产物是切片（小），交付单元是折叠后的一个**叶子节段**或一张表（大）——两者粒度不同，所以「命中了几片」与「返回了几条」不是一回事。
+折叠规则（[ADR-0013](docs/adr/0013-collapse-to-sections.md) 及其 #236 修订）：
+- 行级表片（`table_row`）归到其所属叶子节的整表 `(UNIT_TABLE, document_id, section_id, table_part)`，同一张表的多行只占一个名额；
+- 其余有标题切片按**最深语义叶子节与节段号** `(UNIT_SECTION, document_id, section_id, section_part)` 归组（`unit_path_of(heading_path)` 保留完整叶子路径，不按 `h2` 前两段合并兄弟 `h3`），命中 `h3` 时自动前置父 `h2` 引言正文（超 `max_unit_chars` 时按「命中片 > 本节其余片 > 父引言」优先级收缩），返回的 `heading_path` 与交付正文严格一致；
+- 无标题文档或 `size` 固定切块（`heading_path` 为空）各自成单元 `(UNIT_CHUNK, document_id, chunk_id)`，开启折叠时优雅退回命中片 `±1` 文档顺序滑动窗口（受 `max_unit_chars` 约束）。
 _Avoid_: 结果块, 返回片（会与「切片」混）
 
 **检索结果**：
@@ -557,6 +559,34 @@ _Avoid_: 引用准确率, 引用命中率, citation accuracy（会与「引用�
 
 门禁指标与旁证指标的分界**不在重要性，而在三件事：有没有外部依赖、能不能复现、结论是阻断还是提示**。前者三条全占，后者三条全不占；一个指标只要需要裁判，就不许进闸门。
 _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
+
+**渐进式阶段阶梯（stage ladder）**：
+在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）；另有独立题集的 Suite R（受控 Research 缺口检出）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+_Avoid_: 跑批列表, 消融脚本集合
+
+**直观排序指标（ranking metrics）**：
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）。与「集合门禁指标」正交，不以返回条数作分母。
+_Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
+
+**集合门禁指标（set gate metrics）**：
+基于答案单元集合、不看排序名次的回归门禁读数：`CP`（返回去重单元中命中标注的比例，分母为返回条数）与 `CR`（标注单元被找回的比例，分母为标注条数）。由于 `top_k=5` 时每题标注常只有 1~2 条，CP 理论上限约 0.24，**禁止与 `hit@5` 或文档级精确率混称或换算**。
+_Avoid_: 检索准确率（当 CP=0.22 时极易引起误解）
+
+**跨粒度区间判据（span overlap criterion）**：
+跨切块策略与折叠形态的统一命中判定规则：每道题的金标记录文档内原文字符区间（`[start, end)`），无论切片来自固定切块、结构化切块还是父节折叠（small2big），只要返回切片对应的原文区间与金标区间重叠达到阈值，即判定命中同一答案单元；表格行级片继承所属整表的原文区间（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+_Avoid_: heading_path 匹配（固定切块没有章节路径，无法跨粒度比较）
+
+**交付上下文体积（delivered context volume）**：
+一次检索最终交付给下游的切片总字符数与总 token 数均值。它是父节折叠（small2big）与普通切片对比时的必测代价尺子——只看召回提升不看上下文膨胀，会把「塞入更多正文」误判为纯收益（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+_Avoid_: 切片长度（那是单片平均，不是单次请求交付总量）
+
+**评测隔离空间（eval isolation scope）**：
+评测系统在评测专用租户下按「评测集 × 切块策略」隔离的知识库与关键词索引命名空间。不同切块策略各自建库与建索引，支持索引复用与一键重建，与业务租户数据完全物理/逻辑隔离（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+_Avoid_: 测试库（容易与单测临时库混淆）, 开发库
+
+**可比性校验（comparability check）**：
+在计算两次评测运行（Run）的指标差值（Δ）前强制执行的前置条件校验：只有当两次 Run 的评测集版本、语料内容哈希、切块策略（针对非跨切块对比时）与判据口径一致时才允许算 Δ；否则标记为「不可比」，禁止给出变好/变坏结论（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+_Avoid_: 基线对比（跳过校验直接相减是误导来源）
 
 ## 用量
 

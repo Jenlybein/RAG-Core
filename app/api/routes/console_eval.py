@@ -18,14 +18,38 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import timedelta
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Path as PathParam
+from fastapi import APIRouter, Depends, Path as PathParam, Query, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.console_deps import get_console_admin
 from app.core.config import settings
 from app.core.console_auth import ConsoleIdentity
+from app.core.exceptions import AppError, ErrorCode
+from app.db.async_session import get_async_db, get_async_transaction
+from app.db.base import now
+from app.db.transaction import AsyncTransaction, async_commit_now
+from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
+from app.eval.compare import compare_runs, load_stage_details_from_disk, render_run_report
+from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
+from app.eval.feedback_export import export_low_score_feedback_draft
+from app.eval.ladder import parse_stage_selection
+from app.eval.runner import get_stage_spec
+from app.models.eval_dataset import EvalDataset
+from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.schemas.common import ApiResponse, ok
+from app.services.eval_dispatch import (
+    enqueue_eval_run,
+    enqueue_eval_run_after_commit,
+    revoke_eval_run,
+    revoke_eval_run_after_commit,
+)
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
@@ -236,3 +260,587 @@ def side_evidence_status(
             "progress": status.get("progress"),
         }
     )
+
+
+# ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231）
+
+DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
+DEFAULT_QUESTIONS_PATH = REPO_ROOT / "eval" / "questions.json"
+BUILTIN_DATASET_ID = "golden-v1"
+
+
+def _load_eval_corpus() -> dict[str, str]:
+    """读取评测语料库（独立函数便于单测注入）。"""
+
+    return load_corpus(DEFAULT_CORPUS_DIR)
+
+
+async def _ensure_builtin_golden_dataset(
+    db: AsyncSession,
+    *,
+    commit: bool = True,
+) -> EvalDataset | None:
+    """确保内置 137 题 ``golden-v1`` 评测集在空库时自动可用。"""
+
+    existing = await db.get(EvalDataset, BUILTIN_DATASET_ID)
+    if existing is not None:
+        return existing
+    if not DEFAULT_QUESTIONS_PATH.is_file():
+        return None
+    try:
+        payload = json.loads(DEFAULT_QUESTIONS_PATH.read_text(encoding="utf-8"))
+        corpus = _load_eval_corpus()
+    except (OSError, ValueError):
+        return None
+
+    c_hash = compute_corpus_hash(corpus)
+    q_count = len(payload.get("questions") or [])
+    k_val = int(payload.get("k") or 5)
+    row = EvalDataset(
+        id=BUILTIN_DATASET_ID,
+        name="黄金评测集 (golden-v1)",
+        version="v1",
+        description="内置 137 题黄金评测集（eval/questions.json）",
+        k=k_val,
+        question_count=q_count,
+        corpus_hash=c_hash,
+        payload_json=payload,
+        validation_stats={"ok": True, "source": "builtin", "questions": q_count, "corpus_hash": c_hash},
+        source="builtin",
+        created_by="system",
+        created_at=now(),
+        updated_at=now(),
+    )
+    db.add(row)
+    await db.flush()
+    if commit:
+        await async_commit_now(db)
+    return row
+
+
+async def _resolve_dataset(
+    db: AsyncSession,
+    dataset_id: str,
+    *,
+    commit: bool = True,
+) -> EvalDataset:
+    row = await db.get(EvalDataset, dataset_id)
+    if row is None and dataset_id == BUILTIN_DATASET_ID:
+        row = await _ensure_builtin_golden_dataset(db, commit=commit)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{dataset_id}")
+    return row
+
+
+def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": row.id,
+        "name": row.name,
+        "version": row.version,
+        "description": row.description,
+        "k": row.k,
+        "question_count": row.question_count,
+        "corpus_hash": row.corpus_hash,
+        "validation_stats": row.validation_stats,
+        "source": row.source,
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+    if include_payload:
+        data["payload"] = row.payload_json
+    return data
+
+
+def _serialize_run(row: EvalRun) -> dict[str, Any]:
+    summary_metrics = row.summary_metrics
+    if summary_metrics is None and row.stages and row.run_type != EvalRunType.SUITE_R:
+        partial_details = load_stage_details_from_disk(
+            row.id, list(row.stages or ()), row.artifact_path
+        )
+        if partial_details:
+            summary_metrics = {"stages_detail": partial_details, "partial": True}
+    return {
+        "id": row.id,
+        "dataset_id": row.dataset_id,
+        "run_type": row.run_type,
+        "stages": list(row.stages or ()),
+        "status": row.status,
+        "config_snapshot": row.config_snapshot,
+        "comparability_key": row.comparability_key,
+        "budget_estimate": row.budget_estimate,
+        "progress": row.progress,
+        "summary_metrics": summary_metrics,
+        "artifact_path": row.artifact_path,
+        "is_baseline": row.is_baseline,
+        "error": row.error,
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+    }
+
+
+class DatasetImportRequest(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=128)
+    version: str = Field("v1", min_length=1, max_length=32)
+    description: str | None = Field(None, max_length=512)
+    source: str = Field("custom", max_length=32)
+    payload: dict[str, Any]
+
+
+class FeedbackExportRequest(BaseModel):
+    max_score: int = Field(2, ge=1, le=5)
+    days: int = Field(30, ge=1, le=365)
+    limit: int = Field(50, ge=1, le=500)
+    k: int = Field(5, ge=1, le=50)
+    kb_ids: list[str] | None = None
+    tenant_id: str | None = None
+
+
+class RunEstimateRequest(BaseModel):
+    dataset_id: str = Field(BUILTIN_DATASET_ID, min_length=1, max_length=64)
+    run_type: EvalRunType | None = None
+    select: str | list[str] | None = None
+    conditions: list[str] | None = None
+    dry_run: bool = False
+    avg_sub_queries: int = Field(3, ge=1, le=10)
+
+
+class RunTriggerRequest(BaseModel):
+    dataset_id: str = Field(BUILTIN_DATASET_ID, min_length=1, max_length=64)
+    run_type: EvalRunType | None = None
+    select: str | list[str] | None = None
+    conditions: list[str] | None = None
+    dry_run: bool = False
+    top_k: int | None = Field(None, ge=1, le=50)
+    min_overlap: float = Field(0.3, ge=0.0, le=1.0)
+    rebuild: bool = False
+    avg_sub_queries: int = Field(3, ge=1, le=10)
+    confirm_budget: bool = False
+
+
+@router.get(
+    "/eval/datasets",
+    response_model=ApiResponse[dict],
+    summary="列出已导入的评测数据集",
+)
+async def list_eval_datasets(
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    await _ensure_builtin_golden_dataset(db, commit=True)
+    rows = (
+        await db.execute(select(EvalDataset).order_by(EvalDataset.created_at.desc()))
+    ).scalars().all()
+    return ok({"items": [_serialize_dataset(r) for r in rows]})
+
+
+@router.post(
+    "/eval/datasets",
+    response_model=ApiResponse[dict],
+    summary="校验并导入自定义评测集 JSON",
+)
+async def import_eval_dataset(
+    body: DatasetImportRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    corpus = _load_eval_corpus()
+    report = validate_dataset(body.payload, corpus)
+    if not report.ok:
+        raise AppError(
+            ErrorCode.REQUEST_VALIDATION_ERROR,
+            "评测集校验失败：" + "；".join(report.problems[:5]),
+            data=report.to_dict(),
+        )
+
+    c_hash = str(report.stats.get("corpus_hash") or compute_corpus_hash(corpus))
+    q_count = int(report.stats.get("questions") or len(body.payload.get("questions", [])))
+    k_val = int(body.payload.get("k") or 5)
+
+    existing = await db.get(EvalDataset, body.id)
+    if existing is None:
+        row = EvalDataset(
+            id=body.id,
+            name=body.name,
+            version=body.version,
+            description=body.description,
+            k=k_val,
+            question_count=q_count,
+            corpus_hash=c_hash,
+            payload_json=body.payload,
+            validation_stats=report.to_dict(),
+            source=body.source,
+            created_by=identity.username,
+            created_at=now(),
+            updated_at=now(),
+        )
+        db.add(row)
+    else:
+        existing.name = body.name
+        existing.version = body.version
+        existing.description = body.description
+        existing.k = k_val
+        existing.question_count = q_count
+        existing.corpus_hash = c_hash
+        existing.payload_json = body.payload
+        existing.validation_stats = report.to_dict()
+        existing.source = body.source
+        existing.updated_at = now()
+        row = existing
+
+    return ok({"dataset": _serialize_dataset(row), "validation": report.to_dict()})
+
+
+@router.post(
+    "/eval/datasets/export-feedback",
+    response_model=ApiResponse[dict],
+    summary="从线上低分检索反馈导出待标注草稿集",
+)
+async def export_feedback_dataset_draft(
+    body: FeedbackExportRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    try:
+        draft = await export_low_score_feedback_draft(
+            db,
+            max_score=body.max_score,
+            days=body.days,
+            limit=body.limit,
+            k=body.k,
+            kb_ids=body.kb_ids,
+            tenant_id=body.tenant_id,
+        )
+    except RuntimeError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+    return ok({"draft": draft})
+
+
+@router.post(
+    "/eval/runs/estimate",
+    response_model=ApiResponse[dict],
+    summary="跑前预算预估（计算预估调用次数与费用）",
+)
+async def estimate_eval_run_budget(
+    body: RunEstimateRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    dataset_row = await _resolve_dataset(db, body.dataset_id, commit=True)
+    q_count = max(0, int(dataset_row.question_count))
+    try:
+        if body.run_type == EvalRunType.SUITE_R:
+            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            estimate = estimate_suite_r_budget(
+                question_count=q_count,
+                conditions=conditions,
+                dry_run=body.dry_run,
+            )
+        else:
+            stages = parse_stage_selection(body.select)
+            estimate = estimate_ladder_budget(
+                stages,
+                question_count=q_count,
+                avg_sub_queries=body.avg_sub_queries,
+            )
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+    return ok(estimate.to_dict())
+
+
+@router.post(
+    "/eval/runs",
+    response_model=ApiResponse[dict],
+    summary="触发单阶段、渐进式阶梯或 Suite R 评测（超限需预算确认）",
+)
+async def trigger_eval_run(
+    body: RunTriggerRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    dataset_row = await _resolve_dataset(db, body.dataset_id, commit=False)
+    q_count = max(0, int(dataset_row.question_count))
+    is_suite_r = body.run_type == EvalRunType.SUITE_R
+    try:
+        if is_suite_r:
+            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            estimate = estimate_suite_r_budget(
+                question_count=q_count,
+                conditions=conditions,
+                dry_run=body.dry_run,
+            )
+            stages_list = list(conditions)
+        else:
+            stages = parse_stage_selection(body.select)
+            estimate = estimate_ladder_budget(
+                stages,
+                question_count=q_count,
+                avg_sub_queries=body.avg_sub_queries,
+            )
+            stages_list = list(stages)
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+
+    if estimate.requires_confirmation and not body.confirm_budget:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "评测预算超出阈值，请先查看预算预估并显式确认后执行",
+            data=estimate.to_dict(),
+        )
+
+    run_id = f"{new_run_id()}-{uuid4().hex[:6]}"
+    resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
+    total_steps = max(1, q_count) if is_suite_r else len(stages_list) * max(1, q_count)
+
+    if is_suite_r:
+        run_type_val: str = EvalRunType.SUITE_R
+        config_snapshot: dict[str, Any] = {
+            "conditions": stages_list,
+            "dry_run": body.dry_run,
+            "confirm_budget": body.confirm_budget,
+        }
+        comparability_key: dict[str, Any] = {
+            "dataset_id": dataset_row.id,
+            "dataset_version": dataset_row.version,
+            "corpus_hash": dataset_row.corpus_hash,
+            "scoring_criterion": "suite_r",
+            "conditions": stages_list,
+        }
+    else:
+        run_type_val = EvalRunType.LADDER if len(stages_list) > 1 else EvalRunType.STAGE
+        split_strategies = sorted({get_stage_spec(s).split_strategy for s in stages_list})
+        split_strategy = split_strategies[0] if len(split_strategies) == 1 else "mixed"
+        config_snapshot = {
+            "top_k": resolved_top_k,
+            "min_overlap": body.min_overlap,
+            "rebuild": body.rebuild,
+            "avg_sub_queries": body.avg_sub_queries,
+            "confirm_budget": body.confirm_budget,
+        }
+        comparability_key = {
+            "dataset_id": dataset_row.id,
+            "dataset_version": dataset_row.version,
+            "corpus_hash": dataset_row.corpus_hash,
+            "split_strategy": split_strategy,
+            "k": resolved_top_k,
+            "min_overlap": body.min_overlap,
+            "scoring_criterion": "span_overlap",
+        }
+
+    run_row = EvalRun(
+        id=run_id,
+        dataset_id=dataset_row.id,
+        run_type=run_type_val,
+        stages=stages_list,
+        status=EvalRunStatus.QUEUED,
+        config_snapshot=config_snapshot,
+        comparability_key=comparability_key,
+        budget_estimate=estimate.to_dict(),
+        progress={"done": 0, "total": total_steps, "current_stage": None},
+        created_by=identity.username,
+        created_at=now(),
+    )
+    db.add(run_row)
+    tx.after_commit(
+        lambda: enqueue_eval_run_after_commit(publish=enqueue_eval_run, run_id=run_id)
+    )
+    return ok(_serialize_run(run_row))
+
+
+_STALE_QUEUED_AGE = timedelta(minutes=5)
+_STALE_RUNNING_AGE = timedelta(minutes=45)
+
+
+async def _sweep_stale_eval_runs(db: AsyncSession) -> None:
+    """清扫因 Worker 重启或异常退出的僵死 queued / running 跑批。"""
+
+    cutoff_queued = now() - _STALE_QUEUED_AGE
+    cutoff_running = now() - _STALE_RUNNING_AGE
+    active_rows = (
+        await db.execute(
+            select(EvalRun).where(
+                EvalRun.status.in_([EvalRunStatus.QUEUED, EvalRunStatus.RUNNING])
+            )
+        )
+    ).scalars().all()
+    changed = False
+    for row in active_rows:
+        if row.status == EvalRunStatus.QUEUED and row.created_at < cutoff_queued:
+            row.status = EvalRunStatus.FAILED
+            row.error = "stale run swept: worker did not pick up queued task"
+            row.finished_at = now()
+            changed = True
+        elif row.status == EvalRunStatus.RUNNING:
+            ref_time = row.started_at or row.created_at
+            if ref_time < cutoff_running:
+                row.status = EvalRunStatus.FAILED
+                row.error = "stale run swept: running task timed out"
+                row.finished_at = now()
+                changed = True
+    if changed:
+        await async_commit_now(db)
+
+
+@router.get(
+    "/eval/runs",
+    response_model=ApiResponse[dict],
+    summary="列出评测跑批记录",
+)
+async def list_eval_runs(
+    limit: int = 20,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    await _sweep_stale_eval_runs(db)
+    rows = (
+        await db.execute(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(limit))
+    ).scalars().all()
+    return ok({"items": [_serialize_run(r) for r in rows], "limit": limit})
+
+
+@router.get(
+    "/eval/runs/{run_id}",
+    response_model=ApiResponse[dict],
+    summary="查询单次评测跑批的状态、进度与汇总指标",
+)
+async def get_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    return ok(_serialize_run(row))
+
+
+@router.get(
+    "/eval/compare",
+    response_model=ApiResponse[dict],
+    summary="双 Run 可比性校验与 Side-by-Side 指标对比",
+)
+async def compare_eval_runs(
+    base_run_id: str = Query(..., min_length=1, description="基线 Run ID"),
+    target_run_id: str = Query(..., min_length=1, description="目标 Run ID"),
+    allow_cross_chunking: bool = Query(False, description="是否允许跨切块策略（size vs structure）对比"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    base_row = await db.get(EvalRun, base_run_id)
+    if base_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"基线评测跑批不存在：{base_run_id}")
+    target_row = await db.get(EvalRun, target_run_id)
+    if target_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"目标评测跑批不存在：{target_run_id}")
+    result = compare_runs(base_row, target_row, allow_cross_chunking=allow_cross_chunking)
+    return ok(result.to_dict())
+
+
+@router.post(
+    "/eval/runs/{run_id}/baseline",
+    response_model=ApiResponse[dict],
+    summary="将指定评测 Run 设为当前评测集基线",
+)
+async def set_eval_run_baseline(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+
+    siblings = (
+        await db.execute(select(EvalRun).where(EvalRun.dataset_id == row.dataset_id))
+    ).scalars().all()
+    for sibling in siblings:
+        sibling.is_baseline = sibling.id == row.id
+    row.is_baseline = True
+    return ok(_serialize_run(row))
+
+
+@router.post(
+    "/eval/runs/{run_id}/resume",
+    response_model=ApiResponse[dict],
+    summary="从中断阶段续跑失败的评测任务（复用已完成阶段产物）",
+)
+async def resume_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status != EvalRunStatus.FAILED:
+        raise AppError(ErrorCode.PARAM_ERROR, f"仅失败状态的跑批支持续跑（当前：{row.status}）")
+
+    row.status = EvalRunStatus.QUEUED
+    row.error = None
+    row.finished_at = None
+    target_run_id = row.id
+    tx.after_commit(
+        lambda: enqueue_eval_run_after_commit(
+            publish=enqueue_eval_run, run_id=target_run_id, resume=True
+        )
+    )
+    return ok(_serialize_run(row))
+
+
+@router.post(
+    "/eval/runs/{run_id}/cancel",
+    response_model=ApiResponse[dict],
+    summary="中断排队中或运行中的评测跑批",
+)
+async def cancel_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status not in (EvalRunStatus.QUEUED, EvalRunStatus.RUNNING):
+        raise AppError(ErrorCode.PARAM_ERROR, f"仅排队或运行中的跑批可中断（当前：{row.status}）")
+
+    row.status = EvalRunStatus.FAILED
+    row.error = "cancelled by admin"
+    row.finished_at = now()
+    target_run_id = row.id
+    tx.after_commit(
+        lambda: revoke_eval_run_after_commit(revoke=revoke_eval_run, run_id=target_run_id)
+    )
+    return ok(_serialize_run(row))
+
+
+@router.get(
+    "/eval/runs/{run_id}/report",
+    response_model=None,
+    summary="导出单次评测 Run 的 Markdown 证据报告（含逐项 CLI 复现命令）",
+)
+async def get_eval_run_report(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    download: bool = Query(False, description="为 true 时以 text/markdown 附件直接下载"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict] | Response:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    markdown = render_run_report(row)
+    filename = f"eval-report-{run_id}.md"
+    if download:
+        return Response(
+            content=markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return ok({"run_id": run_id, "filename": filename, "report": markdown, "content": markdown})

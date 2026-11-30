@@ -81,10 +81,13 @@ def test_code_pieces_break_on_line_boundaries(markdown: str, pieces) -> None:
 
     for piece in continuation:
         lines = piece.text.splitlines()
-        assert lines, "代码片不能是空串"
-        assert any(line.strip() for line in lines), "代码片不能是纯空白"
-        assert any(markdown.startswith(piece.text, offset) for offset in offsets), (
-            "代码片必须从原文的某个行首开始，不能从行中间切"
+        assert len(lines) >= 3, "补齐围栏后的代码片至少含开围栏、代码行与闭围栏"
+        assert lines[0].startswith("```"), f"缺少开围栏：{lines[0]!r}"
+        assert lines[-1] == "```", f"缺少闭围栏：{lines[-1]!r}"
+        inner = "\n".join(lines[1:-1])
+        assert any(line.strip() for line in lines[1:-1]), "代码片不能是纯空白"
+        assert any(markdown.startswith(inner, offset) for offset in offsets), (
+            "代码片内部必须从原文的某个行首开始，不能从行中间切"
         )
 
 

@@ -92,8 +92,8 @@ def test_strategy_is_required(client: Any) -> None:
     assert response.json()["code"] != 0, "不传策略不该被静默套上默认值"
 
 
-def test_structure_default_whitelist_is_markdown_only(client: Any) -> None:
-    """structure 不传白名单时默认只收 markdown：它的能力全建立在标题语法上。"""
+def test_structure_default_whitelist_is_every_format(client: Any) -> None:
+    """structure 不传白名单时默认五种格式全开：所有非 md 格式均在解析期规范化为 Markdown（#234）。"""
 
     response = _create(client, split_strategy=SPLIT_STRUCTURE)
 
@@ -101,7 +101,7 @@ def test_structure_default_whitelist_is_markdown_only(client: Any) -> None:
     data = response.json()["data"]
     assert data["split_strategy"] == SPLIT_STRUCTURE
     assert data["chunk_size"] == DEFAULT_CHUNK_SIZE == 512
-    assert data["allowed_formats"] == [FORMAT_MARKDOWN]
+    assert data["allowed_formats"] == list(ALL_FORMATS)
 
 
 def test_size_default_whitelist_is_every_format(client: Any) -> None:
@@ -133,12 +133,13 @@ def test_size_can_narrow_its_whitelist(client: Any) -> None:
     assert response.json()["data"]["allowed_formats"] == ["pdf"]
 
 
-def test_structure_rejects_non_markdown_whitelist(client: Any) -> None:
-    """structure 配 pdf 是矛盾组合，建库当场拒绝而不是建出一个必然出错的值。"""
+def test_structure_can_narrow_its_whitelist(client: Any) -> None:
+    """structure 库同样可以按需指定任意合法格式子集（不再锁定仅 markdown）。"""
 
     response = _create(client, split_strategy=SPLIT_STRUCTURE, allowed_formats=["markdown", "pdf"])
 
-    assert response.json()["code"] != 0
+    assert response.status_code == 200
+    assert response.json()["data"]["allowed_formats"] == ["markdown", "pdf"]
 
 
 @pytest.mark.parametrize(
@@ -326,9 +327,9 @@ def test_injected_splitter_wins_over_kb_config(monkeypatch) -> None:
 
 
 def test_resolve_formats_fills_defaults_per_strategy() -> None:
-    """不传白名单时按策略补全：structure 只 markdown，size 五种全开。"""
+    """不传白名单时，structure 与 size 均默认五种格式全开（#234）。"""
 
-    assert resolve_formats(SPLIT_STRUCTURE, None) == [FORMAT_MARKDOWN]
+    assert resolve_formats(SPLIT_STRUCTURE, None) == list(ALL_FORMATS)
     assert resolve_formats(SPLIT_SIZE, None) == list(ALL_FORMATS)
 
 
@@ -338,12 +339,13 @@ def test_resolve_formats_fills_defaults_per_strategy() -> None:
         (SPLIT_SIZE, ["word"]),  # 拼错的名字
         (SPLIT_SIZE, []),  # 空白名单等于什么都不收
         (SPLIT_SIZE, ["markdown", "markdown"]),  # 重复项
-        (SPLIT_STRUCTURE, ["markdown", "pdf"]),  # 矛盾组合
+        (SPLIT_STRUCTURE, ["word"]),  # structure 同样拒绝未知格式
+        (SPLIT_STRUCTURE, ["pdf", "pdf"]),  # structure 同样拒绝重复项
         (SPLIT_STRUCTURE, []),  # structure 也不能什么都不收
     ],
 )
 def test_resolve_formats_rejects_bad_whitelists(strategy: str, formats: list[str]) -> None:
-    """白名单的四类非法值都在写库之前被拒。"""
+    """白名单的非法值都在写库之前被拒。"""
 
     with pytest.raises(ValueError):
         resolve_formats(strategy, formats)
@@ -353,6 +355,7 @@ def test_resolve_formats_keeps_declared_order() -> None:
     """合法白名单按传入顺序保留：顺序即优先级，不该被重排。"""
 
     assert resolve_formats(SPLIT_SIZE, ["pdf", "docx"]) == ["pdf", "docx"]
+    assert resolve_formats(SPLIT_STRUCTURE, ["pdf", "markdown"]) == ["pdf", "markdown"]
 
 
 def test_resolve_formats_rejects_unknown_strategy() -> None:
@@ -360,3 +363,25 @@ def test_resolve_formats_rejects_unknown_strategy() -> None:
 
     with pytest.raises(ValueError):
         resolve_formats("nonsense", None)
+
+
+def test_untitled_plain_text_chunks_cleanly_under_structure_strategy() -> None:
+    """无标题纯文本经 TextParser 规范化后送入 structure 切块器，应无报错且产出有效切片（#234）。"""
+
+    from app.providers.parsers.text import TextParser
+
+    raw = (
+        "\ufeff这是一段没有任何 Markdown 标题的纯文本说明\x00。\r\n\r\n\r\n"
+        "第二段继续补充细节，用于验证 structure 策略下无标题文档可正常切块入库。\r\n"
+    ).encode("utf-8")
+    parsed = TextParser().parse(raw, filename="plain.txt")
+    splitter = build_splitter(SPLIT_STRUCTURE, chunk_size=200, document_id="doc-plain")
+
+    pieces = splitter.split(parsed.content)
+
+    assert len(pieces) >= 1
+    assert all(piece.text.strip() for piece in pieces)
+    assert all(piece.metadata["heading_path"] == "" for piece in pieces)
+    assert all(piece.metadata["chunk_type"] == "prose" for piece in pieces)
+    assert all(piece.metadata["section_id"] for piece in pieces)
+    assert all(piece.metadata["parent_section_id"] is None for piece in pieces)

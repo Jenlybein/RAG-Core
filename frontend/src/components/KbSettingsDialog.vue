@@ -150,11 +150,11 @@ async function submit(): Promise<void> {
   }
 }
 
-/** `structure` 只收 Markdown；换成 `size` 才能收别的格式——这条规则来自后端，这里只提示。 */
+/** 两种策略均支持全部已接入格式（非 Markdown 文档在解析期规范化为 Markdown）。 */
 const strategyHint = computed(() =>
   form.value.splitStrategy === 'structure'
-    ? 'structure 按 Markdown 标题结构切；库只收 Markdown。'
-    : 'size 按窗口大小切，不认标题与表格；五种格式都能收。',
+    ? 'structure 按 Markdown 标题结构切，非 Markdown 文档会在解析期规范化为 Markdown；支持全部已接入格式。'
+    : 'size 按窗口大小切，不认标题与表格；支持全部已接入格式。',
 )
 </script>
 
@@ -195,7 +195,7 @@ const strategyHint = computed(() =>
           :disabled="confirming"
         />
         <p class="mt-1 w-full text-xs text-muted">
-          一个 h2 超过这个字数就在片边界切成若干「节段」。它是「一条结果不会上万字」的根，
+          单个章节（h1～h3）超过这个字数时，在块边界拆成多段（section_part）。它是「一条结果不会上万字」的根，
           默认 2000。
         </p>
       </el-form-item>

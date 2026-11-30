@@ -1,8 +1,8 @@
 # 0014. 切块策略即语料准入
 
-- 状态：已采纳
+- 状态：已修订（见文末「第 1 次修订（2026-11-30，#234 / #233）：统一 Markdown 解析契约与解除 `structure` 格式准入限制」）
 - 日期：2026-11-09
-- 相关：ADR-0007「业务失败 HTTP 200（422 唯一例外）」、ADR-0015「token 窗口」、`GLOSSARY.md`「切块策略」「语料准入」
+- 相关：ADR-0007「业务失败 HTTP 200（422 唯一例外）」、ADR-0015「token 窗口」、`GLOSSARY.md`「切块策略」「语料准入」「markdown 文档」「markdown 化文本」
 
 ## 背景
 
@@ -107,3 +107,22 @@ h1、一句正文被当成 `##` 标题）。在评测语料 100% 是 markdown、
 - ADR-0013（一条结果代表一节）：`structure` 库的折叠依赖 `section_id`，准入是第一道前提。
 - Issue #55：非 markdown 格式的 md 结构化（PDF 版式还原 / docx 升格 / size 库溯源），
   暂缓，触发条件是「有真实业务 PDF 且确实需要按章节检索」。
+
+## 第 1 次修订（2026-11-30，#234 / #233）：统一 Markdown 解析契约与解除 `structure` 格式准入限制
+
+### 修订背景
+
+现有五个文档解析器（`.md` / `.pdf` / `.docx` / `.html` / `.txt`）已全部将输入产出为 Markdown 风格正文，但旧口径下 `structure` 知识库仍将 `allowed_formats` 硬锁定为 `[markdown]`，导致用户在需要结构化切块与折叠能力的知识库中无法直接上传 PDF / DOCX / HTML / TXT 文件。
+
+### 修订后的决策
+
+1. **统一 Markdown 解析契约**：所有非 `.md` 解析器（`pdf.py` / `docx.py` / `html.py` / `text.py`）在交付切块器前统一通过 `app/providers/parsers/normalize.py` 规范化输出——统一换行符、剥离 BOM 与控制字符、去除 HTML 正文内 `<script>`/`<style>`、折叠围栏代码块外的多余空行，同时保留标题层级、管道表格、代码围栏与列表结构。
+2. **解除 `structure` 知识库的 `.md` 独占准入**：
+   - 建库时仍必选 `split_strategy`（`structure` / `size`），但两者在 `resolve_formats` 中均默认放行全部五种已支持格式（`["markdown", "text", "docx", "pdf", "html"]`），且均允许用户按需显式收窄 `allowed_formats` 为任意非空去重子集；
+   - `formats_of` 不再对 `structure` 硬覆盖为 `[markdown]`，而是统一按知识库存储的 `allowed_formats` 过滤有效格式（脏值或空列表时回落默认全开）；
+   - 上传准入仍保持 HTTP 422 + `UNSUPPORTED_DOCUMENT_FORMAT`（20028），仅当文档格式不在该库配置的 `allowed_formats` 白名单内时拒绝。
+3. **无标题文档的平稳降级**：无标题纯文本（或不含 Markdown 标题的解析结果）进入 `structure` 知识库时，由结构化切块器正常按窗口切分并产出有效切片（`heading_path == ""`），不报错、不丢失正文。
+4. **保持不变的边界**：
+   - `source_type` 仍保留原始输入类型（`markdown` / `text` / `docx` / `pdf` / `html`），不做隐式升格；
+   - JSON 上传入口仍记为 `source_type = markdown`；
+   - 解析器选型不变（HTML 仍为 bs4 + markdownify，DOCX 仍为 mammoth + markdownify，PDF 仍为 pdf-inspector）。
