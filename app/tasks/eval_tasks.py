@@ -254,14 +254,29 @@ async def execute_eval_run(
                 await async_commit_now(db)
 
                 async def _on_progress(q_done: int, _q_total: int) -> None:
-                    run_row.progress = {
-                        "done": base_done + q_done,
-                        "total": total_steps,
-                        "current_stage": stage_key,
-                    }
-                    # 每 5 题或阶段末题落库一次，平衡实时性与写库开销
+                    # 每 5 题或阶段末题落库一次，平衡实时性与写库开销；同时检测管理员中断信号
                     if q_done == _q_total or q_done % 5 == 0:
+                        scalar_fn = getattr(db, "scalar", None)
+                        if callable(scalar_fn):
+                            from sqlalchemy import select as sa_select
+
+                            latest_status = await scalar_fn(
+                                sa_select(EvalRun.status).where(EvalRun.id == run_id)
+                            )
+                            if latest_status == EvalRunStatus.FAILED:
+                                raise RuntimeError("run cancelled by admin")
+                        run_row.progress = {
+                            "done": base_done + q_done,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
                         await async_commit_now(db)
+                    else:
+                        run_row.progress = {
+                            "done": base_done + q_done,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
 
                 res = await run_stage(
                     stage_key,

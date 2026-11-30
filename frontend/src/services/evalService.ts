@@ -246,6 +246,10 @@ export function resumeEvalRun(runId: string): Promise<EvalRunItem> {
   return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/resume`)
 }
 
+export function cancelEvalRun(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/cancel`)
+}
+
 export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
   return consoleHttp.get<EvalRunReportPayload>(
     `/console/eval/runs/${encodeURIComponent(runId)}/report`,

@@ -356,6 +356,34 @@ def render_run_report(run: Any) -> str:
     select_arg = ",".join(stages) if stages else "all"
     summary_metrics = _get_field(run, "summary_metrics") or {}
     details: list[dict[str, Any]] = list(summary_metrics.get("stages_detail") or [])
+    status_val = str(_get_field(run, "status") or "")
+    error_val = _get_field(run, "error")
+
+    # 失败或中断的跑批可能尚未回写 summary_metrics，尝试从磁盘阶段归档补齐已完成阶段
+    if not details and stages:
+        from pathlib import Path
+        from app.eval.runner import get_stage_spec
+        from app.services.eval_manifest import REPO_ROOT
+
+        artifact_raw = _get_field(run, "artifact_path")
+        run_dir = Path(str(artifact_raw)) if artifact_raw else (REPO_ROOT / "eval" / "runs" / "subsystem" / run_id)
+        for stage_key in stages:
+            res_path = run_dir / stage_key / "results.json"
+            if res_path.is_file():
+                try:
+                    payload = json.loads(res_path.read_text(encoding="utf-8"))
+                    spec = get_stage_spec(stage_key)
+                    details.append(
+                        {
+                            "stage": spec.stage,
+                            "stage_name": spec.name,
+                            "split_strategy": spec.split_strategy,
+                            "summary": payload.get("summary") or {},
+                            "operational": payload.get("operational") or {},
+                        }
+                    )
+                except (ValueError, OSError):
+                    continue
 
     lines = [
         f"# 评测证据报告：`{run_id}`",
@@ -363,6 +391,7 @@ def render_run_report(run: Any) -> str:
         "## 可比性元数据",
         "",
         f"- **Run ID**：`{run_id}`",
+        f"- **状态**：`{status_val or 'unknown'}`" + (f"（原因：`{error_val}`）" if error_val else ""),
         f"- **基线标记**：{'是（当前基线）' if is_baseline else '否'}",
         f"- **评测集**：`{dataset_id}`（版本 `{dataset_version}`）",
         f"- **语料内容哈希**：`{corpus_hash}`",

@@ -23,6 +23,7 @@ import {
   type SideEvidenceRun,
 } from '../services/sideEvidenceService'
 import {
+  cancelEvalRun,
   compareEvalRuns,
   estimateEvalRun,
   exportFeedbackDraft,
@@ -92,6 +93,7 @@ const activeRun = ref<EvalRunItem | null>(null)
 const evalRuns = ref<EvalRunItem[]>([])
 const evalRunsError = ref<string | null>(null)
 let evalRunTimer: ReturnType<typeof setTimeout> | null = null
+let evalListTimer: ReturnType<typeof setTimeout> | null = null
 
 const EVAL_RUN_TERMINAL = new Set(['ok', 'failed'])
 
@@ -99,6 +101,10 @@ function stopEvalRunPolling(): void {
   if (evalRunTimer !== null) {
     clearTimeout(evalRunTimer)
     evalRunTimer = null
+  }
+  if (evalListTimer !== null) {
+    clearTimeout(evalListTimer)
+    evalListTimer = null
   }
 }
 
@@ -120,9 +126,24 @@ async function loadDatasets(): Promise<void> {
 }
 
 async function loadEvalRuns(): Promise<void> {
+  if (evalListTimer !== null) {
+    clearTimeout(evalListTimer)
+    evalListTimer = null
+  }
   try {
-    evalRuns.value = (await fetchEvalRuns(20)).items
+    const items = (await fetchEvalRuns(20)).items
+    evalRuns.value = items
     evalRunsError.value = null
+    const firstActive = items.find((r) => !EVAL_RUN_TERMINAL.has(r.status))
+    if (firstActive && activeRun.value === null) {
+      activeRun.value = firstActive
+      if (evalRunTimer === null) {
+        void pollEvalRun(firstActive.id)
+      }
+    }
+    if (firstActive) {
+      evalListTimer = setTimeout(() => void loadEvalRuns(), 4000)
+    }
   } catch (error) {
     evalRunsError.value = errorText(error)
   }
@@ -267,6 +288,7 @@ const compareError = ref<string | null>(null)
 const compareResult = ref<EvalCompareResult | null>(null)
 const baselineSubmittingId = ref<string | null>(null)
 const resumingRunId = ref<string | null>(null)
+const cancellingRunId = ref<string | null>(null)
 const reportDownloadingId = ref<string | null>(null)
 
 const compareOverallRows = computed(() => {
@@ -332,6 +354,24 @@ async function handleResumeRun(runId: string): Promise<void> {
     evalRunsError.value = errorText(error)
   } finally {
     resumingRunId.value = null
+  }
+}
+
+async function handleCancelRun(runId: string): Promise<void> {
+  if (cancellingRunId.value) return
+  cancellingRunId.value = runId
+  evalRunsError.value = null
+  try {
+    const cancelled = await cancelEvalRun(runId)
+    if (activeRun.value?.id === runId) {
+      activeRun.value = cancelled
+      stopEvalRunPolling()
+    }
+    await loadEvalRuns()
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+  } finally {
+    cancellingRunId.value = null
   }
 }
 
@@ -639,6 +679,16 @@ onUnmounted(() => {
                 <span v-if="activeRun.progress?.current_stage" class="text-muted">
                   当前阶段: <span class="font-mono text-ink">{{ activeRun.progress.current_stage }}</span>
                 </span>
+                <el-button
+                  v-if="!EVAL_RUN_TERMINAL.has(activeRun.status)"
+                  size="small"
+                  type="danger"
+                  plain
+                  :loading="cancellingRunId === activeRun.id"
+                  @click="handleCancelRun(activeRun.id)"
+                >
+                  中断
+                </el-button>
               </div>
               <div v-if="activeRun.progress && !EVAL_RUN_TERMINAL.has(activeRun.status)" class="space-y-1">
                 <p class="text-xs text-muted">
@@ -822,57 +872,84 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <ul class="divide-y divide-line">
-                <li v-for="run in evalRuns" :key="run.id" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-                  <div class="flex items-center gap-3">
-                    <span class="font-mono text-xs text-muted">{{ run.id }}</span>
-                    <span>{{ run.dataset_id }}</span>
-                    <span class="text-xs text-muted">{{ run.stages.join(', ') }}</span>
-                    <el-tag v-if="run.is_baseline" size="small" type="success">当前基线</el-tag>
-                  </div>
-                  <div class="flex items-center gap-3">
-                    <span class="text-xs font-medium">{{ run.status }}</span>
-                    <el-button link size="small" type="primary" @click="activeRun = run">查看</el-button>
-                    <el-button
-                      v-if="run.status === 'failed'"
-                      link
-                      size="small"
-                      type="warning"
-                      :loading="resumingRunId === run.id"
-                      @click="handleResumeRun(run.id)"
-                    >
-                      续跑
-                    </el-button>
-                    <el-button
-                      link
-                      size="small"
-                      :disabled="run.is_baseline || run.status !== 'ok'"
-                      :loading="baselineSubmittingId === run.id"
-                      @click="handleSetBaseline(run.id)"
-                    >
-                      设为基线
-                    </el-button>
-                    <el-button
-                      link
-                      size="small"
-                      :disabled="run.status !== 'ok'"
-                      @click="openEvalReport(run.id)"
-                    >
-                      看报告
-                    </el-button>
-                    <el-button
-                      link
-                      size="small"
-                      type="primary"
-                      :disabled="run.status !== 'ok'"
-                      :loading="reportDownloadingId === run.id"
-                      @click="handleDownloadEvalReport(run.id)"
-                    >
-                      下载证据报告
-                    </el-button>
-                  </div>
-                </li>
-              </ul>
+              <el-table :data="evalRuns" size="small">
+                <el-table-column label="Run ID" min-width="195">
+                  <template #default="{ row }">
+                    <div class="flex items-center gap-2">
+                      <span class="font-mono text-xs text-muted">{{ row.id }}</span>
+                      <el-tag v-if="row.is_baseline" size="small" type="success">当前基线</el-tag>
+                    </div>
+                  </template>
+                </el-table-column>
+                <el-table-column prop="dataset_id" label="评测集" width="110" />
+                <el-table-column label="阶段" min-width="160" show-overflow-tooltip>
+                  <template #default="{ row }">
+                    <span class="text-xs text-muted">{{ row.stages.join(', ') }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="状态 / 进度" width="160">
+                  <template #default="{ row }">
+                    <span class="text-xs font-medium">{{ row.status }}</span>
+                    <span v-if="row.progress" class="ml-1.5 text-xs text-muted">
+                      ({{ row.progress.done }}/{{ row.progress.total }})
+                    </span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="操作" width="260" align="right">
+                  <template #default="{ row }">
+                    <div class="flex items-center justify-end gap-2">
+                      <el-button link size="small" type="primary" @click="activeRun = row as EvalRunItem">查看</el-button>
+                      <el-button
+                        v-if="row.status === 'queued' || row.status === 'running'"
+                        link
+                        size="small"
+                        type="danger"
+                        :loading="cancellingRunId === row.id"
+                        @click="handleCancelRun(row.id)"
+                      >
+                        中断
+                      </el-button>
+                      <el-button
+                        v-if="row.status === 'failed'"
+                        link
+                        size="small"
+                        type="warning"
+                        :loading="resumingRunId === row.id"
+                        @click="handleResumeRun(row.id)"
+                      >
+                        续跑
+                      </el-button>
+                      <el-button
+                        link
+                        size="small"
+                        :disabled="row.is_baseline || row.status !== 'ok'"
+                        :loading="baselineSubmittingId === row.id"
+                        @click="handleSetBaseline(row.id)"
+                      >
+                        设为基线
+                      </el-button>
+                      <el-button
+                        link
+                        size="small"
+                        :disabled="row.status !== 'ok' && row.status !== 'failed'"
+                        @click="openEvalReport(row.id)"
+                      >
+                        看报告
+                      </el-button>
+                      <el-button
+                        link
+                        size="small"
+                        type="primary"
+                        :disabled="row.status !== 'ok' && row.status !== 'failed'"
+                        :loading="reportDownloadingId === row.id"
+                        @click="handleDownloadEvalReport(row.id)"
+                      >
+                        下载
+                      </el-button>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
             </template>
           </section>
         </div>

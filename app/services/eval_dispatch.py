@@ -37,3 +37,16 @@ def enqueue_eval_run(*, run_id: str, resume: bool = False) -> None:
         kwargs=kwargs,
         task_id=f"eval:{run_id}",
     )
+
+
+def revoke_eval_run(*, run_id: str) -> None:
+    """向 Celery 发送撤销信号，中断排队中或运行中的评测任务。"""
+
+    if _eval_slot.is_injected():
+        return
+    try:
+        from app.celery_app import celery_app
+
+        celery_app.control.revoke(f"eval:{run_id}", terminate=True)
+    except Exception:  # noqa: BLE001
+        pass

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -43,7 +44,7 @@ from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.schemas.common import ApiResponse, ok
-from app.services.eval_dispatch import enqueue_eval_run
+from app.services.eval_dispatch import enqueue_eval_run, revoke_eval_run
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
@@ -637,6 +638,40 @@ async def trigger_eval_run(
     return ok(_serialize_run(run_row))
 
 
+_STALE_QUEUED_AGE = timedelta(minutes=5)
+_STALE_RUNNING_AGE = timedelta(minutes=45)
+
+
+async def _sweep_stale_eval_runs(db: AsyncSession) -> None:
+    """清扫因 Worker 重启或异常退出的僵死 queued / running 跑批。"""
+
+    cutoff_queued = now() - _STALE_QUEUED_AGE
+    cutoff_running = now() - _STALE_RUNNING_AGE
+    active_rows = (
+        await db.execute(
+            select(EvalRun).where(
+                EvalRun.status.in_([EvalRunStatus.QUEUED, EvalRunStatus.RUNNING])
+            )
+        )
+    ).scalars().all()
+    changed = False
+    for row in active_rows:
+        if row.status == EvalRunStatus.QUEUED and row.created_at < cutoff_queued:
+            row.status = EvalRunStatus.FAILED
+            row.error = "stale run swept: worker did not pick up queued task"
+            row.finished_at = now()
+            changed = True
+        elif row.status == EvalRunStatus.RUNNING:
+            ref_time = row.started_at or row.created_at
+            if ref_time < cutoff_running:
+                row.status = EvalRunStatus.FAILED
+                row.error = "stale run swept: running task timed out"
+                row.finished_at = now()
+                changed = True
+    if changed:
+        await db.commit()
+
+
 @router.get(
     "/eval/runs",
     response_model=ApiResponse[dict],
@@ -647,6 +682,7 @@ async def list_eval_runs(
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
+    await _sweep_stale_eval_runs(db)
     rows = (
         await db.execute(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(limit))
     ).scalars().all()
@@ -737,6 +773,31 @@ async def resume_eval_run(
     row.finished_at = None
     await tx.commit()
     enqueue_eval_run(run_id=row.id, resume=True)
+    return ok(_serialize_run(row))
+
+
+@router.post(
+    "/eval/runs/{run_id}/cancel",
+    response_model=ApiResponse[dict],
+    summary="中断排队中或运行中的评测跑批",
+)
+async def cancel_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status not in (EvalRunStatus.QUEUED, EvalRunStatus.RUNNING):
+        raise AppError(ErrorCode.PARAM_ERROR, f"仅排队或运行中的跑批可中断（当前：{row.status}）")
+
+    row.status = EvalRunStatus.FAILED
+    row.error = "cancelled by admin"
+    row.finished_at = now()
+    await tx.commit()
+    revoke_eval_run(run_id=row.id)
     return ok(_serialize_run(row))
 
 
