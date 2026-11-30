@@ -676,7 +676,7 @@ async def _sweep_stale_eval_runs(db: AsyncSession) -> None:
                 row.finished_at = now()
                 changed = True
     if changed:
-        await db.commit()
+        await async_commit_now(db)
 
 
 @router.get(
@@ -778,8 +778,7 @@ async def resume_eval_run(
     row.status = EvalRunStatus.QUEUED
     row.error = None
     row.finished_at = None
-    await tx.commit()
-    enqueue_eval_run(run_id=row.id, resume=True)
+    tx.after_commit(lambda: enqueue_eval_run(run_id=row.id, resume=True))
     return ok(_serialize_run(row))
 
 
@@ -803,8 +802,7 @@ async def cancel_eval_run(
     row.status = EvalRunStatus.FAILED
     row.error = "cancelled by admin"
     row.finished_at = now()
-    await tx.commit()
-    revoke_eval_run(run_id=row.id)
+    tx.after_commit(lambda: revoke_eval_run(run_id=row.id))
     return ok(_serialize_run(row))
 
 
