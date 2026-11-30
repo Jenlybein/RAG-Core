@@ -125,6 +125,7 @@ export interface EvalRunItem {
     current_stage?: string | null
   } | null
   summary_metrics?: {
+    partial?: boolean
     stages_detail?: StageSummaryDetail[]
     small2big_delta?: Record<string, number | null> | null
     suite?: string

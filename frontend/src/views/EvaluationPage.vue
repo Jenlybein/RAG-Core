@@ -12,6 +12,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 import PageHeader from '../components/PageHeader.vue'
+import EvalCharts from '../components/EvalCharts.vue'
 import { renderMarkdown } from '../utils/markdown'
 import { formatPercent } from '../utils/format'
 import { errorText } from '../utils/errorText'
@@ -703,6 +704,14 @@ onUnmounted(() => {
               <p v-if="activeRun.error" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                 {{ activeRun.error }}
               </p>
+
+              <!-- ECharts + Apple Design 阶梯效果看板（支持部分完成展示） -->
+              <EvalCharts
+                v-if="activeRun.summary_metrics?.stages_detail?.length"
+                :stages="activeRun.summary_metrics.stages_detail"
+                :partial="Boolean(activeRun.summary_metrics?.partial) || activeRun.status === 'failed'"
+                :planned-count="activeRun.stages?.length"
+              />
 
               <!-- Suite R 汇总指标 -->
               <div

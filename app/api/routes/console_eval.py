@@ -36,7 +36,7 @@ from app.db.async_session import get_async_db, get_async_transaction
 from app.db.base import now
 from app.db.transaction import AsyncTransaction, async_commit_now
 from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
-from app.eval.compare import compare_runs, render_run_report
+from app.eval.compare import compare_runs, load_stage_details_from_disk, render_run_report
 from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
 from app.eval.feedback_export import export_low_score_feedback_draft
 from app.eval.ladder import parse_stage_selection
@@ -348,6 +348,13 @@ def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> di
 
 
 def _serialize_run(row: EvalRun) -> dict[str, Any]:
+    summary_metrics = row.summary_metrics
+    if summary_metrics is None and row.stages and row.run_type != EvalRunType.SUITE_R:
+        partial_details = load_stage_details_from_disk(
+            row.id, list(row.stages or ()), row.artifact_path
+        )
+        if partial_details:
+            summary_metrics = {"stages_detail": partial_details, "partial": True}
     return {
         "id": row.id,
         "dataset_id": row.dataset_id,
@@ -358,7 +365,7 @@ def _serialize_run(row: EvalRun) -> dict[str, Any]:
         "comparability_key": row.comparability_key,
         "budget_estimate": row.budget_estimate,
         "progress": row.progress,
-        "summary_metrics": row.summary_metrics,
+        "summary_metrics": summary_metrics,
         "artifact_path": row.artifact_path,
         "is_baseline": row.is_baseline,
         "error": row.error,

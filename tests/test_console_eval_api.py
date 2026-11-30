@@ -392,10 +392,11 @@ def test_admin_compare_runs_baseline_and_report(
     assert r1.is_baseline is False
     assert r2.is_baseline is True
 
-    # 下载/读取 Markdown 证据报告
+    # 下载/读取 Markdown 评测效果报告
     rep_json = client.get("/console/eval/runs/run-2/report").json()
     assert rep_json["code"] == 0
-    assert "uv run python -m app.eval" in rep_json["data"]["report"]
+    assert "阶段指标总览" in rep_json["data"]["report"]
+    assert "stage3" in rep_json["data"]["report"]
     assert "hit@1" in rep_json["data"]["report"]
 
     rep_dl = client.get("/console/eval/runs/run-2/report?download=true")

@@ -340,8 +340,46 @@ def compare_runs(
     )
 
 
+def load_stage_details_from_disk(
+    run_id: str,
+    stages: Sequence[str],
+    artifact_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """从磁盘归档目录读取已完成阶段的汇总指标（用于失败/运行中跑批的部分结果展示）。"""
+
+    from pathlib import Path
+    from app.eval.runner import get_stage_spec
+    from app.services.eval_manifest import REPO_ROOT
+
+    run_dir = (
+        Path(str(artifact_path))
+        if artifact_path
+        else (REPO_ROOT / "eval" / "runs" / "subsystem" / run_id)
+    )
+    details: list[dict[str, Any]] = []
+    for stage_key in stages:
+        res_path = run_dir / stage_key / "results.json"
+        if not res_path.is_file():
+            continue
+        try:
+            payload = json.loads(res_path.read_text(encoding="utf-8"))
+            spec = get_stage_spec(stage_key)
+            details.append(
+                {
+                    "stage": spec.stage,
+                    "stage_name": spec.name,
+                    "split_strategy": spec.split_strategy,
+                    "summary": payload.get("summary") or {},
+                    "operational": payload.get("operational") or {},
+                }
+            )
+        except (ValueError, OSError):
+            continue
+    return details
+
+
 def render_run_report(run: Any) -> str:
-    """生成带可比性元数据、逐项指标与逐项 CLI 复现命令的 Markdown 证据报告。"""
+    """生成聚焦评测分数、阶段收益与代价的 Markdown 评测报告（支持失败任务部分结果）。"""
     run_id = str(_get_field(run, "id") or "")
     run_type = str(_get_field(run, "run_type") or "")
     meta = _extract_comparability_meta(run)
@@ -361,34 +399,15 @@ def render_run_report(run: Any) -> str:
 
     # 失败或中断的跑批可能尚未回写 summary_metrics，尝试从磁盘阶段归档补齐已完成阶段
     if not details and stages:
-        from pathlib import Path
-        from app.eval.runner import get_stage_spec
-        from app.services.eval_manifest import REPO_ROOT
-
         artifact_raw = _get_field(run, "artifact_path")
-        run_dir = Path(str(artifact_raw)) if artifact_raw else (REPO_ROOT / "eval" / "runs" / "subsystem" / run_id)
-        for stage_key in stages:
-            res_path = run_dir / stage_key / "results.json"
-            if res_path.is_file():
-                try:
-                    payload = json.loads(res_path.read_text(encoding="utf-8"))
-                    spec = get_stage_spec(stage_key)
-                    details.append(
-                        {
-                            "stage": spec.stage,
-                            "stage_name": spec.name,
-                            "split_strategy": spec.split_strategy,
-                            "summary": payload.get("summary") or {},
-                            "operational": payload.get("operational") or {},
-                        }
-                    )
-                except (ValueError, OSError):
-                    continue
+        details = load_stage_details_from_disk(
+            run_id, stages, str(artifact_raw) if artifact_raw else None
+        )
 
     lines = [
-        f"# 评测证据报告：`{run_id}`",
+        f"# 评测效果报告：`{run_id}`",
         "",
-        "## 可比性元数据",
+        "## 跑批概览与口径",
         "",
         f"- **Run ID**：`{run_id}`",
         f"- **状态**：`{status_val or 'unknown'}`" + (f"（原因：`{error_val}`）" if error_val else ""),
@@ -396,36 +415,39 @@ def render_run_report(run: Any) -> str:
         f"- **评测集**：`{dataset_id}`（版本 `{dataset_version}`）",
         f"- **语料内容哈希**：`{corpus_hash}`",
         f"- **统一判据**：`{scoring_basis}`（`k={k}`, `min_overlap={min_overlap}`）",
-        f"- **执行阶段**：`{select_arg}`",
+        f"- **计划阶段**：`{select_arg}`（已完成 {len(details)} / {max(len(stages), len(details))} 个阶段）",
         f"- **生成时间（UTC）**：`{datetime.now(timezone.utc).isoformat()}`",
         "",
     ]
 
     if run_type == "suite_r" and not details:
         sr_summary = summary_metrics.get("summary") or {}
-        sr_cmd = f"uv run python -m app.eval run-suite-r --dataset-id {dataset_id} --conditions {select_arg}"
         lines.extend(
             [
-                "## Suite R 核心指标与复现命令",
+                "## Suite R 核心指标",
                 "",
-                "| 指标 | 数值 | 复现 CLI 命令 |",
+                "| 指标 | 数值 | 说明 |",
                 "| --- | --- | --- |",
-                f"| `false_gap_rate` | `{format_metric(sr_summary.get('false_gap_rate'))}` | `{sr_cmd}` |",
-                f"| `gap_detection_rate` | `{format_metric(sr_summary.get('gap_detection_rate'))}` | `{sr_cmd}` |",
-                f"| `noise_robustness_rate` | `{format_metric(sr_summary.get('noise_robustness_rate'))}` | `{sr_cmd}` |",
-                f"| `unknown_rate` | `{format_metric(sr_summary.get('unknown_rate'))}` | `{sr_cmd}` |",
-                f"| `invalid_rate` | `{format_metric(sr_summary.get('invalid_rate'))}` | `{sr_cmd}` |",
-                f"| `citation_traceability_rate` | `{format_metric(sr_summary.get('citation_traceability_rate'))}` | `{sr_cmd}` |",
+                f"| `false_gap_rate` | `{format_metric(sr_summary.get('false_gap_rate'))}` | 假缺口率（越低越好） |",
+                f"| `gap_detection_rate` | `{format_metric(sr_summary.get('gap_detection_rate'))}` | 缺口检出率（越高越好） |",
+                f"| `noise_robustness_rate` | `{format_metric(sr_summary.get('noise_robustness_rate'))}` | 抗干扰准确率（越高越好） |",
+                f"| `unknown_rate` | `{format_metric(sr_summary.get('unknown_rate'))}` | 未知占比 |",
+                f"| `invalid_rate` | `{format_metric(sr_summary.get('invalid_rate'))}` | 判定作废率 |",
+                f"| `citation_traceability_rate` | `{format_metric(sr_summary.get('citation_traceability_rate'))}` | 引用回溯率 |",
                 "",
             ]
         )
+        return "\n".join(lines)
+
+    if not details:
+        lines.extend(["暂无已完成阶段的评测分数记录。", ""])
         return "\n".join(lines)
 
     lines.extend(
         [
             "## 阶段指标总览",
             "",
-            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | `avg_delivered_chars` | `avg_delivered_tokens` | `P50` (ms) | `P95` (ms) | 复现 CLI 命令 |",
+            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均 Token | `P50` (ms) | `P95` (ms) | 降级率 |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
@@ -433,10 +455,7 @@ def render_run_report(run: Any) -> str:
     for detail in details:
         m = _extract_stage_metrics(detail)
         stage_id = str(detail.get("stage") or "stage1")
-        stage_cmd = (
-            f"uv run python -m app.eval run-stage --stage {stage_id} "
-            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
-        )
+        degraded_rate = (detail.get("operational") or {}).get("degraded_rate")
         lines.append(
             f"| `{stage_id}` | `{detail.get('split_strategy')}` | "
             f"{format_metric(m.get('hit_at_1'))} | {format_metric(m.get(f'hit_at_{k}'))} | "
@@ -445,45 +464,40 @@ def render_run_report(run: Any) -> str:
             f"{format_metric(m.get('avg_delivered_chars'), digits=1)} | "
             f"{format_metric(m.get('avg_delivered_tokens'), digits=1)} | "
             f"{format_metric(m.get('p50_ms'), digits=1)} | {format_metric(m.get('p95_ms'), digits=1)} | "
-            f"`{stage_cmd}` |"
+            f"{format_metric(degraded_rate)} |"
         )
 
-    is_multi_stage = run_type == "ladder" or len(details) > 1 or len(stages) > 1
-    if is_multi_stage:
-        base_cmd = (
-            f"uv run python -m app.eval run-ladder --select {select_arg} "
-            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
+    if len(details) >= 2:
+        lines.extend(
+            [
+                "",
+                "## 相邻阶段收益与代价（Δ）",
+                "",
+                f"| 阶段跃迁 | Δ `hit@1` | Δ `hit@{k}` | Δ `MRR` | Δ `R@{k}` | Δ 平均 Token | Δ `P95` (ms) |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
         )
-    else:
-        rep_stage = str(details[-1].get("stage")) if details else (stages[-1] if stages else "stage1")
-        base_cmd = (
-            f"uv run python -m app.eval run-stage --stage {rep_stage} "
-            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
-        )
+        for idx in range(1, len(details)):
+            prev_d = details[idx - 1]
+            curr_d = details[idx]
+            pm = _extract_stage_metrics(prev_d)
+            cm = _extract_stage_metrics(curr_d)
 
-    lines.extend(
-        [
-            "",
-            "## 核心指标与逐项 CLI 复现命令",
-            "",
-            "| 指标 | 口径说明 | 复现 CLI 命令 |",
-            "| --- | --- | --- |",
-            f"| `hit@1` | 首条即命中金标答案单元的题目占比 | `{base_cmd}` |",
-            f"| `hit@{k}` | Top-{k} 内命中至少一个答案单元的题目占比 | `{base_cmd}` |",
-            f"| `MRR` | 首个命中位置的倒数均值 | `{base_cmd}` |",
-            f"| `R@{k}` | Top-{k} 召回答案单元占标注单元总数比例 | `{base_cmd}` |",
-            f"| `CP@{k}` | 集合精确率（返回去重命中片数 / 返回条数） | `{base_cmd}` |",
-            f"| `CR@{k}` | 集合召回率（命中答案单元数 / 标注单元数） | `{base_cmd}` |",
-            f"| `avg_delivered_chars` | 单次请求交付切片平均总字符数 | `{base_cmd}` |",
-            f"| `avg_delivered_tokens` | 单次请求交付切片平均总 Token 数 | `{base_cmd}` |",
-            f"| `P50` / `P95` | 端到端检索延迟 50/95 分位（ms） | `{base_cmd}` |",
-            "",
-            "### 整套阶梯一键复现",
-            "",
-            "```bash",
-            f"uv run python -m app.eval run-ladder --select {select_arg} --dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}",
-            "```",
-            "",
-        ]
-    )
+            def _fmt_delta(key: str, digits: int = 4) -> str:
+                pv = pm.get(key)
+                cv = cm.get(key)
+                if pv is None or cv is None:
+                    return "N/A"
+                diff = float(cv) - float(pv)
+                sign = "+" if diff > 0 else ""
+                return f"{sign}{diff:.{digits}f}"
+
+            lines.append(
+                f"| `{prev_d.get('stage')} → {curr_d.get('stage')}` | "
+                f"{_fmt_delta('hit_at_1')} | {_fmt_delta(f'hit_at_{k}')} | "
+                f"{_fmt_delta('mrr')} | {_fmt_delta(f'recall_at_{k}')} | "
+                f"{_fmt_delta('avg_delivered_tokens', 1)} | {_fmt_delta('p95_ms', 1)} |"
+            )
+
+    lines.append("")
     return "\n".join(lines)
