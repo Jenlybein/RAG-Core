@@ -51,6 +51,8 @@ export interface RetrievedChunk {
 /** `metadata.retrieval.rerank`：重排事实；单模式下恒为 null。 */
 export interface RerankInfo {
   applied?: boolean
+  calls?: number
+  per_sub_query?: boolean
   candidates?: number
   returned?: number
   duration_ms?: number
@@ -65,6 +67,9 @@ export interface RerankInfo {
   /** 重排模型名（专用端点是 `qwen3.7-text-rerank`；旧实现或未跑时为 `null`）。 */
   model?: string | null
 }
+
+/** `/rag/decompose` 的执行动作：`direct` 单问题直查快路径，`decompose` 正交拆解并行路径。 */
+export type DecomposeAction = 'direct' | 'decompose'
 
 /** `metadata.retrieval`：降级与空结果都挂在这一层，读一个地方就够。 */
 export interface RetrievalBlock {
@@ -82,9 +87,9 @@ export interface RetrievalBlock {
    */
   query_optimization?: unknown
   /**
-   * 第 13 步问题分解检索：这次拆出的要点与子查询原句。只有 /rag/decompose 有。
+   * 问题分解检索：本次执行动作与实际执行的子查询原句。只有 /rag/decompose 有。
    */
-  decomposition?: { points: string[]; queries: string[] }
+  decomposition?: { action?: DecomposeAction; queries: string[]; points?: string[] }
 }
 
 /** `metadata.tenant_policy`：这次调用**实际生效**了什么（GLOSSARY）。 */
@@ -102,6 +107,9 @@ export interface TenantPolicy {
 export interface RetrievalMetadata {
   mode: string
   top_k: number
+  /** 问题分解生效参数回显（仅 `/rag/decompose` 返回）。 */
+  decompose_max_sub_queries?: number
+  decompose_per_sub_top_k?: number
   vector_store: string
   retrieval: RetrievalBlock
   /**
@@ -122,4 +130,17 @@ export interface RetrieveData {
   kb_ids: string[]
   retrieved_chunks: RetrievedChunk[]
   metadata: RetrievalMetadata
+}
+
+/** 问题分解单条子查询的独立检索结果（组内分数严格可比，#246）。 */
+export interface SubQueryResult {
+  sub_query: string
+  chunks: RetrievedChunk[]
+  degraded_reason: string | null
+}
+
+/** `POST /rag/decompose` 的双视图响应 data（#246）。 */
+export interface DecomposeData extends RetrieveData {
+  action: DecomposeAction
+  sub_results: SubQueryResult[]
 }

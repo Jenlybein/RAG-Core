@@ -54,6 +54,28 @@ describe.each([
   })
 })
 
+describe('decomposeRetrieve 双视图响应', () => {
+  it('原样返回 DecomposeData（含 action 与 sub_results）', async () => {
+    const decomposeResp = {
+      query: '对比方案 A 与方案 B',
+      kb_ids: ['kb_1'],
+      action: 'decompose' as const,
+      sub_results: [
+        { sub_query: '方案 A 价格', chunks: [], degraded_reason: null },
+        { sub_query: '方案 B 价格', chunks: [], degraded_reason: null },
+      ],
+      retrieved_chunks: [],
+      metadata: {},
+    }
+    mocks.post.mockResolvedValue(decomposeResp)
+
+    const result = await decomposeRetrieve({ kb_ids: ['kb_1'], query: '对比方案 A 与方案 B' })
+
+    expect(result.action).toBe('decompose')
+    expect(result.sub_results).toHaveLength(2)
+  })
+})
+
 describe('数据面边界', () => {
   it('服务模块只导出四条检索端点（列库走控制面树，不是数据面）', () => {
     // #92 的边界：数据面客户端只发检索类请求；可勾选的库来自控制面 fetchTree()。

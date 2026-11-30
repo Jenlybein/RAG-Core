@@ -138,3 +138,11 @@ describe('能力选择不再按授权位置灰', () => {
     expect(count(PAGE, 'option.hint')).toBeGreaterThan(0)
   })
 })
+
+describe('问题分解双视图接入（#246）', () => {
+  it('挂载 DecomposeResultView 渲染 DecomposeData 双视图', () => {
+    expect(PAGE).toContain("import DecomposeResultView from '../components/DecomposeResultView.vue'")
+    expect(PAGE).toContain('decomposeResult')
+    expect(PAGE).toContain('<DecomposeResultView')
+  })
+})

@@ -29,6 +29,7 @@ import { useRoute, useRouter } from 'vue-router'
 import CollapsibleCard from '../components/CollapsibleCard.vue'
 import ComparePanel from '../components/ComparePanel.vue'
 import DataPlanePanel from '../components/DataPlanePanel.vue'
+import DecomposeResultView from '../components/DecomposeResultView.vue'
 import PageHeader from '../components/PageHeader.vue'
 import ResponseFields from '../components/ResponseFields.vue'
 import RunSummary from '../components/RunSummary.vue'
@@ -47,7 +48,7 @@ import {
 import { fetchRuntimeInfo, runtimeInfoQueryKey } from '../services/traceService'
 import { useRetrieveStore } from '../stores/retrieve'
 import type { ResearchData } from '../types/research'
-import type { RetrieveData, RetrieveRequest } from '../types/retrieval'
+import type { DecomposeData, RetrieveData, RetrieveRequest } from '../types/retrieval'
 import type { RetrievalWaterfall } from '../types/traceWaterfall'
 import { feedbackErrorCopy, isValidScore, scoreStars } from '../utils/feedback'
 import { DATA_PLANE_ENDPOINTS } from '../utils/dataPlaneEndpoints'
@@ -322,7 +323,7 @@ const lastCapability = ref<Capability>('retrieve')
 function callCapability(
   capability: Capability,
   payload: RetrieveRequest,
-): Promise<RetrieveData | ResearchData> {
+): Promise<RetrieveData | DecomposeData | ResearchData> {
   switch (capability) {
     case 'rewrite':
       return rewriteRetrieve(payload)
@@ -357,6 +358,8 @@ const blockReason = computed(() => {
 
 // —— ③ 结果 / ④ 摘要 ——
 const result = ref<RetrieveData | null>(null)
+/** `/rag/decompose` 的双视图响应（#246）：另存保留 `action` 与 `sub_results`。 */
+const decomposeResult = ref<DecomposeData | null>(null)
 /**
  * `/rag/research` 的响应**另存一格**，不并进 `result`：它是另一个形状（`answer` /
  * `citations` / `materials` / `plan` / `rounds` / `coverage`），合并成一个「都有」的类型
@@ -391,7 +394,7 @@ interface RunVars {
 }
 
 const { mutate, isPending: running } = useMutation<
-  RetrieveData | ResearchData,
+  RetrieveData | DecomposeData | ResearchData,
   Error,
   RunVars
 >({
@@ -403,6 +406,7 @@ const { mutate, isPending: running } = useMutation<
     // 页面上的选择此刻可能已经变了，所以渲染分支读**这次请求**带的那一项能力。
     lastCapability.value = vars.capability
     result.value = null
+    decomposeResult.value = null
     researchResult.value = null
 
     if (vars.capability === 'research') {
@@ -412,6 +416,11 @@ const { mutate, isPending: running } = useMutation<
       // 而 Research 的产物是引用块 + 多轮材料，两列并排比不出「改了什么」。
       void prepareRating(researchData.metadata.trace_id)
       return
+    }
+
+    if (vars.capability === 'decompose') {
+      const decomposeData = data as DecomposeData
+      decomposeResult.value = decomposeData
     }
 
     const retrieveData = data as RetrieveData
@@ -435,6 +444,7 @@ const { mutate, isPending: running } = useMutation<
     // 本次失败就清掉上一次的结果：旧卡片配新报错会让人以为「这次也成功了一部分」，
     // 而摘要更必须永远对应最近一次响应，不能停在上一次。
     result.value = null
+    decomposeResult.value = null
     researchResult.value = null
     ratingLogId.value = null
     ratingSaved.value = null
@@ -508,7 +518,7 @@ const responseFields = computed<Record<string, unknown> | null>(() => {
   const fields: Record<string, unknown> = {
     ...(data as unknown as Record<string, unknown>),
   }
-  for (const key of ['retrieved_chunks', 'materials']) {
+  for (const key of ['retrieved_chunks', 'materials', 'sub_results']) {
     const list = fields[key]
     if (Array.isArray(list)) {
       // 用一句话交代条数，把逐条字段明确指到卡片上——不静默丢掉那一栏。
@@ -974,7 +984,12 @@ async function sendRating(): Promise<void> {
         </p>
       </div>
 
-      <ul v-if="chunks.length > 0" class="divide-y divide-line">
+      <DecomposeResultView
+        v-if="decomposeResult !== null && emptyCopy === null"
+        :data="decomposeResult"
+      />
+
+      <ul v-else-if="chunks.length > 0" class="divide-y divide-line">
         <!--
           每条结果重排成「主行 / 正文 / 底注」三段。旧版把 5 个分数指标铺成两行 dl、
           再把两个 UUID 铺成一行，整块看下来是**一堆元数据而没有正文**——`chunk.content`

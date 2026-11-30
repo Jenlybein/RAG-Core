@@ -1,6 +1,6 @@
 import { dataHttp } from '../lib/dataHttp'
 import type { ResearchData } from '../types/research'
-import type { RetrieveData, RetrieveRequest } from '../types/retrieval'
+import type { DecomposeData, RetrieveData, RetrieveRequest } from '../types/retrieval'
 
 /**
  * 数据面调用的**唯一出口**：四条检索能力端点都在这里发，别的文件不再直接 `dataHttp.post`。
@@ -29,9 +29,12 @@ export function rewriteRetrieve(payload: RetrieveRequest): Promise<RetrieveData>
   return postRetrieve('/api/v1/rag/rewrite', payload)
 }
 
-/** 问题分解后检索：拆成子问题各查一次，合并成一份列表。 */
-export function decomposeRetrieve(payload: RetrieveRequest): Promise<RetrieveData> {
-  return postRetrieve('/api/v1/rag/decompose', payload)
+/** 问题分解后检索：智能判定直查或拆子问题并行检索，返回双视图 DecomposeData。 */
+export function decomposeRetrieve(payload: RetrieveRequest): Promise<DecomposeData> {
+  return dataHttp.post<DecomposeData>('/api/v1/rag/decompose', {
+    kb_ids: payload.kb_ids,
+    query: payload.query,
+  })
 }
 
 /** 受控 Research：多轮补证 + 引用块（响应形状不同，单独的类型）。 */

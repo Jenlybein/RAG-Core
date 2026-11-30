@@ -626,19 +626,6 @@ async def run_stage(
                 on_rerank: Callable[[], None] | None = None,
                 write_trace: bool = False,
             ) -> dict[str, Any]:
-                sig_params = inspect.signature(decompose_gate.decompose_retrieve).parameters
-                extra_kwargs: dict[str, Any] = {}
-                if "write_trace" in sig_params:
-                    extra_kwargs["write_trace"] = write_trace
-                if "max_sub_queries" in sig_params:
-                    extra_kwargs["max_sub_queries"] = 4
-                elif "decompose_max_sub_queries" in sig_params:
-                    extra_kwargs["decompose_max_sub_queries"] = 4
-                if "per_sub_top_k" in sig_params:
-                    extra_kwargs["per_sub_top_k"] = 3
-                elif "decompose_per_sub_top_k" in sig_params:
-                    extra_kwargs["decompose_per_sub_top_k"] = 3
-
                 with pinned_eval_index(index_name):
                     return await decompose_gate.decompose_retrieve(
                         db,
@@ -647,7 +634,7 @@ async def run_stage(
                         query=query,
                         options=options,
                         on_rerank=on_rerank,
-                        **extra_kwargs,
+                        write_trace=write_trace,
                     )
 
             active_decompose: DecomposeCallable = _default_decompose
@@ -694,6 +681,8 @@ async def run_stage(
         expand_table_rows=spec.expand_table_rows,
         max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
         rerank=spec.rerank,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
     )
 
     heading_spans_cache: dict[str, dict[str, CharSpan]] = {}
