@@ -14,8 +14,10 @@ from __future__ import annotations
 
 from typing import Any
 
-# 池内 RRF 平滑常数：与跨通道融合（``fusion.DEFAULT_RRF_K``）一致，写死为 60。
-INTRA_CHANNEL_RRF_K = 60
+from app.services.retrieval.fusion import DEFAULT_RRF_K
+
+# 池内 RRF 平滑常数：复用跨通道融合的单一真相（``fusion.DEFAULT_RRF_K = 60``）。
+INTRA_CHANNEL_RRF_K = DEFAULT_RRF_K
 
 
 def _score(row: dict) -> float:

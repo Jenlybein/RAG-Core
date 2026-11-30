@@ -30,9 +30,10 @@ Awaitable[RoleEndpoint | None]]``），由 :func:`set_role_resolver` 写入。``
 而 ``get_llm_provider`` 是每次装配都要算一次指纹的入口——同步工厂会把那次读库压在循环上。
 解析器的形状因此也是 ``async``：同步替身在 ``await`` 处当场坏掉，而不是被悄悄接受。
 
-注入点只有两个组合根：``app/main.py``（API 进程启动处）与 ``app/tasks/indexing.py``
-（Celery Worker 入口）。其它入口（离线脚本 / 评测）没注入就是「没有角色指针」，
-这与它们本来也不读 ``model_configs`` 的现状一致。
+注入点在各运行进程的组合根：``app/main.py``（API 进程启动处）、``app/tasks/indexing.py``
+与 ``app/tasks/eval_tasks.py``（Celery Worker 入口），以及 ``app/eval/cli.py``
+（真实端到端评测 CLI 的 ``run-stage`` / ``run-ladder`` 子命令）。纯离线脚本与离线校验
+子命令（如 ``validate``）不注入，即走「没有角色指针」的 ``.env`` / 空实现路径。
 
 **重排没有独立的模型配置**：一期 ``RerankProvider`` 包着 ``LLMProvider``（ADR-0002），
 它调的就是 ``get_llm_provider("fast")``。不要在这里加「重排模型」这一档——加了也没有
@@ -116,8 +117,9 @@ async def _resolved_endpoint(role: str) -> RoleEndpoint | None:
 
 @dataclass(frozen=True)
 class _Vendor:
-    """一家供应商的装配知识：框架里的 provider 名、默认地址、key 落在哪个配置项。"""
+    """一家供应商的装配知识：规范供应商名、框架里的 provider 名、默认地址、key 落在哪个配置项。"""
 
+    name: str
     chat_provider: str
     default_base_url: str
     key_setting: str
@@ -133,12 +135,12 @@ class _Vendor:
 # ``tests/test_llm_provider.py::test_vendor_names_have_exactly_one_source_of_truth``
 # 钉住——只在一处加一家，用例当场变红。
 _VENDORS: dict[str, _Vendor] = {
-    "deepseek": _Vendor("openai", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
-    "qwen": _Vendor("openai", "", "QWEN_API_KEY"),
-    "ark": _Vendor("openai", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
-    "openai": _Vendor("openai", "", "OPENAI_API_KEY"),
-    "anthropic": _Vendor("anthropic", "", "ANTHROPIC_API_KEY"),
-    "gemini": _Vendor("google_genai", "", "GEMINI_API_KEY"),
+    "deepseek": _Vendor("deepseek", "openai", "https://api.deepseek.com/v1", "DEEPSEEK_API_KEY"),
+    "qwen": _Vendor("qwen", "openai", "", "QWEN_API_KEY"),
+    "ark": _Vendor("ark", "openai", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY"),
+    "openai": _Vendor("openai", "openai", "", "OPENAI_API_KEY"),
+    "anthropic": _Vendor("anthropic", "anthropic", "", "ANTHROPIC_API_KEY"),
+    "gemini": _Vendor("gemini", "google_genai", "", "GEMINI_API_KEY"),
 }
 
 # 名单与装配表的对应关系在 import 时就对一遍：两份名单漂移的症状是「启动通过了、
@@ -211,7 +213,6 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
 
     def _cached_assembly(
         *,
-        vendor_name: str,
         vendor: _Vendor,
         api_key: str,
         model_name: str,
@@ -226,7 +227,6 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
         return _cached(
             _assembly_key(
                 role,
-                vendor_name=vendor_name,
                 vendor=vendor,
                 api_key=api_key,
                 model_name=model_name,
@@ -234,7 +234,6 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
             ),
             lambda: _assemble(
                 role,
-                vendor_name=vendor_name,
                 vendor=vendor,
                 api_key=api_key,
                 model_name=model_name,
@@ -246,8 +245,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     #    指针为空 / 行已消失 / 解析器没注入时返回 None，落到下面的 `.env`。
     endpoint = await _resolved_endpoint(role)
     if endpoint is not None:
-        endpoint_vendor_name = endpoint.provider.strip().lower()
-        vendor = _VENDORS.get(endpoint_vendor_name)
+        vendor = _VENDORS.get(endpoint.provider.strip().lower())
         if vendor is None:
             # 行是绕过写入校验造出来的（手工改库 / 旧版本迁移）。与「指针指向的行消失」
             # 同一条处理：告警 + 回落 `.env`，不在请求链路上抛。
@@ -269,7 +267,6 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
             return _cached(_NOOP_KEY + (role,), NoopLLMProvider)
         else:
             return _cached_assembly(
-                vendor_name=endpoint_vendor_name,
                 vendor=vendor,
                 api_key=endpoint.api_key,
                 model_name=endpoint.model,
@@ -277,8 +274,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
             )
 
     # 2. `.env` 的单供应商（改造前的行为，逐字保留）。
-    env_vendor_name = settings.LLM_PROVIDER.strip().lower()
-    vendor = _VENDORS.get(env_vendor_name)
+    vendor = _VENDORS.get(settings.LLM_PROVIDER.strip().lower())
     if vendor is None:
         raise ValueError(f"未知的大模型供应商 {settings.LLM_PROVIDER!r}，只支持 {tuple(_VENDORS)}")
 
@@ -291,7 +287,6 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     # 单一角色：模型名只有一个来源（LLM_MODEL），不再按 fast/strong 分叉。
     model_name = settings.LLM_MODEL
     return _cached_assembly(
-        vendor_name=env_vendor_name,
         vendor=vendor,
         api_key=api_key,
         model_name=model_name,
@@ -299,11 +294,11 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     )
 
 
-def _ark_thinking_disabled(vendor_name: str) -> bool:
+def _ark_thinking_disabled(vendor: _Vendor) -> bool:
     """Ark 供应商在思考强度处于关闭集合时，需显式下发禁用隐藏思考参数（#239）。"""
 
     return (
-        vendor_name == "ark"
+        vendor.name == "ark"
         and settings.LLM_REASONING_EFFORT.strip().lower() in _REASONING_OFF
     )
 
@@ -311,7 +306,6 @@ def _ark_thinking_disabled(vendor_name: str) -> bool:
 def _assembly_key(
     role: str,
     *,
-    vendor_name: str,
     vendor: _Vendor,
     api_key: str,
     model_name: str,
@@ -336,7 +330,7 @@ def _assembly_key(
         # 单一角色：思考强度由部署配置决定，进装配参数与缓存键。
         settings.LLM_REASONING_EFFORT,
         # Ark 关闭思考时会注入 extra_body={"thinking": {"type": "disabled"}}，纳入指纹防串缓存。
-        _ark_thinking_disabled(vendor_name),
+        _ark_thinking_disabled(vendor),
     )
 
 
@@ -361,7 +355,6 @@ def _init_chat_model(model_name: str, **kwargs: Any) -> BaseChatModel:
 def _assemble(
     role: str,
     *,
-    vendor_name: str,
     vendor: _Vendor,
     api_key: str,
     model_name: str,
@@ -392,7 +385,7 @@ def _assemble(
     effort = settings.LLM_REASONING_EFFORT.strip().lower()
     if effort not in _REASONING_OFF:
         options["reasoning_effort"] = effort
-    elif _ark_thinking_disabled(vendor_name):
+    elif _ark_thinking_disabled(vendor):
         options["extra_body"] = {"thinking": {"type": "disabled"}}
     options["temperature"] = 0
 

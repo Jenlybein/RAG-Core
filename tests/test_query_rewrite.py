@@ -129,6 +129,48 @@ def test_keep_action_forces_original_query(monkeypatch: pytest.MonkeyPatch) -> N
     assert outcome.query == "E1025 故障处理步骤"
 
 
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        {"intent": "search", "action": "keep"},
+        {"intent": "search", "action": "keep", "query": None},
+    ],
+    ids=["keep_omitted_query", "keep_null_query"],
+)
+def test_keep_action_tolerates_omitted_or_null_query(
+    monkeypatch: pytest.MonkeyPatch, raw_payload: dict[str, Any]
+) -> None:
+    """``action="keep"`` 时模型省略 ``query`` 或给 ``null`` 不触发 50003，仍原样保留原句。"""
+
+    _install_llm(monkeypatch, _FakeLLM(result=raw_payload))
+
+    outcome = asyncio.run(rewrite_query(query="E1025 故障处理步骤", hint=None))
+
+    assert outcome.action == "keep"
+    assert outcome.query == "E1025 故障处理步骤"
+
+
+@pytest.mark.parametrize(
+    "raw_payload",
+    [
+        {"intent": "no_content", "action": "keep", "reason": "纯感叹无意图"},
+        {"intent": "no_content", "action": "keep", "query": None, "reason": "纯感叹无意图"},
+    ],
+    ids=["no_content_omitted_query", "no_content_null_query"],
+)
+def test_no_content_tolerates_omitted_or_null_query_and_raises_20033(
+    monkeypatch: pytest.MonkeyPatch, raw_payload: dict[str, Any]
+) -> None:
+    """``intent="no_content"`` 时模型省略 ``query`` 或给 ``null`` 仍返回 20033，不误报 50003。"""
+
+    _install_llm(monkeypatch, _FakeLLM(result=raw_payload))
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(rewrite_query(query="啊啊啊啊啊", hint=None))
+
+    assert caught.value.code is ErrorCode.QUERY_HAS_NO_CONTENT
+
+
 def test_identical_rewrite_text_normalizes_to_keep(monkeypatch: pytest.MonkeyPatch) -> None:
     """模型标 ``rewrite`` 但去首尾空白后与原句完全一致时，自动归一为 ``keep``。"""
 
@@ -176,6 +218,7 @@ def test_rewrite_prompt_only_asks_for_a_rewrite(monkeypatch: pytest.MonkeyPatch)
     assert "keep" in system and "rewrite" in system
     assert "10~25" in system or ("10" in system and "25" in system)
     assert "null" in system and "reason" in system
+    assert "知识库名称与描述仅作领域语境参考" in system and "机械拼接" in system
     assert "退钱怎么弄" in user
     assert "人事制度库（入职与离职制度）" in user
 
@@ -190,10 +233,21 @@ def test_rewrite_prompt_only_asks_for_a_rewrite(monkeypatch: pytest.MonkeyPatch)
         _FakeLLM(result=QueryRewrite(query="  ")),
         _FakeLLM(result=QueryRewrite(query="")),
         _FakeLLM(result={"query": ""}),
+        _FakeLLM(result={"intent": "search", "action": "rewrite", "query": None}),
+        _FakeLLM(result={"intent": "search", "action": "rewrite"}),
         _FakeLLM(result=None),
         _FakeLLM(result={"oops": 1}),
     ],
-    ids=["exception", "blank", "empty", "dict_empty", "none", "malformed"],
+    ids=[
+        "exception",
+        "blank",
+        "empty",
+        "dict_empty",
+        "rewrite_null_query",
+        "rewrite_omitted_query",
+        "none",
+        "malformed",
+    ],
 )
 def test_a_model_call_failure_is_a_50003(monkeypatch: pytest.MonkeyPatch, llm: _FakeLLM) -> None:
     """超时 / 抛错 / 空返回 / 空串 / 结构不合法 → 统一 50003，绝不回退原句。"""

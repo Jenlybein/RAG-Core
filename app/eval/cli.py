@@ -99,18 +99,19 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
-def _wire_model_role_resolver() -> None:
-    """注入数据库模型角色解析器（与 Worker 保持一致），使 CLI 能解析控制台配置的模型角色。"""
+def _wire_eval_runtime() -> None:
+    """加载控制台运行时配置并注入数据库模型角色解析器（与 Worker 保持一致）。"""
     from app.providers.llm import set_role_resolver
-    from app.services import model_config_service
+    from app.services import model_config_service, runtime_settings
 
+    runtime_settings.ensure_runtime_overrides()
     set_role_resolver(model_config_service.role_endpoint)
 
 
 async def _run_stage_async(args: argparse.Namespace) -> int:
     from app.db.session_factory import async_session_factory
 
-    _wire_model_role_resolver()
+    _wire_eval_runtime()
 
     questions_path = Path(args.questions)
     corpus_dir = Path(args.corpus)
@@ -191,7 +192,7 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
 async def _run_ladder_async(args: argparse.Namespace) -> int:
     from app.db.session_factory import async_session_factory
 
-    _wire_model_role_resolver()
+    _wire_eval_runtime()
 
     questions_path = Path(args.questions)
     corpus_dir = Path(args.corpus)
