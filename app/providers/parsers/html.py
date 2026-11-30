@@ -19,6 +19,7 @@ from markdownify import markdownify
 
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.normalize import normalize_markdown
 
 
 class HtmlParser(DocumentParser):
@@ -34,8 +35,10 @@ class HtmlParser(DocumentParser):
         text = file_bytes.decode("utf-8")
         soup = BeautifulSoup(text, "html.parser")
         root = soup.body or soup
+        for tag in root.find_all(["script", "style"]):
+            tag.decompose()
 
-        content = markdownify(str(root), heading_style="ATX")
+        content = normalize_markdown(markdownify(str(root), heading_style="ATX"))
         if not content.strip():
             raise AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "html 中没有可提取文字")
 

@@ -280,7 +280,7 @@ def test_backfill_runs_before_the_migration(
     assert stats == backfill_script.BackfillStats(
         considered=1, ready=1, backfilled=1, skipped=0, failed=0
     )
-    assert _content_of(document_db, "doc-blank") == _SOURCE_TEXT
+    assert _content_of(document_db, "doc-blank") == _SOURCE_TEXT.strip()
     assert _content_of(document_db, "doc-filled") == "已有正文。\n", "已有正文不该被覆盖"
     assert commits == ["commit"]
 
@@ -331,8 +331,8 @@ def test_backfill_script_apply_writes_the_parsed_text_and_commits_per_document(
     assert stats == backfill_script.BackfillStats(
         considered=2, ready=2, backfilled=2, skipped=0, failed=0
     )
-    assert _content_of(document_db, "doc-a") == "第一篇正文。\n"
-    assert _content_of(document_db, "doc-b") == "第二篇正文。\n"
+    assert _content_of(document_db, "doc-a") == "第一篇正文。"
+    assert _content_of(document_db, "doc-b") == "第二篇正文。"
     assert commits == ["commit", "commit"], "每篇一笔事务，与两个既有脚本同形"
 
 
@@ -371,7 +371,7 @@ def test_backfill_script_skips_documents_without_a_readable_source_file(
             ("doc-missing-file", "source file is missing"),
         ),
     )
-    assert _content_of(document_db, "doc-ok") == _SOURCE_TEXT
+    assert _content_of(document_db, "doc-ok") == _SOURCE_TEXT.strip()
     assert commits == ["commit"], "跳过的那两篇不该有任何写动作"
 
 
@@ -408,7 +408,7 @@ def test_backfill_script_counts_a_write_failure_as_failed_and_keeps_going(
         considered=2, ready=2, backfilled=1, skipped=0, failed=1
     )
     assert _content_of(document_db, "doc-boom") == "", "那一笔回滚了，正文不该留下"
-    assert _content_of(document_db, "doc-ok") == "第二篇正文。\n"
+    assert _content_of(document_db, "doc-ok") == "第二篇正文。"
 
 
 @pytest.mark.parametrize(

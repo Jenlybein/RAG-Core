@@ -114,8 +114,8 @@ async def test_ensure_knowledge_base_inserts_once(monkeypatch: pytest.MonkeyPatc
     created = db.added[0]
     assert created.id == "kb-eval"
     assert created.split_strategy == "structure"
-    # 白名单按策略推导（不在脚本里另写一份）：structure → 只收 markdown。
-    assert created.allowed_formats == ["markdown"]
+    # 白名单按策略推导（不在脚本里另写一份）：structure 与 size 默认均五种全开（#234）。
+    assert created.allowed_formats == ["markdown", "text", "docx", "pdf", "html"]
     assert db.commits == 1
 
 

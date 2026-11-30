@@ -415,3 +415,116 @@ def test_parse_source_file_rejects_a_draft_without_a_path() -> None:
 
     assert exc_info.value.code is ErrorCode.DOCUMENT_PARSE_FAILED
     assert exc_info.value.msg == "document version has no source file"
+
+
+# ── 统一 Markdown 规范化契约（#234）：所有非 .md 解析器输出干净的规范化 Markdown ──
+
+
+def test_text_parser_normalizes_line_endings_control_chars_and_blank_lines() -> None:
+    """纯文本解析器应剥离控制字符与 BOM、统一换行、折叠多余空行，同时保留正文结构。"""
+
+    raw = (
+        "\ufeff第一段\x00正文\x0b。\r\n\r\n\r\n\r\n"
+        "- 条目一\x07  \r\n"
+        "- 条目二\t\r\n\r\n\r\n"
+        "```python\r\n"
+        "x = 1\r\n\r\n\r\n"
+        "y = 2\r\n"
+        "```\r\n\r\n"
+    )
+    parsed = TextParser().parse(raw.encode("utf-8"), filename="notes.txt")
+
+    assert "\r" not in parsed.content
+    assert "\x00" not in parsed.content
+    assert "\x0b" not in parsed.content
+    assert "\x07" not in parsed.content
+    assert "\ufeff" not in parsed.content
+    assert parsed.content.startswith("第一段正文。\n\n- 条目一\n- 条目二\n\n```python\n")
+    assert "\n\n\n" not in parsed.content.split("```python")[0]
+    assert "x = 1\n\n\ny = 2" in parsed.content, "代码围栏内部空行应原样保留"
+
+
+def test_html_parser_normalizes_markdown_and_preserves_structures() -> None:
+    """HTML 解析器应输出规范化 Markdown：保留标题、列表、表格、代码块，清掉正文内脚本与控制字符。"""
+
+    html = (
+        "<html><body>"
+        "<script>alert('xss')</script>"
+        "<style>.a{color:red}</style>"
+        "<h1>接口说明\x00</h1>"
+        "<p>第一段\x0c说明。</p>"
+        "<p></p><p></p><p></p>"
+        "<ul><li>条目甲</li><li>条目乙</li></ul>"
+        "<pre><code class='language-python'>print(1)\n</code></pre>"
+        "<table><thead><tr><th>列A</th><th>列B</th></tr></thead>"
+        "<tbody><tr><td>1</td><td>2</td></tr></tbody></table>"
+        "</body></html>"
+    )
+    parsed = HtmlParser().parse(html.encode("utf-8"), filename="doc.html")
+
+    assert "alert('xss')" not in parsed.content
+    assert ".a{color:red}" not in parsed.content
+    assert "\x00" not in parsed.content
+    assert "\x0c" not in parsed.content
+    assert "\n\n\n" not in parsed.content
+    assert "# 接口说明" in parsed.content
+    assert "条目甲" in parsed.content
+    assert "条目乙" in parsed.content
+    assert "```" in parsed.content
+    assert "print(1)" in parsed.content
+    assert "| 列A | 列B |" in parsed.content
+
+
+def test_docx_parser_normalizes_markdown_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DOCX 解析器应对 markdownify 产物做统一规范化（清控制字符、折叠多余空行、保留表格与列表）。"""
+
+    html = (
+        "<h1>章标题\x00</h1>"
+        "<p>段落一\x0b</p>"
+        "<br><br><br><br>"
+        "<ul><li>项目一</li><li>项目二</li></ul>"
+        "<table><tr><th>键</th><th>值</th></tr><tr><td>A</td><td>1</td></tr></table>"
+    )
+    monkeypatch.setattr(mammoth, "convert_to_html", lambda _stream: _StubMarkupResult(html))
+
+    parsed = DocxParser().parse(b"fake-docx", filename="spec.docx")
+
+    assert "\x00" not in parsed.content
+    assert "\x0b" not in parsed.content
+    assert "\n\n\n" not in parsed.content
+    assert "# 章标题" in parsed.content
+    assert "项目一" in parsed.content
+    assert "| 键 | 值 |" in parsed.content
+
+
+def test_pdf_parser_normalizes_markdown_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PDF 解析器应清除控制字符与多余空行，并将仅含控制字符的页视为空白页跳过。"""
+
+    def _noisy_pdf(*_args: Any, **_kwargs: Any) -> _StubOcrResult:
+        return _StubOcrResult(
+            markdown="",
+            pages=[
+                _StubPage(
+                    1,
+                    "# 第一章\x00\r\n\r\n\r\n\r\n正文段落\x0c  \r\n\r\n| 列1 | 列2 |\r\n| --- | --- |\r\n| a | b |\r\n",
+                    _StubProvenance(1, "native"),
+                ),
+                _StubPage(2, "\x00\x0c  \r\n", _StubProvenance(2, "native")),
+            ],
+            page_count=2,
+            pages_routed_to_ocr=[],
+            pages_recommending_hosted=[],
+        )
+
+    monkeypatch.setattr(pdf_inspector, "process_pdf_with_ocr_bytes", _noisy_pdf)
+
+    parsed = PdfParser().parse(b"pdf-bytes", filename="noisy.pdf")
+
+    assert "\x00" not in parsed.content
+    assert "\x0c" not in parsed.content
+    assert "\r" not in parsed.content
+    assert "\n\n\n" not in parsed.content
+    assert "## 第 1 页" in parsed.content
+    assert "## 第 2 页" not in parsed.content
+    assert "| 列1 | 列2 |" in parsed.content
+

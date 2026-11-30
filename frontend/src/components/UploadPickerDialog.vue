@@ -144,14 +144,14 @@ function bindFolderInput(element: unknown): void {
         <div class="flex flex-wrap items-center gap-2">
           <el-button @click="fileInput?.click()">选择文件</el-button>
           <el-button @click="folderInput?.click()">选择文件夹</el-button>
-          <span class="text-xs text-muted">支持 .md / .markdown / .txt / .docx / .pdf</span>
+          <span class="text-xs text-muted">支持 .md / .markdown / .txt / .docx / .pdf / .html / .htm</span>
         </div>
         <input
           ref="fileInput"
           class="hidden"
           type="file"
           multiple
-          accept=".md,.markdown,.txt,.docx,.pdf"
+          accept=".md,.markdown,.txt,.docx,.pdf,.html,.htm"
           @change="onPickFiles"
         />
         <input
@@ -159,7 +159,7 @@ function bindFolderInput(element: unknown): void {
           class="hidden"
           type="file"
           multiple
-          accept=".md,.markdown,.txt,.docx,.pdf"
+          accept=".md,.markdown,.txt,.docx,.pdf,.html,.htm"
           @change="onPickFiles"
         />
       </div>

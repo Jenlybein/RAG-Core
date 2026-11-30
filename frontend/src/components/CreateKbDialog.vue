@@ -60,22 +60,16 @@ const form = reactive({
   chunkSize: KB_CHUNK_SIZE_DEFAULT,
   sectionPartMaxChars: KB_SECTION_PART_DEFAULT,
 })
-// size 策略下用户的可勾选名单；structure 时不可见，也不参与请求。
-const sizeFormats = ref<KbFormat[]>([...KB_FORMATS])
+// structure 与 size 均默认全开五种格式（#234），用户可按需收窄。
+const allowedFormats = ref<KbFormat[]>([...KB_FORMATS])
 const advancedPanels = ref<string[]>([])
 const formErrors = ref<string[]>([])
 const creating = ref(false)
 const created = ref<CreatedKnowledgeBase | null>(null)
 
-const isStructure = computed(() => form.splitStrategy === 'structure')
-const selectedFormats = computed<KbFormat[]>(() =>
-  // structure 的 [markdown] 是语料准入，不是偏好：用户没有取消它的入口。
-  isStructure.value ? ['markdown'] : sizeFormats.value,
-)
-
 /**
  * 表单校验用 zod，而不是散在模板里的 required 标记：名称、格式清单与切块大小
- * 有跨字段关系（structure 只能 markdown），集中一个 schema 才能一次说清所有错误。
+ * 集中一个 schema 才能一次说清所有错误。
  */
 const createFormSchema = z.object({
   name: z.string().trim().min(1, '知识库名称必填').max(255, '名称最多 255 个字符'),
@@ -94,15 +88,6 @@ const createFormSchema = z.object({
     .max(KB_SECTION_PART_MAX, `节段上限不能大于 ${KB_SECTION_PART_MAX}`),
 })
 
-// structure 期间勾选框被隐藏；切回 size 时恢复五种全开，否则用户带着一份自己
-// 看不见的缩窄名单去建库，行为看起来像「默认没全开」。
-watch(
-  () => form.splitStrategy,
-  (strategy) => {
-    if (strategy === 'size') sizeFormats.value = [...KB_FORMATS]
-  },
-)
-
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
     // code=-1 是协议/连通性问题，没有业务码可报；其余把码带上，方便对照文档。
@@ -117,7 +102,7 @@ function reset(): void {
   form.splitStrategy = 'structure'
   form.chunkSize = KB_CHUNK_SIZE_DEFAULT
   form.sectionPartMaxChars = KB_SECTION_PART_DEFAULT
-  sizeFormats.value = [...KB_FORMATS]
+  allowedFormats.value = [...KB_FORMATS]
   advancedPanels.value = []
   formErrors.value = []
   created.value = null
@@ -133,7 +118,7 @@ async function submit(): Promise<void> {
     name: form.name,
     description: form.description,
     split_strategy: form.splitStrategy,
-    allowed_formats: selectedFormats.value,
+    allowed_formats: allowedFormats.value,
     chunk_size: form.chunkSize,
     section_part_max_chars: form.sectionPartMaxChars,
   })
@@ -208,19 +193,13 @@ function continueUpload(): void {
           <el-radio value="size">size：按窗口大小切</el-radio>
         </el-radio-group>
         <p class="mt-1 text-xs text-muted">
-          structure 的全部能力都建立在 Markdown 标题语法上；size 不依赖结构，五种格式都能收。
+          所有已支持格式均会在解析期规范化为 Markdown；structure 按标题层级与块结构切分，size 按固定窗口切分。
         </p>
       </el-form-item>
 
       <el-form-item label="语料格式">
-        <div v-if="isStructure">
-          <el-checkbox :model-value="true" disabled>Markdown（.md / .markdown）</el-checkbox>
-          <p class="mt-1 text-xs text-muted">
-            这是语料准入而不是偏好：structure 只收 Markdown，收别的只会退化成窗口硬切。
-          </p>
-        </div>
-        <div v-else>
-          <el-checkbox-group v-model="sizeFormats">
+        <div>
+          <el-checkbox-group v-model="allowedFormats">
             <el-checkbox v-for="fmt in KB_FORMATS" :key="fmt" :value="fmt">
               {{ FORMAT_LABELS[fmt] }}
             </el-checkbox>

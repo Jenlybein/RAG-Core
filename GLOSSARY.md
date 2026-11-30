@@ -176,13 +176,12 @@ _Avoid_: 文档原文, 原始文本（指整篇时）
 
 **markdown 文档（markdown document）**：
 用户上传的 `.md` / `.markdown` 文件，或 JSON 上传入口传进来的正文——即 `source_type = markdown` 的那一类输入。
-它是**输入格式**的概念，与内容长什么样无关。
+它是**输入格式**的概念，用于标识原始来源；自 [ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订（#234）起，它不再是 `structure` 知识库的独占准入条件。
 _Avoid_: md 文件（模糊）, 结构化文档
 
 **markdown 化文本（markdownized text）**：
-解析器把任意格式转成的那种带 `#` 标题与 `|` 表格的文本，是切块器的输入形态。
-pdf / docx / html 进来之后都变成它，但它们**不是 markdown 文档**。
-两者的区别决定了准入：`structure` 库只收 markdown 文档，不收「虽然是 markdown 化文本、但标题是版式猜出来的」那种。
+解析器把任意已支持格式（PDF / DOCX / HTML / TXT）统一规整后产出的规范化 Markdown 文本（保留标题、表格、代码围栏与列表，清除控制字符与多余空行），是切块器的统一输入形态。
+它们的 `source_type` 仍记录原始格式（不是 `markdown`），但均可直接进入 `structure` 或 `size` 知识库进行切块与索引（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
 _Avoid_: 解析文本, md 内容（与 markdown 文档混淆）
 
 **固定切块（size chunking）**：
@@ -194,7 +193,7 @@ _Avoid_: 朴素切块（评测里的对照变体另有其名）, 字符切块
 
 **结构化切块（structure chunking）**：
 按 Markdown 标题层级切，把正文 / 表格 / 代码当作原子块分别处理。
-它要求输入**真的带结构**，所以只对 markdown 文档有意义——这是 `structure` 库只收 markdown 的原因。
+它消费解析层统一产出的规范化 Markdown 文本（既包括 `markdown 文档`，也包括由 PDF / DOCX / HTML / TXT 转换而来的 `markdown 化文本`）；遇到无标题纯文本时平稳退化为单节窗口切分（`heading_path == ""`），不报错。
 **结构由我们自己判断**（标题栈、章节路径、表格整组）；**原子块内部的再切分**交给通用的
 递归切分器，按段落与句末标点回退。
 _Avoid_: 智能切块, 语义切块
@@ -211,7 +210,7 @@ _Avoid_: 基线切块, 对照组
 
 **切块策略（split strategy）**：
 知识库级配置，只有 `structure` / `size` 两种，建库时必填、无默认值。
-它同时是一份**语料准入**：`structure` 只收 markdown，`size` 默认收全部格式。
+两种策略决定切块方式（结构化 vs 固定窗口），但不再绑定格式准入——默认均放行全部五种已支持格式，用户可按库单独收窄 `allowed_formats`（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
 _Avoid_: 切块模式, 分词策略
 
 **语料准入（admission）**：

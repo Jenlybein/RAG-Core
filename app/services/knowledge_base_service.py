@@ -55,7 +55,7 @@ async def create_kb(
     try:
         formats = resolve_formats(split_strategy, allowed_formats)
     except ValueError as exc:
-        # 矛盾组合（structure 配 pdf）与拼错的格式名都是调用方的参数问题，不是系统故障。
+        # 非法策略名、空白名单、重复或未知格式名都是调用方的参数问题，不是系统故障。
         raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
     # 套餐校验在构造行之前：被拒的请求不生成 id、不落行（建第 N+1 个库是 20014）。

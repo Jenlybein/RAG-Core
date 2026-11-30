@@ -20,11 +20,11 @@ import type { DocumentListItem } from './document'
  * 不一致，重建后生效」。
  */
 
-/** 切块策略。**必填无默认**：它同时决定这个库收哪些格式，替用户选等于替他决定语料类型。 */
+/** 切块策略。**必填无默认**：决定该库按 Markdown 标题结构切还是按固定窗口切。 */
 export const KB_SPLIT_STRATEGIES = ['structure', 'size'] as const
 export type KbSplitStrategy = (typeof KB_SPLIT_STRATEGIES)[number]
 
-/** 后端 FormatKind 的完整清单；structure 策略只接受其中的 markdown。 */
+/** 后端 FormatKind 的完整清单；structure 与 size 默认均放行全部五种格式（#234）。 */
 export const KB_FORMATS = ['markdown', 'text', 'docx', 'pdf', 'html'] as const
 export type KbFormat = (typeof KB_FORMATS)[number]
 
