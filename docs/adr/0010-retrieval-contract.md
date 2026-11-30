@@ -673,3 +673,15 @@ ES 的 `minimum_should_match=50%` 门槛会把「扩展进来的词」也算进�
 
 `metadata.retrieval.rerank.calls` 属于与 `provider` / `model` 同类的有意义可观测增量字段；`tests/test_multi_query_union.py` 的黄金哈希在比对前显式摘除 `,"calls":\d+`，其余响应字节与既有基线完全一致。
 
+## 后续修订（#243 / #244 / #246，2026-12-01）：`/rag/decompose` 独立 `DecomposeData` 双视图契约与 `KeyPolicy` 独立分解参数
+
+在不改动 `/rag/retrieve`、`/rag/rewrite`、`/rag/research` 既有契约的前提下，对 `/rag/decompose`（HTTP 与 MCP `rag_decompose`）的响应契约与密钥配置参数作如下修订：
+
+1. **`KeyPolicy` 独立分解参数（#244）**：`key_policies` 新增 `decompose_max_sub_queries`（`2~6`，默认 `4`）与 `decompose_per_sub_top_k`（`1~5`，默认 `3`），与 `retrieval_top_k` 解耦；运行时 `decompose_per_sub_top_k` 受 `plan.max_top_k` 封顶裁剪，被裁剪时记入 `metadata.tenant_policy.clipped`。
+2. **双视图响应模型 `DecomposeData`（#246）**：请求体仍只有 `kb_ids + query`；响应体由扁平 `RetrieveData` 升级为 `DecomposeData`（`query` / `kb_ids` / `action` / `sub_results` / `retrieved_chunks` / `metadata`）：
+   - `action` 为 `"direct"`（单问题直查快路径，1 次内核 + `options.top_k`，`sub_results` 含 1 项）或 `"decompose"`（2~`decompose_max_sub_queries` 条正交子查询并行执行，每条 `top_k = options.decompose_per_sub_top_k`）；
+   - `sub_results` 按子查询分组并保留各自顺序与 `degraded_reason`，组内分数严格可比；
+   - `retrieved_chunks` 为跨子查询轮转去重后的全局交付列表，去重键升级为 `(section_id, section_part)`（缺失 `section_id` 回落 `chunk_id`），上限 `N × decompose_per_sub_top_k`，保留 `matched_queries`；
+   - `metadata` 顶层回显 `top_k` / `decompose_max_sub_queries` / `decompose_per_sub_top_k`，`metadata.retrieval.decomposition` 记录 `{"action": action, "queries": executed_queries}`，`metadata.retrieval.rerank` 如实汇总 `{"applied": bool, "calls": int, "per_sub_query": True}`。
+
+

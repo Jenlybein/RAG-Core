@@ -50,9 +50,11 @@ from app.services.retrieval_options import (
     retrieval_params_of,
 )
 
-#: 裁剪只剩**一个**来源：条数。``clipped`` 里的名字就是响应 ``tenant_policy`` 里的
-#: 字段名（``top_k``），与生效值同源。
+#: 裁剪只剩条数上限这一层：单次返回条数（``top_k``）与查询分解每子问题返回块数
+#: （``decompose_per_sub_top_k``）。``clipped`` 里的名字与响应 ``tenant_policy`` /
+#: 配置字段同源。
 FIELD_TOP_K: Final[str] = "top_k"
+FIELD_DECOMPOSE_PER_SUB_TOP_K: Final[str] = "decompose_per_sub_top_k"
 
 
 def resolve_retrieval_options(
@@ -61,17 +63,26 @@ def resolve_retrieval_options(
     plan: PlanSpec,
     kb_count: int,
     rerank_capable: bool | None = None,
+    include_decompose_clip: bool = False,
 ) -> RetrievalOptions:
     """两道与套餐有关的判定走完，给出这次调用**实际生效**的参数与回显事实。
 
     ``kb_count`` 是这次请求要查几个库——判定要看的是**数量**，不是哪些库；
     「哪些库」由白名单关卡（更早的一道）判。
 
+    ``include_decompose_clip`` 默认 ``False``：仅 ``/rag/decompose`` 端点将其设为 ``True``，
+    使 ``decompose_per_sub_top_k`` 的裁剪回显只出现在分解端点，不污染 ``/rag/retrieve``、
+    ``/rag/rewrite`` 或 ``/rag/research`` 的 ``tenant_policy.clipped``（ADR-0010 零回归）。
+
     失败一律抛 ``AppError``：越权与超限是业务失败（ADR-0007），不是协议错误，也不是
     500。参数非法（配置里根本读不出的东西）由写入时的自洽校验挡住，这里不重复判。
     """
 
-    params, clipped = _clip_top_k(retrieval_params_of(policy), plan)
+    params, top_k_clipped = _clip_top_k(retrieval_params_of(policy), plan)
+    decompose_per_sub_top_k, decompose_clipped = _clip_decompose_per_sub_top_k(
+        policy.decompose_per_sub_top_k, plan
+    )
+    clipped = top_k_clipped + (decompose_clipped if include_decompose_clip else ())
 
     # 第 5 道：单次检索库数。拒绝而不是裁剪——把 3 个库悄悄截成 1 个，改的是「查什么」，
     # 调用方会拿到一份看起来完整、其实范围少了一半的答案（作用域不许被静默改写）。
@@ -95,6 +106,7 @@ def resolve_retrieval_options(
         params=params,
         rerank_capable=capable and rerank_authorized,
         tenant_policy=TenantPolicy(plan=plan.code, clipped=clipped),
+        decompose_per_sub_top_k=decompose_per_sub_top_k,
     )
 
 
@@ -162,6 +174,12 @@ def ensure_policy_consistent(*, policy: KeyPolicySnapshot, plan: PlanSpec) -> No
         )
 
 
+def _top_k_cap(plan: PlanSpec) -> int:
+    """平台硬上限与套餐 ``max_top_k`` 的较小值；``max_top_k=0`` 退回平台硬上限。"""
+
+    return min(MAX_TOP_K, plan.max_top_k) if plan.max_top_k > 0 else MAX_TOP_K
+
+
 def _clip_top_k(params: RetrievalParams, plan: PlanSpec) -> tuple[RetrievalParams, tuple[str, ...]]:
     """把条数夹到套餐封顶与平台硬上限；返回夹过的参数与被裁字段名。
 
@@ -173,7 +191,7 @@ def _clip_top_k(params: RetrievalParams, plan: PlanSpec) -> tuple[RetrievalParam
     所以被夹时一定把 ``top_k`` 记进 ``clipped``。
     """
 
-    cap = min(MAX_TOP_K, plan.max_top_k) if plan.max_top_k > 0 else MAX_TOP_K
+    cap = _top_k_cap(plan)
     if params.top_k <= cap:
         return params, ()
 
@@ -182,3 +200,14 @@ def _clip_top_k(params: RetrievalParams, plan: PlanSpec) -> tuple[RetrievalParam
         RetrievalParams(mode=params.mode, top_k=cap, rerank=params.rerank),
         (FIELD_TOP_K,),
     )
+
+
+def _clip_decompose_per_sub_top_k(
+    per_sub_top_k: int, plan: PlanSpec
+) -> tuple[int, tuple[str, ...]]:
+    """按同一份套餐 ``max_top_k`` 封顶裁剪 ``decompose_per_sub_top_k`` 并在被裁时回显。"""
+
+    cap = _top_k_cap(plan)
+    if per_sub_top_k <= cap:
+        return per_sub_top_k, ()
+    return cap, (FIELD_DECOMPOSE_PER_SUB_TOP_K,)

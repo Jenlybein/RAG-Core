@@ -113,10 +113,10 @@ def test_it_chains_onto_the_single_head() -> None:
     # （历史迁移不改，新增一条）；第 16 步 #207 之后是 #214 的构建收敛四列。
     # 现场九之后先接了旧代回收的索引，再接归属索引改记篇级代 + 缺代计数列，
     # 最后是库级索引版本整层退场（删表 + 删两列），链尾随之前移。
-    new_head_files = sorted(VERSIONS_DIR.glob("*_add_eval_datasets_and_eval_runs.py"))
+    new_head_files = sorted(VERSIONS_DIR.glob("*_add_key_policy_decompose_params.py"))
     assert len(new_head_files) == 1
     assert heads == {_revision_of(new_head_files[0])}, (
-        f"链尾应当是库级索引版本退场那条，实际 {sorted(heads)}"
+        f"链尾应当是 #244 key_policies 分解参数迁移，实际 {sorted(heads)}"
     )
 
 

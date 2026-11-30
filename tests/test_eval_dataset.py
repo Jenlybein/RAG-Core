@@ -97,7 +97,7 @@ def test_calibrate_and_validate_dataset_preserves_fields_and_catches_bad_spans()
 
 
 def test_repo_questions_json_has_calibrated_spans_and_passes_validation() -> None:
-    """仓库内 eval/questions.json 全部 171 题均已补齐合法字符区间并通过校验（含 34 道改写专项题）。"""
+    """仓库内 eval/questions.json 全部 201 题均已补齐合法字符区间并通过校验（含 34 道改写专项题 + 30 道多要点复合题）。"""
     from collections import Counter
     from pathlib import Path
 
@@ -108,16 +108,32 @@ def test_repo_questions_json_has_calibrated_spans_and_passes_validation() -> Non
     corpus_dir = repo_root / "eval" / "corpus"
 
     dataset = load_dataset(questions_path, corpus_dir)
-    assert len(dataset.questions) == 171
+    assert len(dataset.questions) == 201
     type_counts = Counter(q.type for q in dataset.questions)
     assert type_counts["noisy_context"] == 10
     assert type_counts["symptom_to_term"] == 10
     assert type_counts["jargon_cross_lang"] == 8
     assert type_counts["implicit_constraint"] == 6
+    assert type_counts["multi_entity_compare"] == 8
+    assert type_counts["cross_doc_compound"] == 10
+    assert type_counts["multi_symptom_triage"] == 6
+    assert type_counts["cross_doc_policy_chain"] == 6
     corpus = load_corpus(corpus_dir)
+    spans_by_doc = {doc: derive_heading_spans(text) for doc, text in corpus.items()}
+    new_multi_types = {
+        "multi_entity_compare",
+        "cross_doc_compound",
+        "multi_symptom_triage",
+        "cross_doc_policy_chain",
+    }
     for q in dataset.questions:
+        if q.type in new_multi_types:
+            assert 2 <= len(q.relevant) <= 4, f"{q.id}: 多要点新题应含 2-4 个金标单元"
         for unit in (*q.relevant, *q.trap):
             assert 0 <= unit.start < unit.end <= len(corpus[unit.document])
+            if q.type in new_multi_types:
+                expected_span = spans_by_doc[unit.document][unit.heading_path]
+                assert (unit.start, unit.end) == (expected_span.start, expected_span.end)
 
 
 def test_offline_cli_validate_and_score(tmp_path) -> None:

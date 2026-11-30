@@ -772,3 +772,286 @@ def test_cli_run_stage_and_run_ladder_wire_eval_runtime_before_execution(
     )
     assert rc_ladder == 0
     assert observed_in_ladder == [(model_config_service.role_endpoint, 2)]
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_computes_dual_view_delivered_summary_records_decomposition_and_rerank_calls(
+    tmp_path: Path,
+) -> None:
+    """Stage 6 产出 @k=5 主口径与 @delivered 完整口径对照，归档 decomposition，且优先按 rerank.calls 计账。"""
+    doc_text = (
+        "# 手册\n\n"
+        "## 要点一\n这是第一条核心规则内容。\n\n"
+        "## 要点二\n这是第二条核心规则内容。\n\n"
+        "## 要点三\n这是第三条核心规则内容。\n\n"
+        "## 干扰节\n无关背景信息。\n"
+    )
+    corpus = {"manual": doc_text}
+    s1 = doc_text.index("## 要点一")
+    e1 = doc_text.index("## 要点二")
+    s2 = doc_text.index("## 要点二")
+    e2 = doc_text.index("## 要点三")
+    s3 = doc_text.index("## 要点三")
+    e3 = doc_text.index("## 干扰节")
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_multi",
+                type="cross_doc_compound",
+                query="同时说明要点一、要点二和要点三",
+                relevant=(
+                    AnswerUnit(document="manual", start=s1, end=e1, heading_path="手册 > 要点一"),
+                    AnswerUnit(document="manual", start=s2, end=e2, heading_path="手册 > 要点二"),
+                    AnswerUnit(document="manual", start=s3, end=e3, heading_path="手册 > 要点三"),
+                ),
+            ),
+            EvalQuestion(
+                id="q_single",
+                type="fact",
+                query="要点一是什么",
+                relevant=(
+                    AnswerUnit(document="manual", start=s1, end=e1, heading_path="手册 > 要点一"),
+                ),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+    returned_decomps: list[dict[str, Any]] = []
+
+    async def fake_decompose(
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        query: str,
+        options: Any,
+        index_name: str,
+        on_rerank: Any = None,
+    ) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kb_ids[0])
+        if "要点三" in query:
+            decomp: dict[str, Any] = {
+                "action": "decompose",
+                "queries": ["要点一规则", "要点二规则", "要点三规则"],
+            }
+            returned_decomps.append(decomp)
+            # 前 5 条只含要点一与要点二 + 3 条干扰；第 6 条重复要点一；第 7 条含要点三
+            chunks = [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "这是第一条核心规则内容。",
+                    "heading_path": "手册 > 要点一",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "n1",
+                    "document_id": doc_id,
+                    "content": "无关背景信息。",
+                    "heading_path": "手册 > 干扰节",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "n2",
+                    "document_id": doc_id,
+                    "content": "无关背景信息。",
+                    "heading_path": "手册 > 干扰节",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "c2",
+                    "document_id": doc_id,
+                    "content": "这是第二条核心规则内容。",
+                    "heading_path": "手册 > 要点二",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "n3",
+                    "document_id": doc_id,
+                    "content": "无关背景信息。",
+                    "heading_path": "手册 > 干扰节",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "这是第一条核心规则内容。",
+                    "heading_path": "手册 > 要点一",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "c3",
+                    "document_id": doc_id,
+                    "content": "这是第三条核心规则内容。",
+                    "heading_path": "手册 > 要点三",
+                    "chunk_type": "text",
+                },
+            ]
+            # 模拟新返回体：metadata.retrieval.rerank.calls = 3（即使 on_rerank 未调用也按 calls 记账）
+            return {
+                "query": query,
+                "kb_ids": kb_ids,
+                "retrieved_chunks": chunks,
+                "metadata": {
+                    "retrieval": {
+                        "mode": options.mode,
+                        "degraded": False,
+                        "rerank": {"applied": True, "calls": 3},
+                        "decomposition": decomp,
+                    }
+                },
+            }
+
+        decomp = {"action": "direct", "queries": [query]}
+        returned_decomps.append(decomp)
+        if on_rerank is not None:
+            on_rerank()
+        return {
+            "query": query,
+            "kb_ids": kb_ids,
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "这是第一条核心规则内容。",
+                    "heading_path": "手册 > 要点一",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {
+                "retrieval": {
+                    "mode": options.mode,
+                    "degraded": False,
+                    "decomposition": decomp,
+                }
+            },
+        }
+
+    out_dir = tmp_path / "stage6_dual"
+    res = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-dual",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        decompose_fn=fake_decompose,
+    )
+
+    # @k=5 主口径：q_multi R=2/3, full_hit=0; q_single R=1, full_hit=1
+    assert res.summary.recall_at_k == pytest.approx(5.0 / 6.0)
+    assert res.summary.full_hit_at_k == pytest.approx(0.5)
+
+    # @delivered 完整去重口径：q_multi 6 条去重切片覆盖全部 3 单元，q_single 1 条覆盖 1 单元
+    assert res.delivered_summary is not None
+    assert res.delivered_metrics is not None
+    assert res.delivered_summary.recall_at_k == pytest.approx(1.0)
+    assert res.delivered_summary.full_hit_at_k == pytest.approx(1.0)
+    assert res.delivered_metrics["recall_at_delivered"] == pytest.approx(1.0)
+    assert res.delivered_metrics["full_hit_at_delivered"] == pytest.approx(1.0)
+    assert res.delivered_metrics["avg_delivered_chunks"] == pytest.approx(3.5)
+    assert res.summary.avg_delivered_tokens is not None
+    assert res.delivered_metrics["avg_delivered_tokens"] > res.summary.avg_delivered_tokens
+
+    # rerank_calls: 3 (rerank.calls) + 1 (on_rerank fallback) = 4
+    # embedding_calls: 3 (sub_queries) + 1 = 4; llm_calls = 2
+    assert res.operational["model_calls"] == {"embedding": 4, "rerank": 4, "llm": 2}
+
+    # 事后修改原 dict 不污染已归档快照
+    returned_decomps[0]["action"] = "mutated"
+
+    results_json = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert results_json["summary"]["ranking"]["full_hit_at_5"] == pytest.approx(0.5)
+    assert "delivered_summary" in results_json
+    assert results_json["delivered_summary"]["ranking"][
+        f"full_hit_at_{res.delivered_summary.k}"
+    ] == pytest.approx(1.0)
+    assert results_json["delivered_metrics"]["avg_delivered_chunks"] == pytest.approx(3.5)
+    cases_by_id = {c["id"]: c for c in results_json["cases"]}
+    assert cases_by_id["q_multi"]["decomposition"] == {
+        "action": "decompose",
+        "queries": ["要点一规则", "要点二规则", "要点三规则"],
+    }
+    assert cases_by_id["q_single"]["decomposition"] == {
+        "action": "direct",
+        "queries": ["要点一是什么"],
+    }
+
+    report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+    for token in (
+        "full_hit@5",
+        "@k=5",
+        "@delivered",
+        "R@delivered",
+        "full_hit@delivered",
+        "avg_delivered_chunks",
+        "avg_delivered_tokens",
+        "cross_doc_compound",
+    ):
+        assert token in report_md
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_default_decompose_passes_write_trace_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """默认 Stage 6 路径直接向 decompose_gate.decompose_retrieve 传入 write_trace=False。"""
+
+    from app.services import decompose_gate
+
+    doc_text = "# 手册\n\n## 要点一\n这是第一条核心规则内容。\n"
+    corpus = {"manual": doc_text}
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q1",
+                type="fact",
+                query="要点一是什么",
+                relevant=(AnswerUnit(document="manual", start=0, end=len(doc_text.rstrip())),),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+    observed: list[bool] = []
+
+    async def _fake_decompose_retrieve(
+        _db: Any,
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        query: str,
+        options: Any,
+        on_rerank: Any = None,
+        write_trace: bool = True,
+    ) -> dict[str, Any]:
+        observed.append(write_trace)
+        return {
+            "query": query,
+            "kb_ids": kb_ids,
+            "action": "direct",
+            "sub_results": [],
+            "retrieved_chunks": [],
+            "metadata": {
+                "retrieval": {
+                    "mode": options.mode,
+                    "degraded": False,
+                    "decomposition": {"action": "direct", "queries": [query]},
+                }
+            },
+        }
+
+    monkeypatch.setattr(decompose_gate, "decompose_retrieve", _fake_decompose_retrieve)
+
+    await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-default-wt",
+        db=object(),
+        isolation_backend=backend,
+    )
+    assert observed == [False]

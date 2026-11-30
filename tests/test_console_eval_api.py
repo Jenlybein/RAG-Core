@@ -409,7 +409,7 @@ def test_admin_compare_runs_baseline_and_report(
 def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
 ) -> None:
-    """空库下自动列出内置 171 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
+    """空库下自动列出内置 201 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
     client, _db, dispatched = console_env
     _login(client, "admin", "AdminPass123!")
 
@@ -418,7 +418,7 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     assert ds_resp["code"] == 0
     golden = next((item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1"), None)
     assert golden is not None
-    assert golden["question_count"] == 171
+    assert golden["question_count"] == 201
     assert golden["corpus_hash"]
 
     # estimate 省略 dataset_id 时默认使用 golden-v1，并支持 suite_r
@@ -427,8 +427,8 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
         json={"run_type": "suite_r", "conditions": ["A", "B"]},
     ).json()
     assert est_resp["code"] == 0
-    assert est_resp["data"]["question_count"] == 171
-    assert est_resp["data"]["total_llm_calls"] == 171 * 2
+    assert est_resp["data"]["question_count"] == 201
+    assert est_resp["data"]["total_llm_calls"] == 201 * 2
 
     # 触发 suite_r（超阈值需 confirm_budget=True）
     trig_resp = client.post(
@@ -573,7 +573,7 @@ def test_admin_estimate_on_cold_db_is_read_only_and_offloads_disk_io(
         json={"select": "stage1"},
     ).json()
     assert est_resp["code"] == 0
-    assert est_resp["data"]["question_count"] == 171
+    assert est_resp["data"]["question_count"] == 201
     assert len(to_thread_calls) >= 1
     assert db._rows[EvalDataset] == [], "estimate 属于 NON_DB_WRITE_ROUTES，不得在空库写入 DB"
 

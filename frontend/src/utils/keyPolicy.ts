@@ -1,5 +1,9 @@
 /** 配置编辑器里那几条「看着像界面、其实是规则」的判定，集中成纯函数。 */
 import {
+  DECOMPOSE_MAX_SUB_QUERIES_MAX,
+  DECOMPOSE_MAX_SUB_QUERIES_MIN,
+  DECOMPOSE_PER_SUB_TOP_K_MAX,
+  DECOMPOSE_PER_SUB_TOP_K_MIN,
   POLICY_CAPABILITY_FIELDS,
   POLICY_PARAM_FIELDS,
   POLICY_QUOTA_FIELDS,
@@ -155,4 +159,25 @@ export function fundLlmQuota(
     llm_qps: form.llm_qps > 0 ? form.llm_qps : plan.llm_qps,
     llm_daily: form.llm_daily > 0 ? form.llm_daily : plan.llm_daily,
   }
+}
+
+/**
+ * 校验两项查询分解独立参数是否落在后端合法整型区间内（`2~6` 与 `1~5`）。
+ *
+ * 与后端 `app/services/key_policy_service.py` 共用同一套边界常量，避免表单允许保存却在
+ * 后端收到 20015。
+ */
+export function decomposeParamsValid(
+  form: Pick<KeyPolicyInput, 'decompose_max_sub_queries' | 'decompose_per_sub_top_k'>,
+): boolean {
+  const maxSub = form.decompose_max_sub_queries
+  const perSub = form.decompose_per_sub_top_k
+  return (
+    Number.isInteger(maxSub) &&
+    maxSub >= DECOMPOSE_MAX_SUB_QUERIES_MIN &&
+    maxSub <= DECOMPOSE_MAX_SUB_QUERIES_MAX &&
+    Number.isInteger(perSub) &&
+    perSub >= DECOMPOSE_PER_SUB_TOP_K_MIN &&
+    perSub <= DECOMPOSE_PER_SUB_TOP_K_MAX
+  )
 }

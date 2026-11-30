@@ -49,7 +49,15 @@ from app.models.key_policy import (
 from app.models.plan import Plan, plan_spec_of
 from app.repositories import key_policy_repository, plan_repository, tenant_repository
 from app.services.profile_policy import ensure_policy_consistent
-from app.services.retrieval_options import MIN_TOP_K
+from app.services.retrieval_options import (
+    DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    DECOMPOSE_MAX_SUB_QUERIES_MAX,
+    DECOMPOSE_MAX_SUB_QUERIES_MIN,
+    DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+    DECOMPOSE_PER_SUB_TOP_K_MAX,
+    DECOMPOSE_PER_SUB_TOP_K_MIN,
+    MIN_TOP_K,
+)
 from app.utils.id_generator import new_id
 
 #: 能通过本函数改的**快照标量**字段：全部列都是标量了（``custom_options`` 已随档位退役），
@@ -95,6 +103,9 @@ CREATE_DEFAULTS: Final[dict[str, Any]] = {
     "retrieval_mode": "vector",
     "retrieval_top_k": 5,
     "retrieval_rerank": False,
+    # 查询分解独立参数（#244）：默认最多 4 条子问题、每条最多 3 块。
+    "decompose_max_sub_queries": DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    "decompose_per_sub_top_k": DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
     "include_parent": True,
     "max_unit_chars": 2000,
     "expand_table_rows": True,
@@ -297,6 +308,8 @@ def _build_policy_row(
         retrieval_mode=checked["retrieval_mode"],
         retrieval_top_k=checked["retrieval_top_k"],
         retrieval_rerank=checked["retrieval_rerank"],
+        decompose_max_sub_queries=checked["decompose_max_sub_queries"],
+        decompose_per_sub_top_k=checked["decompose_per_sub_top_k"],
         include_parent=checked["include_parent"],
         max_unit_chars=checked["max_unit_chars"],
         expand_table_rows=checked["expand_table_rows"],
@@ -309,6 +322,18 @@ def policy_values_of(policy: KeyPolicy) -> dict[str, Any]:
     """一套配置的行级全量值：审计的 before / after 侧都从这里造。"""
 
     return _values_of(policy, policy_snapshot_of(policy))
+
+
+def _validate_int_range(
+    values: Mapping[str, Any], field: str, *, low: int, high: int
+) -> None:
+    """校验可选整型字段落在闭区间 ``[low, high]`` 内（排除 ``bool``）。"""
+
+    if field not in values:
+        return
+    limit = values[field]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not low <= limit <= high:
+        raise ValueError(f"{field} 必须是 {low}~{high} 的整数，收到：{limit!r}")
 
 
 def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
@@ -346,12 +371,21 @@ def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
     if "retrieval_rerank" in values and not isinstance(values["retrieval_rerank"], bool):
         raise ValueError(f"retrieval_rerank 必须是布尔值，收到：{values['retrieval_rerank']!r}")
 
-    if "max_unit_chars" in values:
-        # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的
-        # 最小长度」，比它还小就等于永远只给半片；上界 20000 已经远超任何合理的上下文预算。
-        limit = values["max_unit_chars"]
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 200 <= limit <= 20000:
-            raise ValueError(f"max_unit_chars 必须是 200~20000 的整数，收到：{limit!r}")
+    _validate_int_range(
+        values,
+        "decompose_max_sub_queries",
+        low=DECOMPOSE_MAX_SUB_QUERIES_MIN,
+        high=DECOMPOSE_MAX_SUB_QUERIES_MAX,
+    )
+    _validate_int_range(
+        values,
+        "decompose_per_sub_top_k",
+        low=DECOMPOSE_PER_SUB_TOP_K_MIN,
+        high=DECOMPOSE_PER_SUB_TOP_K_MAX,
+    )
+    # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的
+    # 最小长度」，比它还小就等于永远只给半片；上界 20000 已经远超任何合理的上下文预算。
+    _validate_int_range(values, "max_unit_chars", low=200, high=20000)
 
     for column in NUMERIC_FIELDS:
         if column in values:

@@ -73,6 +73,7 @@ from app.eval.scoring import (
     chunk_matches_unit,
     score_case,
     score_cases,
+    score_cases_delivered,
     span_overlap_ratio,
 )
 from app.eval.suite_r import (
@@ -164,6 +165,7 @@ __all__ = [
     "score_suite_r_verdicts",
     "score_case",
     "score_cases",
+    "score_cases_delivered",
     "span_overlap_ratio",
     "validate_dataset",
 ]

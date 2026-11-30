@@ -19,6 +19,12 @@ import { computed } from 'vue'
 
 import type { ConsolePlanSnapshot } from '../types/console'
 import {
+  DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+  DECOMPOSE_MAX_SUB_QUERIES_MAX,
+  DECOMPOSE_MAX_SUB_QUERIES_MIN,
+  DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+  DECOMPOSE_PER_SUB_TOP_K_MAX,
+  DECOMPOSE_PER_SUB_TOP_K_MIN,
   MAX_UNIT_CHARS_DEFAULT,
   MAX_UNIT_CHARS_MAX,
   MAX_UNIT_CHARS_MIN,
@@ -32,6 +38,7 @@ import {
 } from '../types/key'
 import {
   applyParamPreset,
+  decomposeParamsValid,
   fundLlmQuota,
   llmCapabilitiesOpen,
   llmQuotaUnfunded,
@@ -115,6 +122,29 @@ function quotaCeiling(key: (typeof QUOTA_INPUTS)[number]['key']): number {
 const topKMax = computed(() => {
   const cap = props.plan?.max_top_k ?? 0
   return cap > 0 ? Math.min(TOP_K_MAX, cap) : TOP_K_MAX
+})
+
+/** 查询分解两项参数的合法性判定（与后端 2..6 / 1..5 严格整型边界对齐）。 */
+const decomposeInvalid = computed<boolean>(() => !decomposeParamsValid(form.value))
+
+/** 运行时每子问题实际生效上限：若套餐 max_top_k 更小，运行时会自动裁剪到套餐上限。 */
+const decomposePlanCap = computed<number | null>(() => {
+  const cap = props.plan?.max_top_k ?? 0
+  return cap > 0 && cap < form.value.decompose_per_sub_top_k ? cap : null
+})
+
+/** 实时条数提示：清晰展示「最多子问题数 × 每子问题块数」的合并去重自然上限。 */
+const decomposeHint = computed<string>(() => {
+  const maxSub = form.value.decompose_max_sub_queries
+  const perSub = form.value.decompose_per_sub_top_k
+  const planCap = decomposePlanCap.value
+  const effectivePerSub = planCap ?? perSub
+  const maxTotal = maxSub * effectivePerSub
+  const base = `单次分解最多拆出 ${maxSub} 条子问题，每条最多返回 ${effectivePerSub} 块，合并去重后最多返回 ${maxTotal} 块（直查仍走上方返回条数 ${form.value.retrieval_top_k}）`
+  if (planCap !== null) {
+    return `${base}；当前套餐单路封顶 ${planCap} 条，运行时会自动裁剪。`
+  }
+  return `${base}。`
 })
 
 /**
@@ -273,6 +303,68 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
         每次调用都会被拒（不是「调用太快」）。在「高级设置」里把模型每秒 / 每日上限填上，
         或者把这两个能力位关掉。
       </p>
+
+      <!--
+        查询分解独立参数（#244）：仅在勾选 decompose_allowed 时展开，未勾选时保持界面简洁无噪音。
+        前端输入框边界与后端 20015 校验（2~6 / 1~5）保持一致，并实时计算合并上限提示。
+      -->
+      <div
+        v-if="form.decompose_allowed"
+        data-testid="decompose-params-section"
+        class="mt-3 rounded-control border border-line bg-slate-50/70 p-3"
+      >
+        <h4 class="mb-2 text-[12px] font-semibold text-slate-700">查询分解参数</h4>
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs text-muted">
+              最多分解子问题数（{{ DECOMPOSE_MAX_SUB_QUERIES_MIN }}–{{
+                DECOMPOSE_MAX_SUB_QUERIES_MAX
+              }}，默认 {{ DECOMPOSE_MAX_SUB_QUERIES_DEFAULT }}）
+            </label>
+            <el-input-number
+              v-model="form.decompose_max_sub_queries"
+              data-testid="decompose-max-sub-queries-input"
+              :min="DECOMPOSE_MAX_SUB_QUERIES_MIN"
+              :max="DECOMPOSE_MAX_SUB_QUERIES_MAX"
+              :step="1"
+              step-strictly
+              controls-position="right"
+              class="!w-full"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs text-muted">
+              每子问题返回块数（{{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
+                DECOMPOSE_PER_SUB_TOP_K_MAX
+              }}，默认 {{ DECOMPOSE_PER_SUB_TOP_K_DEFAULT }}）
+            </label>
+            <el-input-number
+              v-model="form.decompose_per_sub_top_k"
+              data-testid="decompose-per-sub-top-k-input"
+              :min="DECOMPOSE_PER_SUB_TOP_K_MIN"
+              :max="DECOMPOSE_PER_SUB_TOP_K_MAX"
+              :step="1"
+              step-strictly
+              controls-position="right"
+              class="!w-full"
+            />
+          </div>
+        </div>
+        <p
+          v-if="decomposeInvalid"
+          data-testid="decompose-params-error"
+          class="mt-2 rounded bg-red-50 px-2 py-1 text-xs text-red-700"
+        >
+          最多分解子问题数需为 {{ DECOMPOSE_MAX_SUB_QUERIES_MIN }}–{{
+            DECOMPOSE_MAX_SUB_QUERIES_MAX
+          }}
+          的整数，每子问题返回块数需为 {{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
+            DECOMPOSE_PER_SUB_TOP_K_MAX
+          }}
+          的整数。
+        </p>
+        <p v-else class="mt-2 text-xs text-muted">{{ decomposeHint }}</p>
+      </div>
     </section>
 
     <!-- ④ 高级：三本账额度 / 结果形状，默认收起 -->

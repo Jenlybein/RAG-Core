@@ -65,3 +65,10 @@
 ## 翻案条件
 
 - 若未来需要将中台拆分为多语言/独立评测平台团队维护，可将 `app/eval/` 整体剥离为独立包，仅保留 HTTP 契约调用模式。
+
+## 后续修订（#243 / #245 / #246，2026-12-01）：`full_hit@k`、Stage 6 双口径对照与 `write_trace=False`
+
+1. **主阶梯新增 `full_hit@k`**：在 `hit@1 / hit@5 / MRR / R@5` 基础上增加全要点完整覆盖率 `full_hit@k`（单题所有标注 `AnswerUnit` 均被命中记 `1.0`，否则 `0.0`），避免多金标题的「半残召回」被 `hit@k` 掩盖。
+2. **Stage 6 `@k=5` vs `@delivered` 双口径对照**：主阶梯表统一对 `retrieved_chunks[:k]`（`k=5`）公平算分；当 `spec.decompose=True` 时额外计算完整去重交付口径 `delivered_summary`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`），落盘至 `results.json` 并在 `report.md` 渲染对照表，同时逐题归档 `decomposition` 快照。
+3. **评测零污染**：Stage 6 跑批固定传入 `write_trace=False`、`decompose_max_sub_queries=4`、`decompose_per_sub_top_k=3`，不向业务 `usage_events` 与观测旁路写入脏数据；评测集 `golden-v1` 在保持既有 171 题与 21 篇冻结语料不变的前提下无作弊追加 30 道多要点复合题（`q172`–`q201`，总计 201 题）。
+

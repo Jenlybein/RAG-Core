@@ -39,7 +39,7 @@ NEW_MIGRATION_SLUG = "add_index_generation"
 #: 链尾：接在本条迁移后面的那几条（旧代回收的索引、归属索引改记篇级代、
 #: 库级索引版本整层退场）。本条不再是 head 之后，「全链只有一个 head」仍然要守，
 #: 只是那个 head 换成了最后那一条。
-CHAIN_TAIL_SLUG = "add_eval_datasets_and_eval_runs"
+CHAIN_TAIL_SLUG = "add_key_policy_decompose_params"
 
 #: 上一条 head（现场五的过渡密钥四列）。
 PREVIOUS_HEAD = "e4b1d7a9c2f5"

@@ -183,4 +183,9 @@ describe('契约字段', () => {
     expect(TYPES).toContain('prev_key_expires_at: string | null')
     expect(TYPES).toContain('rotated_at: string | null')
   })
+
+  it('canSave 仅在勾选 decompose_allowed 时校验分解参数，避免取消勾选后被隐藏非法值锁死保存', () => {
+    const canSave = slice(PAGE, 'const canSave = computed', 'async function save')
+    expect(canSave).toContain('form.value.decompose_allowed && !decomposeParamsValid(form.value)')
+  })
 })

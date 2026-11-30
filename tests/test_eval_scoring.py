@@ -168,3 +168,114 @@ def test_score_cases_aggregates_excludes_absent_and_false_premise_and_tracks_tra
     assert summary.trap_report["trap_at_1_count"] == 1
     assert "exact_code" in summary.by_type
     assert "cross_section" in summary.by_type
+
+
+def test_full_hit_at_k_distinguishes_full_partial_zero_and_single_unit() -> None:
+    """full_hit@k 要求全部金标单元均在 Top-k 命中才计 1.0，揭露多要点半残召回。"""
+
+    u_a = AnswerUnit(document="d1", start=0, end=100)
+    u_b = AnswerUnit(document="d1", start=200, end=300)
+    u_c = AnswerUnit(document="d2", start=0, end=100)
+
+    c_single_hit = EvalCase(
+        id="q_single_hit",
+        type="fact",
+        relevant=(u_a,),
+        returned=(RetrievedChunk(chunk_id="c1", document="d1", text="aaa", start=0, end=100),),
+    )
+    c_single_miss = EvalCase(
+        id="q_single_miss",
+        type="fact",
+        relevant=(u_a,),
+        returned=(RetrievedChunk(chunk_id="c2", document="d1", text="bbb", start=200, end=300),),
+    )
+    c_multi_full = EvalCase(
+        id="q_multi_full",
+        type="cross_doc_compound",
+        relevant=(u_a, u_b, u_c),
+        returned=(
+            RetrievedChunk(chunk_id="c1", document="d1", text="aaa", start=0, end=100),
+            RetrievedChunk(chunk_id="c2", document="d1", text="bbb", start=200, end=300),
+            RetrievedChunk(chunk_id="c3", document="d2", text="ccc", start=0, end=100),
+        ),
+    )
+    c_multi_partial = EvalCase(
+        id="q_multi_partial",
+        type="cross_doc_compound",
+        relevant=(u_a, u_b),
+        returned=(RetrievedChunk(chunk_id="c1", document="d1", text="aaa", start=0, end=100),),
+    )
+    c_multi_zero = EvalCase(
+        id="q_multi_zero",
+        type="cross_doc_compound",
+        relevant=(u_a, u_b),
+        returned=(RetrievedChunk(chunk_id="c3", document="d2", text="ccc", start=0, end=100),),
+    )
+
+    assert score_case(c_single_hit, k=5, token_counter=len).full_hit_at_k == 1.0
+    assert score_case(c_single_miss, k=5, token_counter=len).full_hit_at_k == 0.0
+
+    s_full = score_case(c_multi_full, k=5, token_counter=len)
+    assert s_full.hit_at_k == 1.0
+    assert s_full.recall_at_k == pytest.approx(1.0)
+    assert s_full.full_hit_at_k == 1.0
+
+    s_partial = score_case(c_multi_partial, k=5, token_counter=len)
+    assert s_partial.hit_at_k == 1.0
+    assert s_partial.recall_at_k == pytest.approx(0.5)
+    assert s_partial.full_hit_at_k == 0.0
+
+    s_zero = score_case(c_multi_zero, k=5, token_counter=len)
+    assert s_zero.hit_at_k == 0.0
+    assert s_zero.recall_at_k == 0.0
+    assert s_zero.full_hit_at_k == 0.0
+
+    summary = score_cases(
+        [c_single_hit, c_single_miss, c_multi_full, c_multi_partial, c_multi_zero],
+        k=5,
+        token_counter=len,
+    )
+    # 5 题中仅 q_single_hit 和 q_multi_full 全命中 → 2/5 = 0.4
+    assert summary.full_hit_at_k == pytest.approx(0.4)
+    as_dict = summary.to_dict()
+    assert as_dict["ranking"]["full_hit_at_5"] == pytest.approx(0.4)
+    assert summary.by_type["fact"]["full_hit_at_k"] == pytest.approx(0.5)
+    assert summary.by_type["cross_doc_compound"]["full_hit_at_k"] == pytest.approx(1.0 / 3.0)
+
+
+def test_score_cases_delivered_evaluates_full_deduplicated_returned_list() -> None:
+    """@delivered 口径不截断至 k=5，按去重后的完整交付列表如实计算召回、全要点覆盖与交付体积。"""
+    from app.eval.scoring import score_cases_delivered
+
+    u1 = AnswerUnit(document="d1", start=0, end=100)
+    u2 = AnswerUnit(document="d2", start=0, end=100)
+    u3 = AnswerUnit(document="d3", start=0, end=100)
+
+    returned = (
+        RetrievedChunk(chunk_id="g1", document="d1", text="aaaa", start=0, end=100),
+        RetrievedChunk(chunk_id="n1", document="dx", text="xx", start=0, end=50),
+        RetrievedChunk(chunk_id="n2", document="dx", text="xx", start=50, end=100),
+        RetrievedChunk(chunk_id="g2", document="d2", text="bbbb", start=0, end=100),
+        RetrievedChunk(chunk_id="n3", document="dx", text="xx", start=100, end=150),
+        # 第 6 条重复 g1，应去重
+        RetrievedChunk(chunk_id="g1", document="d1", text="aaaa", start=0, end=100),
+        # 第 7 条（去重后第 6 条）命中第 3 个金标单元
+        RetrievedChunk(chunk_id="g3", document="d3", text="cccc", start=0, end=100),
+    )
+    case = EvalCase(
+        id="q_deliv", type="cross_doc_compound", relevant=(u1, u2, u3), returned=returned
+    )
+
+    top5 = score_cases([case], k=5, token_counter=len)
+    assert top5.recall_at_k == pytest.approx(2.0 / 3.0)
+    assert top5.full_hit_at_k == pytest.approx(0.0)
+
+    deliv_summary, deliv_metrics = score_cases_delivered([case], min_k=5, token_counter=len)
+    assert deliv_summary.recall_at_k == pytest.approx(1.0)
+    assert deliv_summary.full_hit_at_k == pytest.approx(1.0)
+    assert deliv_metrics["recall_at_delivered"] == pytest.approx(1.0)
+    assert deliv_metrics["full_hit_at_delivered"] == pytest.approx(1.0)
+    assert deliv_metrics["avg_delivered_chunks"] == pytest.approx(6.0)
+    # 6 条去重切片长度: 4 + 2 + 2 + 4 + 2 + 4 = 18
+    assert deliv_metrics["avg_delivered_tokens"] == pytest.approx(18.0)
+    assert deliv_metrics["avg_delivered_chars"] == pytest.approx(18.0)

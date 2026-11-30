@@ -4,6 +4,7 @@ import { PARAM_PRESETS, type KeyPolicyData, type KeyPolicyInput, type PolicyForm
 import {
   applyParamPreset,
   buildPolicyPatch,
+  decomposeParamsValid,
   fundLlmQuota,
   llmCapabilitiesOpen,
   llmQuotaUnfunded,
@@ -39,6 +40,8 @@ const ORIGINAL: KeyPolicyData = {
   retrieval_mode: 'hybrid',
   retrieval_top_k: 5,
   retrieval_rerank: false,
+  decompose_max_sub_queries: 4,
+  decompose_per_sub_top_k: 3,
   include_parent: true,
   expand_table_rows: true,
   max_unit_chars: 2000,
@@ -64,9 +67,11 @@ describe('policyFormFrom', () => {
       retrieval_mode: 'hybrid',
       retrieval_top_k: 5,
       retrieval_rerank: false,
+      decompose_max_sub_queries: 4,
+      decompose_per_sub_top_k: 3,
       include_parent: true,
       expand_table_rows: true,
-  max_unit_chars: 2000,
+      max_unit_chars: 2000,
     })
   })
 
@@ -140,6 +145,14 @@ describe('buildPolicyPatch', () => {
       expand_table_rows: false,
     })
   })
+
+  it('查询分解独立参数各自独立比对，只发真改了的那一项', () => {
+    const form = { ...policyFormFrom(ORIGINAL), decompose_max_sub_queries: 6 }
+    expect(buildPolicyPatch(form, ORIGINAL)).toEqual({ decompose_max_sub_queries: 6 })
+
+    const form2 = { ...policyFormFrom(ORIGINAL), decompose_per_sub_top_k: 5 }
+    expect(buildPolicyPatch(form2, ORIGINAL)).toEqual({ decompose_per_sub_top_k: 5 })
+  })
 })
 
 describe('toPolicyInput', () => {
@@ -165,9 +178,11 @@ describe('toPolicyInput', () => {
       retrieval_mode: 'hybrid',
       retrieval_top_k: 5,
       retrieval_rerank: false,
+      decompose_max_sub_queries: 4,
+      decompose_per_sub_top_k: 3,
       include_parent: true,
       expand_table_rows: true,
-  max_unit_chars: 2000,
+      max_unit_chars: 2000,
     })
   })
 })
@@ -219,6 +234,8 @@ describe('llmQuotaUnfunded / fundLlmQuota（能力位开着、模型额度却是
     retrieval_mode: 'vector',
     retrieval_top_k: 5,
     retrieval_rerank: false,
+    decompose_max_sub_queries: 4,
+    decompose_per_sub_top_k: 3,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: 2000,
@@ -266,5 +283,23 @@ describe('llmQuotaUnfunded / fundLlmQuota（能力位开着、模型额度却是
   it('套餐还没读到时原样返回（不拿猜测的默认值填用户的配置）', () => {
     const form = base({ rewrite_allowed: true })
     expect(fundLlmQuota(form, null)).toBe(form)
+  })
+})
+
+describe('decomposeParamsValid（与后端 2..6 / 1..5 整数边界对齐）', () => {
+  it('合法边界值返回 true', () => {
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 2, decompose_per_sub_top_k: 1 })).toBe(true)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 4, decompose_per_sub_top_k: 3 })).toBe(true)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 6, decompose_per_sub_top_k: 5 })).toBe(true)
+  })
+
+  it('越界或非整数返回 false', () => {
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 1, decompose_per_sub_top_k: 3 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 7, decompose_per_sub_top_k: 3 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 3.5, decompose_per_sub_top_k: 3 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 4, decompose_per_sub_top_k: 0 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 4, decompose_per_sub_top_k: 6 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: 4, decompose_per_sub_top_k: 2.5 })).toBe(false)
+    expect(decomposeParamsValid({ decompose_max_sub_queries: Number.NaN, decompose_per_sub_top_k: 3 })).toBe(false)
   })
 })

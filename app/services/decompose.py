@@ -28,15 +28,21 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-#: 交付单元的身份键（与受控 Research 的 ``material_key`` 同一口径）。
-_IDENTITY_KEYS: tuple[str, ...] = ("section_id", "chunk_id")
-
-
 def _identity_of(row: Mapping[str, Any]) -> str | None:
-    for key in _IDENTITY_KEYS:
-        value = row.get(key)
-        if isinstance(value, str) and value:
-            return value
+    """交付单元去重身份键：优先 ``(section_id, section_part)``，缺失 ``section_id`` 时回落 ``chunk_id``。
+
+    超长叶子节在索引期会被切成多段（``section_part=0, 1, ...``），它们共享 ``section_id``
+    但属于不同交付单元，必须带入 ``section_part`` 防止多段互吞（#246）。
+    """
+
+    section_id = row.get("section_id")
+    if isinstance(section_id, str) and section_id:
+        raw_part = row.get("section_part")
+        part = raw_part if isinstance(raw_part, int) and not isinstance(raw_part, bool) else 0
+        return f"{section_id}#{part}"
+    chunk_id = row.get("chunk_id")
+    if isinstance(chunk_id, str) and chunk_id:
+        return chunk_id
     return None
 
 

@@ -45,3 +45,11 @@
 ## 翻案条件
 
 - 若未来引入跨文档合并摘要切片（内容不再对应单一文档连续原文区间），需为该类虚拟切片额外定义引用溯源区间集合的映射规则。
+
+## 后续修订（#243 / #245，2026-12-01）：多要点全覆盖指标 `full_hit@k` 与双预算体积对照
+
+在既有跨粒度区间重叠判据之上，补充两项面向多要点复合题的算分规范：
+
+1. **全要点覆盖率（`full_hit@k`）**：在 `CaseScore` 与 `ScoreSummary` 中新增 `full_hit_at_k`——单题仅当 `len(matched_units) == len(relevant)` 时计 `1.0`，部分命中计 `0.0`；同步进入 `ranking`、`by_type` 与阶段报告，弥补 `hit@k` 无法区分「命中 1/3 单元」与「3/3 全命中」的盲区。
+2. **完整交付口径（`@delivered`）与体积配对**：针对 Stage 6（`/rag/decompose`）在 `@k=5` 主阶梯公平预算之外额外对完整去重 `retrieved_chunks` 计算 `R@delivered`、`full_hit@delivered`、`avg_delivered_chunks` 与 `avg_delivered_tokens`，强制将召回增量与交付体积代价并列展示。
+

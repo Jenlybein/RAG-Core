@@ -122,6 +122,7 @@ from app.providers.vectorstores import get_vector_store
 from app.repositories import chunk_repository
 from app.services import result_collapse
 from app.services.knowledge_base_access import ensure_visible
+from app.services.query.context import format_kb_context
 from app.services.query.optimizer import direct_query, optimize_for_rewrite
 from app.services.retrieval.kernel import retrieve_kernel
 from app.services.retrieval_options import (
@@ -238,7 +239,7 @@ async def retrieve(
         if query_variant == "rewrite":
             optimized = await optimize_for_rewrite(
                 query=query,
-                rewrite_hint=_rewrite_hint(visible_kbs),
+                rewrite_hint=format_kb_context(visible_kbs),
             )
         else:
             optimized = direct_query(query)
@@ -468,28 +469,6 @@ def _metadata_of(
 
 # 多取倍数住在 IO 无关的折叠模块里（评测也要用它，不该为此把 settings/DB 拖进
 # 脚本）。检索侧直接引用，不再留一个只做转发的别名。
-
-
-def _rewrite_hint(kbs: list) -> str | None:
-    """把本次涉及的库的「名称（描述）」拼成一句，给改写提示词当上下文。
-
-    这是**可选**的：拿不到名称 / 描述时改写照样能做，只是提示词更短。单个库时它就是
-    「这个库是讲什么的」；多库检索时它是一句罗列——改写的目标是「用户这句话该怎么说
-    文档里的话」，知道在查什么库显然更准。
-
-    全部为空时返回 ``None`` 而不是空串：空串会被 ``if hint`` 判成「没有 hint」，
-    但拼进提示词的那一侧多一个空行总是噪音。
-    """
-
-    parts: list[str] = []
-    for kb in kbs:
-        name = (getattr(kb, "name", None) or "").strip()
-        description = (getattr(kb, "description", None) or "").strip()
-        if name and description:
-            parts.append(f"{name}（{description}）")
-        elif name or description:
-            parts.append(name or description)
-    return "；".join(parts) or None
 
 
 async def _empty_reason(

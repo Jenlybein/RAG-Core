@@ -53,9 +53,11 @@ const KEY_ROW: KeyData = {
     retrieval_mode: 'hybrid',
     retrieval_top_k: 5,
     retrieval_rerank: false,
+    decompose_max_sub_queries: 4,
+    decompose_per_sub_top_k: 3,
     include_parent: true,
     expand_table_rows: true,
-  max_unit_chars: 2000,
+    max_unit_chars: 2000,
   },
 }
 
@@ -75,6 +77,8 @@ const POLICY_INPUT: KeyPolicyInput = {
   retrieval_mode: 'hybrid',
   retrieval_top_k: 5,
   retrieval_rerank: false,
+  decompose_max_sub_queries: 4,
+  decompose_per_sub_top_k: 3,
   include_parent: true,
   expand_table_rows: true,
   max_unit_chars: 2000,
@@ -146,12 +150,17 @@ describe('patchPolicy', () => {
     expect(body).toEqual({ retrieve_qps: 5 })
   })
 
-  it('直参数的补丁按字段原样透传（三项各自独立可改）', async () => {
+  it('直参数的补丁按字段原样透传（三项与分解参数各自独立可改）', async () => {
     mocks.patch.mockResolvedValue({ policy_id: 'policy_1', before: {}, after: {}, changed: [] })
 
     await patchPolicy('policy_1', { retrieval_top_k: 8 })
-
     expect(mocks.patch.mock.calls[0][1]).toEqual({ retrieval_top_k: 8 })
+
+    await patchPolicy('policy_1', { decompose_max_sub_queries: 6, decompose_per_sub_top_k: 5 })
+    expect(mocks.patch.mock.calls[1][1]).toEqual({
+      decompose_max_sub_queries: 6,
+      decompose_per_sub_top_k: 5,
+    })
   })
 })
 

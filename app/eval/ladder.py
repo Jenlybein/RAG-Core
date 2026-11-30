@@ -24,6 +24,7 @@ from app.eval.runner import (
     RetrieveCallable,
     StageRunResult,
     get_stage_spec,
+    render_delivered_comparison_section,
     run_stage,
 )
 
@@ -53,6 +54,20 @@ class LadderRunResult:
     output_dir: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        stages_detail: list[dict[str, Any]] = []
+        for r in self.stage_results:
+            entry: dict[str, Any] = {
+                "stage": r.stage,
+                "stage_name": r.stage_name,
+                "split_strategy": r.split_strategy,
+                "summary": r.summary.to_dict(),
+                "operational": r.operational,
+            }
+            if r.delivered_summary is not None:
+                entry["delivered_summary"] = r.delivered_summary.to_dict()
+            if r.delivered_metrics is not None:
+                entry["delivered_metrics"] = r.delivered_metrics
+            stages_detail.append(entry)
         return {
             "dataset_id": self.dataset_id,
             "corpus_hash": self.corpus_hash,
@@ -60,16 +75,7 @@ class LadderRunResult:
             "comparability": self.comparability,
             "small2big_delta": self.small2big_delta,
             "budget_estimate": self.budget_estimate.to_dict(),
-            "stages_detail": [
-                {
-                    "stage": r.stage,
-                    "stage_name": r.stage_name,
-                    "split_strategy": r.split_strategy,
-                    "summary": r.summary.to_dict(),
-                    "operational": r.operational,
-                }
-                for r in self.stage_results
-            ],
+            "stages_detail": stages_detail,
         }
 
 
@@ -136,6 +142,7 @@ def compute_small2big_delta(stage_results: Sequence[StageRunResult]) -> dict[str
     return {
         "hit_at_1_delta": _metric_delta(s4.summary.hit_at_1, s3.summary.hit_at_1),
         "hit_at_k_delta": _metric_delta(s4.summary.hit_at_k, s3.summary.hit_at_k),
+        "full_hit_at_k_delta": _metric_delta(s4.summary.full_hit_at_k, s3.summary.full_hit_at_k),
         "mrr_delta": _metric_delta(s4.summary.mrr, s3.summary.mrr),
         "recall_at_k_delta": _metric_delta(s4.summary.recall_at_k, s3.summary.recall_at_k),
         "cp_at_k_delta": _metric_delta(s4.summary.cp_at_k, s3.summary.cp_at_k),
@@ -178,8 +185,8 @@ def render_ladder_report(
         "",
         "## 阶段对照总表",
         "",
-        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     for r in stage_results:
@@ -189,11 +196,42 @@ def render_ladder_report(
         call_str = f"{calls.get('embedding', 0)}/{calls.get('rerank', 0)}/{calls.get('llm', 0)}"
         lines.append(
             f"| `{r.stage}` | `{r.split_strategy}` | {format_metric(s.hit_at_1)} | {format_metric(s.hit_at_k)} | "
-            f"{format_metric(s.mrr)} | {format_metric(s.recall_at_k)} | {format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
+            f"{format_metric(s.full_hit_at_k)} | {format_metric(s.mrr)} | {format_metric(s.recall_at_k)} | "
+            f"{format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
             f"{format_metric(s.avg_delivered_chars, digits=1)} | {format_metric(s.avg_delivered_tokens, digits=1)} | "
             f"{format_metric(op.get('p50_ms'), digits=1)} | {format_metric(op.get('p95_ms'), digits=1)} | "
             f"{format_metric(op.get('degraded_rate'))} | `{call_str}` | `${format_metric(op.get('estimated_cost_usd'), digits=6)}` |"
         )
+
+    for r in stage_results:
+        if r.delivered_summary is not None:
+            lines.append("")
+            lines.extend(
+                render_delivered_comparison_section(
+                    summary=r.summary,
+                    delivered_summary=r.delivered_summary,
+                    delivered_metrics=r.delivered_metrics,
+                )
+            )
+
+    if stage_results and stage_results[-1].summary.by_type:
+        last_res = stage_results[-1]
+        lines.extend(
+            [
+                "",
+                f"## 分题型明细（`{last_res.stage}`）",
+                "",
+                f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for q_type, stats in last_res.summary.by_type.items():
+            lines.append(
+                f"| `{q_type}` | {stats.get('count', 0)} | "
+                f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
+                f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
+                f"{format_metric(stats.get('recall_at_k'))} |"
+            )
 
     if small2big_delta is not None:
         lines.extend(
@@ -205,6 +243,7 @@ def render_ladder_report(
                 "| --- | --- | --- |",
                 f"| `hit@1` | `{format_delta(small2big_delta.get('hit_at_1_delta'))}` | 首条命中变化 |",
                 f"| `hit@{k}` | `{format_delta(small2big_delta.get('hit_at_k_delta'))}` | Top-{k} 命中变化 |",
+                f"| `full_hit@{k}` | `{format_delta(small2big_delta.get('full_hit_at_k_delta'))}` | 全要点覆盖变化 |",
                 f"| `MRR` | `{format_delta(small2big_delta.get('mrr_delta'))}` | 排序倒数变化 |",
                 f"| `R@{k}` | `{format_delta(small2big_delta.get('recall_at_k_delta'))}` | 答案单元召回变化 |",
                 f"| `avg_delivered_chars` | `{format_delta(small2big_delta.get('avg_delivered_chars_delta'), digits=1)}` | 膨胀倍数 `{format_metric(small2big_delta.get('avg_delivered_chars_ratio'), digits=2)}x` |",

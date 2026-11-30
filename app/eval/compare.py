@@ -196,6 +196,7 @@ def _extract_stage_metrics(stage_detail: Mapping[str, Any]) -> dict[str, float |
     operational = stage_detail.get("operational") or {}
 
     hit_k = _to_float(ranking.get(f"hit_at_{k}", ranking.get("hit_at_k")))
+    full_hit_k = _to_float(ranking.get(f"full_hit_at_{k}", ranking.get("full_hit_at_k")))
     recall_k = _to_float(ranking.get(f"recall_at_{k}", ranking.get("recall_at_k")))
     cp_k = _to_float(set_gate.get(f"cp_at_{k}", set_gate.get("cp_at_k")))
     cr_k = _to_float(set_gate.get(f"cr_at_{k}", set_gate.get("cr_at_k")))
@@ -203,6 +204,7 @@ def _extract_stage_metrics(stage_detail: Mapping[str, Any]) -> dict[str, float |
     return {
         "hit_at_1": _to_float(ranking.get("hit_at_1")),
         f"hit_at_{k}": hit_k,
+        f"full_hit_at_{k}": full_hit_k,
         "mrr": _to_float(ranking.get("mrr")),
         f"recall_at_{k}": recall_k,
         f"cp_at_{k}": cp_k,
@@ -365,15 +367,18 @@ def load_stage_details_from_disk(
         try:
             payload = json.loads(res_path.read_text(encoding="utf-8"))
             spec = get_stage_spec(stage_key)
-            details.append(
-                {
-                    "stage": spec.stage,
-                    "stage_name": spec.name,
-                    "split_strategy": spec.split_strategy,
-                    "summary": payload.get("summary") or {},
-                    "operational": payload.get("operational") or {},
-                }
-            )
+            detail_entry: dict[str, Any] = {
+                "stage": spec.stage,
+                "stage_name": spec.name,
+                "split_strategy": spec.split_strategy,
+                "summary": payload.get("summary") or {},
+                "operational": payload.get("operational") or {},
+            }
+            if payload.get("delivered_summary") is not None:
+                detail_entry["delivered_summary"] = payload["delivered_summary"]
+            if payload.get("delivered_metrics") is not None:
+                detail_entry["delivered_metrics"] = payload["delivered_metrics"]
+            details.append(detail_entry)
         except (ValueError, OSError):
             continue
     return details
@@ -448,8 +453,8 @@ def render_run_report(run: Any) -> str:
         [
             "## 阶段指标总览",
             "",
-            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均 Token | `P50` (ms) | `P95` (ms) | 降级率 |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均 Token | `P50` (ms) | `P95` (ms) | 降级率 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
 
@@ -460,6 +465,7 @@ def render_run_report(run: Any) -> str:
         lines.append(
             f"| `{stage_id}` | `{detail.get('split_strategy')}` | "
             f"{format_metric(m.get('hit_at_1'))} | {format_metric(m.get(f'hit_at_{k}'))} | "
+            f"{format_metric(m.get(f'full_hit_at_{k}'))} | "
             f"{format_metric(m.get('mrr'))} | {format_metric(m.get(f'recall_at_{k}'))} | "
             f"{format_metric(m.get(f'cp_at_{k}'))} | {format_metric(m.get(f'cr_at_{k}'))} | "
             f"{format_metric(m.get('avg_delivered_chars'), digits=1)} | "
@@ -467,6 +473,21 @@ def render_run_report(run: Any) -> str:
             f"{format_metric(m.get('p50_ms'), digits=1)} | {format_metric(m.get('p95_ms'), digits=1)} | "
             f"{format_metric(degraded_rate)} |"
         )
+
+    from app.eval.runner import render_delivered_comparison_section
+
+    for detail in details:
+        dm = detail.get("delivered_metrics")
+        if isinstance(dm, Mapping):
+            m = _extract_stage_metrics(detail)
+            lines.append("")
+            lines.extend(
+                render_delivered_comparison_section(
+                    summary=m,
+                    delivered_metrics=dm,
+                    k=k,
+                )
+            )
 
     if len(details) >= 2:
         lines.extend(

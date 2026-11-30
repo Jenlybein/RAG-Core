@@ -190,6 +190,8 @@ def test_key_policy_switches_start_closed_but_result_shape_starts_open() -> None
     assert _default_arg(KeyPolicy, "retrieval_mode") == "vector"
     assert _default_arg(KeyPolicy, "retrieval_top_k") == 5
     assert _default_arg(KeyPolicy, "retrieval_rerank") is False
+    assert _default_arg(KeyPolicy, "decompose_max_sub_queries") == 4
+    assert _default_arg(KeyPolicy, "decompose_per_sub_top_k") == 3
 
 
 def test_key_policies_limits_are_integers() -> None:

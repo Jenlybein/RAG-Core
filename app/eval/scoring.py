@@ -87,6 +87,7 @@ class CaseScore:
     k: int
     hit_at_1: float
     hit_at_k: float
+    full_hit_at_k: float
     reciprocal_rank: float
     recall_at_k: float
     cp_at_k: float | None
@@ -117,6 +118,7 @@ class ScoreSummary:
     cr_denominator_note: str
     avg_delivered_chars: float | None
     avg_delivered_tokens: float | None
+    full_hit_at_k: float | None = None
     excluded_counts: dict[str, int] = field(default_factory=dict)
     by_type: dict[str, dict[str, Any]] = field(default_factory=dict)
     absent_report: dict[str, Any] = field(default_factory=dict)
@@ -130,6 +132,7 @@ class ScoreSummary:
             "ranking": {
                 "hit_at_1": self.hit_at_1,
                 f"hit_at_{self.k}": self.hit_at_k,
+                f"full_hit_at_{self.k}": self.full_hit_at_k,
                 "mrr": self.mrr,
                 f"recall_at_{self.k}": self.recall_at_k,
             },
@@ -232,6 +235,7 @@ def score_case(
     ret_count = len(prefix)
     hit_at_1 = 1.0 if first_hit_rank == 1 else 0.0
     hit_at_k = 1.0 if first_hit_rank is not None else 0.0
+    full_hit_at_k = 1.0 if (rel_count > 0 and len(matched_units) == rel_count) else 0.0
     mrr = 0.0 if first_hit_rank is None else 1.0 / first_hit_rank
     recall_at_k = (len(matched_units) / rel_count) if rel_count else 0.0
     cp_at_k = (hit_chunks / ret_count) if (rel_count and ret_count) else (None if not ret_count else 0.0)
@@ -243,6 +247,7 @@ def score_case(
         k=k,
         hit_at_1=hit_at_1,
         hit_at_k=hit_at_k,
+        full_hit_at_k=full_hit_at_k,
         reciprocal_rank=mrr,
         recall_at_k=recall_at_k,
         cp_at_k=cp_at_k,
@@ -268,6 +273,7 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
             "count": 0,
             "hit_at_1": None,
             "hit_at_k": None,
+            "full_hit_at_k": None,
             "mrr": None,
             "recall_at_k": None,
             "cp_at_k": None,
@@ -279,6 +285,7 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
         "count": len(scores),
         "hit_at_1": _mean(s.hit_at_1 for s in scores),
         "hit_at_k": _mean(s.hit_at_k for s in scores),
+        "full_hit_at_k": _mean(s.full_hit_at_k for s in scores),
         "mrr": _mean(s.reciprocal_rank for s in scores),
         "recall_at_k": _mean(s.recall_at_k for s in scores),
         "cp_at_k": _mean(s.cp_at_k for s in scores),
@@ -288,19 +295,13 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
     }
 
 
-def score_cases(
+def _summarize_scores(
     cases: Sequence[EvalCase],
+    all_scores: Sequence[CaseScore],
     *,
-    k: int = 5,
-    min_overlap: float = 0.3,
-    token_counter: Callable[[str], int] = token_count,
-) -> ScoreSummary:
-    """批量算分并汇总主平均、分题型、``absent`` 误召与 ``trap`` 报告。"""
-    all_scores = [
-        score_case(case, k=k, min_overlap=min_overlap, token_counter=token_counter)
-        for case in cases
-    ]
-
+    k: int,
+    cp_denominator_note: str,
+) -> tuple[ScoreSummary, list[CaseScore]]:
     excluded_counts: Counter[str] = Counter()
     main_scores: list[CaseScore] = []
     absent_scores: list[CaseScore] = []
@@ -342,17 +343,18 @@ def score_cases(
         "trap_at_1_rate": (trap_1 / trap_total) if trap_total else None,
     }
 
-    return ScoreSummary(
+    summary = ScoreSummary(
         count=int(main_agg["count"]),
         total_cases=len(cases),
         k=k,
         hit_at_1=main_agg["hit_at_1"],
         hit_at_k=main_agg["hit_at_k"],
+        full_hit_at_k=main_agg["full_hit_at_k"],
         mrr=main_agg["mrr"],
         recall_at_k=main_agg["recall_at_k"],
         cp_at_k=main_agg["cp_at_k"],
         cr_at_k=main_agg["cr_at_k"],
-        cp_denominator_note="unique_returned_chunks_in_top_k",
+        cp_denominator_note=cp_denominator_note,
         cr_denominator_note="golden_answer_units_count",
         avg_delivered_chars=main_agg["avg_delivered_chars"],
         avg_delivered_tokens=main_agg["avg_delivered_tokens"],
@@ -361,3 +363,63 @@ def score_cases(
         absent_report=absent_report,
         trap_report=trap_report,
     )
+    return summary, main_scores
+
+
+def score_cases(
+    cases: Sequence[EvalCase],
+    *,
+    k: int = 5,
+    min_overlap: float = 0.3,
+    token_counter: Callable[[str], int] = token_count,
+) -> ScoreSummary:
+    """批量算分并汇总主平均、分题型、``absent`` 误召与 ``trap`` 报告。"""
+    all_scores = [
+        score_case(case, k=k, min_overlap=min_overlap, token_counter=token_counter)
+        for case in cases
+    ]
+    summary, _main_scores = _summarize_scores(
+        cases,
+        all_scores,
+        k=k,
+        cp_denominator_note="unique_returned_chunks_in_top_k",
+    )
+    return summary
+
+
+def score_cases_delivered(
+    cases: Sequence[EvalCase],
+    *,
+    min_k: int = 5,
+    min_overlap: float = 0.3,
+    token_counter: Callable[[str], int] = token_count,
+) -> tuple[ScoreSummary, dict[str, Any]]:
+    """对完整去重交付列表（不截断至 ``k``）算分，返回 ``(ScoreSummary, delivered_metrics)``。"""
+    if min_k < 1:
+        raise ValueError("min_k 必须大于等于 1")
+
+    all_scores = [
+        score_case(
+            case,
+            k=max(min_k, len(case.returned)),
+            min_overlap=min_overlap,
+            token_counter=token_counter,
+        )
+        for case in cases
+    ]
+    summary_k = max(min_k, max((s.cp_denominator for s in all_scores), default=min_k))
+    summary, main_scores = _summarize_scores(
+        cases,
+        all_scores,
+        k=summary_k,
+        cp_denominator_note="unique_returned_chunks_delivered",
+    )
+    delivered_metrics: dict[str, Any] = {
+        "hit_at_delivered": summary.hit_at_k,
+        "full_hit_at_delivered": summary.full_hit_at_k,
+        "recall_at_delivered": summary.recall_at_k,
+        "avg_delivered_chunks": _mean(s.cp_denominator for s in main_scores),
+        "avg_delivered_chars": summary.avg_delivered_chars,
+        "avg_delivered_tokens": summary.avg_delivered_tokens,
+    }
+    return summary, delivered_metrics

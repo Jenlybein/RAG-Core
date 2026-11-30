@@ -138,11 +138,11 @@ def create_mcp_server(
 
     @mcp.tool(name="rag_decompose")
     async def rag_decompose(kb_ids: list[str], query: str) -> dict:
-        """把复合问题拆成子问题，各查一次再合并成一份切片列表（不生成答案）。
+        """智能判定单问题直查或拆分为多条子问题并行检索，返回双视图 DecomposeData（不生成答案）。
 
-        每条结果带 matched_queries；要点与子查询原句在 metadata。约 1 次模型调用 +
-        ≤3 次检索。普通单一问题请先用 rag_retrieve。请求只有 kb_ids + query，
-        与 HTTP 的 POST /api/v1/rag/decompose 同一份实现。
+        同时提供按子查询分组、组内分数可比的 sub_results 与跨子查询轮转去重后的
+        retrieved_chunks（保留 matched_queries）。普通单一问题请先用 rag_retrieve。
+        请求只有 kb_ids + query，与 HTTP 的 POST /api/v1/rag/decompose 同一份实现。
         """
 
         db = get_async_db()

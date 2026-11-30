@@ -82,6 +82,8 @@ def _policy_row(
         retrieval_mode="vector",
         retrieval_top_k=3,
         retrieval_rerank=False,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
         # 内存假行不经过 INSERT，列的 default= 不会生效：其余位与账逐列显式写，
         # 与迁移 server_default 回填后的真实行同值。
         retrieve_allowed=True,
@@ -179,6 +181,8 @@ def test_development_snapshot_is_a_full_pro_policy_following_the_deployment() ->
 
     assert DEV_KEY_POLICY.retrieval_mode == settings.RETRIEVAL_MODE
     assert DEV_KEY_POLICY.retrieval_top_k == settings.TOP_K
+    assert DEV_KEY_POLICY.decompose_max_sub_queries == 4
+    assert DEV_KEY_POLICY.decompose_per_sub_top_k == 3
     assert (
         DEV_KEY_POLICY.retrieve_allowed,
         DEV_KEY_POLICY.rewrite_allowed,
@@ -509,6 +513,8 @@ async def test_an_active_key_resolves_to_its_tenant_policy_and_plan() -> None:
         retrieval_mode="vector",
         retrieval_top_k=3,
         retrieval_rerank=False,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
         # 授权位与三本账：假行没显式配，按迁移的 server_default 回填读出的值。
         retrieve_allowed=True,
         rewrite_allowed=False,
