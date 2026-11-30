@@ -1,9 +1,9 @@
 <script setup lang="ts">
 /**
- * 渐进式阶梯评测可视化看板（ECharts + Apple Design 层次）：
- * - 顶部 4 个关键 KPI 卡片（tabular-nums、清晰对比度）
- * - 左图：Stage 质量演进曲线（hit@1 / hit@5 / MRR / R@K）
- * - 右图：代价权衡双轴图（平均交付 Token 柱状 + P95 延迟折线）
+ * 渐进式阶梯评测可视化看板（ECharts + 自适应主题令牌）：
+ * - 顶部 4 个克制清晰的 KPI 卡片（跟随系统浅/深色令牌）
+ * - 左图：Stage 质量演进平滑折线（hit@1 / hit@K / MRR / R@K）
+ * - 右图：代价权衡双轴图（平均交付 Token 渐变柱 + P95 延迟折线）
  */
 import * as echarts from 'echarts'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -78,9 +78,21 @@ function reducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+function readCssRgb(varName: string, fallback: string): string {
+  if (typeof window === 'undefined') return fallback
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim()
+  if (!raw) return fallback
+  const parts = raw.split(/\s+/).join(', ')
+  return `rgb(${parts})`
+}
+
 function renderCharts(): void {
   if (!props.stages.length) return
   const animate = !reducedMotion()
+  const inkColor = readCssRgb('--c-ink', '#1e293b')
+  const mutedColor = readCssRgb('--c-muted', '#64748b')
+  const lineColor = readCssRgb('--c-line', '#e2e8f0')
+
   const labels = props.stages.map((s) => s.stage)
   const hit1Data = props.stages.map((s) => Number(((s.summary?.ranking?.hit_at_1 ?? 0) * 100).toFixed(2)))
   const hitKData = props.stages.map((s) => {
@@ -108,34 +120,37 @@ function renderCharts(): void {
     qualityChart.setOption(
       {
         animation: animate,
-        animationDuration: 380,
+        animationDuration: 360,
         tooltip: {
           trigger: 'axis',
           valueFormatter: (val: unknown) => `${val}%`,
         },
         legend: {
           top: 0,
-          textStyle: { fontSize: 11, color: '#6b7280' },
+          icon: 'circle',
+          itemWidth: 8,
+          itemHeight: 8,
+          textStyle: { fontSize: 11, color: mutedColor },
         },
         grid: { left: 42, right: 16, top: 36, bottom: 26 },
         xAxis: {
           type: 'category',
           data: labels,
-          axisLine: { lineStyle: { color: '#e5e7eb' } },
-          axisLabel: { color: '#6b7280', fontSize: 11 },
+          axisLine: { lineStyle: { color: lineColor } },
+          axisLabel: { color: mutedColor, fontSize: 11 },
         },
         yAxis: {
           type: 'value',
           min: (v: { min: number }) => Math.max(0, Math.floor((v.min - 5) / 5) * 5),
           max: 100,
-          axisLabel: { formatter: '{value}%', color: '#6b7280', fontSize: 11 },
-          splitLine: { lineStyle: { color: 'rgba(148,163,184,0.16)' } },
+          axisLabel: { formatter: '{value}%', color: mutedColor, fontSize: 11 },
+          splitLine: { lineStyle: { color: 'rgba(148, 163, 184, 0.14)' } },
         },
         series: [
-          { name: 'hit@1', type: 'line', smooth: true, symbolSize: 6, data: hit1Data, itemStyle: { color: '#0071e3' } },
-          { name: `hit@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, data: hitKData, itemStyle: { color: '#34c759' } },
-          { name: 'MRR', type: 'line', smooth: true, symbolSize: 6, data: mrrData, itemStyle: { color: '#af52de' } },
-          { name: `R@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, data: recallData, itemStyle: { color: '#ff9500' } },
+          { name: 'hit@1', type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: hit1Data, itemStyle: { color: '#2563eb' } },
+          { name: `hit@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: hitKData, itemStyle: { color: '#0d9488' } },
+          { name: 'MRR', type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: mrrData, itemStyle: { color: '#6366f1' } },
+          { name: `R@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: recallData, itemStyle: { color: '#d97706' } },
         ],
       },
       true,
@@ -149,32 +164,35 @@ function renderCharts(): void {
     costChart.setOption(
       {
         animation: animate,
-        animationDuration: 380,
+        animationDuration: 360,
         tooltip: { trigger: 'axis' },
         legend: {
           top: 0,
-          textStyle: { fontSize: 11, color: '#6b7280' },
+          icon: 'circle',
+          itemWidth: 8,
+          itemHeight: 8,
+          textStyle: { fontSize: 11, color: mutedColor },
         },
         grid: { left: 52, right: 54, top: 36, bottom: 26 },
         xAxis: {
           type: 'category',
           data: labels,
-          axisLine: { lineStyle: { color: '#e5e7eb' } },
-          axisLabel: { color: '#6b7280', fontSize: 11 },
+          axisLine: { lineStyle: { color: lineColor } },
+          axisLabel: { color: mutedColor, fontSize: 11 },
         },
         yAxis: [
           {
             type: 'value',
             name: 'Token',
-            nameTextStyle: { color: '#6b7280', fontSize: 10 },
-            axisLabel: { color: '#6b7280', fontSize: 11 },
-            splitLine: { lineStyle: { color: 'rgba(148,163,184,0.16)' } },
+            nameTextStyle: { color: mutedColor, fontSize: 10 },
+            axisLabel: { color: mutedColor, fontSize: 11 },
+            splitLine: { lineStyle: { color: 'rgba(148, 163, 184, 0.14)' } },
           },
           {
             type: 'value',
             name: 'P95 (ms)',
-            nameTextStyle: { color: '#6b7280', fontSize: 10 },
-            axisLabel: { color: '#6b7280', fontSize: 11 },
+            nameTextStyle: { color: mutedColor, fontSize: 10 },
+            axisLabel: { color: mutedColor, fontSize: 11 },
             splitLine: { show: false },
           },
         ],
@@ -182,8 +200,14 @@ function renderCharts(): void {
           {
             name: '平均交付 Token',
             type: 'bar',
-            barMaxWidth: 28,
-            itemStyle: { color: 'rgba(0, 113, 227, 0.72)', borderRadius: [6, 6, 0, 0] },
+            barMaxWidth: 26,
+            itemStyle: {
+              borderRadius: [6, 6, 0, 0],
+              color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                { offset: 0, color: 'rgba(99, 102, 241, 0.65)' },
+                { offset: 1, color: 'rgba(99, 102, 241, 0.18)' },
+              ]),
+            },
             data: tokenData,
           },
           {
@@ -192,10 +216,12 @@ function renderCharts(): void {
             yAxisIndex: 1,
             smooth: true,
             symbolSize: 6,
-            itemStyle: { color: '#ff3b30' },
+            lineStyle: { width: 2.2 },
+            itemStyle: { color: '#e11d48' },
             data: p95Data,
           },
         ],
+        textStyle: { color: inkColor },
       },
       true,
     )
@@ -235,43 +261,55 @@ onUnmounted(() => {
   <div v-if="stages.length > 0" class="space-y-4">
     <p
       v-if="partial"
-      class="rounded-control border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
+      class="rounded-control border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-ink"
     >
       该跑批尚未全部完成，当前展示已完成阶段（{{ stages.length }}<span v-if="plannedCount"> / {{ plannedCount }}</span> 个阶段）的实测效果。
     </p>
 
-    <!-- Apple-style KPI 卡片 -->
+    <!-- 克制的 Apple 风格 KPI 卡片（跟随浅/深色主题令牌） -->
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      <div class="apple-kpi-card">
-        <p class="apple-kpi-label">最佳 hit@1</p>
-        <p class="apple-kpi-value text-[#0071e3]">{{ pct(bestMetrics.bestHit1?.val) }}</p>
-        <p class="apple-kpi-sub">{{ bestMetrics.bestHit1?.stage ?? '—' }}</p>
+      <div class="kpi-card">
+        <div class="flex items-center gap-1.5">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#2563eb]" />
+          <p class="kpi-label">最佳 hit@1</p>
+        </div>
+        <p class="kpi-value">{{ pct(bestMetrics.bestHit1?.val) }}</p>
+        <p class="kpi-sub">{{ bestMetrics.bestHit1?.stage ?? '—' }}</p>
       </div>
-      <div class="apple-kpi-card">
-        <p class="apple-kpi-label">最佳 hit@{{ kValue }}</p>
-        <p class="apple-kpi-value text-[#34c759]">{{ pct(bestMetrics.bestHitK?.val) }}</p>
-        <p class="apple-kpi-sub">{{ bestMetrics.bestHitK?.stage ?? '—' }}</p>
+      <div class="kpi-card">
+        <div class="flex items-center gap-1.5">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#0d9488]" />
+          <p class="kpi-label">最佳 hit@{{ kValue }}</p>
+        </div>
+        <p class="kpi-value">{{ pct(bestMetrics.bestHitK?.val) }}</p>
+        <p class="kpi-sub">{{ bestMetrics.bestHitK?.stage ?? '—' }}</p>
       </div>
-      <div class="apple-kpi-card">
-        <p class="apple-kpi-label">最佳 MRR</p>
-        <p class="apple-kpi-value text-[#af52de]">{{ pct(bestMetrics.bestMrr?.val) }}</p>
-        <p class="apple-kpi-sub">{{ bestMetrics.bestMrr?.stage ?? '—' }}</p>
+      <div class="kpi-card">
+        <div class="flex items-center gap-1.5">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#6366f1]" />
+          <p class="kpi-label">最佳 MRR</p>
+        </div>
+        <p class="kpi-value">{{ pct(bestMetrics.bestMrr?.val) }}</p>
+        <p class="kpi-sub">{{ bestMetrics.bestMrr?.stage ?? '—' }}</p>
       </div>
-      <div class="apple-kpi-card">
-        <p class="apple-kpi-label">最低平均交付 Token</p>
-        <p class="apple-kpi-value">{{ bestMetrics.minTokens ? Math.round(bestMetrics.minTokens.val) : '—' }}</p>
-        <p class="apple-kpi-sub">{{ bestMetrics.minTokens?.stage ?? '—' }}</p>
+      <div class="kpi-card">
+        <div class="flex items-center gap-1.5">
+          <span class="h-1.5 w-1.5 rounded-full bg-[#64748b]" />
+          <p class="kpi-label">最低平均交付 Token</p>
+        </div>
+        <p class="kpi-value">{{ bestMetrics.minTokens ? Math.round(bestMetrics.minTokens.val) : '—' }}</p>
+        <p class="kpi-sub">{{ bestMetrics.minTokens?.stage ?? '—' }}</p>
       </div>
     </div>
 
     <!-- ECharts 双图 -->
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
-      <div class="apple-chart-panel">
-        <h4 class="apple-chart-title">质量演进曲线（Stage 对比）</h4>
+      <div class="chart-panel">
+        <h4 class="chart-title">质量演进曲线（Stage 对比）</h4>
         <div ref="qualityChartRef" class="h-60 w-full" />
       </div>
-      <div class="apple-chart-panel">
-        <h4 class="apple-chart-title">代价权衡（交付 Token vs P95 延迟）</h4>
+      <div class="chart-panel">
+        <h4 class="chart-title">代价权衡（交付 Token vs P95 延迟）</h4>
         <div ref="costChartRef" class="h-60 w-full" />
       </div>
     </div>
@@ -279,68 +317,63 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.apple-kpi-card {
+.kpi-card {
   border-radius: 12px;
-  border: 1px solid var(--color-line, rgba(148, 163, 184, 0.22));
-  background: rgba(255, 255, 255, 0.6);
-  backdrop-filter: blur(12px);
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-surface-sunken) / 0.65);
   padding: 12px 14px;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease;
 }
 
-.apple-kpi-card:active {
+.kpi-card:hover {
+  border-color: rgb(var(--c-line-strong));
+}
+
+.kpi-card:active {
   transform: scale(0.985);
 }
 
-.apple-kpi-label {
+.kpi-label {
   font-size: 11px;
   letter-spacing: 0.01em;
-  color: var(--color-muted, #6b7280);
+  color: rgb(var(--c-muted));
 }
 
-.apple-kpi-value {
-  margin-top: 4px;
+.kpi-value {
+  margin-top: 6px;
   font-size: 24px;
   font-weight: 600;
   line-height: 1.1;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
+  color: rgb(var(--c-ink));
 }
 
-.apple-kpi-sub {
+.kpi-sub {
   margin-top: 4px;
   font-size: 11px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  color: var(--color-muted, #6b7280);
+  color: rgb(var(--c-muted));
 }
 
-.apple-chart-panel {
+.chart-panel {
   border-radius: 14px;
-  border: 1px solid var(--color-line, rgba(148, 163, 184, 0.22));
-  background: rgba(255, 255, 255, 0.55);
-  backdrop-filter: blur(14px);
+  border: 1px solid rgb(var(--c-line));
+  background: rgb(var(--c-surface-sunken) / 0.5);
   padding: 14px 16px 10px;
 }
 
-.apple-chart-title {
+.chart-title {
   margin-bottom: 8px;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--color-ink, #111827);
+  color: rgb(var(--c-ink));
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .apple-kpi-card {
+  .kpi-card {
     transition: none;
-  }
-}
-
-@media (prefers-reduced-transparency: reduce) {
-  .apple-kpi-card,
-  .apple-chart-panel {
-    backdrop-filter: none;
-    background: var(--color-surface, #ffffff);
   }
 }
 </style>

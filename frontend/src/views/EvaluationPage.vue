@@ -291,6 +291,13 @@ const baselineSubmittingId = ref<string | null>(null)
 const resumingRunId = ref<string | null>(null)
 const cancellingRunId = ref<string | null>(null)
 const reportDownloadingId = ref<string | null>(null)
+const detailDialogOpen = ref(false)
+const detailRun = ref<EvalRunItem | null>(null)
+
+function openRunDetail(run: EvalRunItem): void {
+  detailRun.value = run
+  detailDialogOpen.value = true
+}
 
 const compareOverallRows = computed(() => {
   if (!compareResult.value?.comparable || !compareResult.value.overall_delta) return []
@@ -674,22 +681,36 @@ onUnmounted(() => {
             </p>
 
             <div v-if="activeRun" class="space-y-3 border-t border-line pt-4">
-              <div class="flex flex-wrap items-center gap-4 text-sm">
-                <span class="font-mono text-muted">{{ activeRun.id }}</span>
-                <span class="font-medium text-ink">{{ activeRun.status }}</span>
-                <span v-if="activeRun.progress?.current_stage" class="text-muted">
-                  当前阶段: <span class="font-mono text-ink">{{ activeRun.progress.current_stage }}</span>
-                </span>
-                <el-button
-                  v-if="!EVAL_RUN_TERMINAL.has(activeRun.status)"
-                  size="small"
-                  type="danger"
-                  plain
-                  :loading="cancellingRunId === activeRun.id"
-                  @click="handleCancelRun(activeRun.id)"
-                >
-                  中断
-                </el-button>
+              <div class="flex flex-wrap items-center justify-between gap-3 text-sm">
+                <div class="flex flex-wrap items-center gap-3">
+                  <span class="font-mono text-muted">{{ activeRun.id }}</span>
+                  <el-tag size="small" :type="activeRun.status === 'ok' ? 'success' : activeRun.status === 'failed' ? 'danger' : 'info'">
+                    {{ activeRun.status }}
+                  </el-tag>
+                  <span v-if="activeRun.progress?.current_stage" class="text-muted">
+                    当前阶段: <span class="font-mono text-ink">{{ activeRun.progress.current_stage }}</span>
+                  </span>
+                </div>
+                <div class="flex items-center gap-2">
+                  <el-button
+                    v-if="!EVAL_RUN_TERMINAL.has(activeRun.status)"
+                    size="small"
+                    type="danger"
+                    plain
+                    :loading="cancellingRunId === activeRun.id"
+                    @click="handleCancelRun(activeRun.id)"
+                  >
+                    中断
+                  </el-button>
+                  <el-button
+                    v-if="activeRun.summary_metrics?.stages_detail?.length || activeRun.summary_metrics?.summary"
+                    size="small"
+                    plain
+                    @click="openRunDetail(activeRun)"
+                  >
+                    查看详情与图表
+                  </el-button>
+                </div>
               </div>
               <div v-if="activeRun.progress && !EVAL_RUN_TERMINAL.has(activeRun.status)" class="space-y-1">
                 <p class="text-xs text-muted">
@@ -701,84 +722,9 @@ onUnmounted(() => {
                   :show-text="false"
                 />
               </div>
-              <p v-if="activeRun.error" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              <p v-if="activeRun.error" class="rounded-control border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600">
                 {{ activeRun.error }}
               </p>
-
-              <!-- ECharts + Apple Design 阶梯效果看板（支持部分完成展示） -->
-              <EvalCharts
-                v-if="activeRun.summary_metrics?.stages_detail?.length"
-                :stages="activeRun.summary_metrics.stages_detail"
-                :partial="Boolean(activeRun.summary_metrics?.partial) || activeRun.status === 'failed'"
-                :planned-count="activeRun.stages?.length"
-              />
-
-              <!-- Suite R 汇总指标 -->
-              <div
-                v-if="activeRun.run_type === 'suite_r' && activeRun.summary_metrics?.summary"
-                class="grid grid-cols-2 gap-4 sm:grid-cols-6"
-              >
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.false_gap_rate) }}</p>
-                  <p class="metric-label">假缺口率 (A)</p>
-                </div>
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.gap_detection_rate) }}</p>
-                  <p class="metric-label">缺口检出率 (B)</p>
-                </div>
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.noise_robustness_rate) }}</p>
-                  <p class="metric-label">抗干扰率 (C)</p>
-                </div>
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.unknown_rate) }}</p>
-                  <p class="metric-label">unknown 率</p>
-                </div>
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.invalid_rate) }}</p>
-                  <p class="metric-label">判定作废率</p>
-                </div>
-                <div>
-                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.citation_traceability_rate) }}</p>
-                  <p class="metric-label">引用回溯率</p>
-                </div>
-              </div>
-
-              <!-- 汇总指标表 -->
-              <el-table
-                v-if="activeRun.summary_metrics?.stages_detail?.length"
-                :data="activeRun.summary_metrics.stages_detail"
-                size="small"
-              >
-                <el-table-column prop="stage" label="阶段" width="80" />
-                <el-table-column prop="split_strategy" label="切块" width="90" />
-                <el-table-column label="hit@1" width="75">
-                  <template #default="{ row }">{{ fmtMetric(row.summary.ranking.hit_at_1) }}</template>
-                </el-table-column>
-                <el-table-column label="MRR" width="75">
-                  <template #default="{ row }">{{ fmtMetric(row.summary.ranking.mrr) }}</template>
-                </el-table-column>
-                <el-table-column label="CP@K" width="75">
-                  <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cp_at_${row.summary.k}`]) }}</template>
-                </el-table-column>
-                <el-table-column label="CR@K" width="75">
-                  <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cr_at_${row.summary.k}`]) }}</template>
-                </el-table-column>
-                <el-table-column label="交付字符/Token" width="130">
-                  <template #default="{ row }">
-                    {{ fmtMetric(row.summary.delivered_volume.avg_delivered_chars, 0) }} /
-                    {{ fmtMetric(row.summary.delivered_volume.avg_delivered_tokens, 0) }}
-                  </template>
-                </el-table-column>
-                <el-table-column label="P50/P95(ms)" width="120">
-                  <template #default="{ row }">
-                    {{ fmtMetric(row.operational.p50_ms, 1) }} / {{ fmtMetric(row.operational.p95_ms, 1) }}
-                  </template>
-                </el-table-column>
-                <el-table-column label="成本(USD)" width="100">
-                  <template #default="{ row }">${{ fmtMetric(row.operational.estimated_cost_usd, 5) }}</template>
-                </el-table-column>
-              </el-table>
             </div>
           </section>
 
@@ -907,7 +853,7 @@ onUnmounted(() => {
                 <el-table-column label="操作" width="260" align="right">
                   <template #default="{ row }">
                     <div class="flex items-center justify-end gap-2">
-                      <el-button link size="small" type="primary" @click="activeRun = row as EvalRunItem">查看</el-button>
+                      <el-button link size="small" type="primary" @click="openRunDetail(row as EvalRunItem)">查看</el-button>
                       <el-button
                         v-if="row.status === 'queued' || row.status === 'running'"
                         link
@@ -1145,6 +1091,150 @@ onUnmounted(() => {
         这一轮没有报告文件。
       </p>
       <div v-else class="max-h-[60vh] overflow-auto rounded-control bg-surface px-4 py-3" v-html="renderedReport" />
+    </el-dialog>
+
+    <!-- 评测详情弹窗（KPI + ECharts + 阶段指标表） -->
+    <el-dialog
+      v-model="detailDialogOpen"
+      append-to-body
+      :title="detailRun ? `评测详情 · ${detailRun.id}` : '评测详情'"
+      width="min(1080px, 94vw)"
+    >
+      <div v-if="detailRun" class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line pb-3 text-sm">
+          <div class="flex flex-wrap items-center gap-3">
+            <span class="font-mono text-xs text-muted">{{ detailRun.dataset_id }}</span>
+            <el-tag size="small" :type="detailRun.status === 'ok' ? 'success' : detailRun.status === 'failed' ? 'danger' : 'info'">
+              {{ detailRun.status }}
+            </el-tag>
+            <el-tag v-if="detailRun.is_baseline" size="small" type="success">当前基线</el-tag>
+            <span v-if="detailRun.progress" class="text-xs text-muted">
+              进度 {{ detailRun.progress.done }} / {{ detailRun.progress.total }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <el-button
+              v-if="detailRun.status === 'failed'"
+              size="small"
+              type="warning"
+              plain
+              :loading="resumingRunId === detailRun.id"
+              @click="handleResumeRun(detailRun.id); detailDialogOpen = false"
+            >
+              续跑
+            </el-button>
+            <el-button
+              size="small"
+              plain
+              :disabled="detailRun.status !== 'ok' && detailRun.status !== 'failed'"
+              @click="openEvalReport(detailRun.id)"
+            >
+              Markdown 报告
+            </el-button>
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="detailRun.status !== 'ok' && detailRun.status !== 'failed'"
+              :loading="reportDownloadingId === detailRun.id"
+              @click="handleDownloadEvalReport(detailRun.id)"
+            >
+              下载报告
+            </el-button>
+          </div>
+        </div>
+
+        <p v-if="detailRun.error" class="rounded-control border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-600">
+          {{ detailRun.error }}
+        </p>
+
+        <EvalCharts
+          v-if="detailRun.summary_metrics?.stages_detail?.length"
+          :stages="detailRun.summary_metrics.stages_detail"
+          :partial="Boolean(detailRun.summary_metrics?.partial) || detailRun.status === 'failed'"
+          :planned-count="detailRun.stages?.length"
+        />
+
+        <!-- Suite R 汇总指标 -->
+        <div
+          v-if="detailRun.run_type === 'suite_r' && detailRun.summary_metrics?.summary"
+          class="grid grid-cols-2 gap-4 sm:grid-cols-6"
+        >
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.false_gap_rate) }}</p>
+            <p class="metric-label">假缺口率 (A)</p>
+          </div>
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.gap_detection_rate) }}</p>
+            <p class="metric-label">缺口检出率 (B)</p>
+          </div>
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.noise_robustness_rate) }}</p>
+            <p class="metric-label">抗干扰率 (C)</p>
+          </div>
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.unknown_rate) }}</p>
+            <p class="metric-label">unknown 率</p>
+          </div>
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.invalid_rate) }}</p>
+            <p class="metric-label">判定作废率</p>
+          </div>
+          <div>
+            <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.citation_traceability_rate) }}</p>
+            <p class="metric-label">引用回溯率</p>
+          </div>
+        </div>
+
+        <!-- 汇总指标表 -->
+        <el-table
+          v-if="detailRun.summary_metrics?.stages_detail?.length"
+          :data="detailRun.summary_metrics.stages_detail"
+          size="small"
+        >
+          <el-table-column prop="stage" label="阶段" width="80" />
+          <el-table-column prop="split_strategy" label="切块" width="90" />
+          <el-table-column label="hit@1" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.ranking.hit_at_1) }}</template>
+          </el-table-column>
+          <el-table-column label="hit@K" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.ranking[`hit_at_${row.summary.k}`] ?? row.summary.ranking.hit_at_k) }}</template>
+          </el-table-column>
+          <el-table-column label="MRR" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.ranking.mrr) }}</template>
+          </el-table-column>
+          <el-table-column label="R@K" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.ranking[`recall_at_${row.summary.k}`] ?? row.summary.ranking.recall_at_k) }}</template>
+          </el-table-column>
+          <el-table-column label="CP@K" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cp_at_${row.summary.k}`]) }}</template>
+          </el-table-column>
+          <el-table-column label="CR@K" width="75">
+            <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cr_at_${row.summary.k}`]) }}</template>
+          </el-table-column>
+          <el-table-column label="交付字符/Token" width="130">
+            <template #default="{ row }">
+              {{ fmtMetric(row.summary.delivered_volume.avg_delivered_chars, 0) }} /
+              {{ fmtMetric(row.summary.delivered_volume.avg_delivered_tokens, 0) }}
+            </template>
+          </el-table-column>
+          <el-table-column label="P50/P95(ms)" width="120">
+            <template #default="{ row }">
+              {{ fmtMetric(row.operational.p50_ms, 1) }} / {{ fmtMetric(row.operational.p95_ms, 1) }}
+            </template>
+          </el-table-column>
+          <el-table-column label="成本(USD)" width="100">
+            <template #default="{ row }">${{ fmtMetric(row.operational.estimated_cost_usd, 5) }}</template>
+          </el-table-column>
+        </el-table>
+
+        <p
+          v-if="!detailRun.summary_metrics?.stages_detail?.length && !detailRun.summary_metrics?.summary"
+          class="text-sm text-muted"
+        >
+          当前暂无已完成阶段的评测数据。
+        </p>
+      </div>
     </el-dialog>
   </section>
 </template>
