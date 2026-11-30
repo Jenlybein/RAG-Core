@@ -105,7 +105,10 @@ def _unit_rows_statement(
     document_ids: list[str],
     units: Sequence[tuple[str, int]],
 ) -> Select[tuple[str, str, int, int, str, str, str, int]]:
-    """折叠取一节段：按 h2 级章节路径**加节段号**取该单元下的全部切片。
+    """折叠取叶子节段：按精确 ``(heading_path, section_part)`` 取该单元下的全部切片（#236）。
+
+    **绝不用 ``LIKE`` 前缀匹配**：同一 ``h2`` 下有多个 ``h3`` 时，前缀匹配会把兄弟 ``h3``
+    一并拉出来造成覆盖或串节；叶子节折叠只取命中的精确叶子节路径与对应节段号。
 
     **只取当前稿的行**（#174）：漏掉这条条件的症状最隐蔽——命中片是当前稿的，折出来的
     整节却拼上了旧稿的句子，「一半旧稿一半新稿」，而结果看起来完全正常。
@@ -117,12 +120,8 @@ def _unit_rows_statement(
     heading = Chunk.meta["heading_path"].astext
     # ``coalesce(section_part, 0)``：老行没有这个键，它们属于第 0 段。
     section_part = func.coalesce(Chunk.meta["section_part"].astext.cast(Integer), 0)
-    clauses = []
-    for path, part in units:
-        path_clause = or_(heading == path, heading.like(f"{path} > %"))
-        # 每个单元是「路径 AND 节段号」，单元之间 OR：否则 A 的第 1 段会把 B 的第 0 段
-        # 也一并取回来，折出来的正文就是两节的混合体。
-        clauses.append(and_(path_clause, section_part == part))
+    # 每个单元是「精确路径 AND 节段号」，单元之间 OR：既不跨节段合并，也不拉入兄弟 h3。
+    clauses = [and_(heading == path, section_part == part) for path, part in units]
     stmt = _join_documents(
         select(
             Chunk.document_id,
@@ -256,6 +255,60 @@ async def fetch_parent_rows(
     for document_id, path, _index, content in rows:
         parents.setdefault((str(document_id), str(path)), []).append(str(content or ""))
     return parents
+
+
+def build_neighbor_rows_statement(
+    *,
+    tenant_id: str,
+    targets: Sequence[tuple[str, int]],
+) -> Select[tuple[str, int, str, str]]:
+    """无标题 / ``size`` 固定切块在开启折叠时的 ``±1`` 邻居查询（#236）。
+
+    按 ``(document_id, chunk_index ∈ [idx-1, idx+1])`` 精确圈定相邻切片，
+    同样强制 ``current_draft_filter()`` 与 ``current_generation_filter()``，
+    按文档内 ``chunk_index`` 升序返回。
+    """
+
+    chunk_index = Chunk.meta["chunk_index"].astext.cast(Integer)
+    clauses = [
+        and_(
+            Chunk.document_id == str(doc_id),
+            chunk_index >= max(0, int(idx) - 1),
+            chunk_index <= int(idx) + 1,
+        )
+        for doc_id, idx in sorted({(str(d), int(i)) for d, i in targets})
+    ]
+    return (
+        _join_documents(select(Chunk.document_id, chunk_index, Chunk.content, Chunk.id))
+        .where(
+            Chunk.tenant_id == tenant_id,
+            or_(*clauses),
+            current_draft_filter(),
+            current_generation_filter(),
+        )
+        .order_by(Chunk.document_id, chunk_index, Chunk.id)
+    )
+
+
+async def fetch_neighbor_rows(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    targets: Sequence[tuple[str, int]],
+) -> dict[str, list[tuple[int, str, str]]]:
+    """返回 ``{document_id: [(chunk_index, content, chunk_id), ...]}``，供无标题 ``±1`` 窗口装配。"""
+
+    if not targets:
+        return {}
+    rows = (
+        await db.execute(build_neighbor_rows_statement(tenant_id=tenant_id, targets=targets))
+    ).all()
+    grouped: dict[str, list[tuple[int, str, str]]] = {}
+    for document_id, index, content, chunk_id in rows:
+        grouped.setdefault(str(document_id), []).append(
+            (int(index or 0), str(content or ""), str(chunk_id))
+        )
+    return grouped
 
 
 def _count_by_kb_ids_statement(

@@ -530,11 +530,12 @@ class _StaleSession:
     """
 
     def __init__(self) -> None:
+        self.calls = 0
         self.unit_queries = 0
 
     async def execute(self, statement: Any) -> Any:
-        text = str(statement)
-        if "LIKE" in text:
+        self.calls += 1
+        if self.calls > 1:
             self.unit_queries += 1
         return SimpleNamespace(all=lambda: [], scalar_one=lambda: 0)
 
