@@ -1194,36 +1194,81 @@ onUnmounted(() => {
         >
           <el-table-column prop="stage" label="阶段" width="80" />
           <el-table-column prop="split_strategy" label="切块" width="90" />
-          <el-table-column label="hit@1" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="首条即命中金标答案单元的题目占比（越高越好）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">hit@1</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.ranking.hit_at_1) }}</template>
           </el-table-column>
-          <el-table-column label="hit@K" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="Top-K 内至少命中 1 个金标答案单元的题目占比（Top-K 命中率）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">hit@K</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.ranking[`hit_at_${row.summary.k}`] ?? row.summary.ranking.hit_at_k) }}</template>
           </el-table-column>
-          <el-table-column label="MRR" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="首个命中位置的倒数均值（第 1 名=1.0，第 2 名=0.5，越高越好）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">MRR</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.ranking.mrr) }}</template>
           </el-table-column>
-          <el-table-column label="R@K" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="前 K 条召回的金标答案单元数 / 标注单元总数（答案单元召回率）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">R@K</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.ranking[`recall_at_${row.summary.k}`] ?? row.summary.ranking.recall_at_k) }}</template>
           </el-table-column>
-          <el-table-column label="CP@K" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="集合门禁精确率：命中标注的返回去重片数 / 返回条数（因每题通常仅 1~2 条金标，Top-5 上限约 0.24，请勿与 hit@K 混淆）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">CP@K</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cp_at_${row.summary.k}`]) }}</template>
           </el-table-column>
-          <el-table-column label="CR@K" width="75">
+          <el-table-column width="75">
+            <template #header>
+              <el-tooltip content="集合门禁召回率：命中的金标答案单元数 / 标注答案单元总数" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">CR@K</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cr_at_${row.summary.k}`]) }}</template>
           </el-table-column>
-          <el-table-column label="交付字符/Token" width="130">
+          <el-table-column width="130">
+            <template #header>
+              <el-tooltip content="单次请求最终交付给下游切片的平均总字符数 / 总 Token 数（用于量化 small2big 膨胀代价）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">交付字符/Token</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">
               {{ fmtMetric(row.summary.delivered_volume.avg_delivered_chars, 0) }} /
               {{ fmtMetric(row.summary.delivered_volume.avg_delivered_tokens, 0) }}
             </template>
           </el-table-column>
-          <el-table-column label="P50/P95(ms)" width="120">
+          <el-table-column width="120">
+            <template #header>
+              <el-tooltip content="端到端检索耗时第 50 / 第 95 百分位（毫秒）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">P50/P95(ms)</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">
               {{ fmtMetric(row.operational.p50_ms, 1) }} / {{ fmtMetric(row.operational.p95_ms, 1) }}
             </template>
           </el-table-column>
-          <el-table-column label="成本(USD)" width="100">
+          <el-table-column width="100">
+            <template #header>
+              <el-tooltip content="本阶段全题库按实际 Embedding / Rerank / LLM 调用次数估算的总费用（美元）" placement="top">
+                <span class="cursor-help border-b border-dashed border-muted/50">成本(USD)</span>
+              </el-tooltip>
+            </template>
             <template #default="{ row }">${{ fmtMetric(row.operational.estimated_cost_usd, 5) }}</template>
           </el-table-column>
         </el-table>

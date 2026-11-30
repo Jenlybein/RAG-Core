@@ -78,6 +78,20 @@ function reducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
+const METRIC_HINTS: Record<string, string> = {
+  'hit@1': '首条即命中金标答案单元的题目占比（越高越好）',
+  MRR: '首个命中位置的倒数均值（第 1 名=1.0，第 2 名=0.5，越高越好）',
+  '平均交付 Token': '单次检索最终返回给下游的全部切片平均总 Token 数（量化上下文体积与 small2big 代价）',
+  'P95 延迟 (ms)': '95% 的请求都能在该耗时内完成（端到端检索延迟第 95 百分位，毫秒）',
+}
+
+function legendHint(name: string): string {
+  if (METRIC_HINTS[name]) return METRIC_HINTS[name]
+  if (name.startsWith('hit@')) return `前 ${kValue.value} 条结果中至少命中 1 个金标答案单元的题目占比（Top-${kValue.value} 命中率）`
+  if (name.startsWith('R@')) return `前 ${kValue.value} 条结果召回的金标答案单元数 / 标注单元总数（答案单元召回率）`
+  return name
+}
+
 function readCssRgb(varName: string, fallback: string): string {
   if (typeof window === 'undefined') return fallback
   const raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim()
@@ -131,6 +145,12 @@ function renderCharts(): void {
           itemWidth: 8,
           itemHeight: 8,
           textStyle: { fontSize: 11, color: mutedColor },
+          tooltip: {
+            show: true,
+            confine: true,
+            formatter: (params: { name?: string }) =>
+              `<b>${params.name ?? ''}</b><br/>${legendHint(params.name ?? '')}`,
+          },
         },
         grid: { left: 42, right: 16, top: 36, bottom: 26 },
         xAxis: {
@@ -172,6 +192,12 @@ function renderCharts(): void {
           itemWidth: 8,
           itemHeight: 8,
           textStyle: { fontSize: 11, color: mutedColor },
+          tooltip: {
+            show: true,
+            confine: true,
+            formatter: (params: { name?: string }) =>
+              `<b>${params.name ?? ''}</b><br/>${legendHint(params.name ?? '')}`,
+          },
         },
         grid: { left: 52, right: 54, top: 36, bottom: 26 },
         xAxis: {
