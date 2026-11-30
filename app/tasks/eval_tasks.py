@@ -262,4 +262,10 @@ async def execute_eval_run(
 def run_eval_task(self, *, run_id: str) -> dict[str, Any]:
     """Celery 任务入口：在 Worker 常驻事件循环中执行评测跑批。"""
 
+    from app.providers.factory import set_role_resolver
+    from app.services import model_config_service, runtime_settings
+
+    # Worker 进程不经过 FastAPI 中间件与 lifespan，必须同步加载控制台保存的运行时配置与模型角色解析器。
+    runtime_settings.ensure_runtime_overrides()
+    set_role_resolver(model_config_service.role_endpoint)
     return run_in_worker_loop(lambda: execute_eval_run(run_id=run_id))
