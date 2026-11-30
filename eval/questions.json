@@ -1,6 +1,6 @@
 {
   "_readme": [
-    "137 道评测题 + 人工标注的相关切片，按题型分类（type），共 12 种题型。",
+    "171 道评测题 + 人工标注的相关切片，按题型分类（type），共 16 种题型（原 137 题逐字保留 + #240 追加 34 道改写专项题）。",
     "标签格式是 (document, heading_path)，document 是 eval/corpus/ 下的文件名去掉扩展名；",
     "heading_path 是切块器产出的章节路径（h1/h2 用 ' > ' 连接）。脚本会在索引完成之后用",
     "真实切片元数据解析标签：0 片当场失败（标注写错），一节多片则全部纳入相关集合 ——",
@@ -18,7 +18,11 @@
     "- absent：库里确实没有的主题；不计入主平均，单独报误召。",
     "- false_premise：问题前提本身不成立；不计入主平均。",
     "- counterfactual：反事实问法，考不把「没发生过的事」当命中。",
-    "共 12 种题型；k=5：P@5 / R@5 / MRR / R@1 都在这个预算下算。",
+    "- noisy_context：80–150 字真实工单/群聊噪音夹带语料干扰项，考去噪提炼主诉求（#240 新增 10 题）。",
+    "- symptom_to_term：零词面重叠的口语现象描述，考口语现象向书面术语映射（#240 新增 10 题）。",
+    "- jargon_cross_lang：中英混杂的工程与运维缩写问法，考跨语种术语归一化（#240 新增 8 题）。",
+    "- implicit_constraint：绕弯询问例外、免责、互斥与口径区分，考保留隐含限定与否定约束（#240 新增 6 题）。",
+    "共 16 种题型；k=5：P@5 / R@5 / MRR / R@1 都在这个预算下算。",
     "✅ 已修（#62）：切块策略改细之后，一个 heading_path 下会有整表片 + 行级片、",
     "或超长节按窗口切成多片；标注本来就是按节写的，脚本现在把这些片全部解析为相关，",
     "0 片仍当场 SystemExit。离线守卫：tests/test_eval_label_resolution.py。"
@@ -2310,6 +2314,482 @@
         }
       ],
       "note": "路径 2 段。答案是「不报错，丢掉重排结果并标记 degraded」。（h3 边界生效后重标：「重排超时不返回错误而是降级」写在重排的超时后的行为小节）"
+    },
+    {
+      "id": "q138",
+      "type": "noisy_context",
+      "query": "你好，我们上个月华东门店退租了两台增强款设备，顺便想说前阵子那笔订单的发票红冲还没走完、另一台机器前两天也报过 E1024 已经续期好了，现在我最急的是之前租设备交的押金，机器寄回去验收合格之后大概要几个工作日能退回来？",
+      "relevant": [
+        {
+          "document": "support_refund",
+          "heading_path": "退款与售后受理规则 > 押金退还",
+          "start": 1241,
+          "end": 1367
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂发票红冲、E1024 证书续期、增强款设备等真实语料干扰项，核心诉求是设备押金验收合格后的退还时限（1 个工作日）。"
+    },
+    {
+      "id": "q139",
+      "type": "noisy_context",
+      "query": "值班群里刚聊完昨晚那次磁盘 90% 告警和季度故障复盘，我本来排了明晚十点的灰度发布，结果业务负责人刚在群里发通知说马上要进季度结算了。像这种特殊时期如果线上真出了必须立刻止血的紧急变更，到底需要哪两个人审批签字才能放行？",
+      "relevant": [
+        {
+          "document": "ops_change",
+          "heading_path": "发布与变更管理规范 > 变更冻结期",
+          "start": 2114,
+          "end": 2226
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂磁盘 90% 告警、故障复盘、灰度发布等干扰项，核心诉求是变更冻结期内紧急变更的双签审批人（业务负责人与值班主管）。"
+    },
+    {
+      "id": "q140",
+      "type": "noisy_context",
+      "query": "财务同事昨天刚帮我们提交了发票抬头变更，顺带也在整理各子账号的分账明细和抵扣券抵扣情况，刚才发现主账号因为财务打款晚了几天已经停机了。如果我现在立刻把账单欠款和违约金全结清，平台大概多久能帮我们把服务恢复起来？",
+      "relevant": [
+        {
+          "document": "billing_policy",
+          "heading_path": "计费与账务政策 > 欠费恢复",
+          "start": 1915,
+          "end": 2029
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂发票抬头变更、子账号分账、抵扣券等干扰项，核心诉求是结清欠费后服务恢复时长（30 分钟内）。"
+    },
+    {
+      "id": "q141",
+      "type": "noisy_context",
+      "query": "我们安全组这周正忙着准备年度等保测评和第三方渗透测试报告，顺便还要给研发安排安全编码复训和钓鱼演练，结果刚才邮箱突然收到一位外部白帽子发来的高危漏洞报告。按规定安全团队收到外部报送的漏洞后，多久必须确认收到、几天内给出初步结论？",
+      "relevant": [
+        {
+          "document": "security_compliance",
+          "heading_path": "安全合规与审计说明 > 漏洞披露",
+          "start": 1566,
+          "end": 1679
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂等保测评、渗透测试、安全编码复训与钓鱼演练干扰项，核心诉求是外部漏洞披露的确认与初步结论时限（24 小时 / 7 个工作日）。"
+    },
+    {
+      "id": "q142",
+      "type": "noisy_context",
+      "query": "客服你好，我们这单货到之后拆箱发现有一台根本没法开机，已经拍了视频提交换货申请，顺便问一句那张满减优惠券后面应该也会退吧？不过我现在最想先确认的是，这种因为质量问题退换货寄来寄去的快递费到底是谁掏，散客能不能直接发到付？",
+      "relevant": [
+        {
+          "document": "support_refund",
+          "heading_path": "退款与售后受理规则 > 运费承担",
+          "start": 2126,
+          "end": 2267
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂换货申请、满减优惠券返还等干扰项，核心诉求是质量问题退换货运费承担与散客到付规则。"
+    },
+    {
+      "id": "q143",
+      "type": "noisy_context",
+      "query": "导师你好，我上周刚入职把域账号、内网 VPN 和工单系统都开通好了，也跟着看了一次变更观察，下个月准备转岗去另一个业务组。听说权限不会跟着岗位自动调整，那我转岗之后原来手里这些生产环境权限还能保留几天，到期不重申会怎样？",
+      "relevant": [
+        {
+          "document": "onboarding",
+          "heading_path": "新员工入职与权限指引 > 权限申请流程",
+          "start": 469,
+          "end": 690
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂入职账号开通清单与第一周变更观察干扰项，核心诉求是转岗后原权限保留期限（30 天，逾期回收）。"
+    },
+    {
+      "id": "q144",
+      "type": "noisy_context",
+      "query": "商务经理你好，我们之前咨询过 50 台 XR-2000 Pro 套装的阶梯折扣和上门安装含布线费用，也确认了满 5000 包邮。上个月 1 号你们给我们发过一份正式盖章报价单，因为内部审批拖到现在还没走完，这份正式报价单的有效期是几个自然日？",
+      "relevant": [
+        {
+          "document": "price_list",
+          "heading_path": "价格与折扣对照表 > 报价有效期",
+          "start": 1705,
+          "end": 1848
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂 XR-2000 Pro 套装、阶梯折扣、上门安装与包邮等干扰项，核心诉求是正式报价单有效期（15 个自然日）。"
+    },
+    {
+      "id": "q145",
+      "type": "noisy_context",
+      "query": "项目经理你好，这家新开门店上周已经做完现场勘查、六类线布线测试和设备上架，昨晚我们把三个 VLAN 和移动支付 QoS 策略模板都下发完了，三层连通性验证也全过。接下来进入上线后的观察期，文档建议观察期最少要留满多少小时？",
+      "relevant": [
+        {
+          "document": "deploy_guide",
+          "heading_path": "部署实施指南 > 配置下发与验收 > 验收",
+          "start": 3796,
+          "end": 4215
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂现场勘查、布线测试、VLAN 与 QoS 配置干扰项，核心诉求是验收通过后的观察期时长（不少于 72 小时）。"
+    },
+    {
+      "id": "q146",
+      "type": "noisy_context",
+      "query": "刚接夜班看了下监控面板，ES 集群目前是绿的、数据库连接数和消息队列积压也都正常，磁盘水位刚清到 75%，唯一奇怪的是巡检发现每天定时跑的备份任务昨天和今天连续两天都报错失败了，业务倒是没受影响，这种情况按值班规范应该定成几级故障处理？",
+      "relevant": [
+        {
+          "document": "ops_runbook",
+          "heading_path": "值班处置手册 > 备份任务巡检",
+          "start": 2653,
+          "end": 2774
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂 ES 集群、数据库连接数、消息队列积压、磁盘水位等高词频监控干扰项，核心诉求是备份任务连续两天失败的处置级别（按 P2 处理）。"
+    },
+    {
+      "id": "q147",
+      "type": "noisy_context",
+      "query": "现场运维同事刚开箱装完一台 XR-2000 Pro，核对了 24 瓦电源适配器和壁挂件都没拿错，现在想把机器侧面插着的本地日志存储卡直接拔下来拷贝日志，顺便问一下这台机器的存储卡槽最大支持多大容量，能不能不点卸载直接热插拔？",
+      "relevant": [
+        {
+          "document": "support_models",
+          "heading_path": "终端型号与配件指南 > 配件兼容性（三）",
+          "start": 3061,
+          "end": 3227
+        }
+      ],
+      "note": "改写专项（noisy_context）。夹杂 XR-2000 Pro、24 瓦电源适配器、壁挂件等干扰项，核心诉求是 TF 卡槽最大容量（128 GB）与热插拔前需先卸载的规则。"
+    },
+    {
+      "id": "q148",
+      "type": "symptom_to_term",
+      "query": "盒子看着还能正常跑业务，但我在后台改了半天设置一点保存重启就全变回老样子了，像是里面芯片锁死写不进去东西，这该咋弄？",
+      "relevant": [
+        {
+          "document": "support_errors",
+          "heading_path": "售后故障与错误码速查 > 存储与介质类告警（五）",
+          "start": 5493,
+          "end": 5662
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象零词面命中 W0005 / 存储芯片只读保护 / 配置变更不保存，需术语化改写。"
+    },
+    {
+      "id": "q149",
+      "type": "symptom_to_term",
+      "query": "门店新领的机器通上电以后每隔一会就自己黑屏重来一遍，翻遍记录也找不到半条报错，是不是插头插串了？",
+      "relevant": [
+        {
+          "document": "support_models",
+          "heading_path": "终端型号与配件指南 > 常见误配（一）",
+          "start": 5057,
+          "end": 5207
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「标准款适配器误插增强款导致反复重启且无错误码」，零词面重叠。"
+    },
+    {
+      "id": "q150",
+      "type": "symptom_to_term",
+      "query": "每次网络稍微卡一下，我们这边把刚才那包原封不动再发一遍就必被对方拦下来，头一回发的时候明明好好的，这是踩了什么坑？",
+      "relevant": [
+        {
+          "document": "support_errors",
+          "heading_path": "售后故障与错误码速查 > 回调与签名类错误（三）",
+          "start": 4035,
+          "end": 4225
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「网络抖动重试时原样重发导致随机串重复 / E3108 重放拒绝」，零词面重叠。"
+    },
+    {
+      "id": "q151",
+      "type": "symptom_to_term",
+      "query": "后台关系库压力一瞬间飙上天，前面那层加速内存几乎全打空了，值班时候先排查啥再怎么顶住？",
+      "relevant": [
+        {
+          "document": "ops_runbook",
+          "heading_path": "值班处置手册 > 缓存击穿与降级",
+          "start": 3147,
+          "end": 3267
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「缓存击穿导致数据库 QPS 突增、命中率骤降及降级处置」，零词面重叠。"
+    },
+    {
+      "id": "q152",
+      "type": "symptom_to_term",
+      "query": "线上访问量明明跟平时差不多，可后台挂着占坑不干活的通道越攒越多马上把库挤爆了，直接把上限调大行不行？",
+      "relevant": [
+        {
+          "document": "ops_runbook",
+          "heading_path": "值班处置手册 > 数据库连接数告警",
+          "start": 2776,
+          "end": 2901
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「数据库连接泄漏（空闲连接持续增加）与禁止盲目调大连接数上限」，零词面重叠。"
+    },
+    {
+      "id": "q153",
+      "type": "symptom_to_term",
+      "query": "店里装好的终端连外网刷网页都挺顺，可在总控后台死活显不出它在线，听说是外面还隔了一层路由转地址把回信给扔了，怎么破？",
+      "relevant": [
+        {
+          "document": "deploy_guide",
+          "heading_path": "部署实施指南 > 现场勘查与方案确认 > 场地与安装形态",
+          "start": 159,
+          "end": 919
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「经过上级 NAT 导致注册回包被丢、设备能上网但平台不可见」，零词面重叠。"
+    },
+    {
+      "id": "q154",
+      "type": "symptom_to_term",
+      "query": "门店一到饭点人多起来，顾客手机明明能瞧见 Wi-Fi 满格却死活登不进去，有的连上了也打不开网页，怎么看是不是盒子带不动了？",
+      "relevant": [
+        {
+          "document": "support_models",
+          "heading_path": "终端型号与配件指南 > 终端容量与性能",
+          "start": 3560,
+          "end": 3734
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「超出同时在线终端上限认证失败与 NAT 会话表满导致无法上网」，需映射到终端容量与性能。"
+    },
+    {
+      "id": "q155",
+      "type": "symptom_to_term",
+      "query": "办公室里用无线的电脑隔几秒卡顿一下还老断网，怀疑隔壁偷偷架了小路由器跟咱们抢频段，运维应该按啥步骤调？",
+      "relevant": [
+        {
+          "document": "ops_runbook",
+          "heading_path": "值班处置手册 > 无线干扰处置",
+          "start": 2393,
+          "end": 2520
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「私接接入点与同频无线干扰导致的时延抖动与掉线处置」，零词面重叠。"
+    },
+    {
+      "id": "q156",
+      "type": "symptom_to_term",
+      "query": "我在云端后台推了一份新参数，页面明明打钩说送过去了，可现场那台机器压根没照新规则跑，这到底是怎么一回事？",
+      "relevant": [
+        {
+          "document": "support_errors",
+          "heading_path": "售后故障与错误码速查 > 设备状态类提示（四）",
+          "start": 7282,
+          "end": 7473
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「W0103 配置在设备侧校验失败自动回滚（平台显示已下发但设备行为未变）」，零词面重叠。"
+    },
+    {
+      "id": "q157",
+      "type": "symptom_to_term",
+      "query": "对方业务系统说咱们这边漏推消息了，好些单子石沉大海压根没收到，或者隔了老半天才蹦出来一条陈年老通知，去哪儿捞回来补发？",
+      "relevant": [
+        {
+          "document": "support_errors",
+          "heading_path": "售后故障与错误码速查 > 回调与签名类错误（六）",
+          "start": 4605,
+          "end": 4793
+        }
+      ],
+      "note": "改写专项（symptom_to_term）。口语现象描述「E3120 推送重试次数耗尽后事件滞留补偿队列待人工巡检补推」，零词面重叠。"
+    },
+    {
+      "id": "q158",
+      "type": "jargon_cross_lang",
+      "query": "webhook retry 最多触发几次、backoff 间隔怎么算？consumer 侧做 idempotency 应该用哪个 key？",
+      "relevant": [
+        {
+          "document": "integration_api",
+          "heading_path": "接口对接与鉴权说明 > 回调通知与重试策略 > 超时与重试",
+          "start": 1457,
+          "end": 1911
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（webhook retry / backoff / idempotency），目标为回调通知 7 次指数退避与 event_id 幂等键。"
+    },
+    {
+      "id": "q159",
+      "type": "jargon_cross_lang",
+      "query": "生产环境做 TLS cert rotate 的 canary rollout 比例怎么分批，期间需要 restart gateway 吗？",
+      "relevant": [
+        {
+          "document": "ops_runbook",
+          "heading_path": "值班处置手册 > 证书轮换操作步骤",
+          "start": 761,
+          "end": 918
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（TLS cert rotate / canary rollout / restart gateway），目标为证书轮换灰度 5%→50%→全量且不重启平台入口。"
+    },
+    {
+      "id": "q160",
+      "type": "jargon_cross_lang",
+      "query": "线上频繁触发 API rate limit 429，怎么区分真实 traffic spike 和 retry storm？提额 quota 需要准备什么材料？",
+      "relevant": [
+        {
+          "document": "integration_api",
+          "heading_path": "接口对接与鉴权说明 > 限流规则与配额管理 > 排查与调优",
+          "start": 2761,
+          "end": 3276
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（rate limit 429 / traffic spike / retry storm / quota），目标为限流排查与提额三项材料。"
+    },
+    {
+      "id": "q161",
+      "type": "jargon_cross_lang",
+      "query": "客户硬件走 RMA 寄回时用不用连 adapter 一起寄？换完新机后 CMDB 资产台账要同步改什么？",
+      "relevant": [
+        {
+          "document": "support_models",
+          "heading_path": "终端型号与配件指南 > 返修与备件",
+          "start": 4915,
+          "end": 5055
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（RMA / adapter / CMDB），目标为返修需整机与适配器同寄、换机后同步更新证书与串号台账。"
+    },
+    {
+      "id": "q162",
+      "type": "jargon_cross_lang",
+      "query": "做 blue-green deploy 切完流量后旧环境 standby 要保留多久？如果带 DB schema change 有什么限制？",
+      "relevant": [
+        {
+          "document": "ops_change",
+          "heading_path": "发布与变更管理规范 > 蓝绿发布",
+          "start": 879,
+          "end": 1002
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（blue-green deploy / standby / DB schema change），目标为蓝绿发布旧环境保留 24 小时及表结构变更兼容性要求。"
+    },
+    {
+      "id": "q163",
+      "type": "jargon_cross_lang",
+      "query": "platform key 和 tenant API key rotation 的周期各是多久？轮换期间 dual-key grace period 怎么过渡？",
+      "relevant": [
+        {
+          "document": "security_compliance",
+          "heading_path": "安全合规与审计说明 > 密钥轮换",
+          "start": 296,
+          "end": 432
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（API key rotation / dual-key grace period），目标为平台 12 个月 / 租户 6 个月轮换与双密钥宽限期策略。"
+    },
+    {
+      "id": "q164",
+      "type": "jargon_cross_lang",
+      "query": "新同学 onboarding 第一周能拿 prod write permission 或排 on-call 吗？Day 1 到 Day 7 分别安排什么？",
+      "relevant": [
+        {
+          "document": "onboarding",
+          "heading_path": "新员工入职与权限指引 > 入职第一周",
+          "start": 14,
+          "end": 159
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（onboarding / prod write permission / on-call），目标为入职第一周安排与不授予生产写权限、不排独立值班。"
+    },
+    {
+      "id": "q165",
+      "type": "jargon_cross_lang",
+      "query": "线上出 P1 事故需要立刻做 emergency rollback 或 hotfix 止血，能先执行后补 approval 吗？最晚多久补完变更单？",
+      "relevant": [
+        {
+          "document": "ops_change",
+          "heading_path": "发布与变更管理规范 > 紧急变更",
+          "start": 505,
+          "end": 623
+        }
+      ],
+      "note": "改写专项（jargon_cross_lang）。中英混杂缩写（emergency rollback / hotfix / approval），目标为紧急变更可先执行后补审批且 24 小时内补齐记录。"
+    },
+    {
+      "id": "q166",
+      "type": "implicit_constraint",
+      "query": "客户那边因为自己改坏配置加上欠费停机导致系统用不了，现在拿着 SLA 协议过来要求按月费赔钱，咱们有哪些情况可以不算违约不赔？",
+      "relevant": [
+        {
+          "document": "sla_terms",
+          "heading_path": "服务等级协议条款 > 免责情形",
+          "start": 901,
+          "end": 1042
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。绕弯询问 SLA 不算违约的免责情形，避免落入泛泛的可用性承诺或赔偿流程章节。"
+    },
+    {
+      "id": "q167",
+      "type": "implicit_constraint",
+      "query": "客户买了服务不想要了，坚持要求直接打回原银行卡而不是留在平台账户里抵扣，而且还想同一单两边一起提，政策上这两条路有什么硬区分？",
+      "relevant": [
+        {
+          "document": "billing_policy",
+          "heading_path": "计费与账务政策 > 退费与退款的区别",
+          "start": 1076,
+          "end": 1212
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。间接询问退费（退余额）与退款（退原渠道）的口径区别及同一订单互斥规则。"
+    },
+    {
+      "id": "q168",
+      "type": "implicit_constraint",
+      "query": "海外客户一笔单子买了五台机器，现在只想退其中两台，还要求按现在汇率补差价，这种境外订单在拆分退和汇损上有什么硬限制？",
+      "relevant": [
+        {
+          "document": "support_refund",
+          "heading_path": "退款与售后受理规则 > 跨境退款",
+          "start": 3786,
+          "end": 3898
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。间接询问跨境订单不支持部分退款（只能整单退）及汇率损失由客户承担的例外限制。"
+    },
+    {
+      "id": "q169",
+      "type": "implicit_constraint",
+      "query": "客户机器刚修好拿回去没半年，以为跟换新机一样质保期能重头算两年，而且之前还自己拧开外壳看过里面，这些情况保修到底包不包、期限怎么算？",
+      "relevant": [
+        {
+          "document": "support_refund",
+          "heading_path": "退款与售后受理规则 > 保修范围",
+          "start": 2816,
+          "end": 2951
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。间接询问保修免责（私自拆机不保）以及维修沿用原保修期 vs 换货重新计算的区分。"
+    },
+    {
+      "id": "q170",
+      "type": "implicit_constraint",
+      "query": "客户这个月分三次零散下了十几台机器，现在要求把几张单子凑在一起算批量 95 折，还要同时叠加上周的限时促销价，这两件事到底行不行？",
+      "relevant": [
+        {
+          "document": "price_list",
+          "heading_path": "价格与折扣对照表 > 折扣计算规则",
+          "start": 999,
+          "end": 1079
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。间接询问阶梯折扣不累计跨订单数量及与促销价互斥只取更优的限定规则。"
+    },
+    {
+      "id": "q171",
+      "type": "implicit_constraint",
+      "query": "昨晚按计划做系统升级确实让客户业务中断了半小时，但我们已经提前两天发过公告了，客户还是咬定影响业务就算 SLA 不可用，到底按什么标准判定？",
+      "relevant": [
+        {
+          "document": "sla_terms",
+          "heading_path": "服务等级协议条款 > 常见争议",
+          "start": 1196,
+          "end": 1366
+        }
+      ],
+      "note": "改写专项（implicit_constraint）。间接询问计划内维护是否计入不可用争议的判定标准（是否提前 48 小时通知，而非是否影响业务）。"
     }
   ]
 }

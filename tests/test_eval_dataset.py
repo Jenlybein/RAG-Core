@@ -95,7 +95,8 @@ def test_calibrate_and_validate_dataset_preserves_fields_and_catches_bad_spans()
 
 
 def test_repo_questions_json_has_calibrated_spans_and_passes_validation() -> None:
-    """仓库内 eval/questions.json 全部 137 题均已补齐合法字符区间并通过校验。"""
+    """仓库内 eval/questions.json 全部 171 题均已补齐合法字符区间并通过校验（含 34 道改写专项题）。"""
+    from collections import Counter
     from pathlib import Path
 
     from app.eval.dataset import load_corpus, load_dataset
@@ -105,7 +106,12 @@ def test_repo_questions_json_has_calibrated_spans_and_passes_validation() -> Non
     corpus_dir = repo_root / "eval" / "corpus"
 
     dataset = load_dataset(questions_path, corpus_dir)
-    assert len(dataset.questions) == 137
+    assert len(dataset.questions) == 171
+    type_counts = Counter(q.type for q in dataset.questions)
+    assert type_counts["noisy_context"] == 10
+    assert type_counts["symptom_to_term"] == 10
+    assert type_counts["jargon_cross_lang"] == 8
+    assert type_counts["implicit_constraint"] == 6
     corpus = load_corpus(corpus_dir)
     for q in dataset.questions:
         for unit in (*q.relevant, *q.trap):

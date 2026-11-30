@@ -20,6 +20,13 @@ from app.models.knowledge_base import (
 
 _SAFE_TOKEN_RE = re.compile(r"[^a-z0-9_-]+")
 
+#: 评测隔离知识库默认采用真实中性的业务域名称与描述，贴近生产租户用法，不泄露具体题目或答案。
+EVAL_KB_NAME = "企业产品与运维知识库"
+EVAL_KB_DESCRIPTION = (
+    "涵盖硬件产品型号与规格、售后故障码与退换修政策、计费账务与SLA条款、"
+    "部署实施、变更发布与值班排障、安全合规及接口配置说明"
+)
+
 
 def _sanitize_slug(raw: str, *, fallback: str = "default") -> str:
     cleaned = _SAFE_TOKEN_RE.sub("-", raw.strip().lower()).strip("-_")
@@ -190,6 +197,8 @@ class PostgresElasticsearchIsolationBackend:
         return {
             "id": row.id,
             "tenant_id": row.tenant_id,
+            "name": row.name,
+            "description": row.description,
             "split_strategy": row.split_strategy,
             "settings": dict(row.settings or {}),
         }
@@ -258,6 +267,10 @@ class PostgresElasticsearchIsolationBackend:
                     f"隔离知识库 {kb_id} 已存在但配置冲突 "
                     f"(tenant={existing.tenant_id!r}, strategy={existing.split_strategy!r})"
                 )
+            if existing.name != name or existing.description != description:
+                async with async_transaction(self._db):
+                    existing.name = name
+                    existing.description = description
             return
         async with async_transaction(self._db):
             self._db.add(
@@ -390,6 +403,18 @@ async def prepare_eval_scope(
         ):
             ready_ids = await backend.list_ready_doc_ids(scope.tenant_id, scope.kb_id)
             if expected_doc_ids.issubset(ready_ids) and await backend.index_exists(scope.index_name):
+                if (
+                    existing_kb.get("name") != EVAL_KB_NAME
+                    or existing_kb.get("description") != EVAL_KB_DESCRIPTION
+                ):
+                    await backend.ensure_kb(
+                        tenant_id=scope.tenant_id,
+                        kb_id=scope.kb_id,
+                        name=EVAL_KB_NAME,
+                        description=EVAL_KB_DESCRIPTION,
+                        split_strategy=scope.split_strategy,
+                        chunk_size=scope.chunk_size,
+                    )
                 return PreparedEvalScope(
                     scope=scope,
                     reused=True,
@@ -414,8 +439,8 @@ async def prepare_eval_scope(
     await backend.ensure_kb(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
-        name=f"eval:{scope.dataset_id}:{scope.split_strategy}",
-        description=f"评测隔离空间 ({scope.dataset_id} / {scope.split_strategy})",
+        name=EVAL_KB_NAME,
+        description=EVAL_KB_DESCRIPTION,
         split_strategy=scope.split_strategy,
         chunk_size=scope.chunk_size,
     )

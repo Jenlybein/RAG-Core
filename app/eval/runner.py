@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import re
@@ -677,7 +678,10 @@ async def run_stage(
 
             rerank_meta = retrieval_meta.get("rerank")
             if isinstance(rerank_meta, Mapping):
-                if rerank_meta.get("applied", True):
+                raw_calls = rerank_meta.get("calls")
+                if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
+                    rerank_calls += max(0, raw_calls)
+                elif rerank_meta.get("applied", True):
                     rerank_calls += 1
             elif spec.rerank and not is_degraded:
                 rerank_calls += 1
@@ -706,26 +710,28 @@ async def run_stage(
             maybe_awaitable = on_progress(q_idx, total_questions)
             if inspect.isawaitable(maybe_awaitable):
                 await maybe_awaitable
-        case_records.append(
-            {
-                **asdict(c_score),
-                "latency_ms": round(elapsed_ms, 2),
-                "degraded": is_degraded,
-                "error": case_error,
-                "returned": [
-                    {
-                        "chunk_id": ch.chunk_id,
-                        "document": ch.document,
-                        "chunk_type": ch.chunk_type,
-                        "start": ch.start,
-                        "end": ch.end,
-                        "parent_span": list(ch.parent_span) if ch.parent_span else None,
-                        "heading_path": ch.heading_path,
-                    }
-                    for ch in returned
-                ],
-            }
-        )
+        case_record: dict[str, Any] = {
+            **asdict(c_score),
+            "latency_ms": round(elapsed_ms, 2),
+            "degraded": is_degraded,
+            "error": case_error,
+            "returned": [
+                {
+                    "chunk_id": ch.chunk_id,
+                    "document": ch.document,
+                    "chunk_type": ch.chunk_type,
+                    "start": ch.start,
+                    "end": ch.end,
+                    "parent_span": list(ch.parent_span) if ch.parent_span else None,
+                    "heading_path": ch.heading_path,
+                }
+                for ch in returned
+            ],
+        }
+        q_opt_meta = retrieval_meta.get("query_optimization")
+        if isinstance(q_opt_meta, Mapping):
+            case_record["query_optimization"] = copy.deepcopy(dict(q_opt_meta))
+        case_records.append(case_record)
 
     summary = score_cases(cases, k=resolved_top_k, min_overlap=min_overlap)
     total_q = len(dataset.questions)

@@ -860,12 +860,12 @@ def test_validate_dataset_accepts_the_repo_dataset(repo_questions, repo_locators
     report = validate_dataset(repo_questions, locators=repo_locators)
 
     assert report["problems"] == []
-    assert report["stats"]["questions"] == 137
-    assert report["stats"]["answerable"] == 131
-    assert report["stats"]["gate"] == 127
+    assert report["stats"]["questions"] == 171
+    assert report["stats"]["answerable"] == 165
+    assert report["stats"]["gate"] == 161
     assert report["stats"]["excluded"] == {"absent": 6, "false_premise": 4}
-    # 137 道题全部能定位到真实切片（146 个标注，见 #98 的探针结论）
-    assert report["stats"]["labels"] == 146
+    # 171 道题全部能定位到真实切片（原 137 题 146 个标注 + #240 新增 34 道改写专项题 = 180 个标注）
+    assert report["stats"]["labels"] == 180
 
 
 def test_validate_dataset_flags_an_absent_question_with_labels(repo_locators) -> None:

@@ -22,6 +22,8 @@ class _FakeKB:
     tenant_id: str
     split_strategy: str
     settings: dict[str, Any]
+    name: str = ""
+    description: str = ""
 
 
 @dataclass
@@ -52,6 +54,8 @@ class _FakeIsolationBackend(EvalIsolationBackend):
         return {
             "id": kb.id,
             "tenant_id": kb.tenant_id,
+            "name": kb.name,
+            "description": kb.description,
             "split_strategy": kb.split_strategy,
             "settings": dict(kb.settings),
         }
@@ -82,6 +86,8 @@ class _FakeIsolationBackend(EvalIsolationBackend):
         self.kbs[kb_id] = _FakeKB(
             id=kb_id,
             tenant_id=tenant_id,
+            name=name,
+            description=description,
             split_strategy=split_strategy,
             settings={"chunk_size": chunk_size},
         )
@@ -204,4 +210,38 @@ def test_isolation_guardrails_reject_non_eval_index_and_unknown_strategy() -> No
 
     with pytest.raises(ValueError, match="切块策略"):
         build_eval_scope("v1", "invalid_strategy")
+
+
+@pytest.mark.asyncio
+async def test_prepare_eval_scope_sets_neutral_domain_kb_name_and_description() -> None:
+    """评测隔离知识库应写入真实中性业务域名称与描述，且复用旧缓存索引时同步刷新占位描述。"""
+
+    backend = _FakeIsolationBackend()
+    corpus = {"doc_a": "# 标题\n正文A"}
+    scope = build_eval_scope("golden-v1", "structure", tenant_id="dev-eval-tenant")
+
+    await prepare_eval_scope(backend, scope, corpus, rebuild=False)
+    kb = backend.kbs[scope.kb_id]
+    assert kb.name == "企业产品与运维知识库"
+    assert kb.description == (
+        "涵盖硬件产品型号与规格、售后故障码与退换修政策、计费账务与SLA条款、"
+        "部署实施、变更发布与值班排障、安全合规及接口配置说明"
+    )
+    assert "eval:" not in kb.name
+    assert "评测隔离空间" not in kb.description
+
+    # 模拟历史已建好的隔离库仍留着旧占位名称与描述：复用索引时不重切，但刷新名称与描述
+    kb.name = "eval:golden-v1:structure"
+    kb.description = "评测隔离空间 (golden-v1 / structure)"
+    calls_before = len(backend.indexed_calls)
+
+    reused = await prepare_eval_scope(backend, scope, corpus, rebuild=False)
+    assert reused.reused is True
+    assert reused.indexed_docs == 0
+    assert len(backend.indexed_calls) == calls_before
+    assert backend.kbs[scope.kb_id].name == "企业产品与运维知识库"
+    assert backend.kbs[scope.kb_id].description == (
+        "涵盖硬件产品型号与规格、售后故障码与退换修政策、计费账务与SLA条款、"
+        "部署实施、变更发布与值班排障、安全合规及接口配置说明"
+    )
 
