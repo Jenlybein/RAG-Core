@@ -199,7 +199,9 @@ def test_top_k_truncates_the_pool() -> None:
 
     rows = _recall(provider, ["a", "b"], top_k=2)
 
-    assert [row["chunk_id"] for row in rows] == ["A1", "A2"]
+    # #241 池内按名次 RRF（k=60）：A1 与 B1 同为各批次第 1（1/61），均高于 A2（第 2，1/62）；
+    # 同 RRF 分按 -max_raw_score 兜底，故截断至 top_k=2 后为 A1、B1。
+    assert [row["chunk_id"] for row in rows] == ["A1", "B1"]
 
 
 def test_the_provider_contract_is_unchanged() -> None:

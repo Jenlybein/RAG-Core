@@ -763,6 +763,7 @@ async def test_writing_an_existing_config_id_moves_the_pointer_and_the_next_call
 
     monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "sk-env-deepseek")
     monkeypatch.setattr(settings, "LLM_MODEL", "env-fast-model")
+    monkeypatch.setattr(settings, "LLM_REASONING_EFFORT", "off")
     assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
 
     moved = console.patch_setting({"model.role.default": "config-ark"})
@@ -784,10 +785,11 @@ async def test_writing_an_existing_config_id_moves_the_pointer_and_the_next_call
                 "api_key": "sk-ark-backup-abcd",
                 "timeout": settings.LLM_TIMEOUT_SECONDS,
                 "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+                "extra_body": {"thinking": {"type": "disabled"}},
                 "temperature": 0,
             },
         )
-    ], "fast 角色按新行的 provider / 地址 / 模型 / Key 装配"
+    ], "default 角色按新行的 provider / 地址 / 模型 / Key 装配（Ark 关闭思考时禁用隐藏思考）"
     # 改指向以「hot」的方式写库：删缓存，下一次读就是新值（与 #93 一致）。
     assert console.cache.deleted >= 1
 

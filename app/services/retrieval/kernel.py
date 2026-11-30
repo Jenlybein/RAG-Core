@@ -71,6 +71,7 @@ async def retrieve_kernel(
     mode: str,
     recall_queries: Sequence[str],
     rerank_query: str,
+    rerank_queries: Sequence[str] | None = None,
     top_k: int,
     recall_top_k: int,
     rerank_enabled: bool,
@@ -98,10 +99,11 @@ async def retrieve_kernel(
     （``doc_versions`` / ``index_generations`` 就是这种映射，拆开后「A 篇配 B 篇的稿号」
     会静默串味）；这里只是恰好不需要版本那一半。
 
-    ``recall_queries`` / ``rerank_query`` 是**外层查询优化**的产物：**两路召回都逐句搜**
-    这一组（原句 + 改写句，第 15 步起两路对称）、重排只看 ``rerank_query``（原句，
-    重排与改写无关）。内核原样使用、不再做第二次加工（Research 里再改写一遍会把
-    已分解的子查询揉回原问题）。
+    ``recall_queries`` / ``rerank_queries``（或单句 ``rerank_query``）是**外层查询优化**的产物：
+    **两路召回都逐句搜** ``recall_queries``（单句快路径或原句 + 改写句池内 RRF）；重排侧在
+    ``direct`` / ``keep``（或未传 ``rerank_queries``）时走原句单次重排，在 ``rewrite`` 时对
+    同一融合池并发双路重排取优（#241）。内核原样使用、不再做第二次加工（Research 里再改写
+    一遍会把已分解的子查询揉回原问题）。
 
     ``top_k`` 是**最终返回条数**，``recall_top_k`` 是**召回条数**（折叠开着时已经含了
     多取倍数），``recall_depth`` 是混合模式每路召回深度的下限。三者都与「融合池宽度」
@@ -129,9 +131,10 @@ async def retrieve_kernel(
             db=db,
             tenant_id=tenant_id,
             kb_ids=kb_ids,
-            # 两路都逐句搜这一组；重排看 rerank_query（原句）。
+            # 两路都逐句搜 recall_queries；重排在单句时走快路径，多句时双路并行取优（#241）。
             recall_queries=recall_queries,
             rerank_query=rerank_query,
+            rerank_queries=rerank_queries,
             top_k=recall_top_k,
             embedding_factory=embedding_factory,
             vector_factory=vector_factory,
@@ -214,8 +217,8 @@ async def _retrieve_by_vector(
             vector_factory=vector_factory,
         )
 
-    # 单查询时这一步是稳定排序（``vector_recall`` 已按同一口径排过），逐字节不变。
-    rows.sort(key=lambda item: item.get("score", 0.0), reverse=True)
+    # ``vector_recall`` 已按单句（稳定按 score 降序）或多句（池内 RRF）排好序，
+    # 这里直接沿用其顺序，不再按原始分重排覆盖池内 RRF 名次。
     return [
         # 五列契约字段统一由 ``app.utils.retrieval_fields`` 补齐：单模式下只有本通道
         # 那一路是实值，另一路是 ``None``（不是 0），融合分为 ``None``（没有融合）。

@@ -78,12 +78,13 @@ def test_retrieve_is_zero_model_call_identity(monkeypatch: pytest.MonkeyPatch) -
 
     assert body["code"] == 0
     assert fake["embedding"].queries == ["退钱怎么弄"]
+    assert "query_optimization" not in body["data"]["metadata"]["retrieval"]
 
 
 def test_rewrite_embeds_both_the_raw_and_the_rewritten_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`/rag/rewrite` 一次改写，向量一路两句并池。"""
+    """`/rag/rewrite` 一次改写，向量一路两句并池，并回显 action 与 rerank_queries。"""
 
     llm = u._RewriteLLM(rewritten=u.REWRITTEN)
     with _client(monkeypatch, llm=llm, rewrite_enabled=True) as fake:
@@ -91,7 +92,14 @@ def test_rewrite_embeds_both_the_raw_and_the_rewritten_query(
 
     assert body["code"] == 0
     assert fake["embedding"].queries == [u.RAW_QUERY, u.REWRITTEN]
-    assert body["data"]["metadata"]["retrieval"]["query_optimization"]["rewrite_applied"] is True
+    optimization = body["data"]["metadata"]["retrieval"]["query_optimization"]
+    assert optimization == {
+        "rewrite_applied": True,
+        "action": "rewrite",
+        "effective_query": u.REWRITTEN,
+        "recall_queries": [u.RAW_QUERY, u.REWRITTEN],
+        "rerank_queries": [u.RAW_QUERY, u.REWRITTEN],
+    }
 
 
 # ───────────────────────────────────────────────────────── decompose

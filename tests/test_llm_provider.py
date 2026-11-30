@@ -352,6 +352,166 @@ async def test_reasoning_effort_follows_deployment_config(
     assert (await get_llm_provider()).chat_model.reasoning_effort == "high"
 
 
+@pytest.mark.parametrize("off_value", ["", "off", "none", "false", "0", " OFF "])
+@pytest.mark.asyncio
+async def test_ark_disables_hidden_thinking_when_reasoning_effort_is_off(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+    off_value: str,
+) -> None:
+    """Ark 供应商且思考强度关闭时，向底层客户端显式注入禁用隐藏思考参数（_init_chat_model 接缝）。"""
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_init(model_name: str, **kwargs: object) -> FakeListChatModel:
+        captured.append({"model_name": model_name, **kwargs})
+        return FakeListChatModel(responses=["unused"])
+
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_PROVIDER", "ark")
+    isolated_settings.setattr(settings, "ARK_API_KEY", "sk-ark")
+    isolated_settings.setattr(settings, "LLM_MODEL", "doubao-seed-1-6")
+    isolated_settings.setattr(settings, "LLM_REASONING_EFFORT", off_value)
+
+    provider = await get_llm_provider()
+    _ = provider.chat_model
+
+    assert len(captured) == 1
+    assert captured[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert "reasoning_effort" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_ark_role_endpoint_also_disables_hidden_thinking_when_reasoning_off(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """经角色解析器注入的 Ark 端点与 .env 路径共用装配逻辑，同样注入禁用隐藏思考参数。"""
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_init(model_name: str, **kwargs: object) -> FakeListChatModel:
+        captured.append({"model_name": model_name, **kwargs})
+        return FakeListChatModel(responses=["unused"])
+
+    async def _resolver(_role: str) -> RoleEndpoint | None:
+        return RoleEndpoint(
+            provider="ark",
+            base_url="https://ark.example.com/v3",
+            model="doubao-seed-1-6",
+            api_key="sk-ark",
+            config_id="cfg-ark",
+        )
+
+    set_role_resolver(_resolver)
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_REASONING_EFFORT", "off")
+
+    provider = await get_llm_provider()
+    _ = provider.chat_model
+
+    assert len(captured) == 1
+    assert captured[0]["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert "reasoning_effort" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_ark_does_not_disable_thinking_when_reasoning_effort_is_enabled(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ark 开启思考强度时透传 reasoning_effort，不注入禁用隐藏思考参数。"""
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_init(model_name: str, **kwargs: object) -> FakeListChatModel:
+        captured.append({"model_name": model_name, **kwargs})
+        return FakeListChatModel(responses=["unused"])
+
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_PROVIDER", "ark")
+    isolated_settings.setattr(settings, "ARK_API_KEY", "sk-ark")
+    isolated_settings.setattr(settings, "LLM_MODEL", "doubao-seed-1-6")
+    isolated_settings.setattr(settings, "LLM_REASONING_EFFORT", "high")
+
+    provider = await get_llm_provider()
+    _ = provider.chat_model
+
+    assert len(captured) == 1
+    assert captured[0]["reasoning_effort"] == "high"
+    assert "extra_body" not in captured[0]
+
+
+@pytest.mark.parametrize(
+    ("vendor", "key_setting"),
+    [
+        ("deepseek", "DEEPSEEK_API_KEY"),
+        ("qwen", "QWEN_API_KEY"),
+        ("openai", "OPENAI_API_KEY"),
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_non_ark_vendors_do_not_inject_ark_thinking_extra_body(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+    vendor: str,
+    key_setting: str,
+) -> None:
+    """非 Ark 供应商在思考强度关闭时不注入 Ark 专属的 extra_body。"""
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_init(model_name: str, **kwargs: object) -> FakeListChatModel:
+        captured.append({"model_name": model_name, **kwargs})
+        return FakeListChatModel(responses=["unused"])
+
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_PROVIDER", vendor)
+    isolated_settings.setattr(settings, key_setting, "sk-test")
+    isolated_settings.setattr(settings, "LLM_REASONING_EFFORT", "off")
+
+    provider = await get_llm_provider()
+    _ = provider.chat_model
+
+    assert len(captured) == 1
+    assert "extra_body" not in captured[0]
+
+
+@pytest.mark.asyncio
+async def test_ark_thinking_disabled_state_is_included_in_provider_cache_key(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同地址/同 key/同模型名下，从非 Ark 切到 Ark（思考关闭）必须命中不同的缓存键。"""
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_init(model_name: str, **kwargs: object) -> FakeListChatModel:
+        captured.append({"model_name": model_name, **kwargs})
+        return FakeListChatModel(responses=["unused"])
+
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_BASE_URL", "https://shared-gateway.example/v1")
+    isolated_settings.setattr(settings, "LLM_MODEL", "shared-model")
+    isolated_settings.setattr(settings, "LLM_REASONING_EFFORT", "off")
+    isolated_settings.setattr(settings, "OPENAI_API_KEY", "sk-shared")
+    isolated_settings.setattr(settings, "ARK_API_KEY", "sk-shared")
+
+    isolated_settings.setattr(settings, "LLM_PROVIDER", "openai")
+    openai_provider = await get_llm_provider()
+    _ = openai_provider.chat_model
+
+    isolated_settings.setattr(settings, "LLM_PROVIDER", "ark")
+    ark_provider = await get_llm_provider()
+    _ = ark_provider.chat_model
+
+    assert ark_provider is not openai_provider
+    assert "extra_body" not in captured[0]
+    assert captured[1]["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
 @pytest.mark.asyncio
 async def test_unknown_tier_is_rejected(isolated_settings: pytest.MonkeyPatch) -> None:
     """只有一个 ``default`` 角色；写错要立刻炸，不能悄悄按它跑。"""

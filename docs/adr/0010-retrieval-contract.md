@@ -655,3 +655,21 @@ ES 的 `minimum_should_match=50%` 门槛会把「扩展进来的词」也算进�
   `ELASTICSEARCH_INDEX` 是**别名**，注意「删别名」不是「删索引」（重建脚本会连别名下的物理索引
   一起删，只删别名会留下那张物理索引、新代码不再写它，症状是关键词路永久空）；步骤与脚本见
   `deploy/README.md` 的「升级到「索引代」之后的一步」。
+
+## 后续修订（#238 / #241，2026-11-30）：池内按名次 RRF 合并、改写双路并行重排与观测/计账字段
+
+本修订覆盖第 15 步修订中「多句合并按原始分最大值排序」与「重排恒用原句单次调用」两条口径，面向 `/rag/rewrite` 质量优化；`/rag/retrieve` 与 `action="keep"` 快路径保持单句行为不变。
+
+### 1. 契约变了什么
+
+| 位置 | #238 / #241 之前 | 现在 |
+| --- | --- | --- |
+| 多句池内合并（`app/services/retrieval/merge.py`） | 按跨查询原始分 `max(score)` 排序 | **池内按名次 RRF**（`INTRA_CHANNEL_RRF_K = fusion.DEFAULT_RRF_K = 60`），消除不同查询 BM25 / 向量原始分尺度偏置；单批次（`len == 1`）仍浅拷贝不重排，单句路径逐字节不变；展示用 `score` 仍保留各批次原始分最大值 |
+| `/rag/rewrite` 重排（`app/services/retrieval/rerank.py`） | 恒用原句单次重排 | `action="keep"` 走单句快路径（原句 1 次）；`action="rewrite"` 对完整融合池并发执行**双路并行重排**（原句 + 改写句），按同尺度 `max(score)` 融合取优，确定性兜底序为 `(-max_score, -raw_branch_score, original_fused_index)`；单路失败/空返回时存活路直接生效不标记整单降级，全路失败回退融合顺序并标 `rerank failed` |
+| `metadata.retrieval.query_optimization` | `rewrite_applied` / `effective_query` / `recall_queries` | 新增 **`action`**（`"keep"` / `"rewrite"`）与 **`rerank_queries`** |
+| `metadata.retrieval.rerank` | `applied` / `candidates` / `returned` / `duration_ms` / `provider` / `model` | 新增 **`calls`**（实际生效的重排调用次数：双路均成功为 `2`，单句或双路仅 1 路存活为 `1`，关闭 / 跳过 / 额度用尽 / 全路失败为 `0`），作为门禁配额、归属索引 `meter_rr` 与离线评测 `model_calls.rerank` 的单一事实源 |
+
+### 2. 逐字节基线说明
+
+`metadata.retrieval.rerank.calls` 属于与 `provider` / `model` 同类的有意义可观测增量字段；`tests/test_multi_query_union.py` 的黄金哈希在比对前显式摘除 `,"calls":\d+`，其余响应字节与既有基线完全一致。
+

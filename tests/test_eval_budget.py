@@ -53,9 +53,9 @@ def test_estimate_ladder_budget_computes_per_stage_calls_and_cost() -> None:
     assert by_stage["stage3"].rerank_calls == 10
     assert by_stage["stage3"].llm_calls == 0
 
-    # stage5: +rewrite -> 20 embed (原句+改写句), 10 rerank, 10 llm
+    # stage5: +rewrite（上界）-> 20 embed (原句+改写句), 20 rerank (双路并行重排上界), 10 llm
     assert by_stage["stage5"].embedding_calls == 20
-    assert by_stage["stage5"].rerank_calls == 10
+    assert by_stage["stage5"].rerank_calls == 20
     assert by_stage["stage5"].llm_calls == 10
 
     # stage6: +decompose (avg 3 sub-queries) -> 30 embed, 30 rerank, 10 llm
@@ -64,12 +64,12 @@ def test_estimate_ladder_budget_computes_per_stage_calls_and_cost() -> None:
     assert by_stage["stage6"].llm_calls == 10
 
     assert est.total_embedding_calls == 80
-    assert est.total_rerank_calls == 50
+    assert est.total_rerank_calls == 60
     assert est.total_llm_calls == 20
-    assert est.total_calls == 150
-    expected_cost = estimate_cost_from_calls(80, 50, 20, rates=rates)
+    assert est.total_calls == 160
+    expected_cost = estimate_cost_from_calls(80, 60, 20, rates=rates)
     assert est.estimated_cost_usd == pytest.approx(expected_cost)
-    assert est.estimated_cost_usd == pytest.approx(80 * 0.0001 + 50 * 0.001 + 20 * 0.01)
+    assert est.estimated_cost_usd == pytest.approx(80 * 0.0001 + 60 * 0.001 + 20 * 0.01)
 
 
 def test_budget_guardrail_blocks_when_exceeded_without_confirmation() -> None:

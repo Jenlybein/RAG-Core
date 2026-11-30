@@ -92,6 +92,10 @@ _TRACE_ID_RE = re.compile(r',"trace_id":"[0-9a-f]{32}"')
 #: 基线常量因此一个都不用重采——「除这两个新键外逐字节不变」由同一组数字继续证明。
 _RERANK_IDENTITY_RE = re.compile(r',"provider":(?:null|"[^"]*"),"model":(?:null|"[^"]*")')
 
+#: #241 起 ``metadata.retrieval.rerank`` 多出的真实调用次数键（``calls``：0 / 1 / 2）。
+#: 与上面两个身份键同属有意契约新增，比对前整段摘掉以继续守住单句默认路径其余字节不变。
+_RERANK_CALLS_RE = re.compile(r',"calls":\d+')
+
 #: #147 起 ``metadata.tenant_policy`` 曾多出 ``orchestration``，比对时摘过一段（第七次修订）；
 #: ADR-0029 收窄（#138）把它撤掉之后，**这一段摘除不需要了**——键不存在，响应文本直接
 #: 回到基线，哈希常量仍然一个都没重采。也就是说这个键从来只是「被摘掉才对齐」，撤掉之后
@@ -198,14 +202,21 @@ class _FakeVectorStore:
 
 
 class _FakeKeyword:
-    def __init__(self, rows: list[dict] | None = None) -> None:
+    def __init__(
+        self,
+        rows: list[dict] | None = None,
+        *,
+        pools: dict[str, list[dict]] | None = None,
+    ) -> None:
         self.rows = rows or []
+        self.pools = pools or {}
         self.available = True
         self.queries: list[str] = []
 
     async def keyword_search(self, query, *, tenant_id, kb_ids, top_k) -> list[dict]:
         self.queries.append(query)
-        return [dict(row) for row in self.rows]
+        rows = self.pools.get(query, self.rows)
+        return [dict(row) for row in rows][:top_k]
 
 
 class _RewriteLLM(LLMProvider):
@@ -346,7 +357,8 @@ def _without_trace_id(text: str) -> str:
 
     without_trace = _TRACE_ID_RE.sub("", text)
     without_rerank = _RERANK_IDENTITY_RE.sub("", without_trace)
-    return _UNIT_BOUNDARY_RE.sub("", without_rerank)
+    without_rerank_calls = _RERANK_CALLS_RE.sub("", without_rerank)
+    return _UNIT_BOUNDARY_RE.sub("", without_rerank_calls)
 
 
 def _response_hashes(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
@@ -371,9 +383,10 @@ def _response_hashes(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         # 东西塞回了 tenant_policy」。
         assert '"orchestration"' not in response.text, "tenant_policy 回显不许再出现这个键"
         if mode == "hybrid":
-            # 重排关着时 ``rerank`` 仍是字典（applied=false …），身份键是 null；它们必须
-            # 真的出现过一次，否则「摘掉之后仍等于旧基线」证明不了「只多了这两个键」。
+            # 重排关着时 ``rerank`` 仍是字典（applied=false …），身份键是 null、calls 是 0；
+            # 它们必须真的出现过一次，否则「摘掉之后仍等于旧基线」证明不了「只多了这些键」。
             assert _RERANK_IDENTITY_RE.search(response.text), "身份键摘除也必须真的命中"
+            assert _RERANK_CALLS_RE.search(response.text), "calls 键摘除也必须真的命中"
         # 交付形状的两个新字段（#207）也必须真的出现过一次，否则「摘掉之后仍等于旧基线」
         # 证明不了「只多了这两个键」——只是演示了一次干净的比对。
         assert _UNIT_BOUNDARY_RE.search(response.text), "交付形状键的摘除也必须真的命中"
@@ -451,11 +464,13 @@ def test_the_same_sentences_feed_both_paths(monkeypatch: pytest.MonkeyPatch) -> 
     result = asyncio.run(optimize_for_rewrite(query=RAW_QUERY))
 
     assert result.recall_queries == (RAW_QUERY, REWRITTEN)
-    # 只有一组：没有任何「只喂字面那一路」的第三句。
+    assert result.rerank_queries == (RAW_QUERY, REWRITTEN)
+    # 只有召回与重排用句（两路召回仍共用 recall_queries）：没有任何「只喂字面那一路」的第三句。
     assert [name for name in vars(result) if "quer" in name] == [
         "raw_query",
         "effective_query",
         "recall_queries",
+        "rerank_queries",
     ]
 
 
@@ -571,6 +586,77 @@ def test_duplicate_hit_is_deduplicated_taking_better_rank_and_higher_score(
     assert matches[0]["content"] == "from-raw", "同名取 rank 更小的那一次"
     assert matches[0]["vector_score"] == 0.90, "分数取更高者"
     assert _chunk_ids(body) == ["X", "Z"], "池按分数降序，名次可复现"
+
+
+def test_intra_channel_rrf_prevents_high_scale_bm25_from_crowding_out_raw_rank_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BM25 跨查询分值尺度悬殊时，池内 RRF（k=60）保护低尺度查询的第 1 名不被高尺度低名次挤掉。"""
+
+    _switches(monkeypatch, rewrite=True)
+    llm = _RewriteLLM(rewritten=REWRITTEN)
+    keyword = _FakeKeyword(
+        pools={
+            RAW_QUERY: [
+                _keyword_row("A", score=5.0),
+                _keyword_row("B", score=4.0),
+            ],
+            REWRITTEN: [
+                _keyword_row("C", score=50.0),
+                _keyword_row("D", score=40.0),
+                _keyword_row("E", score=30.0),
+            ],
+        }
+    )
+
+    with _offline_client(monkeypatch, keyword=keyword, llm=llm) as fake:
+        top2 = _response(
+            fake["client"], path=REWRITE_PATH, mode="bm25", top_k=2, include_parent=False
+        ).json()
+        top5 = _response(
+            fake["client"], path=REWRITE_PATH, mode="bm25", top_k=5, include_parent=False
+        ).json()
+
+    # C 与 A 同为单路第 1（intra_rrf = 1/61），按 -max_raw_score 兜底 → C 在 A 前；
+    # D（第 2 名，40.0）与 E（第 3 名，30.0）绝不能挤掉原句第 1 名 A（5.0）。
+    assert _chunk_ids(top2) == ["C", "A"]
+    assert _chunk_ids(top5) == ["C", "A", "D", "B", "E"]
+    assert [chunk["bm25_score"] for chunk in top2["data"]["retrieved_chunks"]] == [50.0, 5.0]
+
+
+@pytest.mark.parametrize("mode", ["hybrid", "vector"])
+def test_intra_channel_rrf_boosts_dual_query_consensus_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """两句共同命中的切片按池内 RRF 累加排名倒数（2/62 > 1/61）反超单句高分第 1 名，并保留 max 原始分。"""
+
+    _switches(monkeypatch, rewrite=True)
+    llm = _RewriteLLM(rewritten=REWRITTEN)
+    vector = _FakeVectorStore(
+        pools={
+            1.0: [
+                _vector_row("A", score=0.95, content="from-raw-a"),
+                _vector_row("M", score=0.40, content="from-raw-m"),
+            ],
+            2.0: [
+                _vector_row("B", score=0.94, content="from-rewrite-b"),
+                _vector_row("M", score=0.45, content="from-rewrite-m"),
+            ],
+        }
+    )
+
+    with _offline_client(
+        monkeypatch, vector=vector, keyword=_FakeKeyword(rows=[]), llm=llm
+    ) as fake:
+        body = _response(
+            fake["client"], path=REWRITE_PATH, mode=mode, top_k=3, include_parent=False
+        ).json()
+
+    chunks = body["data"]["retrieved_chunks"]
+    assert _chunk_ids(body) == ["M", "A", "B"]
+    assert chunks[0]["vector_score"] == pytest.approx(0.45), "展示用 score 仍保留两句原始分最大值"
+    assert chunks[0]["content"] == "from-raw-m", "两句名次相同时保留先到批次的整行"
 
 
 def test_multi_query_embeddings_are_issued_concurrently(

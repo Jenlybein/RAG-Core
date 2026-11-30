@@ -161,9 +161,11 @@ def test_the_two_identity_keys_are_additive_on_every_path() -> None:
             "duration_ms",
             "provider",
             "model",
+            "calls",
         }
         assert metadata["provider"] is None
         assert metadata["model"] is None
+        assert metadata["calls"] == 0
 
 
 def test_without_a_factory_the_existing_seam_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -179,6 +181,28 @@ def test_without_a_factory_the_existing_seam_is_used(monkeypatch: pytest.MonkeyP
 
     assert provider.calls == 1
     assert outcome.as_metadata()["provider"] == "stub"
+
+
+def test_dual_rerank_never_swallows_cancelled_error() -> None:
+    """双路并行重排遇到 ``CancelledError`` 必须直接上抛，绝不吞成业务降级。"""
+
+    class _CancellingRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            if query == "q2":
+                raise asyncio.CancelledError()
+            return await super().rerank(query=query, chunks=chunks, top_n=top_n)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            rerank_stage(
+                query="q1",
+                queries=("q1", "q2"),
+                chunks=[_chunk("c1"), _chunk("c2")],
+                top_n=2,
+                enabled=True,
+                provider_factory=_matching_factory(_CancellingRerank()),
+            )
+        )
 
 
 # ───────────────────────────────────────────── 编排层：把工厂往下传
@@ -319,3 +343,101 @@ def test_the_retrieval_entry_forwards_the_rerank_factory(monkeypatch: pytest.Mon
     )
 
     assert captured["rerank_factory"] is factory
+
+
+def test_rerank_stage_strips_whitespace_before_deduplicating_queries() -> None:
+    """``queries`` 仅首尾空白不同时（如 ``("q", " q ")``），去重后只触发一次单句重排。"""
+
+    seen_queries: list[str] = []
+
+    class _QueryRecordingRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            seen_queries.append(query)
+            return await super().rerank(query=query, chunks=chunks, top_n=top_n)
+
+    provider = _QueryRecordingRerank()
+    outcome = asyncio.run(
+        rerank_stage(
+            query="q",
+            queries=("q", " q ", "   "),
+            chunks=[_chunk("c1"), _chunk("c2")],
+            top_n=2,
+            enabled=True,
+            provider_factory=_matching_factory(provider),
+        )
+    )
+
+    assert seen_queries == ["q"]
+    assert provider.calls == 1
+    assert outcome.calls == 1
+
+
+def test_rerank_parallel_passes_independent_chunk_copies_to_each_branch() -> None:
+    """并发双路重排各自收到独立的切片 dict 拷贝，单路就地修改不会污染另一路或原池。"""
+
+    observed_contents: dict[str, list[str]] = {}
+
+    class _MutatingRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            if query == "q1":
+                chunks[0]["content"] = "mutated-by-q1"
+                chunks[0]["score"] = -999.0
+                await asyncio.sleep(0.01)
+            else:
+                await asyncio.sleep(0.01)
+                observed_contents[query] = [c["content"] for c in chunks]
+            return [
+                {**chunk, "score": 0.9 if query == "q2" else 0.5, "rerank_score": 0.9 if query == "q2" else 0.5}
+                for chunk in chunks[:top_n]
+            ]
+
+    original_chunks = [_chunk("c1"), _chunk("c2")]
+    outcome = asyncio.run(
+        rerank_stage(
+            query="q1",
+            queries=("q1", "q2"),
+            chunks=original_chunks,
+            top_n=2,
+            enabled=True,
+            provider_factory=_matching_factory(_MutatingRerank()),
+        )
+    )
+
+    assert observed_contents["q2"] == ["content-c1", "content-c2"]
+    assert original_chunks[0]["content"] == "content-c1"
+    assert outcome.chunks[0]["content"] == "content-c1"
+
+
+def test_rerank_single_failure_reports_zero_effective_calls() -> None:
+    """单路重排异常或空返回降级时，有效重排次数 ``calls == 0``。"""
+
+    class _FailingRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            raise RuntimeError("502 upstream")
+
+    class _EmptyRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            return []
+
+    failed = asyncio.run(
+        rerank_stage(
+            query="q",
+            chunks=[_chunk("c1")],
+            top_n=1,
+            enabled=True,
+            provider_factory=_matching_factory(_FailingRerank()),
+        )
+    )
+    empty = asyncio.run(
+        rerank_stage(
+            query="q",
+            chunks=[_chunk("c1")],
+            top_n=1,
+            enabled=True,
+            provider_factory=_matching_factory(_EmptyRerank()),
+        )
+    )
+
+    assert failed.applied is False and failed.calls == 0
+    assert empty.applied is False and empty.calls == 0
+

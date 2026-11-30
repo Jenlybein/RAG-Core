@@ -54,6 +54,10 @@ REQUIRED_TYPES = (
     "table_lookup",
     "negative_scope",
     "false_premise",
+    "noisy_context",
+    "symptom_to_term",
+    "jargon_cross_lang",
+    "implicit_constraint",
 )
 ALLOWED_TYPES = frozenset((*REQUIRED_TYPES, "rare_token"))
 
@@ -385,9 +389,9 @@ def test_question_count_and_type_coverage() -> None:
     payload = _questions()
     questions = payload["questions"]
     # 上界随题库扩充调整：第 3 步做切块自评时从 26 道扩到 69 道（按 RGB 子任务补四种题型），
-    # 语料扩到 15 篇后又补到 107 道（新增 false_premise 与更多跨文档多跳）。
+    # 语料扩到 15 篇后又补到 107 道，#240 追加 34 道改写专项题至 171 道。
     # 下界不动——题目太少时测量没有量程。
-    assert 20 <= len(questions) <= 140, f"题目数 {len(questions)} 不在 20-140 之间"
+    assert 20 <= len(questions) <= 200, f"题目数 {len(questions)} 不在 20-200 之间"
 
     types = Counter(question["type"] for question in questions)
     assert set(types) <= ALLOWED_TYPES, f"出现未声明的题型：{sorted(set(types) - ALLOWED_TYPES)}"
