@@ -52,6 +52,7 @@ from app.services.usage_meter import (
     count_meter,
     current_key,
     meter_tally,
+    metered_rerank_calls,
     record_refusal,
 )
 
@@ -203,17 +204,18 @@ async def _gated_retrieve(
     if llm is not None:
         await llm.record_n(1)  # 改写这一次大模型调用，按实际发生计入 llm 账。
         count_meter(BOOK_LLM, 1)  # 同一个数字进账本（看板读的是这一份，不重新猜）
-    # 第 13 步：重排账按实际发生记（applied=true 才算一次）。全 0 时账本 no-op。
+    # 第 13 步 / #241：重排账按实际发生次数记（applied=true 时按 calls 计 1 或 2）。全 0 时账本 no-op。
     rerank_meta = (result.metadata or {}).get("retrieval", {}).get("rerank") or {}
-    if rerank_meta.get("applied"):
+    rerank_calls = metered_rerank_calls(rerank_meta)
+    if rerank_calls > 0:
         rerank = rerank_quota(
             policy=key.policy,
             plan=key.plan,
             tenant_id=key.tenant_id,
             key_id=key.key_id,
         )
-        await rerank.record_n(1)
-        count_meter(BOOK_RR, 1)
+        await rerank.record_n(rerank_calls)
+        count_meter(BOOK_RR, rerank_calls)
     return result
 
 

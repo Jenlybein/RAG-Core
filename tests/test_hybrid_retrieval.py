@@ -501,6 +501,8 @@ def test_both_channels_healthy_is_not_degraded(monkeypatch) -> None:
             # #116 起的两个**纯增量**身份键：这一步没跑，所以没有实现可署名（None）。
             "provider": None,
             "model": None,
+            # #241 起的真实重排调用次数键：关闭重排时为 0。
+            "calls": 0,
         },
     }
     assert len(body["data"]["retrieved_chunks"]) == 2

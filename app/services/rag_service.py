@@ -136,7 +136,7 @@ from app.services.retrieval_trace import (
     missing_generation_count,
     record_retrieval_trace,
 )
-from app.services.usage_meter import current_key_id, current_meter_counts
+from app.services.usage_meter import current_key_id, current_meter_counts, metered_rerank_calls
 from app.services.trace_identity import (
     delivered_chunk_ids,
     delivered_doc_versions,
@@ -257,10 +257,12 @@ async def retrieve(
         kb_ids=list(kb_ids),
         query=query,
         mode=resolved_mode,
-        # 内核拿一组召回用句（原句 + 改写句，**两路都逐句搜**，第 15 步起对称），
-        # 外加重排那一句。重排看的是**原句**：重排与改写无关（改写只影响召回）。
+        # 内核拿一组召回用句（``direct`` / ``keep`` 为单句，``rewrite`` 为原句 + 改写句，
+        # 两路对称并按池内 RRF 合并），外加重排用句（``direct`` / ``keep`` 单次重排，
+        # ``rewrite`` 并发双路重排按 max(score) 取优，#241）。
         recall_queries=optimized.recall_queries,
         rerank_query=query,
+        rerank_queries=getattr(optimized, "rerank_queries", (query,)),
         top_k=resolved_top_k,
         recall_top_k=recall_top_k,
         # 「召回宽、返回窄、融合池更宽」：两个深度只在这里读配置，内核不碰 settings。
@@ -364,7 +366,6 @@ async def retrieve(
     # 「合并之后」的行才算一次调用——否则一次分解检索会在账上变成 N 行。
     if write_trace:
         rerank_meta = retrieval_meta.get("rerank") or {}
-        rerank_applied = bool(rerank_meta.get("applied") if isinstance(rerank_meta, dict) else None)
         # 「每篇落在第几代」与「命中的是哪几稿」取自**同一批交付单元**（三列严格同源）：
         # 前者从 ``documents`` 的当前代指针读（关键词路没有代这一维，两路形状必须一致），
         # 后者从交付单元上的真实列读。两次主键级读换的是「事后还答得出这次落在第几代」。
@@ -389,7 +390,7 @@ async def retrieve(
         else:
             meter_r, meter_rr, meter_llm = (
                 1,
-                1 if rerank_applied else 0,
+                metered_rerank_calls(rerank_meta),
                 # 改写这条路真的调了一次模型（``/rag/retrieve`` 是恒等变换，不记）。
                 1 if query_variant == "rewrite" else 0,
             )
