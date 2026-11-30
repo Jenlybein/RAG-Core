@@ -169,7 +169,7 @@ def test_the_whole_chain_has_exactly_one_head_and_it_is_the_last_table() -> None
     # 的过渡密钥四列、现场九的「索引代」三列与旧代回收的索引（``add_chunk_document_generation_index``）
     # 之后，又接上归属索引改记篇级代 + 缺代计数列（``usage_events_index_generations``），
     # 最后是库级索引版本整层退场（``drop_index_version_layer``）——当前链尾。
-    assert heads == {_revision_of(_migration_path("add_eval_datasets_and_eval_runs"))}
+    assert heads == {_revision_of(_migration_path("add_key_policy_decompose_params"))}
 
 
 def test_the_new_migrations_chain_onto_the_previous_head_in_table_order() -> None:
