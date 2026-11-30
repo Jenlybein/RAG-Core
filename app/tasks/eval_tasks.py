@@ -71,7 +71,9 @@ def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
     )
 
 
-def _load_completed_stage_result(stage_dir: Path, stage_key: str) -> StageRunResult | None:
+def _load_completed_stage_result(
+    stage_dir: Path, stage_key: str, *, dataset_id: str
+) -> StageRunResult | None:
     """续跑时从磁盘归档恢复已完成阶段的结果，避免重复调用模型。"""
 
     results_path = stage_dir / "results.json"
@@ -95,6 +97,12 @@ def _load_completed_stage_result(stage_dir: Path, stage_key: str) -> StageRunRes
             recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
             cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
             cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
+            cp_denominator_note=str(
+                set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
+            ),
+            cr_denominator_note=str(
+                set_gate.get("cr_denominator_note") or "golden_answer_units_count"
+            ),
             avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
             avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
             excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
@@ -104,19 +112,20 @@ def _load_completed_stage_result(stage_dir: Path, stage_key: str) -> StageRunRes
         )
         env_path = stage_dir / "environment.json"
         env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
-        report_path = stage_dir / "report.md"
-        report_md = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
         return StageRunResult(
             stage=spec.stage,
             stage_name=spec.name,
+            dataset_id=dataset_id,
             split_strategy=spec.split_strategy,
+            prepared_scope=None,
             summary=summary,
+            case_scores=(),
             operational=dict(payload.get("operational") or {}),
             environment=env_data,
-            cases=list(payload.get("cases") or []),
-            report_markdown=report_md,
+            output_dir=stage_dir,
         )
-    except (ValueError, OSError, KeyError, TypeError):
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
         return None
 
 
@@ -224,7 +233,9 @@ async def execute_eval_run(
                 base_done = stage_idx * total_q
                 stage_dir = run_dir / stage_key
                 if resume:
-                    cached_res = _load_completed_stage_result(stage_dir, stage_key)
+                    cached_res = _load_completed_stage_result(
+                        stage_dir, stage_key, dataset_id=run_row.dataset_id
+                    )
                     if cached_res is not None:
                         stage_results.append(cached_res)
                         run_row.progress = {
