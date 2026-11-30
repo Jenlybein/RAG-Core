@@ -54,6 +54,9 @@ class KeyPolicy(Base):
     retrieval_mode: Mapped[str] = mapped_column(String(16), default="vector")
     retrieval_top_k: Mapped[int] = mapped_column(Integer, default=5)
     retrieval_rerank: Mapped[bool] = mapped_column(Boolean, default=False)
+    # ── 查询分解独立参数（#244）：不复用 retrieval_top_k，避免单次检索与分解预算互相干扰。
+    decompose_max_sub_queries: Mapped[int] = mapped_column(Integer, default=4)
+    decompose_per_sub_top_k: Mapped[int] = mapped_column(Integer, default=3)
     # 结果形状偏好：折叠成整节 / 表格行折回整表。默认都开（与既有响应默认一致）。
     include_parent: Mapped[bool] = mapped_column(Boolean, default=True)
     #: 一条结果 `content` 的硬上限（字符，第 16 步 #207）。与库的节段阈值同值 2000：
@@ -99,6 +102,10 @@ class KeyPolicySnapshot:
     retrieval_mode: str
     retrieval_top_k: int
     retrieval_rerank: bool
+    #: 查询分解最多拆出的子问题数（#244，合法区间 2~6，默认 4）。
+    decompose_max_sub_queries: int
+    #: 查询分解每个子问题最多返回的块数（#244，合法区间 1~5，默认 3）。
+    decompose_per_sub_top_k: int
     include_parent: bool
     expand_table_rows: bool
     #: 一条结果 ``content`` 的硬上限（字符数，第 16 步 #207）。
@@ -126,6 +133,8 @@ def policy_snapshot_of(row: KeyPolicy) -> KeyPolicySnapshot:
         retrieval_mode=row.retrieval_mode,
         retrieval_top_k=row.retrieval_top_k,
         retrieval_rerank=row.retrieval_rerank,
+        decompose_max_sub_queries=row.decompose_max_sub_queries,
+        decompose_per_sub_top_k=row.decompose_per_sub_top_k,
         include_parent=row.include_parent,
         max_unit_chars=row.max_unit_chars,
         expand_table_rows=row.expand_table_rows,

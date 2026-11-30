@@ -136,6 +136,8 @@ def _default_policy(*, tenant_id: str, plan: Plan, kb_ids: Sequence[str]) -> Key
         retrieval_mode="vector",
         retrieval_top_k=5,
         retrieval_rerank=False,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
         include_parent=True,
         max_unit_chars=2000,
         expand_table_rows=True,

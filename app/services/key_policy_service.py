@@ -49,7 +49,15 @@ from app.models.key_policy import (
 from app.models.plan import Plan, plan_spec_of
 from app.repositories import key_policy_repository, plan_repository, tenant_repository
 from app.services.profile_policy import ensure_policy_consistent
-from app.services.retrieval_options import MIN_TOP_K
+from app.services.retrieval_options import (
+    DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    DECOMPOSE_MAX_SUB_QUERIES_MAX,
+    DECOMPOSE_MAX_SUB_QUERIES_MIN,
+    DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+    DECOMPOSE_PER_SUB_TOP_K_MAX,
+    DECOMPOSE_PER_SUB_TOP_K_MIN,
+    MIN_TOP_K,
+)
 from app.utils.id_generator import new_id
 
 #: 能通过本函数改的**快照标量**字段：全部列都是标量了（``custom_options`` 已随档位退役），
@@ -95,6 +103,9 @@ CREATE_DEFAULTS: Final[dict[str, Any]] = {
     "retrieval_mode": "vector",
     "retrieval_top_k": 5,
     "retrieval_rerank": False,
+    # 查询分解独立参数（#244）：默认最多 4 条子问题、每条最多 3 块。
+    "decompose_max_sub_queries": DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    "decompose_per_sub_top_k": DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
     "include_parent": True,
     "max_unit_chars": 2000,
     "expand_table_rows": True,
@@ -297,6 +308,8 @@ def _build_policy_row(
         retrieval_mode=checked["retrieval_mode"],
         retrieval_top_k=checked["retrieval_top_k"],
         retrieval_rerank=checked["retrieval_rerank"],
+        decompose_max_sub_queries=checked["decompose_max_sub_queries"],
+        decompose_per_sub_top_k=checked["decompose_per_sub_top_k"],
         include_parent=checked["include_parent"],
         max_unit_chars=checked["max_unit_chars"],
         expand_table_rows=checked["expand_table_rows"],
@@ -345,6 +358,32 @@ def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
 
     if "retrieval_rerank" in values and not isinstance(values["retrieval_rerank"], bool):
         raise ValueError(f"retrieval_rerank 必须是布尔值，收到：{values['retrieval_rerank']!r}")
+
+    if "decompose_max_sub_queries" in values:
+        limit = values["decompose_max_sub_queries"]
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not DECOMPOSE_MAX_SUB_QUERIES_MIN <= limit <= DECOMPOSE_MAX_SUB_QUERIES_MAX
+        ):
+            raise ValueError(
+                f"decompose_max_sub_queries 必须是 "
+                f"{DECOMPOSE_MAX_SUB_QUERIES_MIN}~{DECOMPOSE_MAX_SUB_QUERIES_MAX} 的整数，"
+                f"收到：{limit!r}"
+            )
+
+    if "decompose_per_sub_top_k" in values:
+        limit = values["decompose_per_sub_top_k"]
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not DECOMPOSE_PER_SUB_TOP_K_MIN <= limit <= DECOMPOSE_PER_SUB_TOP_K_MAX
+        ):
+            raise ValueError(
+                f"decompose_per_sub_top_k 必须是 "
+                f"{DECOMPOSE_PER_SUB_TOP_K_MIN}~{DECOMPOSE_PER_SUB_TOP_K_MAX} 的整数，"
+                f"收到：{limit!r}"
+            )
 
     if "max_unit_chars" in values:
         # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的

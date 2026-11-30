@@ -237,6 +237,25 @@ def test_options_are_immutable() -> None:
         options.top_k = 1  # type: ignore[misc]
 
 
+def test_retrieval_options_defaults_and_carries_policy_decompose_params() -> None:
+    """直接构造 RetrievalOptions 保留默认 4 / 3；经门禁解析则如实携带配置里的分解参数。"""
+
+    bare = RetrievalOptions(
+        mode="vector",
+        top_k=5,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        max_unit_chars=2000,
+        rerank=False,
+    )
+    assert bare.decompose_max_sub_queries == 4
+    assert bare.decompose_per_sub_top_k == 3
+
+    resolved = _resolve(_policy(decompose_max_sub_queries=6, decompose_per_sub_top_k=5))
+    assert resolved.decompose_max_sub_queries == 6
+    assert resolved.decompose_per_sub_top_k == 5
+
+
 # ───────────────────────────────────────────── ASGI 边界：请求只有两个字段
 
 

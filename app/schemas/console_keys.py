@@ -28,6 +28,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.key_policy import KeyPolicy
 from app.models.api_key import ApiKey
+from app.services.retrieval_options import (
+    DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+)
 from app.utils.id_generator import mask_api_key_tail
 
 
@@ -51,10 +55,12 @@ class KeyPolicyData(BaseModel):
     rerank_daily: int
     llm_qps: int
     llm_daily: int
-    # ── 第四组：三项直参数 ──
+    # ── 第四组：三项直参数 + 查询分解独立参数（#244）──
     retrieval_mode: str
     retrieval_top_k: int
     retrieval_rerank: bool
+    decompose_max_sub_queries: int
+    decompose_per_sub_top_k: int
     # ── 第五组：结果形状 ──
     include_parent: bool
     expand_table_rows: bool
@@ -139,6 +145,10 @@ class KeyPolicyInput(BaseModel):
     retrieval_mode: str = "vector"
     retrieval_top_k: int = 5
     retrieval_rerank: bool = False
+    #: 查询分解独立参数（#244）：不让 Pydantic 提前做强转或 20002 拒绝，统一交由服务层按
+    #: 严格整型与区间校验并返回 20015。
+    decompose_max_sub_queries: Any = DECOMPOSE_MAX_SUB_QUERIES_DEFAULT
+    decompose_per_sub_top_k: Any = DECOMPOSE_PER_SUB_TOP_K_DEFAULT
     include_parent: bool = True
     expand_table_rows: bool = True
     max_unit_chars: int = 2000
@@ -186,6 +196,8 @@ class KeyPolicyPatchRequest(BaseModel):
     retrieval_mode: str | None = None
     retrieval_top_k: int | None = None
     retrieval_rerank: bool | None = None
+    decompose_max_sub_queries: Any = None
+    decompose_per_sub_top_k: Any = None
     include_parent: bool | None = None
     expand_table_rows: bool | None = None
     max_unit_chars: int | None = None
@@ -236,6 +248,8 @@ def policy_data_of(policy: KeyPolicy) -> KeyPolicyData:
         retrieval_mode=policy.retrieval_mode,
         retrieval_top_k=policy.retrieval_top_k,
         retrieval_rerank=policy.retrieval_rerank,
+        decompose_max_sub_queries=policy.decompose_max_sub_queries,
+        decompose_per_sub_top_k=policy.decompose_per_sub_top_k,
         include_parent=policy.include_parent,
         expand_table_rows=policy.expand_table_rows,
         max_unit_chars=policy.max_unit_chars,

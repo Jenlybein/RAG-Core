@@ -818,3 +818,70 @@ def test_rerank_runs_when_requested_and_installed(
     assert body["data"]["metadata"]["tenant_policy"]["rerank"] is True
     assert body["data"]["metadata"]["retrieval"]["rerank"]["applied"] is True
     assert len(provider.calls) == 1, "要重排的档位真的调了一次重排"
+
+
+# ────────────────────────────────────── 查询分解参数与套餐 max_top_k 裁剪（#244）
+
+
+def test_decompose_per_sub_top_k_is_clipped_to_plan_max_top_k_and_echoed() -> None:
+    """decompose_per_sub_top_k 超过 plan.max_top_k 时裁剪为 plan.max_top_k，并在 clipped 回显。"""
+
+    options = resolve_retrieval_options(
+        policy=_policy(
+            custom_options=(("top_k", 2),),
+            decompose_max_sub_queries=5,
+            decompose_per_sub_top_k=4,
+        ),
+        plan=_plan(PLAN_PLUS, max_top_k=2),
+        kb_count=1,
+    )
+
+    assert options.decompose_max_sub_queries == 5
+    assert options.decompose_per_sub_top_k == 2
+    assert options.top_k == 2
+    assert options.tenant_policy is not None
+    assert options.tenant_policy.clipped == ("decompose_per_sub_top_k",)
+    echo = tenant_policy_echo(options, kb_count=1)
+    assert echo is not None
+    assert echo["clipped"] == ["decompose_per_sub_top_k"]
+
+
+def test_both_top_k_and_decompose_per_sub_top_k_appear_in_clipped_when_both_exceed_plan() -> None:
+    """retrieval_top_k 与 decompose_per_sub_top_k 同时超套餐封顶时，两者均裁剪并记入 clipped。"""
+
+    options = resolve_retrieval_options(
+        policy=_policy(
+            custom_options=(("top_k", 5),),
+            decompose_max_sub_queries=4,
+            decompose_per_sub_top_k=3,
+        ),
+        plan=_plan(PLAN_PLUS, max_top_k=2),
+        kb_count=1,
+    )
+
+    assert options.top_k == 2
+    assert options.decompose_per_sub_top_k == 2
+    assert options.tenant_policy is not None
+    assert options.tenant_policy.clipped == ("top_k", "decompose_per_sub_top_k")
+    echo = tenant_policy_echo(options, kb_count=1)
+    assert echo is not None
+    assert echo["clipped"] == ["top_k", "decompose_per_sub_top_k"]
+
+
+def test_decompose_per_sub_top_k_is_not_clipped_when_plan_has_no_extra_cap() -> None:
+    """plan.max_top_k=0 表示套餐不额外封顶，decompose_per_sub_top_k（≤5）不触发裁剪。"""
+
+    options = resolve_retrieval_options(
+        policy=_policy(
+            custom_options=(("top_k", 5),),
+            decompose_max_sub_queries=6,
+            decompose_per_sub_top_k=5,
+        ),
+        plan=_plan(PLAN_PLUS, max_top_k=0),
+        kb_count=1,
+    )
+
+    assert options.decompose_max_sub_queries == 6
+    assert options.decompose_per_sub_top_k == 5
+    assert options.tenant_policy is not None
+    assert options.tenant_policy.clipped == ()

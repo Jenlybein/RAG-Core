@@ -60,6 +60,8 @@ function form(): PolicyForm {
     retrieval_mode: 'vector',
     retrieval_top_k: 5,
     retrieval_rerank: false,
+    decompose_max_sub_queries: 4,
+    decompose_per_sub_top_k: 3,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: 2000,
@@ -79,7 +81,12 @@ const stubs = {
   'el-tooltip': { template: '<span><slot /></span>' },
   'el-collapse': { template: '<div><slot /></div>' },
   'el-collapse-item': { template: '<div><slot /><slot name="title" /></div>' },
-  'el-input-number': { template: '<input />' },
+  'el-input-number': {
+    name: 'ElInputNumber',
+    props: ['modelValue', 'min', 'max', 'step'],
+    emits: ['update:modelValue'],
+    template: '<input :value="modelValue" :min="min" :max="max" />',
+  },
   'el-select': { template: '<select><slot /></select>' },
   'el-option': { template: '<option />' },
   'el-switch': { template: '<span />' },
@@ -155,5 +162,73 @@ describe('KeyPolicyEditor 模型额度守卫', () => {
   it('能力位全关时不出现警告（两本账为 0 是合法的「这套用它吗」）', () => {
     const { wrapper } = mountEditor(form())
     expect(wrapper.text()).not.toContain('这本账没开')
+  })
+})
+
+describe('KeyPolicyEditor 查询分解参数区（#244）', () => {
+  it('未勾选 decompose_allowed 时不渲染分解参数区，勾选后展开且取消勾选再次隐藏', async () => {
+    const { wrapper, form: formRef } = mountEditor(form())
+
+    expect(wrapper.find('[data-testid="decompose-params-section"]').exists()).toBe(false)
+
+    await toggle(wrapper, formRef, 'decompose_allowed')
+    await nextTick()
+
+    const section = wrapper.find('[data-testid="decompose-params-section"]')
+    expect(section.exists()).toBe(true)
+
+    const maxSubInput = section.find('[data-testid="decompose-max-sub-queries-input"]')
+    const perSubInput = section.find('[data-testid="decompose-per-sub-top-k-input"]')
+    expect(maxSubInput.exists()).toBe(true)
+    expect(perSubInput.exists()).toBe(true)
+    expect(maxSubInput.attributes('min')).toBe('2')
+    expect(maxSubInput.attributes('max')).toBe('6')
+    expect(perSubInput.attributes('min')).toBe('1')
+    expect(perSubInput.attributes('max')).toBe('5')
+    expect(section.text()).toContain('12')
+
+    formRef.value = { ...formRef.value, decompose_allowed: false }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="decompose-params-section"]').exists()).toBe(false)
+  })
+
+  it('实时条数提示随参数变化更新，套餐 max_top_k 更小时提示封顶裁剪', async () => {
+    const { wrapper } = mountEditor({
+      ...form(),
+      decompose_allowed: true,
+      decompose_max_sub_queries: 5,
+      decompose_per_sub_top_k: 4,
+    })
+
+    const section = wrapper.find('[data-testid="decompose-params-section"]')
+    expect(section.text()).toContain('20')
+
+    await wrapper.setProps({ plan: { ...PLAN, max_top_k: 2 } } as never)
+    await nextTick()
+    expect(section.text()).toContain('2')
+    expect(section.text()).toContain('10')
+  })
+
+  it('参数越界时展示行内校验错误，合法时不展示', async () => {
+    const { wrapper, form: formRef } = mountEditor({
+      ...form(),
+      decompose_allowed: true,
+      decompose_max_sub_queries: 4,
+      decompose_per_sub_top_k: 3,
+    })
+
+    expect(wrapper.find('[data-testid="decompose-params-error"]').exists()).toBe(false)
+
+    formRef.value = { ...formRef.value, decompose_max_sub_queries: 7 }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+    expect(wrapper.find('[data-testid="decompose-params-error"]').exists()).toBe(true)
+
+    formRef.value = { ...formRef.value, decompose_max_sub_queries: 4, decompose_per_sub_top_k: 0 }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+    expect(wrapper.find('[data-testid="decompose-params-error"]').exists()).toBe(true)
   })
 })

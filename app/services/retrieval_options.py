@@ -45,6 +45,16 @@ RetrievalMode = Literal["vector", "bm25", "hybrid"]
 MIN_TOP_K: Final[int] = 1
 MAX_TOP_K: Final[int] = 50
 
+# 查询分解独立参数的硬上下界与默认值（#244）：不复用 ``retrieval_top_k``，
+# 避免单次直查与分解预算互相干扰；运行时 ``decompose_per_sub_top_k`` 另受套餐
+# ``max_top_k`` 封顶裁剪。
+DECOMPOSE_MAX_SUB_QUERIES_MIN: Final[int] = 2
+DECOMPOSE_MAX_SUB_QUERIES_MAX: Final[int] = 6
+DECOMPOSE_MAX_SUB_QUERIES_DEFAULT: Final[int] = 4
+DECOMPOSE_PER_SUB_TOP_K_MIN: Final[int] = 1
+DECOMPOSE_PER_SUB_TOP_K_MAX: Final[int] = 5
+DECOMPOSE_PER_SUB_TOP_K_DEFAULT: Final[int] = 3
+
 #: 响应里回显「本次实际生效了什么」的那一栏（GLOSSARY ``tenant_policy``）。
 TENANT_POLICY_KEY: Final[str] = "tenant_policy"
 
@@ -124,6 +134,11 @@ class RetrievalOptions:
     #: 写进 ``metadata``——「跳过」与「没装」必须能分开，否则调用方看不出这次少了什么。
     rerank_skipped_reason: str | None = None
     tenant_policy: TenantPolicy | None = None
+    #: 查询分解独立参数（#244）：默认 4 / 3，使评测脚本与内部直造调用点保持简洁；
+    #: 经套餐门禁解析时由 ``KeyPolicySnapshot`` 注入，且 ``decompose_per_sub_top_k``
+    #: 受套餐 ``max_top_k`` 封顶裁剪。
+    decompose_max_sub_queries: int = DECOMPOSE_MAX_SUB_QUERIES_DEFAULT
+    decompose_per_sub_top_k: int = DECOMPOSE_PER_SUB_TOP_K_DEFAULT
 
 
 def retrieval_params_of(policy: KeyPolicySnapshot) -> RetrievalParams:
@@ -161,6 +176,7 @@ def options_from_params(
     params: RetrievalParams,
     tenant_policy: TenantPolicy | None = None,
     rerank_capable: bool | None = None,
+    decompose_per_sub_top_k: int | None = None,
 ) -> RetrievalOptions:
     """把「配置想要的参数」与「本机能力」合成这次调用的最终参数。
 
@@ -185,6 +201,12 @@ def options_from_params(
         max_unit_chars=policy.max_unit_chars,
         rerank=params.rerank and rerank_on,
         tenant_policy=tenant_policy,
+        decompose_max_sub_queries=policy.decompose_max_sub_queries,
+        decompose_per_sub_top_k=(
+            policy.decompose_per_sub_top_k
+            if decompose_per_sub_top_k is None
+            else decompose_per_sub_top_k
+        ),
     )
 
 
