@@ -71,6 +71,40 @@ def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
     )
 
 
+def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
+    ranking = summary_raw.get("ranking") or {}
+    set_gate = summary_raw.get("set_gate") or {}
+    volume = summary_raw.get("delivered_volume") or {}
+    k_val = int(summary_raw.get("k") or 5)
+    full_hit_raw = ranking.get("full_hit_at_k")
+    if full_hit_raw is None:
+        full_hit_raw = ranking.get(f"full_hit_at_{k_val}")
+    return ScoreSummary(
+        count=int(summary_raw.get("count") or 0),
+        total_cases=int(summary_raw.get("total_cases") or 0),
+        k=k_val,
+        hit_at_1=float(ranking.get("hit_at_1") or 0.0),
+        hit_at_k=float(ranking.get("hit_at_k") or ranking.get(f"hit_at_{k_val}") or 0.0),
+        full_hit_at_k=float(full_hit_raw) if full_hit_raw is not None else None,
+        mrr=float(ranking.get("mrr") or 0.0),
+        recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
+        cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
+        cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
+        cp_denominator_note=str(
+            set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
+        ),
+        cr_denominator_note=str(
+            set_gate.get("cr_denominator_note") or "golden_answer_units_count"
+        ),
+        avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
+        avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
+        excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
+        by_type=dict(summary_raw.get("by_type") or {}),
+        absent_report=dict(summary_raw.get("absent_report") or {}),
+        trap_report=dict(summary_raw.get("trap_report") or {}),
+    )
+
+
 def _load_completed_stage_result(
     stage_dir: Path, stage_key: str, *, dataset_id: str
 ) -> StageRunResult | None:
@@ -82,33 +116,16 @@ def _load_completed_stage_result(
     try:
         payload = json.loads(results_path.read_text(encoding="utf-8"))
         summary_raw = payload.get("summary") or {}
-        ranking = summary_raw.get("ranking") or {}
-        set_gate = summary_raw.get("set_gate") or {}
-        volume = summary_raw.get("delivered_volume") or {}
         spec = get_stage_spec(stage_key)
-        k_val = int(summary_raw.get("k") or 5)
-        summary = ScoreSummary(
-            count=int(summary_raw.get("count") or 0),
-            total_cases=int(summary_raw.get("total_cases") or 0),
-            k=k_val,
-            hit_at_1=float(ranking.get("hit_at_1") or 0.0),
-            hit_at_k=float(ranking.get("hit_at_k") or ranking.get(f"hit_at_{k_val}") or 0.0),
-            mrr=float(ranking.get("mrr") or 0.0),
-            recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
-            cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
-            cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
-            cp_denominator_note=str(
-                set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
-            ),
-            cr_denominator_note=str(
-                set_gate.get("cr_denominator_note") or "golden_answer_units_count"
-            ),
-            avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
-            avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
-            excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
-            by_type=dict(summary_raw.get("by_type") or {}),
-            absent_report=dict(summary_raw.get("absent_report") or {}),
-            trap_report=dict(summary_raw.get("trap_report") or {}),
+        summary = _score_summary_from_dict(summary_raw)
+        delivered_raw = payload.get("delivered_summary")
+        delivered_summary = (
+            _score_summary_from_dict(delivered_raw) if isinstance(delivered_raw, Mapping) else None
+        )
+        delivered_metrics = (
+            dict(payload["delivered_metrics"])
+            if isinstance(payload.get("delivered_metrics"), Mapping)
+            else None
         )
         env_path = stage_dir / "environment.json"
         env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
@@ -123,6 +140,8 @@ def _load_completed_stage_result(
             operational=dict(payload.get("operational") or {}),
             environment=env_data,
             output_dir=stage_dir,
+            delivered_summary=delivered_summary,
+            delivered_metrics=delivered_metrics,
         )
     except (ValueError, OSError, KeyError, TypeError) as exc:
         logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
@@ -297,17 +316,22 @@ async def execute_eval_run(
                 stage_results.append(res)
 
             small2big_delta = compute_small2big_delta(stage_results)
+            stages_detail: list[dict[str, Any]] = []
+            for r in stage_results:
+                detail_entry: dict[str, Any] = {
+                    "stage": r.stage,
+                    "stage_name": r.stage_name,
+                    "split_strategy": r.split_strategy,
+                    "summary": r.summary.to_dict(),
+                    "operational": r.operational,
+                }
+                if r.delivered_summary is not None:
+                    detail_entry["delivered_summary"] = r.delivered_summary.to_dict()
+                if r.delivered_metrics is not None:
+                    detail_entry["delivered_metrics"] = r.delivered_metrics
+                stages_detail.append(detail_entry)
             summary_metrics: dict[str, Any] = {
-                "stages_detail": [
-                    {
-                        "stage": r.stage,
-                        "stage_name": r.stage_name,
-                        "split_strategy": r.split_strategy,
-                        "summary": r.summary.to_dict(),
-                        "operational": r.operational,
-                    }
-                    for r in stage_results
-                ],
+                "stages_detail": stages_detail,
                 "small2big_delta": small2big_delta,
             }
 

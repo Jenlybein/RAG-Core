@@ -545,8 +545,8 @@ def test_validate_dataset_subcommand_passes_on_the_repo_dataset(capsys) -> None:
     output = capsys.readouterr().out
 
     assert code == 0
-    assert "171 道" in output
-    assert "进平均 161 道" in output
+    assert "201 道" in output
+    assert "进平均 191 道" in output
     assert "absent 6" in output and "false_premise 4" in output
 
 
