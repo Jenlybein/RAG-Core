@@ -62,7 +62,7 @@ def test_h3_starts_new_section() -> None:
 
 
 def test_h4_and_deeper_do_not_start_new_sections() -> None:
-    """#### 及更深只加深 heading_path，不触发 section flush。
+    """#### 及更深留在所属章节正文内，不触发 section flush 且绝不渗入 heading_path。
 
     再深就不切：h4 往往是「请求 / 响应 / 错误码」这类同一件事的附属小节，
     拆开会让每片只剩几个字段名，失去上下文。
@@ -79,7 +79,6 @@ def test_h4_and_deeper_do_not_start_new_sections() -> None:
 
     pieces = MarkdownStructuredSplitter().split(markdown)
 
-    # 两个 h4 分叉，公共前缀到 h3
     assert [p.metadata["heading_path"] for p in pieces] == [
         "演示文档 > 大章一 > 上传文档",
         "演示文档 > 大章二 > 检索",
@@ -114,25 +113,24 @@ def test_multiple_section_headings_never_collapse_into_one_piece() -> None:
         assert piece.metadata["heading_path"].count(" > ") == 2
 
 
-def test_single_chain_can_reach_four_levels() -> None:
-    """单链 h2 > h3 > h4 时，路径要能到第 4 层，而不是回落到 h2。
-
-    父级标题会被更长的路径覆盖，不参与公共前缀计算；否则深层嵌套永远体现不出来。
-    """
+def test_h4_to_h6_never_leak_into_heading_path_even_on_single_chain() -> None:
+    """即使单链 h1 > h2 > h3 > h4 > h5，heading_path 也只停在 h3，h4/h5 标题完整留在正文。"""
     markdown = (
         "# 接口参考\n\n"
         "## 文档管理接口\n\n"
         "### 上传文档\n\n"
-        "#### 请求\n\n参数 A。\n\n"
-        "#### 响应\n\n字段 B。\n\n"
+        "#### 请求\n\n"
+        "##### 鉴权头\n\n"
+        "参数 A。\n\n"
         "## 检索接口\n\n"
         "### 检索\n\n正文 C。\n"
     )
 
     pieces = MarkdownStructuredSplitter().split(markdown)
 
-    # 第一节里有两个 h4 分叉（请求/响应），公共前缀到 h3
     assert pieces[0].metadata["heading_path"] == "接口参考 > 文档管理接口 > 上传文档"
+    assert "#### 请求" in pieces[0].text
+    assert "##### 鉴权头" in pieces[0].text
     assert pieces[1].metadata["heading_path"] == "接口参考 > 检索接口 > 检索"
 
 
@@ -532,6 +530,7 @@ def test_short_h3_with_h4_to_h6_is_never_fragmented() -> None:
     pieces = MarkdownStructuredSplitter(chunk_size=512, chunk_overlap=50).split(markdown)
 
     assert len(pieces) == 1
+    assert pieces[0].metadata["heading_path"] == "接口手册 > 文档接口 > 创建文档"
     assert "#### 请求参数" in pieces[0].text
     assert "##### 嵌套字段" in pieces[0].text
     assert "###### 补充说明" in pieces[0].text
@@ -694,6 +693,137 @@ def test_untitled_long_plain_text_packs_cleanly_into_section_parts() -> None:
     assert parts == sorted(parts)
     assert parts[0] == 0
     assert parts[-1] >= 1
+
+
+def test_oversized_h4_or_h5_never_drops_leading_parent_heading() -> None:
+    """超窗 h3 紧跟超窗 h4（或 h4 紧跟超窗 h5）时，绝不把前导标题当作孤立纯标题丢弃。"""
+    long_h4_body = (
+        "第一段较长说明，用于撑爆单个窗口并触发深层标题切分流程。" * 6
+        + "\n\n"
+        + "第二段较长说明，验证前导标题完整保留在第一片开头而不是被静默过滤。" * 6
+    )
+    markdown = (
+        "# 手册\n\n"
+        "## 配置\n\n"
+        "### 主节标题\n\n"
+        "#### 超窗子节一\n\n"
+        f"{long_h4_body}\n\n"
+        "#### 子节二\n\n"
+        "简短收尾说明。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=90, chunk_overlap=10).split(markdown)
+
+    assert len(pieces) >= 3
+    assert pieces[0].text.startswith("### 主节标题"), f"前导 ### 标题被丢弃：{pieces[0].text[:40]!r}"
+    assert "#### 超窗子节一" in pieces[0].text
+    assert {p.metadata["heading_path"] for p in pieces} == {"手册 > 配置 > 主节标题"}
+
+    # 同样覆盖 h4 紧跟超窗 h5 的场景
+    long_h5_body = "超窗五级子节详细规则说明，确保四级标题与五级标题都不会丢失。" * 10
+    markdown_h5 = (
+        "# 手册\n\n"
+        "## 配置\n\n"
+        "### 主节标题\n\n"
+        "#### 四级标题\n\n"
+        "##### 超窗五级子节\n\n"
+        f"{long_h5_body}\n\n"
+        "##### 五级收尾\n\n"
+        "简短说明。\n"
+    )
+    pieces_h5 = MarkdownStructuredSplitter(chunk_size=80, chunk_overlap=10).split(markdown_h5)
+    assert pieces_h5[0].text.startswith("### 主节标题")
+    assert "#### 四级标题" in pieces_h5[0].text
+    assert "##### 超窗五级子节" in pieces_h5[0].text
+
+
+def test_custom_char_slicer_splits_fenced_code_without_calling_global_token_count(
+    monkeypatch,
+) -> None:
+    """注入自定义字符切片器时，代码围栏开销与窗口判断都不得强调全局 token_count()。"""
+    from app.utils import markdown_splitter as mod
+
+    def _forbidden_token_count(_text: str) -> int:
+        raise AssertionError("自定义 slicer 路径不应调用全局 token_count()")
+
+    monkeypatch.setattr(mod, "token_count", _forbidden_token_count)
+
+    def char_slicer(text: str, size: int, overlap: int, _marker: str) -> list[str]:
+        stripped = text.strip("\n")
+        if len(stripped) <= size:
+            return [stripped]
+        step = max(1, size - overlap)
+        return [stripped[i : i + size] for i in range(0, len(stripped), step)]
+
+    markdown = "# 示例\n\n```python\n" + "x = 12345\n" * 8 + "```\n"
+    splitter = MarkdownStructuredSplitter(chunk_size=40, chunk_overlap=5, slicer=char_slicer)
+
+    pieces = splitter.split(markdown)
+
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    assert len(code_pieces) >= 2
+    assert all(p.text.startswith("```python\n") and p.text.endswith("\n```") for p in code_pieces)
+    assert all(len(p.text) <= 40 for p in code_pieces)
+
+
+def test_tilde_and_four_backtick_fences_preserve_comments_and_fence_markers() -> None:
+    """支持 ~~~ 与 ≥4 反引号围栏：围栏内 # 注释不当成标题，切分重包保留原始围栏符号与长度。"""
+    body_lines = "\n".join(f"# comment line {i}\nvalue_{i} = {i}" for i in range(30))
+    markdown = (
+        "# 脚本参考\n\n"
+        "## 部署脚本\n\n"
+        "~~~python\n"
+        f"{body_lines}\n"
+        "~~~\n\n"
+        "````markdown\n"
+        "```python\n"
+        "# nested comment\n"
+        "print(1)\n"
+        "```\n"
+        "````\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=120, chunk_overlap=10).split(markdown)
+
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    tilde_pieces = [p for p in code_pieces if p.text.startswith("~~~python\n")]
+    quad_pieces = [p for p in code_pieces if p.text.startswith("````markdown\n")]
+
+    assert len(tilde_pieces) >= 2, "长 ~~~ 代码块应被切开并保留 ~~~python 围栏"
+    assert all(p.text.endswith("\n~~~") for p in tilde_pieces)
+    assert len(quad_pieces) == 1, "四反引号围栏内的三反引号不得提前闭合"
+    assert quad_pieces[0].text.endswith("\n````")
+    assert "# nested comment" in quad_pieces[0].text
+    # 围栏内的 # comment 绝不能变成章节标题
+    assert {p.metadata["heading_path"] for p in pieces} == {"脚本参考 > 部署脚本"}
+
+
+def test_multiple_tables_in_same_leaf_section_get_distinct_table_parts() -> None:
+    """同一叶子 h3 节内包含两张不同表格时，必须分配递增且不冲突的 table_part。"""
+    markdown = (
+        "# 硬件参数\n\n"
+        "## 型号规格\n\n"
+        "### XR-2100\n\n"
+        "| 接口 | 数量 |\n"
+        "| --- | --- |\n"
+        "| 万兆光口 | 4 |\n\n"
+        "供电参数如下：\n\n"
+        "| 电源 | 功耗 |\n"
+        "| --- | --- |\n"
+        "| 双冗余 AC | 65W |\n"
+    )
+
+    pieces = MarkdownStructuredSplitter().split(markdown)
+
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    rows = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+
+    assert len(tables) == 2
+    assert [t.metadata["table_part"] for t in tables] == [1, 2]
+    assert [r.metadata["table_part"] for r in rows] == [1, 2]
+    assert rows[0].text == "接口=万兆光口，数量=4"
+    assert rows[1].text == "电源=双冗余 AC，功耗=65W"
+
 
 
 

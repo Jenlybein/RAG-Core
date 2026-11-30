@@ -25,10 +25,10 @@ class CreateKBRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=255)
     description: str | None = None
-    # **必填、无默认**：策略同时决定这个库收哪些格式，给默认值等于让调用方在
-    # 不知情的情况下被套上一个语料类型。
+    # **必填、无默认**：切块策略决定索引期按标题结构还是固定窗口切分，给默认值等于让调用方在
+    # 不知情的情况下被套上一种切块方式。
     split_strategy: SplitStrategy
-    # 不传就按策略补全：structure → [markdown]，size → 五种全开。
+    # 不传就按策略默认补全（#234 起 structure 与 size 均默认五种格式全开，均可按需收窄）。
     allowed_formats: list[FormatKind] | None = None
     chunk_size: int = Field(default=DEFAULT_CHUNK_SIZE, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE)
     #: 节段上限（第 16 步 #207）：超过就在片边界把一节切成几段。改它必须重建索引。

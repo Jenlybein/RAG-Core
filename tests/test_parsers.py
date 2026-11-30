@@ -528,3 +528,26 @@ def test_pdf_parser_normalizes_markdown_output(monkeypatch: pytest.MonkeyPatch) 
     assert "## 第 2 页" not in parsed.content
     assert "| 列1 | 列2 |" in parsed.content
 
+
+def test_normalize_markdown_enforces_commonmark_0_to_3_space_closing_fence() -> None:
+    """CommonMark 闭围栏只允许 0–3 个前导空格：代码块内 4+ 空格缩进的 ``` 不能提前闭合围栏。"""
+    from app.providers.parsers.normalize import normalize_markdown
+
+    raw = (
+        "# 示例\n\n\n\n"
+        "```markdown\n"
+        "    ```\n\n\n"
+        "    kept_after_indented_fence = 1\n"
+        "   ```\n\n\n\n"
+        "围栏外正文。\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    # 围栏外连续空行折叠为单空行
+    assert "# 示例\n\n```markdown\n" in normalized
+    assert "   ```\n\n围栏外正文。" in normalized
+    # 代码块内 4 空格缩进的 ``` 不能闭合围栏，因此其后的连续空行仍原样保留
+    assert "    ```\n\n\n    kept_after_indented_fence = 1" in normalized
+
+

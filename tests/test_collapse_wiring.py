@@ -402,7 +402,7 @@ def test_h3_hit_prepends_parent_h2_intro_and_respects_budget_priority() -> None:
     assert results[0]["content"] == "父级上架通用引言。\n\n机架款命中片。\n\n机架款同节片。"
     assert results[0]["truncated"] is False
 
-    # 预算收紧到刚好只够本节两片（16 字）：省略父引言，完整保住本节两片。
+    # 预算收紧到刚好只够本节两片（16 字）：省略父引言，完整保住本节两片且不误报 truncated。
     session_tight = _Session(
         metas={"h3-1": _meta(head_h3)},
         rows=[
@@ -413,7 +413,109 @@ def test_h3_hit_prepends_parent_h2_intro_and_respects_budget_priority() -> None:
     )
     tight = _run(session_tight, [_chunk("h3-1", "机架款命中片。", 0.9)], max_unit_chars=16)
     assert tight[0]["content"] == "机架款命中片。\n\n机架款同节片。"
-    assert tight[0]["truncated"] is True
+    assert tight[0]["truncated"] is False
+
+
+def test_parent_h2_intro_statement_and_neighbor_statement_exclude_table_row() -> None:
+    """父 h2 引言查询与无标题 ±1 邻居查询都必须排除合成 table_row 投影行。"""
+    from sqlalchemy.dialects import postgresql
+
+    from app.repositories import chunk_repository
+
+    pg_dialect = postgresql.dialect()
+    parent_sql = str(
+        chunk_repository.build_parent_rows_statement(
+            tenant_id=TENANT,
+            document_ids=[DOC],
+            heading_paths=["指南 > 上架"],
+        ).compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True})
+    )
+    neighbor_sql = str(
+        chunk_repository.build_neighbor_rows_statement(
+            tenant_id=TENANT,
+            targets=[(DOC, 1)],
+        ).compile(dialect=pg_dialect, compile_kwargs={"literal_binds": True})
+    )
+
+    for sql in (parent_sql, neighbor_sql):
+        assert "(chunks.metadata ->> 'chunk_type') IS NULL" in sql
+        assert "(chunks.metadata ->> 'chunk_type') != 'table_row'" in sql
+
+    # 端到端接线验证：父 h2 引言含表格时（SQL 已排除 table_row），只拼父引言正文与整表，不混入行级片。
+    head_h2 = "指南 > 上架"
+    head_h3 = "指南 > 上架 > 机架款"
+    session = _Session(
+        metas={"h3-1": _meta(head_h3)},
+        rows=[_row(3, "机架款安装步骤。", "h3-1", head_h3)],
+        parent_rows=[
+            (DOC, head_h2, 0, "通用上架说明。"),
+            (DOC, head_h2, 1, "| 型号 | 配件 |\n| --- | --- |\n| XR-2100 | 导轨 |"),
+        ],
+    )
+    results = _run(session, [_chunk("h3-1", "机架款安装步骤。", 0.9)], max_unit_chars=400)
+    assert len(results) == 1
+    assert "通用上架说明。" in results[0]["content"]
+    assert "| XR-2100 | 导轨 |" in results[0]["content"]
+    assert "机架款安装步骤。" in results[0]["content"]
+    assert "型号=XR-2100" not in results[0]["content"]
+
+
+def test_untitled_neighbor_window_boundaries_adjacent_hits_and_table_row_exclusion() -> None:
+    """覆盖无标题 ±1 邻居边界：chunk_index=0 / 末片 / 同文档相邻双命中 / table_row 与 bool 排除。"""
+
+    # 1) 文档首片 (chunk_index=0) 与相邻命中 (chunk_index=1) 各自按 ±1 窗口展开
+    session_adj = _Session(
+        metas={
+            "c-0": _meta("", chunk_index=0, split_strategy="size"),
+            "c-1": _meta("", chunk_index=1, split_strategy="size"),
+        },
+        rows=[],
+        neighbor_rows=[
+            (DOC, 0, "第零片。", "c-0"),
+            (DOC, 1, "第一片。", "c-1"),
+            (DOC, 2, "第二片。", "c-2"),
+        ],
+    )
+    adj_results = _run(
+        session_adj,
+        [_chunk("c-0", "第零片。", 0.95), _chunk("c-1", "第一片。", 0.85)],
+    )
+    assert len(adj_results) == 2
+    assert adj_results[0]["content"] == "第零片。\n\n第一片。"
+    assert adj_results[1]["content"] == "第零片。\n\n第一片。\n\n第二片。"
+
+    # 2) 文档末片（右侧无邻居）
+    session_last = _Session(
+        metas={"c-9": _meta("", chunk_index=9, split_strategy="size")},
+        rows=[],
+        neighbor_rows=[
+            (DOC, 8, "第八片。", "c-8"),
+            (DOC, 9, "第九片。", "c-9"),
+        ],
+    )
+    last_results = _run(session_last, [_chunk("c-9", "第九片。", 0.9)])
+    assert last_results[0]["content"] == "第八片。\n\n第九片。"
+    assert last_results[0]["expansion"] == "neighbors"
+
+    # 3) 无标题 table_row 与 bool chunk_index 都不得送入邻居查询（只发 1 次 meta 查询）
+    session_skip = _Session(
+        metas={
+            "row-1": _meta("", chunk_type="table_row", chunk_index=1, table_part=1),
+            "bad-idx": _meta("", chunk_index=True),
+        },
+        rows=[],
+    )
+    skip_results = _run(
+        session_skip,
+        [
+            _chunk("row-1", "型号=XR-2100", 0.9),
+            _chunk("bad-idx", "脏索引片。", 0.8),
+        ],
+        expand_table_rows=False,
+    )
+    assert session_skip.calls == 1, "无标题 table_row 与 bool chunk_index 不应触发邻居查询"
+    assert [r["content"] for r in skip_results] == ["型号=XR-2100", "脏索引片。"]
+    assert all(r["expansion"] == "chunk" for r in skip_results)
 
 
 def test_untitled_size_chunk_expands_via_plus_minus_one_neighbor_window() -> None:

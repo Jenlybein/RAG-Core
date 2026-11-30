@@ -442,3 +442,64 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     assert dispatched[0]["kwargs"] == {"run_id": trig_resp["data"]["id"]}
 
 
+def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """触发 / 续跑 / 中断评测均通过 asyncio.to_thread 卸载阻塞的 Celery Broker I/O。"""
+    import asyncio
+
+    from app.api.routes import console_eval
+
+    client, db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    revoked: list[str] = []
+    monkeypatch.setattr(console_eval, "revoke_eval_run", lambda *, run_id: revoked.append(run_id))
+
+    # 1) trigger_eval_run
+    db._rows[EvalDataset].append(
+        EvalDataset(
+            id="ds-small",
+            name="小题库",
+            version="v1",
+            k=5,
+            question_count=2,
+            corpus_hash="hash2",
+            payload_json={"k": 5, "questions": []},
+            source="custom",
+        )
+    )
+    trig = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "ds-small", "select": "stage1"},
+    ).json()
+    assert trig["code"] == 0
+    run_id = trig["data"]["id"]
+    assert dispatched[-1]["kwargs"] == {"run_id": run_id}
+
+    # 2) cancel_eval_run
+    cancel = client.post(f"/console/eval/runs/{run_id}/cancel").json()
+    assert cancel["code"] == 0
+    assert cancel["data"]["status"] == "failed"
+    assert revoked == [run_id]
+
+    # 3) resume_eval_run（失败态允许续跑）
+    resume = client.post(f"/console/eval/runs/{run_id}/resume").json()
+    assert resume["code"] == 0
+    assert resume["data"]["status"] == "queued"
+    assert dispatched[-1]["kwargs"] == {"run_id": run_id, "resume": True}
+
+    assert len(to_thread_calls) == 3
+
+
+

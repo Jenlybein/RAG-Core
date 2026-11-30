@@ -58,7 +58,7 @@ class UnitKey(NamedTuple):
     document_id: str
     section_id: str
     table_part: str = ""
-    #: 节段号（第 16 步 #207）。同一个 h2 被切成多段时，段与段是**不同的单元**。
+    #: 节段号（第 16 步 #207）。同一个叶子章节（h1～h3）被切成多段时，段与段是**不同的单元**。
     section_part: int = 0
 
 
@@ -72,7 +72,7 @@ EXPANSION_PARENT = "parent"
 EXPANSION_NEIGHBORS = "neighbors"
 EXPANSION_CHUNK = "chunk"
 
-# 单元键：``(种类, 文档 ID, 节 ID[, table_part])``。用元组而不是字符串，
+# 单元键：``(种类, 文档 ID, 节 ID[, table_part, section_part])``。用元组而不是字符串，
 # 避免把 ID 拼进字符串再猜分隔符。
 
 # 去重后条数会变少，所以召回要多取几倍。因子是常量而不是配置项：15 道题的
@@ -82,6 +82,9 @@ OVERFETCH_FACTOR = 3
 #: 一条结果 `content` 的硬上限（字符）。默认值与库阈值同值（#207 定稿）：正常情况下
 #: 节段 ≤ 库阈值 ≤ 上限，永不触发；只有历史索引 / 表格 / 片边界超阈值时才裁。
 MAX_UNIT_CHARS_DEFAULT = 2000
+
+#: 父 h2 引言裁剪后的最小可用字符数：剩余预算低于此值时直接跳过父引言，避免拼出 `"## "` 这类残缺碎片。
+_MIN_PARENT_INTRO_CHARS = 16
 
 # 同节切片的行形态：(序号, 正文, chunk_id)。序号是文档级 chunk_index。
 SectionRows = tuple[tuple[int, str, str], ...]
@@ -141,16 +144,16 @@ def unit_path_of(heading_path: str) -> str:
 
 
 def parent_intro_path_of(heading_path: str) -> str | None:
-    """返回 h3（及更深）叶子节的父 h2 标题路径；若父级只是 h1 文档标题或无父级则返回 ``None``。
+    """返回 h3（及历史遗留更深路径）对应的父 h2 标题路径；若父级只是 h1 文档标题或无父级则返回 ``None``。
 
-    命中 h3 子节时，附带其父 h2 的独立引言正文可补足背景；但 h2 自己的父级只是 h1 文档标题，
-    无需把整篇前言拼进每个 h2 结果。
+    命中 h3 子节时，附带其父 h2 的独立引言正文可补足背景；即使库里仍存在历史 4 段路径，
+    也纵深防御只取前两段（父 h2 路径），避免指向不存在的深层路径。
     """
 
     segments = [part.strip() for part in heading_path.split(">") if part.strip()]
     if len(segments) < 3:
         return None
-    return " > ".join(segments[:-1])
+    return " > ".join(segments[:2])
 
 
 def unit_id_of(heading_path: str) -> str:
@@ -327,7 +330,13 @@ def _attach_parent_intro(
     intro: str,
     max_chars: int,
 ) -> tuple[str, bool]:
-    """把父 h2 引言拼在叶子节正文之前；预算不足时先裁/舍弃父引言，绝不挤占本节正文。"""
+    """把父 h2 引言拼在叶子节正文之前；预算不足时先裁/舍弃父引言，绝不挤占本节正文。
+
+    ``truncated`` 只表达「交付的叶子节正文自身是否被裁」：当叶子节正文完整装入、
+    仅父引言因预算过紧被裁剪或跳过时，保持 ``truncated=False``。若剩余预算不足以容纳
+    有意义的引言片段（不足 16 字或连首行 Markdown 标题都装不下），则跳过拼接，
+    绝不拼出 `"## "` 这类残缺碎片。
+    """
 
     cleaned_intro = intro.strip()
     if not cleaned_intro:
@@ -338,9 +347,14 @@ def _attach_parent_intro(
     if len(combined) <= max_chars:
         return combined, False
     remaining = max_chars - len(section_text) - 2
-    if remaining > 0:
-        return f"{cleaned_intro[:remaining]}\n\n{section_text}", True
-    return section_text, True
+    first_line = cleaned_intro.splitlines()[0].strip()
+    is_heading_lead = first_line.startswith("#")
+    min_usable = max(_MIN_PARENT_INTRO_CHARS, len(first_line) + 2 if is_heading_lead else 0)
+    if remaining >= min_usable:
+        prefix = cleaned_intro[:remaining].rstrip()
+        if len(prefix) >= _MIN_PARENT_INTRO_CHARS and not (is_heading_lead and "\n" not in prefix):
+            return f"{prefix}\n\n{section_text}", False
+    return section_text, False
 
 
 def _length(rows: SectionRows, first: int, last: int) -> int:

@@ -44,7 +44,12 @@ from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.schemas.common import ApiResponse, ok
-from app.services.eval_dispatch import enqueue_eval_run, revoke_eval_run
+from app.services.eval_dispatch import (
+    enqueue_eval_run,
+    enqueue_eval_run_after_commit,
+    revoke_eval_run,
+    revoke_eval_run_after_commit,
+)
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
@@ -641,7 +646,9 @@ async def trigger_eval_run(
         created_at=now(),
     )
     db.add(run_row)
-    tx.after_commit(lambda: enqueue_eval_run(run_id=run_id))
+    tx.after_commit(
+        lambda: enqueue_eval_run_after_commit(publish=enqueue_eval_run, run_id=run_id)
+    )
     return ok(_serialize_run(run_row))
 
 
@@ -778,7 +785,12 @@ async def resume_eval_run(
     row.status = EvalRunStatus.QUEUED
     row.error = None
     row.finished_at = None
-    tx.after_commit(lambda: enqueue_eval_run(run_id=row.id, resume=True))
+    target_run_id = row.id
+    tx.after_commit(
+        lambda: enqueue_eval_run_after_commit(
+            publish=enqueue_eval_run, run_id=target_run_id, resume=True
+        )
+    )
     return ok(_serialize_run(row))
 
 
@@ -802,7 +814,10 @@ async def cancel_eval_run(
     row.status = EvalRunStatus.FAILED
     row.error = "cancelled by admin"
     row.finished_at = now()
-    tx.after_commit(lambda: revoke_eval_run(run_id=row.id))
+    target_run_id = row.id
+    tx.after_commit(
+        lambda: revoke_eval_run_after_commit(revoke=revoke_eval_run, run_id=target_run_id)
+    )
     return ok(_serialize_run(row))
 
 

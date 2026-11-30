@@ -17,6 +17,8 @@ import re
 # C0 控制字符（排除 \t=0x09、\n=0x0a、\r=0x0d）、DEL（0x7f）以及 UTF-8 BOM（\ufeff）。
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufeff]")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+# CommonMark 规范：闭合围栏只允许 0–3 个前导空格；4 个及以上空格缩进的行属于代码块正文，不能提前闭合围栏。
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 
 
 def normalize_markdown(text: str) -> str:
@@ -35,8 +37,12 @@ def normalize_markdown(text: str) -> str:
     for line in lines:
         if fence_marker is not None:
             result.append(line)
-            stripped = line.lstrip()
-            if stripped.startswith(fence_marker) and stripped.strip(fence_marker[0]).strip() == "":
+            close_match = _FENCE_CLOSE_RE.match(line)
+            if (
+                close_match
+                and close_match.group(1)[0] == fence_marker[0]
+                and len(close_match.group(1)) >= len(fence_marker)
+            ):
                 fence_marker = None
             prev_blank = False
             continue

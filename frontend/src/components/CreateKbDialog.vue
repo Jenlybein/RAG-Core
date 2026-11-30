@@ -2,7 +2,7 @@
 /**
  * 「新建知识库」弹窗。
  *
- * 抽成组件而不是留在页面里：建库表单有跨字段规则（切块策略同时决定收哪些格式），
+ * 抽成组件而不是留在页面里：建库表单含策略选择、格式白名单与切块参数校验，
  * 把它和列表/详情的模板混在一个文件里，改一条校验规则就得在几百行模板中间找。
  * 弹窗只负责「填与提交」，成功与否由父组件通过 `created` 事件接管（刷新列表等）。
  *
@@ -35,8 +35,8 @@ const FORMAT_LABELS: Record<KbFormat, string> = {
   markdown: 'Markdown（.md / .markdown）',
   text: '纯文本（.txt）',
   docx: 'Word（.docx）',
-  pdf: 'PDF',
-  html: 'HTML',
+  pdf: 'PDF（.pdf）',
+  html: 'HTML（.html / .htm）',
 }
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -224,7 +224,7 @@ function continueUpload(): void {
           </el-form-item>
 
           <!--
-            节段上限（第 16 步 #207）：一个 h2 超过这个字数就在片边界切成若干「节段」。
+            节段上限（第 16 步 #207）：单个章节（h1～h3）超过这个字数时，在块边界拆成多段（section_part）。
             它是「一条结果不会上万字」的根；建库之后可以在库卡片上的「设置」里改（改完会重建）。
           -->
           <el-form-item label="节段上限（字）">

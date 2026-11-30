@@ -232,13 +232,64 @@ def _pick_table_span_for_row(
     return best_span
 
 
+def _extract_leaf_slice(needle: str, heading_path: str) -> str | None:
+    """从前置了父 h2 引言的折叠切片中截取叶子节标题起始的正文子串。"""
+    leaf = heading_path.split(" > ")[-1].strip() if heading_path else ""
+    if not leaf:
+        return None
+    pattern = re.compile(rf"(?m)^ {{0,3}}#{{1,6}}\s+{re.escape(leaf)}\s*$")
+    match = pattern.search(needle)
+    if match is None:
+        return None
+    sliced = needle[match.start() :].strip()
+    return sliced if sliced and sliced != needle else None
+
+
+def _locate_blocks_in_doc(
+    doc_text: str,
+    blocks: Sequence[str],
+    *,
+    start_from: int = 0,
+    end_to: int | None = None,
+) -> tuple[int, int] | None:
+    """在原文区间内定位 ``\\n\\n`` 分隔的块序列；若块处于不相邻位置（如前置父引言 + 叶子节），取末尾连续块区间。"""
+    limit_end = len(doc_text) if end_to is None else end_to
+    matched: list[tuple[int, int]] = []
+    cursor = start_from
+    for block in blocks:
+        idx = doc_text.find(block, cursor, limit_end)
+        if idx < 0 and cursor > start_from:
+            idx = doc_text.find(block, start_from, limit_end)
+        if idx >= 0:
+            matched.append((idx, idx + len(block)))
+            cursor = idx + len(block)
+    if not matched:
+        return None
+
+    # 将原文中相邻（间隔 ≤ 4 字符，允许空行与空白）的命中块合并为连续区间；
+    # 若存在跨兄弟节的跳跃缺口，末尾连续区间对应真正交付的叶子节正文，而非前置父引言。
+    runs: list[tuple[int, int]] = []
+    for seg_start, seg_end in matched:
+        if runs and 0 <= seg_start - runs[-1][1] <= 4:
+            runs[-1] = (runs[-1][0], max(runs[-1][1], seg_end))
+        else:
+            runs.append((seg_start, seg_end))
+    return runs[-1]
+
+
 def _locate_text_span(
     doc_text: str,
     chunk_text: str,
     *,
     region: CharSpan | None = None,
+    heading_path: str = "",
 ) -> tuple[int, int] | None:
-    """在文档原文中定位切片字符区间；优先在所属章节区间内查找以消歧重复段落。"""
+    """在文档原文中定位切片字符区间；优先在所属章节区间内查找以消歧重复段落。
+
+    Stage 4 折叠会在命中 ``h3`` 时前置父 ``h2`` 引言（与第 2 个及以后的 ``h3`` 在原文中不相邻）。
+    此时先按叶子标题截取叶子节正文定位，再退回到按 ``\\n\\n`` 块定位叶子连续区间，
+    绝不拿父引言首行加整段长度跨过兄弟 ``h3`` 错锚。
+    """
     needle = chunk_text.strip()
     if not needle:
         return None
@@ -252,16 +303,43 @@ def _locate_text_span(
     if idx >= 0:
         return (idx, idx + len(needle))
 
-    # 折叠或截断场景下尝试首行定位
-    first_line = next((ln.strip() for ln in needle.splitlines() if ln.strip()), "")
-    if first_line:
-        start_from = region.start if region is not None else 0
-        end_to = region.end if region is not None else len(doc_text)
-        idx = doc_text.find(first_line, start_from, end_to)
-        if idx < 0 and region is not None:
-            idx = doc_text.find(first_line)
+    # 1) 若切片含前置父引言且能识别叶子节标题行，优先精确定位叶子节正文
+    leaf_slice = _extract_leaf_slice(needle, heading_path)
+    target = leaf_slice or needle
+    if leaf_slice is not None:
+        if region is not None:
+            idx = doc_text.find(leaf_slice, region.start, region.end)
+            if idx >= 0:
+                return (idx, idx + len(leaf_slice))
+        idx = doc_text.find(leaf_slice)
         if idx >= 0:
-            approx_end = min(len(doc_text), idx + len(needle))
+            return (idx, idx + len(leaf_slice))
+
+    # 2) 按 \n\n 块在章节区间或全文内定位（跳过不相邻的前置父引言块，只锚定叶子节连续块）
+    blocks = [blk.strip() for blk in target.split("\n\n") if blk.strip()]
+    if len(blocks) >= 2:
+        if region is not None:
+            span = _locate_blocks_in_doc(
+                doc_text, blocks, start_from=region.start, end_to=region.end
+            )
+            if span is not None:
+                return span
+        span = _locate_blocks_in_doc(doc_text, blocks)
+        if span is not None:
+            return span
+
+    # 3) 截断场景兜底：尝试目标首行定位（在 region 内命中时上界收敛到 region.end）
+    first_line = next((ln.strip() for ln in target.splitlines() if ln.strip()), "")
+    if first_line:
+        if region is not None:
+            idx = doc_text.find(first_line, region.start, region.end)
+            if idx >= 0:
+                approx_end = min(region.end, idx + len(target))
+                if approx_end > idx:
+                    return (idx, approx_end)
+        idx = doc_text.find(first_line)
+        if idx >= 0:
+            approx_end = min(len(doc_text), idx + len(target))
             if approx_end > idx:
                 return (idx, approx_end)
     return None
@@ -325,7 +403,9 @@ def convert_retrieved_chunks(
                     if parent_span is None and region is not None:
                         parent_span = (region.start, region.end)
             elif start_val is None or end_val is None:
-                located = _locate_text_span(doc_text, text, region=region)
+                located = _locate_text_span(
+                    doc_text, text, region=region, heading_path=heading_path
+                )
                 if located is not None:
                     start_val, end_val = located
 

@@ -1383,3 +1383,68 @@ def test_run_question_hands_the_factory_to_the_retrieval_entry(monkeypatch) -> N
     )
 
     assert captured["rerank_factory"] is build_llm_rerank_provider
+
+
+def test_stage4_collapsed_chunk_with_prepended_parent_h2_intro_anchors_to_second_h3() -> None:
+    """Stage 4 前置父 h2 引言给第 2 个 h3 时，必须精确锚定到第 2 个 h3，绝不误锚到第 1 个兄弟 h3。"""
+    from app.eval.runner import _locate_text_span, convert_retrieved_chunks
+
+    doc_text = (
+        "# 部署指南\n\n"
+        "## 设备上架\n\n"
+        "本节说明上架前通用准备与防静电要求。\n\n"
+        "### 机架款\n\n"
+        "机架款安装需双人协同并固定四颗导轨螺钉。\n\n"
+        "### 壁挂款\n\n"
+        "壁挂款安装需使用膨胀螺栓并预留两侧散热间隙。\n"
+    )
+    h2_intro = "## 设备上架\n\n本节说明上架前通用准备与防静电要求。"
+    second_h3 = "### 壁挂款\n\n壁挂款安装需使用膨胀螺栓并预留两侧散热间隙。"
+    stage4_content = f"{h2_intro}\n\n{second_h3}"
+
+    expected_start = doc_text.index(second_h3)
+    expected_end = expected_start + len(second_h3)
+
+    # 1) 经由 convert_retrieved_chunks（带 heading_path 与 region）锚定
+    converted = convert_retrieved_chunks(
+        [
+            {
+                "chunk_id": "c-wall",
+                "document_id": "doc-1",
+                "content": stage4_content,
+                "heading_path": "部署指南 > 设备上架 > 壁挂款",
+                "chunk_type": "prose",
+            }
+        ],
+        corpus={"deploy": doc_text},
+        doc_id_to_stem={"doc-1": "deploy"},
+    )
+    assert len(converted) == 1
+    assert (converted[0].start, converted[0].end) == (expected_start, expected_end)
+    assert "机架款" not in doc_text[converted[0].start : converted[0].end]
+
+    # 2) 即使不传 region / heading_path，块级定位也应识别不相邻的父引言与叶子块，锚到 second_h3
+    located_no_region = _locate_text_span(doc_text, stage4_content)
+    assert located_no_region == (expected_start, expected_end)
+
+    # 3) 叶子节第 2 段（section_part=1，不含 ### 标题行）前置父引言时，同样只锚到叶子节区间
+    second_h3_body_only = "壁挂款安装需使用膨胀螺栓并预留两侧散热间隙。"
+    part1_content = f"{h2_intro}\n\n{second_h3_body_only}"
+    converted_part1 = convert_retrieved_chunks(
+        [
+            {
+                "chunk_id": "c-wall-p1",
+                "document_id": "doc-1",
+                "content": part1_content,
+                "heading_path": "部署指南 > 设备上架 > 壁挂款",
+                "chunk_type": "prose",
+            }
+        ],
+        corpus={"deploy": doc_text},
+        doc_id_to_stem={"doc-1": "deploy"},
+    )
+    body_start = doc_text.index(second_h3_body_only)
+    assert (converted_part1[0].start, converted_part1[0].end) == (
+        body_start,
+        body_start + len(second_h3_body_only),
+    )

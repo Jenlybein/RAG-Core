@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
 from app.services.index_dispatch import PublisherSlot, TaskPublisher
 
 
@@ -50,3 +54,27 @@ def revoke_eval_run(*, run_id: str) -> None:
         celery_app.control.revoke(f"eval:{run_id}", terminate=True)
     except Exception:  # noqa: BLE001
         pass
+
+
+async def enqueue_eval_run_after_commit(
+    *,
+    publish: Callable[..., Any],
+    run_id: str,
+    resume: bool = False,
+) -> None:
+    """``after_commit`` 用的异步版本：将阻塞的 Celery Broker 写入移交线程池，避免占住事件循环。"""
+
+    kwargs: dict[str, Any] = {"run_id": run_id}
+    if resume:
+        kwargs["resume"] = True
+    await asyncio.to_thread(publish, **kwargs)
+
+
+async def revoke_eval_run_after_commit(
+    *,
+    revoke: Callable[..., Any],
+    run_id: str,
+) -> None:
+    """``after_commit`` 用的异步版本：将阻塞的 Celery 撤销信号移交线程池，避免占住事件循环。"""
+
+    await asyncio.to_thread(revoke, run_id=run_id)
