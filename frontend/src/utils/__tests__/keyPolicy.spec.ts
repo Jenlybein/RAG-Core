@@ -302,4 +302,45 @@ describe('decomposeParamsValid（与后端 2..6 / 1..5 整数边界对齐）', (
     expect(decomposeParamsValid({ decompose_max_sub_queries: 4, decompose_per_sub_top_k: 2.5 })).toBe(false)
     expect(decomposeParamsValid({ decompose_max_sub_queries: Number.NaN, decompose_per_sub_top_k: 3 })).toBe(false)
   })
+
+  it('未勾选 decompose_allowed 且隐藏分解参数非法时，toPolicyInput 回落默认值、buildPolicyPatch 跳过非法字段', () => {
+    const form = {
+      allowed_kb_ids: ['kb-1'],
+      retrieve_allowed: true,
+      rewrite_allowed: false,
+      decompose_allowed: false,
+      research_allowed: false,
+      rerank_allowed: false,
+      retrieve_qps: 10,
+      retrieve_daily: 1000,
+      rerank_qps: 0,
+      rerank_daily: 0,
+      llm_qps: 0,
+      llm_daily: 0,
+      retrieval_mode: 'vector',
+      retrieval_top_k: 5,
+      retrieval_rerank: false,
+      decompose_max_sub_queries: 0,
+      decompose_per_sub_top_k: 99,
+      include_parent: true,
+      expand_table_rows: true,
+      max_unit_chars: 2000,
+    }
+    const input = toPolicyInput(form)
+    expect(input.decompose_max_sub_queries).toBe(4)
+    expect(input.decompose_per_sub_top_k).toBe(3)
+
+    const original = {
+      policy_id: 'pol-1',
+      name: '默认策略',
+      ...form,
+      decompose_max_sub_queries: 4,
+      decompose_per_sub_top_k: 3,
+      retrieval_top_k: 3,
+    }
+    const patch = buildPolicyPatch(form, original)
+    expect(patch).toEqual({ retrieval_top_k: 5 })
+    expect('decompose_max_sub_queries' in patch).toBe(false)
+    expect('decompose_per_sub_top_k' in patch).toBe(false)
+  })
 })

@@ -140,7 +140,7 @@ const decomposeHint = computed<string>(() => {
   const planCap = decomposePlanCap.value
   const effectivePerSub = planCap ?? perSub
   const maxTotal = maxSub * effectivePerSub
-  const base = `单次分解最多拆出 ${maxSub} 条子问题，每条最多返回 ${effectivePerSub} 块，合并去重后最多返回 ${maxTotal} 块（直查仍走上方返回条数 ${form.value.retrieval_top_k}）`
+  const base = `单次分解最多拆出 ${maxSub} 条子问题，每条最多返回 ${effectivePerSub} 条切片，合并去重后最多返回 ${maxTotal} 条（直查仍走上方返回条数 ${form.value.retrieval_top_k}）`
   if (planCap !== null) {
     return `${base}；当前套餐单路封顶 ${planCap} 条，运行时会自动裁剪。`
   }
@@ -334,7 +334,7 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           </div>
           <div>
             <label class="mb-1 block text-xs text-muted">
-              每子问题返回块数（{{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
+              每子问题返回条数（{{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
                 DECOMPOSE_PER_SUB_TOP_K_MAX
               }}，默认 {{ DECOMPOSE_PER_SUB_TOP_K_DEFAULT }}）
             </label>
@@ -358,7 +358,7 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           最多分解子问题数需为 {{ DECOMPOSE_MAX_SUB_QUERIES_MIN }}–{{
             DECOMPOSE_MAX_SUB_QUERIES_MAX
           }}
-          的整数，每子问题返回块数需为 {{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
+          的整数，每子问题返回条数需为 {{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
             DECOMPOSE_PER_SUB_TOP_K_MAX
           }}
           的整数。

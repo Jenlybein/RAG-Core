@@ -18,7 +18,14 @@ from app.db.worker_loop import run_in_worker_loop
 from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
 from app.eval.isolation import EvalIsolationBackend
 from app.eval.ladder import compute_small2big_delta, render_ladder_report
-from app.eval.runner import DecomposeCallable, RetrieveCallable, StageRunResult, get_stage_spec, run_stage
+from app.eval.runner import (
+    DecomposeCallable,
+    RetrieveCallable,
+    StageRunResult,
+    get_stage_spec,
+    run_stage,
+    stage_result_to_detail_dict,
+)
 from app.eval.scoring import AnswerUnit, ScoreSummary
 from app.eval.suite_r import JudgeCallable, build_suite_r_cases_from_payload, run_suite_r
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
@@ -316,20 +323,7 @@ async def execute_eval_run(
                 stage_results.append(res)
 
             small2big_delta = compute_small2big_delta(stage_results)
-            stages_detail: list[dict[str, Any]] = []
-            for r in stage_results:
-                detail_entry: dict[str, Any] = {
-                    "stage": r.stage,
-                    "stage_name": r.stage_name,
-                    "split_strategy": r.split_strategy,
-                    "summary": r.summary.to_dict(),
-                    "operational": r.operational,
-                }
-                if r.delivered_summary is not None:
-                    detail_entry["delivered_summary"] = r.delivered_summary.to_dict()
-                if r.delivered_metrics is not None:
-                    detail_entry["delivered_metrics"] = r.delivered_metrics
-                stages_detail.append(detail_entry)
+            stages_detail = [stage_result_to_detail_dict(r) for r in stage_results]
             summary_metrics: dict[str, Any] = {
                 "stages_detail": stages_detail,
                 "small2big_delta": small2big_delta,

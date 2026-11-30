@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -141,22 +141,17 @@ def _extract_raw_intent(raw: Any) -> tuple[str | None, str | None]:
 
     if isinstance(raw, DecomposePlan):
         return raw.intent.strip().lower(), raw.reason
-    if isinstance(raw, BaseModel):
-        dumped = raw.model_dump()
-        intent = dumped.get("intent")
-        reason = dumped.get("reason")
-        return (
-            intent.strip().lower() if isinstance(intent, str) else None,
-            reason if isinstance(reason, str) else None,
-        )
-    if isinstance(raw, dict):
-        intent = raw.get("intent")
-        reason = raw.get("reason")
-        return (
-            intent.strip().lower() if isinstance(intent, str) else None,
-            reason if isinstance(reason, str) else None,
-        )
-    return None, None
+    payload: Mapping[str, Any] | None = (
+        raw.model_dump() if isinstance(raw, BaseModel) else (raw if isinstance(raw, Mapping) else None)
+    )
+    if payload is None:
+        return None, None
+    intent = payload.get("intent")
+    reason = payload.get("reason")
+    return (
+        intent.strip().lower() if isinstance(intent, str) else None,
+        reason if isinstance(reason, str) else None,
+    )
 
 
 def _coerce_plan(raw: Any) -> DecomposePlan:

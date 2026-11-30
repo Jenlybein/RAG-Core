@@ -33,6 +33,7 @@ from app.services.decompose import merge_sub_query_results
 from app.services.knowledge_base_access import ensure_visible
 from app.services.query.context import format_kb_context
 from app.services.query.decompose import (
+    ACTION_DECOMPOSE,
     ACTION_DIRECT,
     LLMFactory,
     plan_decompose,
@@ -73,11 +74,7 @@ class _LockedAsyncSession:
         self._lock = lock
 
     def _supports_savepoint(self) -> bool:
-        begin_nested = getattr(self._session, "begin_nested", None)
-        if not callable(begin_nested):
-            return False
-        in_tx = getattr(self._session, "in_transaction", None)
-        return bool(in_tx()) if callable(in_tx) else False
+        return callable(getattr(self._session, "begin_nested", None))
 
     async def _run_guarded(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         async with self._lock:
@@ -267,12 +264,17 @@ async def decompose_retrieve(
             meter_r, meter_rr, meter_llm = len(sub_results), rerank_count, 1
 
         generations = await delivered_generations(db, merged, tenant_id=tenant_id)
+        effective_top_k = (
+            len(executed_queries) * options.decompose_per_sub_top_k
+            if action == ACTION_DECOMPOSE
+            else options.top_k
+        )
         missing_generation_documents = await missing_generation_count(
             db,
             tenant_id=tenant_id,
             kb_ids=kb_ids,
             delivered_count=len(merged),
-            top_k=options.top_k,
+            top_k=effective_top_k,
             empty_reason=empty_reason,
         )
         await record_retrieval_trace(
