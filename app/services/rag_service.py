@@ -308,19 +308,21 @@ async def retrieve(
         "rerank": outcome.rerank,
     }
     if optimized.rewrite_applied:
-        # 查询加工的**实际用句**（#31）：不记录它，评测里就分不清「名次变了是因为
+        # 查询加工的**实际用句**（#31 / #239）：不记录它，评测里就分不清「名次变了是因为
         # 检索不行，还是因为改写把问题改坏了」——q16 的退化当年正是因此无法归因。
         #
-        # 两栏分工（第 15 步）：``recall_queries`` 是**两路召回都搜的那一组**
-        # （原句 + 改写句）；``effective_query`` 只供归因——重排用的是原句，
-        # 它内部已经没有消费者了，但「这次改写说了什么」只有它答得出。
+        # 保持向后兼容（``rewrite_applied`` / ``effective_query`` / ``recall_queries``），
+        # 并补齐 ``action``（``keep`` / ``rewrite``）与 ``rerank_queries`` 供事后归因与
+        # 下游重排编排使用。
         #
         # 只在改写**真的发生**时（即 /rag/rewrite）才加这一栏：/rag/retrieve 是恒等
         # 变换，加进去会让「原句直查逐字节不变」那条回归红线失效，且没有信息增量。
         retrieval_meta["query_optimization"] = {
             "rewrite_applied": True,
+            "action": optimized.action,
             "effective_query": optimized.effective_query,
             "recall_queries": list(optimized.recall_queries),
+            "rerank_queries": list(optimized.rerank_queries),
         }
 
     metadata = _metadata_of(

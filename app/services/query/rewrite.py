@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from pydantic import BaseModel, field_validator
@@ -38,35 +38,50 @@ from app.services.query_intent import (
 
 logger = structlog.get_logger(__name__)
 
-# 系统提示词只描述「怎么改写」与「什么情况不改写」，绝不描述「怎么回答」：给模型一个
-# 答题的角色，它就会顺手把答案写进 effective_query，而那段文字会原样拿去查库。
+#: 改写去留判定：``keep`` 表示原句已清晰精确走单句快路径，``rewrite`` 表示采用去噪改写句。
+RewriteAction = Literal["rewrite", "keep"]
+ACTION_REWRITE: RewriteAction = "rewrite"
+ACTION_KEEP: RewriteAction = "keep"
+
+# 通用无语料泄露系统提示词：只描述意图判定、去留判定与通用语言改写规范，绝不写入任何特定
+# 语料的文档名、章节名或术语对照表；绝不给模型答题角色，避免把编造答案写进检索句。
 _SYSTEM_PROMPT = (
-    "你是检索查询改写器：把用户的一句口语化问题改写成一条适合在文档库里检索的中文短句。"
-    "只做改写，不回答用户的问题、不解释、不扩展话题、不编造用户没有提供的信息。"
-    "改写结果不超过 30 个字，只输出改写后的那句话本身。"
-    "**先判意图**：如果这句话里没有任何想查的东西（只有标点、符号、感叹词、复读的字符，"
-    "或者纯粹是情绪发泄而没有信息需求），把 intent 设为 no_content、query 留空；"
-    "只要它问到了任何具体的事情，intent 就是 search，然后照上面的要求改写。"
+    "你是检索查询改写器：根据用户提问与可选知识库范围，做一次极简单句意图判定、去留判定与书面短句改写。\n"
+    "1. 先判意图（intent）：\n"
+    "- 若输入没有任何想查的内容（仅标点、符号、感叹词、复读字符或纯情绪发泄而无具体信息需求），"
+    '设 intent="no_content"、action="keep"、query=""，并在 reason 中简述原因。\n'
+    '- 只要包含具体信息需求，设 intent="search"，且 reason 必须为 null（不得输出任何解释文本）。\n'
+    '2. 再判去留（action，仅 intent="search" 时）：\n'
+    "- 若原句已经清晰、简洁、精确（如明确指向特定对象、专有名词、型号、编号、版本、错误码或参数，且无明显口语废话、噪音或歧义），"
+    '设 action="keep"，query 原样保留原句。\n'
+    "- 若原句包含长工单背景/寒暄/情绪噪音、口语化表达或现象描述（需转为规范书面检索术语）、"
+    '中英混杂或研发缩写（需规范化或补全常见书面术语），或采用隐含限定/绕弯提问，设 action="rewrite"。\n'
+    '3. 改写规范（仅 action="rewrite" 时）：\n'
+    "- 将原句去噪提炼为一条 10~25 字的规范书面中文检索短句，聚焦 3~5 个核心实词，避免堆砌冗长同义词。\n"
+    "- 必须完整保留原句中的关键实体、型号、版本、编号、错误码、时间/数值范围以及否定、排除或免责等限定条件，严禁丢失约束。\n"
+    "- 只做改写，不回答用户的问题、不解释、不扩展无关话题、不编造用户未提供的信息。"
 )
 
 
 class QueryRewrite(BaseModel):
-    """结构化输出的形状：改写结果 + 意图判定。
+    """结构化输出的形状：意图判定 + 去留判定 + 极简书面短句 + 拒识理由。
 
     用 schema 而不是自由文本，是为了让「模型说了什么」有可校验的形状——各家在结构化
-    输出上的差异由大模型层消化。空串由本模块判为失败（那是「模型什么都没改出来」，
-    不是「用户问了个空问题」）。
+    输出上的差异由大模型层消化。``rewrite`` 产出的空串由本模块判为失败（那是「模型什么
+    都没改出来」，不是「用户问了个空问题」）。
 
-     ``intent`` **缺省 search**：模型没给这个字段、或给了不认识的值，一律按「有内容」
-    继续跑。判定失败不该变成「所有请求都被拒」——这道闸是优化，不是安全边界。
-     ``reason`` 只进日志与错误提示，不进响应契约。
+    ``intent`` 缺省 ``search``、``action`` 缺省 ``rewrite``：模型没给或给了不认识的值，
+    一律宽容回落而不触发结构校验失败（50003）。``reason`` 仅在 ``intent="no_content"``
+    时由模型填写并进日志/错误提示，正常检索意图要求为 ``null`` 以节省输出 token。
     """
 
-    query: str
     intent: QueryIntent = INTENT_SEARCH
+    action: RewriteAction = ACTION_REWRITE
+    query: str
     reason: str | None = None
 
     @field_validator("intent", mode="before")
+    @classmethod
     def _unknown_intent_means_search(cls, value: Any) -> QueryIntent:
         """不认识的取值一律当成 ``search``。
 
@@ -75,19 +90,31 @@ class QueryRewrite(BaseModel):
         它只是优化，不是安全边界。
         """
 
-        return INTENT_NO_CONTENT if value == INTENT_NO_CONTENT else INTENT_SEARCH  # type: ignore[return-value]
+        if isinstance(value, str) and value.strip().lower() == INTENT_NO_CONTENT:
+            return INTENT_NO_CONTENT
+        return INTENT_SEARCH
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _unknown_action_means_rewrite(cls, value: Any) -> RewriteAction:
+        """不认识的 ``action`` 取值宽容回落为 ``rewrite``，避免误触发 ``50003``。"""
+
+        if isinstance(value, str) and value.strip().lower() == ACTION_KEEP:
+            return ACTION_KEEP
+        return ACTION_REWRITE
 
 
 @dataclass(frozen=True)
 class RewriteOutcome:
-    """一次改写的**成功**结果：最终用哪句、耗时。
+    """一次改写的**成功**结果：最终用哪句、耗时、归一化后的动作（``keep`` / ``rewrite``）。
 
     失败不产出一个 outcome——它抛 ``50003``。所以这里没有 ``reason`` / ``applied``
-    这类「其实降级过」的字段：调用方拿到 outcome 就意味着改写真的发生了。
+    这类「其实降级过」的字段：调用方拿到 outcome 就意味着改写判定真的完成了。
     """
 
     query: str
     duration_ms: float
+    action: RewriteAction = ACTION_REWRITE
 
 
 def _build_user_prompt(query: str, hint: str | None) -> str:
@@ -96,7 +123,7 @@ def _build_user_prompt(query: str, hint: str | None) -> str:
     lines = [f"用户原话：{query}"]
     if hint:
         lines.append(f"知识库：{hint}")
-    lines.append("请输出改写后的检索语句。")
+    lines.append("请按规则判定意图与去留，并输出结构化检索语句。")
     return "\n".join(lines)
 
 
@@ -154,13 +181,33 @@ async def rewrite_query(
     # 「模型挂了」。
     ensure_search_intent(intent=result.intent, reason=result.reason)
 
+    if result.action == ACTION_KEEP:
+        logger.info("query rewrite kept", duration_ms=duration_ms, action=ACTION_KEEP)
+        return RewriteOutcome(query=query, duration_ms=duration_ms, action=ACTION_KEEP)
+
     rewritten = result.query.strip()
     if not rewritten:
         logger.warning("query rewrite returned nothing", duration_ms=duration_ms)
         raise AppError(ErrorCode.MODEL_CALL_FAILED)
 
-    logger.info("query rewrite applied", duration_ms=duration_ms)
-    return RewriteOutcome(rewritten, duration_ms=duration_ms)
+    # 改写产出与原句去首尾空白完全一致时，自动归一为 keep 快路径，避免重复召回与重排。
+    if rewritten == query.strip():
+        logger.info(
+            "query rewrite normalized to keep",
+            duration_ms=duration_ms,
+            action=ACTION_KEEP,
+        )
+        return RewriteOutcome(query=query, duration_ms=duration_ms, action=ACTION_KEEP)
+
+    logger.info("query rewrite applied", duration_ms=duration_ms, action=ACTION_REWRITE)
+    return RewriteOutcome(query=rewritten, duration_ms=duration_ms, action=ACTION_REWRITE)
 
 
-__all__ = ["QueryRewrite", "RewriteOutcome", "rewrite_query"]
+__all__ = [
+    "ACTION_KEEP",
+    "ACTION_REWRITE",
+    "QueryRewrite",
+    "RewriteAction",
+    "RewriteOutcome",
+    "rewrite_query",
+]

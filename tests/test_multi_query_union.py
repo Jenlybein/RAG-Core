@@ -451,11 +451,13 @@ def test_the_same_sentences_feed_both_paths(monkeypatch: pytest.MonkeyPatch) -> 
     result = asyncio.run(optimize_for_rewrite(query=RAW_QUERY))
 
     assert result.recall_queries == (RAW_QUERY, REWRITTEN)
-    # 只有一组：没有任何「只喂字面那一路」的第三句。
+    assert result.rerank_queries == (RAW_QUERY, REWRITTEN)
+    # 只有召回与重排用句（两路召回仍共用 recall_queries）：没有任何「只喂字面那一路」的第三句。
     assert [name for name in vars(result) if "quer" in name] == [
         "raw_query",
         "effective_query",
         "recall_queries",
+        "rerank_queries",
     ]
 
 
