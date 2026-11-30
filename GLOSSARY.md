@@ -5,8 +5,12 @@
 ## 边界
 
 **检索（retrieve）**：
-中台对外的一组业务能力，四条端点共用一份检索内核：`/rag/retrieve`（原句直查，零模型调用）、`/rag/rewrite`（换说法后查）、`/rag/decompose`（拆成子问题分别查再合并）、`/rag/research`（受控 Research，生成引用块）。输入都是 `kb_ids + query`，返回的主体都是切片；不生成给终端用户的答案（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+中台对外的一组业务能力，四条端点共用一份检索内核：`/rag/retrieve`（原句直查，零模型调用）、`/rag/rewrite`（换说法后查）、`/rag/decompose`（独立极简分解器判定 `direct` 快路径或 `decompose` 多子查询并行检索，交付双视图 `DecomposeData`）、`/rag/research`（受控 Research，生成引用块）。输入都是 `kb_ids + query`，返回的主体都是切片；不生成给终端用户的答案（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
 _Avoid_: 搜索, 问答, chat, 对话, 检索服务（指单条端点时）
+
+**问题分解双视图（DecomposeData）**：
+`/rag/decompose`（HTTP 与 MCP `rag_decompose`）专属的结构化响应契约：同时携带 `action`（`direct` 单问题直查快路径或 `decompose` 正交拆解并行路径）、按子查询分组且组内分数严格可比的 `sub_results`（每组含 `sub_query` / `chunks` / `degraded_reason`，上限由 `KeyPolicy.decompose_per_sub_top_k` 控制）与跨子查询按 `(section_id, section_part)` 轮转去重后的全局 `retrieved_chunks`（保留 `matched_queries`，上限为 `N × decompose_per_sub_top_k`）。与 `ResearchPlan` 彻底解耦（[ADR-0010](docs/adr/0010-retrieval-contract.md)、[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+_Avoid_: 扁平分解列表, Research 规划结果
 
 **授权位（capability bit）**：
 回答「这把 Key 能不能用这条端点」的五个布尔位：`retrieve / rewrite / decompose / research / rerank`。套餐与密钥配置两层都给才放行，否则 `20013`。它是配置事实，与「用了多少」无关（见「计量账」）。
@@ -565,7 +569,7 @@ _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
 _Avoid_: 跑批列表, 消融脚本集合
 
 **直观排序指标（ranking metrics）**：
-按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）。与「集合门禁指标」正交，不以返回条数作分母。
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部标注答案单元均被完整命中的题目占比，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）。Stage 6 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
 _Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
 
 **集合门禁指标（set gate metrics）**：

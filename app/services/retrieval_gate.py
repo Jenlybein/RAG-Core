@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth import KeyContext
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
-from app.schemas.rag import RetrieveData
+from app.schemas.rag import DecomposeData, RetrieveData
 from app.services import rag_service
 from app.services.data_scope import ensure_kb_scope
 from app.services.profile_policy import resolve_retrieval_options
@@ -225,7 +225,7 @@ async def gated_decompose(
     key: KeyContext,
     kb_ids: list[str],
     query: str,
-) -> RetrieveData:
+) -> DecomposeData:
     """`/rag/decompose` 的公开入口：与 :func:`gated_retrieve` 同一套「被拒也落行」。"""
 
     started_at = time.perf_counter()
@@ -249,11 +249,11 @@ async def _gated_decompose(
     key: KeyContext,
     kb_ids: list[str],
     query: str,
-) -> RetrieveData:
-    """`/rag/decompose` 的五道关卡：与 `gated_retrieve` 同构，召回换成多内核链。
+) -> DecomposeData:
+    """`/rag/decompose` 的五道关卡：与 `gated_retrieve` 同构，返回双视图 ``DecomposeData``。
 
     白名单 → 套餐复核 / 参数展开 → 配额 → 分解检索 → 成功记账。第 4 步的组合根是
-    ``app.services.decompose_gate.decompose_retrieve``（一次分解 + N 次内核 + 合并），
+    ``app.services.decompose_gate.decompose_retrieve``（独立规划 + direct 快路径或 N 路并行内核），
     其余四步与直接检索共用同一份判定，两条入口不可能判出两种答案。
     """
 
@@ -264,8 +264,6 @@ async def _gated_decompose(
     # 第 1.5 步（第 13 步）：分解检索的端点位。位为假 → 20013，不降级成直接检索。
     ensure_endpoint_allowed(policy=key.policy, plan=key.plan, endpoint="decompose")
     # 第 1.6 步：问题里没有可检索的内容 → 20033，在任何模型调用与配额之前。
-    # 没有这道闸，分解器会为 ``啊啊啊`` 编出几条「要点」再拿它们去召回，调用方拿到
-    # code=0 与一串无关切片，看不出问题不在自己。
     ensure_query_has_content(query)
     # 第 2 步：套餐复核 + 参数展开 + 单次库数。
     options = resolve_retrieval_options(
@@ -274,7 +272,7 @@ async def _gated_decompose(
         kb_count=len(kb_ids),
     )
     # 第 3 步：秒级限流 → 日配额。retrieve 那本账记**内核调用次数**，所以进门按 1 次
-    # 预检、成功之后按实际跑的 N 次记账（见第 5 步）。
+    # 预检、成功之后按实际执行的 ``len(result.sub_results)`` 记账（见第 5 步）。
     quota = retrieval_quota(
         policy=key.policy,
         plan=key.plan,
@@ -295,7 +293,7 @@ async def _gated_decompose(
     # 第 3.5 步：重排额度用尽 → 跳过重排 + 记原因（不拒绝整单），与直接检索同一条纪律。
     options = await degrade_rerank_if_exhausted(options, key)
 
-    # 第 4 步：分解 → N 次内核 → 合并。重排实际发生几次由观察点交回（第 5 步记账用）。
+    # 第 4 步：独立规划 → direct 或 N 次内核 → 双视图合并。重排实际发生几次由观察点交回。
     rerank_count = 0
 
     def _count_rerank() -> None:
@@ -311,18 +309,13 @@ async def _gated_decompose(
         on_rerank=_count_rerank,
     )
 
-    # 第 5 步：响应成形之后才记账。
-    result = RetrieveData.model_validate(payload)
-    # retrieve 那本账记的是**内核调用次数**，所以分解检索记 N 而不是 1（ADR-0032）。
-    # N 从响应的 ``decomposition.queries`` 读：那就是这次真正跑过的子查询清单，
-    # 是链路自己交回的事实，而不是门禁在外面又数一遍（数两遍迟早不一致）。
-    decomposition = (result.metadata or {}).get("retrieval", {}).get("decomposition") or {}
-    kernel_calls = len(decomposition.get("queries") or ())
+    # 第 5 步：响应成形之后才记账（ADR-0032：r=len(sub_results), rr=rerank_count, llm=1）。
+    result = DecomposeData.model_validate(payload)
+    kernel_calls = len(result.sub_results)
     await quota.record_n(kernel_calls)
-    count_meter(BOOK_R, kernel_calls)  # 账本记的是**这次真扣了几次**，不是「应该扣几次」
-    await llm.record_n(1)  # 那一次分解规划，按实际发生计入 llm 账。
+    count_meter(BOOK_R, kernel_calls)
+    await llm.record_n(1)
     count_meter(BOOK_LLM, 1)
-    # rerank 账按实际发生记：N 条子检索各自真跑的那几次（全 0 时账本 no-op）。
     await rerank_quota(
         policy=key.policy,
         plan=key.plan,

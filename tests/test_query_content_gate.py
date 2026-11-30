@@ -28,6 +28,7 @@ import tests.test_four_retrieval_endpoints as four
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
 from app.services import query_intent
+from app.services.query.decompose import DecomposePlan
 from app.services.query.rewrite import QueryRewrite
 from app.services.query_content import content_chars, has_no_content
 from app.services.research import ResearchPlan
@@ -48,11 +49,21 @@ def test_unknown_or_missing_intent_means_search(payload: dict) -> None:
     """
 
     assert QueryRewrite.model_validate({"query": "退款怎么弄", **payload}).intent == "search"
+    assert (
+        DecomposePlan.model_validate({"action": "direct", "sub_queries": [], **payload}).intent
+        == "search"
+    )
     assert ResearchPlan.model_validate({"points": [], "queries": [], **payload}).intent == "search"
 
 
 def test_no_content_is_recognised_verbatim() -> None:
     assert QueryRewrite.model_validate({"query": "", "intent": "no_content"}).intent == "no_content"
+    assert (
+        DecomposePlan.model_validate(
+            {"action": "direct", "sub_queries": [], "intent": "no_content", "reason": "只有感叹词"}
+        ).reason
+        == "只有感叹词"
+    )
     assert (
         ResearchPlan.model_validate(
             {"points": [], "queries": [], "intent": "no_content", "reason": "只有感叹词"}
@@ -130,6 +141,10 @@ class _CountingLLM:
         if self._reply is not None:
             return self._reply
         name = getattr(schema, "__name__", "")
+        if name == "DecomposePlan":
+            return DecomposePlan(
+                intent=self._intent, action="direct", sub_queries=[], reason="只有感叹词"
+            )
         if name == "ResearchPlan":
             return ResearchPlan(points=[], queries=[], intent=self._intent, reason="只有感叹词")
         return QueryRewrite(query="", intent=self._intent, reason="只有感叹词")

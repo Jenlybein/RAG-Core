@@ -38,7 +38,7 @@ from app.core.auth import DevKeyContext
 from app.db.async_session import get_async_db
 from app.schemas.common import ApiResponse, ok
 from app.schemas.feedback import FeedbackData, FeedbackRequest
-from app.schemas.rag import RetrieveData, RetrieveRequest
+from app.schemas.rag import DecomposeData, RetrieveData, RetrieveRequest
 from app.schemas.research import ResearchData, ResearchRequest
 from app.services import retrieval_feedback
 from app.services.research_gate import gated_research
@@ -89,19 +89,19 @@ async def rewrite_retrieve(
 
 @router.post(
     "/rag/decompose",
-    response_model=ApiResponse[RetrieveData],
-    summary="问题分解后检索（每条子问题各查一次，合并交付）",
+    response_model=ApiResponse[DecomposeData],
+    summary="问题分解后检索（direct 快路径或并行子问题双视图交付）",
 )
 async def decompose(
     payload: RetrieveRequest,
     db: AsyncSession = Depends(get_async_db),
     key: DevKeyContext = Depends(get_current_key),
-) -> ApiResponse[RetrieveData]:
-    """把复合问题拆成互不重叠的子问题，各跑一次检索内核，合并成一份列表。
+) -> ApiResponse[DecomposeData]:
+    """智能判断单问题直查（``direct``）或拆分为多条正交子查询并行检索（``decompose``）。
 
-    一次分解（模型调用）+ ≤3 次内核；不做补证、不生成引用块，交付的仍是切片。
-    每条结果带 ``matched_queries``；``metadata`` 回显要点与子查询原句。分解模型失败
-    整单 ``50003``。归属索引与 trace 各一份。
+    返回双视图 ``DecomposeData``：``sub_results`` 按子查询分组保序且分数严格可比，
+    ``retrieved_chunks`` 跨子查询轮转去重并保留 ``matched_queries``。分解模型失败
+    整单 ``50003``，无检索意图返回 ``20033``。归属索引与 trace 各一份。
     """
 
     result = await gated_decompose(

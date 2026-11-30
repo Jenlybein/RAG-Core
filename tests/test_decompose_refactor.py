@@ -1,0 +1,718 @@
+"""#246 问题分解链路重构全链路测试（ASGI / MCP / 组合根接缝）。
+
+覆盖：
+1. ``action="direct"`` 快路径：仅 1 次内核 + ``options.top_k`` + ``sub_results`` 含 1 项 + 三本账 ``r=1 / rr<=1 / llm=1``；
+2. ``action="decompose"`` 并行路径：按 ``decompose_per_sub_top_k`` 并行执行 ``N`` 条子查询，
+   ``sub_results`` 组内保序，``retrieved_chunks`` 按 ``(section_id, section_part)`` 轮转去重并保留 ``matched_queries``，
+   ``metadata.retrieval.rerank`` 与三本账精确对齐；
+3. 单条子查询降级准确标记在对应 ``sub_result.degraded_reason`` 并上浮顶层 ``degraded=True``；
+4. 并行子查询在共享异步会话下零并发 ``db.execute`` 竞争，且 Embedding/ES 保持并发；
+5. ``write_trace=False`` 不写归属索引也不发送观测；默认中性加载 ``kb_context``；
+6. MCP ``rag_decompose`` 与 HTTP ``POST /api/v1/rag/decompose`` 返回一致的 ``DecomposeData``。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import importlib
+import json
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from fastmcp.utilities.lifespan import combine_lifespans
+
+import tests.test_multi_query_union as u
+from app.core.auth import DEV_KEY_POLICY, KeyContext
+from app.core.config import settings
+from app.models.plan import PLAN_PRESETS, PLAN_PRO
+from app.models.usage_event import UsageEvent
+from app.schemas.rag import DecomposeData, SubQueryResult
+from app.services.decompose_gate import decompose_retrieve
+from app.services.query.decompose import DecomposePlan
+from app.services.retrieval_options import RetrievalOptions
+from tests.fake_db import AsyncRecordingSession, AsyncSessionAdapter, EmptySession
+
+
+class _StubDecomposeLLM:
+    def __init__(self, reply: Any) -> None:
+        self._reply = reply
+        self.prompts: list[str] = []
+
+    async def chat_structured(self, schema: Any, *, system: str, user: str) -> Any:
+        assert schema is DecomposePlan
+        self.prompts.append(user)
+        return self._reply
+
+
+class _PerQueryVectorStore:
+    """按查询文本返回不同切片列表，并记录收到的 ``top_k``。"""
+
+    def __init__(self, rows_by_query: dict[str, list[dict[str, Any]]]) -> None:
+        self._rows_by_query = rows_by_query
+        self.calls: list[dict[str, Any]] = []
+
+    async def similarity_search_scope(
+        self,
+        db: Any,
+        query_vector: list[float],
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        # query_vector[0] 编码了查询下标
+        idx = int(query_vector[0])
+        keys = list(self._rows_by_query)
+        q = keys[idx]
+        self.calls.append({"query": q, "top_k": top_k})
+        return [dict(r) for r in self._rows_by_query[q][:top_k]]
+
+
+class _IndexedEmbedding:
+    """把每条查询编码成对应下标的向量，供 ``_PerQueryVectorStore`` 按查询分派结果。"""
+
+    def __init__(self, ordered_queries: list[str], *, delay_s: float = 0.0) -> None:
+        self._ordered = ordered_queries
+        self._delay_s = delay_s
+        self.queries: list[str] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def embed_query(self, query: str) -> list[float]:
+        self.queries.append(query)
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self._delay_s > 0:
+                await asyncio.sleep(self._delay_s)
+            idx = self._ordered.index(query)
+            return [float(idx), 0.0]
+        finally:
+            self.in_flight -= 1
+
+
+class _PerQueryKeyword:
+    """按查询文本返回关键词结果，可对指定子查询抛错模拟单路降级。"""
+
+    available = True
+
+    def __init__(
+        self,
+        rows_by_query: dict[str, list[dict[str, Any]]],
+        *,
+        fail_queries: set[str] | None = None,
+    ) -> None:
+        self._rows_by_query = rows_by_query
+        self._fail_queries = fail_queries or set()
+        self.queries: list[str] = []
+
+    async def keyword_search(
+        self,
+        query: str,
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        self.queries.append(query)
+        if query in self._fail_queries:
+            raise RuntimeError(f"ES timeout for {query}")
+        return [dict(r) for r in self._rows_by_query.get(query, [])[:top_k]]
+
+
+class _FakeRerankProvider:
+    available = True
+    provider_name = "qwen3"
+    model_name = "qwen3.7-text-rerank"
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    async def rerank(
+        self, *, query: str, chunks: list[dict[str, Any]], top_n: int
+    ) -> list[dict[str, Any]]:
+        self.calls.append(query)
+        ranked: list[dict[str, Any]] = []
+        for idx, row in enumerate(chunks[:top_n]):
+            item = dict(row)
+            score = round(0.95 - idx * 0.05, 4)
+            item["score"] = score
+            item["rerank_score"] = score
+            ranked.append(item)
+        return ranked
+
+
+class _RecordingQuotaBook:
+    def __init__(self) -> None:
+        self.checked = 0
+        self.recorded: list[int] = []
+
+    async def ensure_available(self) -> None:
+        self.checked += 1
+
+    async def record_n(self, n: int) -> None:
+        self.recorded.append(n)
+
+
+def _chunk_row(
+    cid: str,
+    *,
+    score: float,
+    section_id: str | None = None,
+    section_part: int = 0,
+) -> dict[str, Any]:
+    return {
+        "document_id": f"doc-{cid}",
+        "chunk_id": cid,
+        "kb_id": u.KB_A,
+        "title": f"标题-{cid}",
+        "content": f"{cid} 正文",
+        "score": score,
+        "section_id": section_id,
+        "section_part": section_part,
+    }
+
+
+def _patch_kernel_factories(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    embedding: Any,
+    vector: Any,
+    keyword: Any,
+) -> None:
+    rg = importlib.import_module("app.services.research_gate")
+    monkeypatch.setattr(rg, "get_embedding_provider", lambda: embedding)
+    monkeypatch.setattr(rg, "get_vector_store", lambda: vector)
+    monkeypatch.setattr(rg, "get_keyword_search_provider", lambda: keyword)
+
+
+# ──────────────────────────────────────────────── 1. direct 快路径与三本账
+
+
+def test_decompose_direct_fast_path_uses_top_k_and_meters_1_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``action="direct"``：1 次内核 + ``options.top_k`` + ``sub_results`` 含 1 项 + 三本账 ``r=1/rr=1/llm=1``。"""
+
+    query = "退款多久到账"
+    rows = [_chunk_row(f"c{i}", score=0.9 - i * 0.05) for i in range(6)]
+    llm = _StubDecomposeLLM(DecomposePlan(intent="search", action="direct", sub_queries=[]))
+    embedding = _IndexedEmbedding([query])
+    vector = _PerQueryVectorStore({query: rows})
+    keyword = _PerQueryKeyword({query: rows})
+    reranker = _FakeRerankProvider()
+
+    _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
+    rerank_mod = importlib.import_module("app.services.retrieval.rerank")
+    monkeypatch.setattr(rerank_mod, "_default_rerank_provider", lambda: _async_val(reranker))
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    r_book, rr_book, llm_book = _RecordingQuotaBook(), _RecordingQuotaBook(), _RecordingQuotaBook()
+    gate_mod = importlib.import_module("app.services.retrieval_gate")
+    monkeypatch.setattr(gate_mod, "retrieval_quota", lambda **_k: r_book)
+    monkeypatch.setattr(gate_mod, "rerank_quota", lambda **_k: rr_book)
+    monkeypatch.setattr(gate_mod, "llm_quota", lambda **_k: llm_book)
+
+    original = u.IDENTITY._policy  # noqa: SLF001
+    u.IDENTITY.use_policy(  # noqa: SLF001
+        dataclasses.replace(
+            DEV_KEY_POLICY,
+            retrieval_top_k=5,
+            retrieval_rerank=True,
+            include_parent=False,
+            decompose_allowed=True,
+            decompose_max_sub_queries=4,
+            decompose_per_sub_top_k=2,
+        )
+    )
+    try:
+        with u._offline_client(monkeypatch, llm=llm, vector=vector, keyword=keyword) as fake:
+            resp = fake["client"].post(
+                "/api/v1/rag/decompose",
+                json={"kb_ids": [u.KB_A], "query": query},
+            )
+    finally:
+        u.IDENTITY.use_policy(original)  # noqa: SLF001
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0, body
+    data = DecomposeData.model_validate(body["data"])
+
+    assert data.action == "direct"
+    assert len(data.sub_results) == 1
+    assert data.sub_results[0].sub_query == query
+    assert data.sub_results[0].degraded_reason is None
+    # direct 走 options.top_k=5，而非 decompose_per_sub_top_k=2
+    assert len(data.sub_results[0].chunks) == 5
+    assert len(data.retrieved_chunks) == 5
+    assert [c.chunk_id for c in data.retrieved_chunks] == [
+        c.chunk_id for c in data.sub_results[0].chunks
+    ]
+    assert embedding.queries == [query]
+    assert reranker.calls == [query]
+
+    meta = data.metadata
+    assert meta["top_k"] == 5
+    assert meta["decompose_max_sub_queries"] == 4
+    assert meta["decompose_per_sub_top_k"] == 2
+    assert meta["retrieval"]["decomposition"] == {"action": "direct", "queries": [query]}
+    assert meta["retrieval"]["rerank"] == {
+        "applied": True,
+        "calls": 1,
+        "per_sub_query": True,
+    }
+
+    assert r_book.recorded == [1]
+    assert rr_book.recorded == [1]
+    assert llm_book.recorded == [1]
+
+
+# ──────────────────────────────────────────────── 2. decompose 并行路径 + section_part 去重 + 三本账
+
+
+def test_decompose_parallel_path_preserves_sub_results_and_section_part_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``action="decompose"``：N 条子查询按 ``per_sub_top_k`` 并行执行，保留 ``sub_results`` 与跨段不互吞合并列表。"""
+
+    sub_q1 = "方案 A 价格"
+    sub_q2 = "方案 B 价格"
+    sub_q3 = "方案 C 价格"
+    llm = _StubDecomposeLLM(
+        DecomposePlan(
+            intent="search",
+            action="decompose",
+            sub_queries=[sub_q1, sub_q2, sub_q3],
+        )
+    )
+
+    rows_by_query = {
+        sub_q1: [
+            _chunk_row("a1", score=0.95),
+            _chunk_row("shared", score=0.80),
+            _chunk_row("a3", score=0.70),
+        ],
+        sub_q2: [
+            _chunk_row("shared", score=0.92),
+            _chunk_row("b2", score=0.85),
+            _chunk_row("b3", score=0.60),
+        ],
+        sub_q3: [
+            _chunk_row("c_part0", score=0.91),
+            _chunk_row("c_part1", score=0.88),
+        ],
+    }
+
+    embedding = _IndexedEmbedding([sub_q1, sub_q2, sub_q3], delay_s=0.02)
+    vector = _PerQueryVectorStore(rows_by_query)
+    keyword = _PerQueryKeyword(rows_by_query)
+    reranker = _FakeRerankProvider()
+
+    _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
+    rerank_mod = importlib.import_module("app.services.retrieval.rerank")
+    monkeypatch.setattr(rerank_mod, "_default_rerank_provider", lambda: _async_val(reranker))
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    # 覆盖 collapse_results 让 c_part0 / c_part1 带相同 section_id 与不同 section_part
+    kernel_mod = importlib.import_module("app.services.retrieval.kernel")
+
+    async def _fake_collapse(
+        _db: Any,
+        *,
+        tenant_id: str,
+        chunks: list[dict[str, Any]],
+        top_k: int,
+        fold_to_sections: bool,
+        expand_table_rows: bool,
+        max_unit_chars: int,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in chunks[:top_k]:
+            item = dict(row)
+            cid = item["chunk_id"]
+            if cid == "c_part0":
+                item["section_id"] = "sec-long-c"
+                item["section_part"] = 0
+            elif cid == "c_part1":
+                item["section_id"] = "sec-long-c"
+                item["section_part"] = 1
+            else:
+                item["section_id"] = f"sec-{cid}"
+                item["section_part"] = 0
+            out.append(item)
+        return out
+
+    monkeypatch.setattr(kernel_mod, "collapse_results", _fake_collapse)
+
+    r_book, rr_book, llm_book = _RecordingQuotaBook(), _RecordingQuotaBook(), _RecordingQuotaBook()
+    gate_mod = importlib.import_module("app.services.retrieval_gate")
+    monkeypatch.setattr(gate_mod, "retrieval_quota", lambda **_k: r_book)
+    monkeypatch.setattr(gate_mod, "rerank_quota", lambda **_k: rr_book)
+    monkeypatch.setattr(gate_mod, "llm_quota", lambda **_k: llm_book)
+
+    original = u.IDENTITY._policy  # noqa: SLF001
+    u.IDENTITY.use_policy(  # noqa: SLF001
+        dataclasses.replace(
+            DEV_KEY_POLICY,
+            retrieval_top_k=5,
+            retrieval_rerank=True,
+            include_parent=True,
+            decompose_allowed=True,
+            decompose_max_sub_queries=4,
+            decompose_per_sub_top_k=2,
+        )
+    )
+    try:
+        with u._offline_client(monkeypatch, llm=llm, vector=vector, keyword=keyword) as fake:
+            resp = fake["client"].post(
+                "/api/v1/rag/decompose",
+                json={"kb_ids": [u.KB_A], "query": "对比方案 A、B、C 的价格"},
+            )
+    finally:
+        u.IDENTITY.use_policy(original)  # noqa: SLF001
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0, body
+    data = DecomposeData.model_validate(body["data"])
+
+    assert data.action == "decompose"
+    assert [sr.sub_query for sr in data.sub_results] == [sub_q1, sub_q2, sub_q3]
+    # 每组严格 <= decompose_per_sub_top_k=2
+    assert [len(sr.chunks) for sr in data.sub_results] == [2, 2, 2]
+    assert [c.chunk_id for c in data.sub_results[0].chunks] == ["a1", "shared"]
+    assert [c.chunk_id for c in data.sub_results[1].chunks] == ["shared", "b2"]
+    assert [c.chunk_id for c in data.sub_results[2].chunks] == ["c_part0", "c_part1"]
+
+    # 合并列表：shared 去重为 1 条并保留两条 matched_queries；c_part0 与 c_part1 同 section_id 不同 section_part 均保留！
+    merged_ids = [c.chunk_id for c in data.retrieved_chunks]
+    assert merged_ids == ["a1", "shared", "c_part0", "b2", "c_part1"]
+    by_id = {c.chunk_id: c for c in data.retrieved_chunks}
+    assert by_id["shared"].matched_queries == [sub_q2, sub_q1] or set(
+        by_id["shared"].matched_queries or []
+    ) == {sub_q1, sub_q2}
+    assert by_id["c_part0"].section_part == 0
+    assert by_id["c_part1"].section_part == 1
+
+    # 并发验证：3 条子查询的 embedding 并发发出
+    assert embedding.max_in_flight >= 2
+
+    assert data.metadata["retrieval"]["decomposition"] == {
+        "action": "decompose",
+        "queries": [sub_q1, sub_q2, sub_q3],
+    }
+    assert data.metadata["retrieval"]["rerank"] == {
+        "applied": True,
+        "calls": 3,
+        "per_sub_query": True,
+    }
+    assert r_book.recorded == [3]
+    assert rr_book.recorded == [3]
+    assert llm_book.recorded == [1]
+
+
+# ──────────────────────────────────────────────── 3. 单条子查询降级上浮
+
+
+def test_single_sub_query_degradation_marks_only_that_sub_result_and_bubbles_top_level(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sub_q1 = "保修期限规定"
+    sub_q2 = "退换货流程"
+    llm = _StubDecomposeLLM(
+        DecomposePlan(intent="search", action="decompose", sub_queries=[sub_q1, sub_q2])
+    )
+    rows_by_query = {
+        sub_q1: [_chunk_row("a1", score=0.9)],
+        sub_q2: [_chunk_row("b1", score=0.8)],
+    }
+    embedding = _IndexedEmbedding([sub_q1, sub_q2])
+    vector = _PerQueryVectorStore(rows_by_query)
+    keyword = _PerQueryKeyword(rows_by_query, fail_queries={sub_q2})
+
+    _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", False)
+
+    with u._offline_client(monkeypatch, llm=llm, vector=vector, keyword=keyword) as fake:
+        body = (
+            fake["client"]
+            .post(
+                "/api/v1/rag/decompose",
+                json={"kb_ids": [u.KB_A], "query": "保修期限和退换货流程"},
+            )
+            .json()
+        )
+
+    assert body["code"] == 0, body
+    data = DecomposeData.model_validate(body["data"])
+    assert data.sub_results[0].degraded_reason is None
+    assert data.sub_results[1].degraded_reason == "keyword search failed"
+    assert data.metadata["retrieval"]["degraded"] is True
+    assert data.metadata["retrieval"]["degraded_reason"] == "keyword search failed"
+
+
+# ──────────────────────────────────────────────── 4. 异步会话零并发竞争 + write_trace=False + kb_context
+
+
+@pytest.mark.asyncio
+async def test_parallel_sub_queries_never_overlap_db_execute_and_respect_write_trace_and_kb_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """并发子查询共用同一个异步会话时，绝不重叠调用 ``db.execute``；同时校验 ``write_trace=False`` 与中性 ``kb_context``。"""
+
+    class _ConcurrencyGuardSession:
+        def __init__(self) -> None:
+            self.in_execute = False
+            self.execute_calls = 0
+
+        async def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            if self.in_execute:
+                raise RuntimeError("concurrent db.execute detected on shared AsyncSession")
+            self.in_execute = True
+            self.execute_calls += 1
+            try:
+                await asyncio.sleep(0.015)
+
+                class _Result:
+                    def all(self) -> list[Any]:
+                        return []
+
+                    def scalar_one_or_none(self) -> Any:
+                        return None
+
+                    def scalar_one(self) -> int:
+                        return 0
+
+                return _Result()
+            finally:
+                self.in_execute = False
+
+    class _FakeKB:
+        id = u.KB_A
+        name = "售后服务库"
+        description = "退换货与质保政策"
+
+    kb_access = importlib.import_module("app.services.decompose_gate")
+
+    async def _visible(_db: Any, *, tenant_id: str, kb_id: str) -> Any:
+        return _FakeKB()
+
+    monkeypatch.setattr(kb_access, "ensure_visible", _visible)
+
+    sub_queries = ["子问题一", "子问题二", "子问题三"]
+    llm = _StubDecomposeLLM(
+        DecomposePlan(intent="search", action="decompose", sub_queries=sub_queries)
+    )
+    embedding = _IndexedEmbedding(sub_queries, delay_s=0.02)
+
+    class _DbTouchingVectorStore:
+        async def similarity_search_scope(
+            self,
+            db: Any,
+            query_vector: list[float],
+            *,
+            tenant_id: str,
+            kb_ids: list[str],
+            top_k: int,
+        ) -> list[dict[str, Any]]:
+            # 模拟 PgVectorStore 的 db.execute 调用
+            await db.execute("SELECT chunks")
+            idx = int(query_vector[0])
+            return [_chunk_row(f"v{idx}", score=0.9)]
+
+    keyword = _PerQueryKeyword(
+        {q: [_chunk_row(f"k{i}", score=0.8)] for i, q in enumerate(sub_queries)}
+    )
+    _patch_kernel_factories(
+        monkeypatch,
+        embedding=embedding,
+        vector=_DbTouchingVectorStore(),
+        keyword=keyword,
+    )
+
+    emitted_traces: list[dict[str, Any]] = []
+
+    async def _fake_emit(**kwargs: Any) -> None:
+        emitted_traces.append(kwargs)
+
+    monkeypatch.setattr(kb_access, "emit_retrieval_trace_off_loop", _fake_emit)
+
+    factory_mod = importlib.import_module("app.db.session_factory")
+    recorder = AsyncRecordingSession()
+    factory_mod.set_async_session_factory(lambda: recorder)
+
+    guard_db = _ConcurrencyGuardSession()
+    options = RetrievalOptions(
+        mode="hybrid",
+        top_k=5,
+        fold_to_sections=True,
+        expand_table_rows=False,
+        max_unit_chars=1600,
+        rerank=False,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
+    )
+
+    try:
+        payload = await decompose_retrieve(
+            guard_db,  # type: ignore[arg-type]
+            tenant_id="tenant_demo",
+            kb_ids=[u.KB_A],
+            query="同时查三个子问题",
+            options=options,
+            llm_factory=lambda: _async_val(llm),
+            write_trace=False,
+        )
+    finally:
+        factory_mod.set_async_session_factory(None)
+
+    assert payload["action"] == "decompose"
+    assert len(payload["sub_results"]) == 3
+    # Embedding 真并发，同时 PG execute 零并发冲突
+    assert embedding.max_in_flight >= 2
+    assert guard_db.execute_calls >= 3
+    # 中性 kb_context 自动从可见知识库元数据加载
+    assert "售后服务库（退换货与质保政策）" in llm.prompts[0]
+    # write_trace=False：不写 UsageEvent、不发观测 trace
+    assert recorder.added_of(UsageEvent) == []
+    assert emitted_traces == []
+
+
+# ──────────────────────────────────────────────── 5. HTTP 与 MCP 返回一致 DecomposeData
+
+
+def test_mcp_rag_decompose_matches_http_decompose_data_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP ``rag_decompose`` 与 HTTP ``POST /api/v1/rag/decompose`` 返回同形 ``DecomposeData``。"""
+
+    sub_q1 = "退款时限"
+    sub_q2 = "所需材料"
+    llm = _StubDecomposeLLM(
+        DecomposePlan(intent="search", action="decompose", sub_queries=[sub_q1, sub_q2])
+    )
+    rows_by_query = {
+        sub_q1: [_chunk_row("c1", score=0.9)],
+        sub_q2: [_chunk_row("c2", score=0.8)],
+    }
+    embedding = _IndexedEmbedding([sub_q1, sub_q2])
+    vector = _PerQueryVectorStore(rows_by_query)
+    keyword = _PerQueryKeyword(rows_by_query)
+
+    _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", False)
+    monkeypatch.setattr("app.providers.llm.get_llm_provider", lambda: _async_val(llm))
+
+    from app.api.deps import get_current_key
+    from tests import fake_db
+    from tests.fake_db import async_visible_kb
+    from tests.test_mcp_research import JSONRPC_HEADERS, MCP_PATH, _initialize
+
+    router_mod = importlib.import_module("app.api.router")
+    error_handlers = importlib.import_module("app.api.error_handlers")
+    mcp_server = importlib.import_module("app.mcp_server")
+    kb_repo = importlib.import_module("app.repositories.knowledge_base_repository")
+    async_session_mod = importlib.import_module("app.db.async_session")
+    factory_mod = importlib.import_module("app.db.session_factory")
+
+    key_ctx = KeyContext(
+        tenant_id="tenant_mcp_decompose",
+        key_id="key-mcp-decompose",
+        policy=dataclasses.replace(
+            DEV_KEY_POLICY,
+            include_parent=False,
+            decompose_allowed=True,
+            decompose_max_sub_queries=4,
+            decompose_per_sub_top_k=3,
+        ),
+        plan=PLAN_PRESETS[PLAN_PRO],
+    )
+
+    monkeypatch.setattr(kb_repo, "get_by_id_for_tenant", async_visible_kb)
+
+    async def _identity(_req: Any, _db: Any) -> KeyContext:
+        return key_ctx
+
+    monkeypatch.setattr(mcp_server, "resolve_identity", _identity)
+    trace_session = AsyncRecordingSession()
+    factory_mod.set_async_session_factory(lambda: trace_session)
+
+    class _ClosableSession(EmptySession):
+        def close(self) -> None:
+            pass
+
+    req_session = AsyncSessionAdapter(_ClosableSession())
+    mcp_app = mcp_server.create_mcp_http_app(
+        get_async_db=lambda: req_session,
+        retrieve=lambda *_a, **_k: None,
+        list_kbs=lambda *_a, **_k: [],
+    )
+    app = FastAPI(lifespan=combine_lifespans(mcp_app.lifespan))
+    app.include_router(router_mod.api_router)
+    error_handlers.install_handlers(app)
+    app.mount("/mcp", mcp_app)
+    fake_db.override_all_db(app, EmptySession())
+    app.dependency_overrides[get_current_key] = lambda: key_ctx
+    app.dependency_overrides[async_session_mod.get_async_db] = lambda: req_session
+
+    try:
+        with TestClient(app, raise_server_exceptions=False) as client:
+            mcp_headers = _initialize(client)
+            http_resp = client.post(
+                "/api/v1/rag/decompose",
+                json={"kb_ids": [u.KB_A], "query": "退款多久到账以及需要哪些材料"},
+            ).json()
+            assert http_resp["code"] == 0, http_resp
+            http_data = http_resp["data"]
+
+            mcp_resp = client.post(
+                MCP_PATH,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rag_decompose",
+                        "arguments": {
+                            "kb_ids": [u.KB_A],
+                            "query": "退款多久到账以及需要哪些材料",
+                        },
+                    },
+                },
+                headers={**JSONRPC_HEADERS, **mcp_headers},
+            ).json()["result"]
+            assert mcp_resp.get("isError") is not True, mcp_resp
+            mcp_data = json.loads(mcp_resp["content"][0]["text"])
+    finally:
+        app.dependency_overrides.clear()
+        factory_mod.set_async_session_factory(None)
+
+    assert set(http_data) == {
+        "query",
+        "kb_ids",
+        "action",
+        "sub_results",
+        "retrieved_chunks",
+        "metadata",
+    }
+    assert set(mcp_data) == set(http_data)
+    http_data["metadata"].pop("trace_id")
+    mcp_data["metadata"].pop("trace_id")
+    assert mcp_data == http_data
+    # 两者均可通过 DecomposeData / SubQueryResult 模型校验
+    parsed = DecomposeData.model_validate(
+        {**mcp_data, "metadata": {**mcp_data["metadata"], "trace_id": "0" * 32}}
+    )
+    assert isinstance(parsed.sub_results[0], SubQueryResult)
+
+
+async def _async_val(value: Any) -> Any:
+    return value

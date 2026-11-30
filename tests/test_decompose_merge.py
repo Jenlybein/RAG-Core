@@ -133,3 +133,37 @@ def test_a_duplicate_in_a_later_round_does_not_starve_the_remaining_rows() -> No
         "chunk-b1",
         "chunk-a2",
     ]
+
+
+def test_different_section_parts_of_same_section_are_not_deduplicated() -> None:
+    """同一超长叶子节切出的多段（同 ``section_id``、不同 ``section_part``）不得互吞（#246）。"""
+
+    part0 = {**_row("p0", section="sec-long"), "section_part": 0}
+    part1 = {**_row("p1", section="sec-long"), "section_part": 1}
+    part0_dup = {**_row("p0-dup", section="sec-long")}  # 省略 section_part 等价于 0
+
+    merged = merge_sub_query_results(
+        [("查询A", [part0]), ("查询B", [part1, part0_dup])],
+        top_k=6,
+    )
+
+    assert [(row["chunk_id"], row.get("section_part", 0)) for row in merged] == [
+        ("chunk-p0", 0),
+        ("chunk-p1", 1),
+    ]
+    assert merged[0]["matched_queries"] == ["查询A", "查询B"]
+    assert merged[1]["matched_queries"] == ["查询B"]
+
+
+def test_missing_section_id_falls_back_to_chunk_id_identity() -> None:
+    """无 ``section_id``（如无标题文档）回落到 ``chunk_id`` 去重。"""
+
+    a0 = {**_row("x", section=""), "section_id": None}
+    b0 = {**_row("x", section=""), "section_id": None}
+    b1 = {**_row("y", section=""), "section_id": None}
+
+    merged = merge_sub_query_results([("查询A", [a0]), ("查询B", [b0, b1])], top_k=6)
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-x", "chunk-y"]
+    assert merged[0]["matched_queries"] == ["查询A", "查询B"]
+    assert merged[1]["matched_queries"] == ["查询B"]

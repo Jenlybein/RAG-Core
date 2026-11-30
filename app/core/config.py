@@ -193,6 +193,9 @@ class Settings(BaseSettings):
     # 去留判定与单句改写并放宽至 6000ms，为线上真实网络抖动与 P95 延迟留足安全余量，
     # 避免正常请求偶发超时返回 50003。
     QUERY_REWRITE_TIMEOUT_MS: int = 6000
+    # 问题分解规划器的独立超时（毫秒，#246）。默认 8000ms，校验范围 1000~60000；
+    # 超时统一按模型调用失败（50003）处理，绝不静默降级。
+    DECOMPOSE_TIMEOUT_MS: int = 8000
 
     # ── 节说明（检索文本补一句上下文）──
     # 索引期为**每个节**生成一句「本节在讲什么」，拼进检索文本。按节生成而不是按片：
@@ -278,6 +281,17 @@ class Settings(BaseSettings):
     # 第 11 步票 #127 删掉了两个键：``RETRIEVAL_POOL_SIZE`` / ``RETRIEVAL_QUEUE_BUDGET_MS``。
     # 它们是固定规模检索执行池的旋钮，而池本身已经删除（向量分支回到普通 ``await``，
     # 见 ADR-0022「第五次修订」）。留着两个「改了也不生效」的键，比删掉更容易误导运维。
+
+    @field_validator("DECOMPOSE_TIMEOUT_MS")
+    @classmethod
+    def _validate_decompose_timeout_ms(cls, value: int) -> int:
+        """查询分解超时必须在合理区间内，避免配成 0/负数或过长阻塞请求。"""
+
+        if value < 1000 or value > 60000:
+            raise ValueError(
+                f"DECOMPOSE_TIMEOUT_MS 必须在 1000~60000 之间，当前是 {value!r}。"
+            )
+        return value
 
     @field_validator("RETRIEVAL_MODE")
     @classmethod

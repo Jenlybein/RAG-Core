@@ -31,7 +31,7 @@ class _PlanLLM(u._RewriteLLM):
     async def chat_structured(self, schema, *, system: str, user: str):
         name = getattr(schema, "__name__", str(schema))
         self.prompts.append(user)
-        if name == "ResearchPlan":
+        if name in ("DecomposePlan", "ResearchPlan"):
             return self._plan
         return QueryRewrite(query="").model_dump()
 
@@ -107,18 +107,17 @@ def test_rewrite_embeds_both_the_raw_and_the_rewritten_query(
 
 def _plan() -> dict:
     return {
-        "points": ["退款时限", "所需材料"],
-        "queries": [
-            {"point": 1, "query": "退款多久到账"},
-            {"point": 2, "query": "退款需要哪些材料"},
-        ],
+        "intent": "search",
+        "action": "decompose",
+        "sub_queries": ["退款多久到账", "退款需要哪些材料"],
+        "reason": None,
     }
 
 
 def test_decompose_merges_into_one_list_with_matched_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`/rag/decompose`：N 次内核 → 一份列表，每条标出把它顶上来的子查询。"""
+    """`/rag/decompose`：N 次内核 → 双视图（sub_results + 带 matched_queries 的合并列表）。"""
 
     llm = _PlanLLM(_plan())
     vector = u._FakeVectorStore(rows=[u._vector_row("c1", score=0.9)])
@@ -145,6 +144,11 @@ def test_decompose_merges_into_one_list_with_matched_queries(
         )
 
     assert body["code"] == 0, body
+    assert body["data"]["action"] == "decompose"
+    assert [sr["sub_query"] for sr in body["data"]["sub_results"]] == [
+        "退款多久到账",
+        "退款需要哪些材料",
+    ]
     chunks = body["data"]["retrieved_chunks"]
     # 两条子查询各保底 1 条，但这里两路命中同一节 → 去重成 1 条。
     assert len(chunks) == 1
@@ -153,8 +157,10 @@ def test_decompose_merges_into_one_list_with_matched_queries(
         "退款需要哪些材料",
     }
     meta = body["data"]["metadata"]["retrieval"]["decomposition"]
-    assert meta["points"] == ["退款时限", "所需材料"]
-    assert meta["queries"] == ["退款多久到账", "退款需要哪些材料"]
+    assert meta == {
+        "action": "decompose",
+        "queries": ["退款多久到账", "退款需要哪些材料"],
+    }
 
 
 def test_a_failed_decomposition_is_a_50003(monkeypatch: pytest.MonkeyPatch) -> None:

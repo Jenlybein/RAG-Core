@@ -90,3 +90,12 @@
 2. **池内按名次 RRF 合并（`k=60`）**：当向量或关键词单通道收到多条召回用句时，由按跨查询原始分取 `max` 升级为池内 RRF（`1 / (60 + rank)` 跨批次累加 + 确定性兜底序），彻底消除 BM25 不同查询间原始分尺度偏置；单句路径保持逐字节不变。
 3. **双路并行重排取优**：`action="rewrite"` 且开启重排时，对同一完整融合池并发执行原句重排与改写句重排，按同尺度最高分 `max(score_raw, score_rewritten)` 融合排序并保留全部五列分列字段（单路失败由存活路兜底且不标记整单降级，双路均失败回退融合序并标 `rerank failed`）。
 4. **如实计量 `rerank` 账**：响应 `metadata.retrieval.rerank` 新增 `calls`（0 / 1 / 2）；门禁层 `rerank` 计量账与 `usage_events.meter_rr` 按实际生效的重排调用次数如实记账（`/rag/retrieve` 与 `keep` 记 1、`rewrite` 双路重排记 2、跳过或全路失败记 0），严守「按真实资源动作记账」纪律。
+
+## 后续修订（#243 / #246，2026-12-01）：`/rag/decompose` 独立极简分解器、`direct | decompose` 分流与三本账对齐
+
+取代决策 4 中「复用 Research 的 Planner（要点 ≤5、首轮查询 ≤3）」与扁平 `top_k` 合并口径：
+
+1. **与 Research 彻底解耦**：`/rag/decompose` 改用独立极简分解器 `app/services/query/decompose.py`（`DecomposePlan` 仅输出 `intent` / `action: "direct" | "decompose"` / `sub_queries` / `reason`），独立超时 `DECOMPOSE_TIMEOUT_MS=8000`；`ResearchPlan` 状态机不受影响。
+2. **`direct | decompose` 快路径与双视图**：单一问题走 `action="direct"`（仅 1 次内核 + `options.top_k`，零冗余召回/重排）；真复合问题拆为 `2 ~ decompose_max_sub_queries` 条 10~25 字自包含短句并行执行（每条 `decompose_per_sub_top_k`），收敛后 `<= 1` 条自动折叠回 `direct`。HTTP 与 MCP 统一返回 `DecomposeData`（`sub_results` + 按 `(section_id, section_part)` 轮转去重后的 `retrieved_chunks`）。
+3. **三本计量账严格按实记账**：`retrieve` 账记 `len(result.sub_results)`（`direct` 记 `1`、`decompose` 记实际执行的子查询数 `N`），`rerank` 账记实际生效重排次数（与 `metadata.retrieval.rerank.calls` 一致），`llm` 账记 `1`（规划调用）；`no_content` 拒返 `20033` 且零下游调用、零扣账；规划超时或异常拒返 `50003`。
+

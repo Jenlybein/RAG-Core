@@ -18,7 +18,7 @@
 多好」，做成可调项会让同一个档位名在不同租户那里变成不同链路。
 """
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -145,5 +145,29 @@ class RetrievedChunk(BaseModel):
 class RetrieveData(BaseModel):
     query: str
     kb_ids: list[str]
+    retrieved_chunks: list[RetrievedChunk]
+    metadata: dict
+
+
+class SubQueryResult(BaseModel):
+    """问题分解单条子查询的独立检索结果（组内分数严格可比，#246）。"""
+
+    sub_query: str
+    chunks: list[RetrievedChunk]
+    degraded_reason: str | None = None
+
+
+class DecomposeData(BaseModel):
+    """`/rag/decompose` 的双视图响应契约（HTTP 与 MCP 共用，#246）。
+
+    * ``action``：``direct``（单问题直查快路径）或 ``decompose``（正交拆解并行路径）；
+    * ``sub_results``：按子查询分组的独立结果（组内分数严格可比）；
+    * ``retrieved_chunks``：跨子查询轮转去重后的全局交付列表（每条保留 ``matched_queries``）。
+    """
+
+    query: str
+    kb_ids: list[str]
+    action: Literal["direct", "decompose"]
+    sub_results: list[SubQueryResult]
     retrieved_chunks: list[RetrievedChunk]
     metadata: dict
