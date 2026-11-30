@@ -280,32 +280,58 @@ async def _ensure_builtin_golden_dataset(
     *,
     commit: bool = True,
 ) -> EvalDataset | None:
-    """确保内置 137 题 ``golden-v1`` 评测集在空库时自动可用。"""
+    """确保内置 ``golden-v1`` 评测集在空库时自动可用，并在仓库题库更新时自动同步。"""
 
     existing = await db.get(EvalDataset, BUILTIN_DATASET_ID)
-    if existing is not None:
-        return existing
     if not DEFAULT_QUESTIONS_PATH.is_file():
-        return None
+        return existing
     try:
         payload = json.loads(DEFAULT_QUESTIONS_PATH.read_text(encoding="utf-8"))
         corpus = _load_eval_corpus()
     except (OSError, ValueError):
-        return None
+        return existing
 
     c_hash = compute_corpus_hash(corpus)
     q_count = len(payload.get("questions") or [])
     k_val = int(payload.get("k") or 5)
+    expected_desc = f"内置 {q_count} 题黄金评测集（eval/questions.json）"
+    expected_stats = {
+        "ok": True,
+        "source": "builtin",
+        "questions": q_count,
+        "corpus_hash": c_hash,
+    }
+
+    if existing is not None:
+        if existing.source == "builtin" and (
+            existing.question_count != q_count
+            or existing.corpus_hash != c_hash
+            or existing.k != k_val
+            or existing.description != expected_desc
+            or existing.payload_json != payload
+        ):
+            existing.description = expected_desc
+            existing.k = k_val
+            existing.question_count = q_count
+            existing.corpus_hash = c_hash
+            existing.payload_json = payload
+            existing.validation_stats = expected_stats
+            existing.updated_at = now()
+            await db.flush()
+            if commit:
+                await async_commit_now(db)
+        return existing
+
     row = EvalDataset(
         id=BUILTIN_DATASET_ID,
         name="黄金评测集 (golden-v1)",
         version="v1",
-        description="内置 137 题黄金评测集（eval/questions.json）",
+        description=expected_desc,
         k=k_val,
         question_count=q_count,
         corpus_hash=c_hash,
         payload_json=payload,
-        validation_stats={"ok": True, "source": "builtin", "questions": q_count, "corpus_hash": c_hash},
+        validation_stats=expected_stats,
         source="builtin",
         created_by="system",
         created_at=now(),
@@ -324,9 +350,10 @@ async def _resolve_dataset(
     *,
     commit: bool = True,
 ) -> EvalDataset:
-    row = await db.get(EvalDataset, dataset_id)
-    if row is None and dataset_id == BUILTIN_DATASET_ID:
+    if dataset_id == BUILTIN_DATASET_ID:
         row = await _ensure_builtin_golden_dataset(db, commit=commit)
+    else:
+        row = await db.get(EvalDataset, dataset_id)
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{dataset_id}")
     return row

@@ -109,8 +109,8 @@ def _per_question_calls(stage_key: str, *, avg_sub_queries: int) -> tuple[int, i
     if stage_key in ("stage3", "stage4"):
         return (1, 1, 0)
     if stage_key == "stage5":
-        # 查询改写：1 次 LLM 改写 + 原句与改写句共 2 次向量嵌入 + 1 次重排
-        return (2, 1, 1)
+        # 查询改写（上界）：1 次 LLM 改写 + 原句与改写句共 2 次向量嵌入 + 双路并行重排最多 2 次
+        return (2, 2, 1)
     if stage_key == "stage6":
         # 子问题分解：1 次 LLM 规划 + N 次子检索嵌入 + N 次子检索重排
         sub_n = max(1, avg_sub_queries)

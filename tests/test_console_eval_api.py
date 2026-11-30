@@ -408,7 +408,7 @@ def test_admin_compare_runs_baseline_and_report(
 def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
 ) -> None:
-    """空库下自动列出内置 137 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
+    """空库下自动列出内置 171 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
     client, _db, dispatched = console_env
     _login(client, "admin", "AdminPass123!")
 
@@ -417,7 +417,7 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     assert ds_resp["code"] == 0
     golden = next((item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1"), None)
     assert golden is not None
-    assert golden["question_count"] == 137
+    assert golden["question_count"] == 171
     assert golden["corpus_hash"]
 
     # estimate 省略 dataset_id 时默认使用 golden-v1，并支持 suite_r
@@ -426,8 +426,8 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
         json={"run_type": "suite_r", "conditions": ["A", "B"]},
     ).json()
     assert est_resp["code"] == 0
-    assert est_resp["data"]["question_count"] == 137
-    assert est_resp["data"]["total_llm_calls"] == 137 * 2
+    assert est_resp["data"]["question_count"] == 171
+    assert est_resp["data"]["total_llm_calls"] == 171 * 2
 
     # 触发 suite_r（超阈值需 confirm_budget=True）
     trig_resp = client.post(
@@ -500,6 +500,44 @@ def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
     assert dispatched[-1]["kwargs"] == {"run_id": run_id, "resume": True}
 
     assert len(to_thread_calls) == 3
+
+
+def test_admin_builtin_golden_v1_syncs_when_existing_row_is_stale(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    """库里已有旧版 builtin golden-v1 记录时，读取列表自动同步为仓库最新题库。"""
+    import json
+    from pathlib import Path
+
+    client, db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    repo_questions = json.loads(
+        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
+    )
+    expected_count = len(repo_questions["questions"])
+
+    db._rows[EvalDataset].append(
+        EvalDataset(
+            id="golden-v1",
+            name="黄金评测集 (golden-v1)",
+            version="v1",
+            description="内置 100 题黄金评测集（旧版）",
+            k=5,
+            question_count=100,
+            corpus_hash="stalehash000",
+            payload_json={"k": 5, "questions": []},
+            source="builtin",
+            created_by="system",
+        )
+    )
+
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    golden = next(item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1")
+    assert golden["question_count"] == expected_count
+    assert f"{expected_count} 题" in golden["description"]
+    assert golden["corpus_hash"] != "stalehash000"
 
 
 
