@@ -569,7 +569,7 @@ async def run_stage(
                 )
         except AppError as exc:
             error_count += 1
-            case_error = f"{exc.code}: {exc.message}"
+            case_error = f"{exc.code}: {exc.msg}"
             resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
