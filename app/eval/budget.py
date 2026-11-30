@@ -6,6 +6,8 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from app.eval._helpers import normalize_stage_key
+
 
 @dataclass(frozen=True, slots=True)
 class CostRates:
@@ -84,15 +86,6 @@ class BudgetExceededError(RuntimeError):
         )
 
 
-def _normalize_stage_key(stage: str) -> str:
-    key = stage.strip().lower().replace("-", "").replace("_", "")
-    if key.isdigit():
-        key = f"stage{key}"
-    if key not in {"stage0", "stage1", "stage2", "stage3", "stage4", "stage5", "stage6"}:
-        raise ValueError(f"不支持的评测阶段: {stage!r}")
-    return key
-
-
 def estimate_cost_from_calls(
     embedding_calls: int,
     rerank_calls: int,
@@ -125,44 +118,14 @@ def _per_question_calls(stage_key: str, *, avg_sub_queries: int) -> tuple[int, i
     raise ValueError(f"不支持的评测阶段: {stage_key!r}")
 
 
-def estimate_ladder_budget(
-    stages: Sequence[str],
+def _build_budget_estimate(
+    stage_estimates: Sequence[StageBudgetEstimate],
     *,
     question_count: int,
-    avg_sub_queries: int = 3,
-    rates: CostRates | None = None,
-    thresholds: BudgetThresholds | None = None,
+    avg_sub_queries: int,
+    thresholds: BudgetThresholds | None,
 ) -> BudgetEstimate:
-    """在执行前估算给定阶段集合的模型调用次数、预估费用与超限状态。"""
-    if question_count < 0:
-        raise ValueError("question_count 不能为负数")
-    if avg_sub_queries < 1:
-        raise ValueError("avg_sub_queries 必须 >= 1")
-
-    resolved_rates = rates or CostRates()
     resolved_thresholds = thresholds or BudgetThresholds()
-
-    stage_estimates: list[StageBudgetEstimate] = []
-    for raw_stage in stages:
-        key = _normalize_stage_key(raw_stage)
-        emb_q, rr_q, llm_q = _per_question_calls(key, avg_sub_queries=avg_sub_queries)
-        emb_total = emb_q * question_count
-        rr_total = rr_q * question_count
-        llm_total = llm_q * question_count
-        calls_total = emb_total + rr_total + llm_total
-        cost = estimate_cost_from_calls(emb_total, rr_total, llm_total, rates=resolved_rates)
-        stage_estimates.append(
-            StageBudgetEstimate(
-                stage=key,
-                question_count=question_count,
-                embedding_calls=emb_total,
-                rerank_calls=rr_total,
-                llm_calls=llm_total,
-                total_calls=calls_total,
-                estimated_cost_usd=round(cost, 6),
-            )
-        )
-
     total_emb = sum(s.embedding_calls for s in stage_estimates)
     total_rr = sum(s.rerank_calls for s in stage_estimates)
     total_llm = sum(s.llm_calls for s in stage_estimates)
@@ -195,6 +158,90 @@ def estimate_ladder_budget(
         thresholds=resolved_thresholds,
         exceeded_reasons=tuple(exceeded),
         requires_confirmation=bool(exceeded),
+    )
+
+
+def estimate_ladder_budget(
+    stages: Sequence[str],
+    *,
+    question_count: int,
+    avg_sub_queries: int = 3,
+    rates: CostRates | None = None,
+    thresholds: BudgetThresholds | None = None,
+) -> BudgetEstimate:
+    """在执行前估算给定阶段集合的模型调用次数、预估费用与超限状态。"""
+    if question_count < 0:
+        raise ValueError("question_count 不能为负数")
+    if avg_sub_queries < 1:
+        raise ValueError("avg_sub_queries 必须 >= 1")
+
+    resolved_rates = rates or CostRates()
+    stage_estimates: list[StageBudgetEstimate] = []
+    for raw_stage in stages:
+        key = normalize_stage_key(raw_stage)
+        emb_q, rr_q, llm_q = _per_question_calls(key, avg_sub_queries=avg_sub_queries)
+        emb_total = emb_q * question_count
+        rr_total = rr_q * question_count
+        llm_total = llm_q * question_count
+        calls_total = emb_total + rr_total + llm_total
+        cost = estimate_cost_from_calls(emb_total, rr_total, llm_total, rates=resolved_rates)
+        stage_estimates.append(
+            StageBudgetEstimate(
+                stage=key,
+                question_count=question_count,
+                embedding_calls=emb_total,
+                rerank_calls=rr_total,
+                llm_calls=llm_total,
+                total_calls=calls_total,
+                estimated_cost_usd=round(cost, 6),
+            )
+        )
+
+    return _build_budget_estimate(
+        stage_estimates,
+        question_count=question_count,
+        avg_sub_queries=avg_sub_queries,
+        thresholds=thresholds,
+    )
+
+
+def estimate_suite_r_budget(
+    *,
+    question_count: int,
+    conditions: Sequence[str] = ("A", "B", "C"),
+    dry_run: bool = False,
+    rates: CostRates | None = None,
+    thresholds: BudgetThresholds | None = None,
+) -> BudgetEstimate:
+    """估算 Suite R 受控缺口评测的模型调用次数与预估费用。"""
+    if question_count < 0:
+        raise ValueError("question_count 不能为负数")
+    conds = tuple(c.strip().upper() for c in conditions if c.strip())
+    if not conds:
+        raise ValueError("Suite R 至少需要一个评测条件（A/B/C）")
+    invalid = [c for c in conds if c not in {"A", "B", "C"}]
+    if invalid:
+        raise ValueError(f"不支持的 Suite R 条件: {', '.join(invalid)}")
+
+    resolved_rates = rates or CostRates()
+    llm_calls = 0 if dry_run else question_count * len(conds)
+    cost = estimate_cost_from_calls(0, 0, llm_calls, rates=resolved_rates)
+    stage_estimates = [
+        StageBudgetEstimate(
+            stage="suite_r",
+            question_count=question_count,
+            embedding_calls=0,
+            rerank_calls=0,
+            llm_calls=llm_calls,
+            total_calls=llm_calls,
+            estimated_cost_usd=round(cost, 6),
+        )
+    ]
+    return _build_budget_estimate(
+        stage_estimates,
+        question_count=question_count,
+        avg_sub_queries=1,
+        thresholds=thresholds,
     )
 
 

@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from app.eval._helpers import format_metric
+
 
 @dataclass(frozen=True, slots=True)
 class ComparabilityResult:
@@ -79,10 +81,20 @@ def _extract_comparability_meta(run: Any) -> dict[str, Any]:
             parts.append(f"min_overlap={min_overlap}")
         scoring_basis = "@".join([parts[0], ",".join(parts[1:])]) if len(parts) > 1 else parts[0]
 
+    details = list((_get_field(run, "summary_metrics") or {}).get("stages_detail") or [])
+    split_strategy = key.get("split_strategy")
+    if split_strategy is None and details:
+        strategies = {str(d.get("split_strategy")) for d in details if d.get("split_strategy")}
+        if len(strategies) == 1:
+            split_strategy = next(iter(strategies))
+        elif len(strategies) > 1:
+            split_strategy = "mixed"
+
     return {
         "dataset_id": dataset_id,
         "dataset_version": dataset_version,
         "corpus_hash": corpus_hash,
+        "split_strategy": split_strategy,
         "scoring_basis": scoring_basis,
         "scoring_criterion": scoring_criterion,
         "k": k_val,
@@ -90,8 +102,23 @@ def _extract_comparability_meta(run: Any) -> dict[str, Any]:
     }
 
 
-def check_comparability(base_run: Any, target_run: Any) -> ComparabilityResult:
-    """强制执行可比性校验：评测集 ID/版本、语料哈希与判据口径必须一致。"""
+def _is_single_stage_run(run: Any) -> bool:
+    details = (_get_field(run, "summary_metrics") or {}).get("stages_detail") or []
+    if len(details) == 1:
+        return True
+    if len(details) > 1:
+        return False
+    stages = _get_field(run, "stages") or ()
+    return _get_field(run, "run_type") == "stage" and len(stages) <= 1
+
+
+def check_comparability(
+    base_run: Any,
+    target_run: Any,
+    *,
+    allow_cross_chunking: bool = False,
+) -> ComparabilityResult:
+    """强制执行可比性校验：评测集 ID/版本、语料哈希、判据口径与（非跨切块单阶段时的）切块策略必须一致。"""
     base_meta = _extract_comparability_meta(base_run)
     target_meta = _extract_comparability_meta(target_run)
     reasons: list[str] = []
@@ -108,6 +135,13 @@ def check_comparability(base_run: Any, target_run: Any) -> ComparabilityResult:
         reasons.append(
             f"语料内容哈希（corpus_hash）不一致：base={base_meta['corpus_hash']!r} vs target={target_meta['corpus_hash']!r}"
         )
+    if not allow_cross_chunking and _is_single_stage_run(base_run) and _is_single_stage_run(target_run):
+        b_split = base_meta.get("split_strategy")
+        t_split = target_meta.get("split_strategy")
+        if b_split and t_split and b_split != t_split:
+            reasons.append(
+                f"切块策略（split_strategy）不一致：base={b_split!r} vs target={t_split!r}"
+            )
     if base_meta["scoring_basis"] != target_meta["scoring_basis"]:
         reasons.append(
             f"判据口径（scoring_basis）不一致：base={base_meta['scoring_basis']!r} vs target={target_meta['scoring_basis']!r}"
@@ -213,11 +247,16 @@ def _compare_stage_pair(
     return base_metrics, target_metrics, overall_delta, by_type_delta
 
 
-def compare_runs(base_run: Any, target_run: Any) -> RunCompareResult:
+def compare_runs(
+    base_run: Any,
+    target_run: Any,
+    *,
+    allow_cross_chunking: bool = False,
+) -> RunCompareResult:
     """对比两次评测 Run；不可比时阻断 Δ 计算并返回明确原因。"""
     base_id = str(_get_field(base_run, "id") or "")
     target_id = str(_get_field(target_run, "id") or "")
-    comp = check_comparability(base_run, target_run)
+    comp = check_comparability(base_run, target_run, allow_cross_chunking=allow_cross_chunking)
     if not comp.comparable:
         return RunCompareResult(
             base_run_id=base_id,
@@ -301,15 +340,10 @@ def compare_runs(base_run: Any, target_run: Any) -> RunCompareResult:
     )
 
 
-def _fmt_num(value: float | None, *, digits: int = 4) -> str:
-    if value is None:
-        return "N/A"
-    return f"{value:.{digits}f}"
-
-
 def render_run_report(run: Any) -> str:
     """生成带可比性元数据、逐项指标与逐项 CLI 复现命令的 Markdown 证据报告。"""
     run_id = str(_get_field(run, "id") or "")
+    run_type = str(_get_field(run, "run_type") or "")
     meta = _extract_comparability_meta(run)
     dataset_id = str(meta.get("dataset_id") or "default")
     dataset_version = str(meta.get("dataset_version") or "v1")
@@ -320,9 +354,8 @@ def render_run_report(run: Any) -> str:
     is_baseline = bool(_get_field(run, "is_baseline"))
     stages: Sequence[str] = tuple(_get_field(run, "stages") or ())
     select_arg = ",".join(stages) if stages else "all"
-    details: list[dict[str, Any]] = list(
-        (_get_field(run, "summary_metrics") or {}).get("stages_detail") or []
-    )
+    summary_metrics = _get_field(run, "summary_metrics") or {}
+    details: list[dict[str, Any]] = list(summary_metrics.get("stages_detail") or [])
 
     lines = [
         f"# 评测证据报告：`{run_id}`",
@@ -337,29 +370,67 @@ def render_run_report(run: Any) -> str:
         f"- **执行阶段**：`{select_arg}`",
         f"- **生成时间（UTC）**：`{datetime.now(timezone.utc).isoformat()}`",
         "",
-        "## 阶段指标总览",
-        "",
-        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | `avg_delivered_chars` | `avg_delivered_tokens` | `P50` (ms) | `P95` (ms) |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+
+    if run_type == "suite_r" and not details:
+        sr_summary = summary_metrics.get("summary") or {}
+        sr_cmd = f"uv run python -m app.eval run-suite-r --dataset-id {dataset_id} --conditions {select_arg}"
+        lines.extend(
+            [
+                "## Suite R 核心指标与复现命令",
+                "",
+                "| 指标 | 数值 | 复现 CLI 命令 |",
+                "| --- | --- | --- |",
+                f"| `false_gap_rate` | `{format_metric(sr_summary.get('false_gap_rate'))}` | `{sr_cmd}` |",
+                f"| `gap_detection_rate` | `{format_metric(sr_summary.get('gap_detection_rate'))}` | `{sr_cmd}` |",
+                f"| `noise_robustness_rate` | `{format_metric(sr_summary.get('noise_robustness_rate'))}` | `{sr_cmd}` |",
+                f"| `unknown_rate` | `{format_metric(sr_summary.get('unknown_rate'))}` | `{sr_cmd}` |",
+                f"| `invalid_rate` | `{format_metric(sr_summary.get('invalid_rate'))}` | `{sr_cmd}` |",
+                f"| `citation_traceability_rate` | `{format_metric(sr_summary.get('citation_traceability_rate'))}` | `{sr_cmd}` |",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    lines.extend(
+        [
+            "## 阶段指标总览",
+            "",
+            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | `avg_delivered_chars` | `avg_delivered_tokens` | `P50` (ms) | `P95` (ms) | 复现 CLI 命令 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
 
     for detail in details:
         m = _extract_stage_metrics(detail)
+        stage_id = str(detail.get("stage") or "stage1")
+        stage_cmd = (
+            f"uv run python -m app.eval run-stage --stage {stage_id} "
+            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
+        )
         lines.append(
-            f"| `{detail.get('stage')}` | `{detail.get('split_strategy')}` | "
-            f"{_fmt_num(m.get('hit_at_1'))} | {_fmt_num(m.get(f'hit_at_{k}'))} | "
-            f"{_fmt_num(m.get('mrr'))} | {_fmt_num(m.get(f'recall_at_{k}'))} | "
-            f"{_fmt_num(m.get(f'cp_at_{k}'))} | {_fmt_num(m.get(f'cr_at_{k}'))} | "
-            f"{_fmt_num(m.get('avg_delivered_chars'), digits=1)} | "
-            f"{_fmt_num(m.get('avg_delivered_tokens'), digits=1)} | "
-            f"{_fmt_num(m.get('p50_ms'), digits=1)} | {_fmt_num(m.get('p95_ms'), digits=1)} |"
+            f"| `{stage_id}` | `{detail.get('split_strategy')}` | "
+            f"{format_metric(m.get('hit_at_1'))} | {format_metric(m.get(f'hit_at_{k}'))} | "
+            f"{format_metric(m.get('mrr'))} | {format_metric(m.get(f'recall_at_{k}'))} | "
+            f"{format_metric(m.get(f'cp_at_{k}'))} | {format_metric(m.get(f'cr_at_{k}'))} | "
+            f"{format_metric(m.get('avg_delivered_chars'), digits=1)} | "
+            f"{format_metric(m.get('avg_delivered_tokens'), digits=1)} | "
+            f"{format_metric(m.get('p50_ms'), digits=1)} | {format_metric(m.get('p95_ms'), digits=1)} | "
+            f"`{stage_cmd}` |"
         )
 
-    rep_stage = str(details[-1].get("stage")) if details else (stages[-1] if stages else "stage1")
-    base_cmd = (
-        f"uv run python -m app.eval run-stage --stage {rep_stage} "
-        f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
-    )
+    is_multi_stage = run_type == "ladder" or len(details) > 1 or len(stages) > 1
+    if is_multi_stage:
+        base_cmd = (
+            f"uv run python -m app.eval run-ladder --select {select_arg} "
+            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
+        )
+    else:
+        rep_stage = str(details[-1].get("stage")) if details else (stages[-1] if stages else "stage1")
+        base_cmd = (
+            f"uv run python -m app.eval run-stage --stage {rep_stage} "
+            f"--dataset-id {dataset_id} --top-k {k} --min-overlap {min_overlap}"
+        )
 
     lines.extend(
         [

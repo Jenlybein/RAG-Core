@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import Boolean, DateTime, Index, String
@@ -10,6 +11,23 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, now
+
+
+class EvalRunType(StrEnum):
+    """评测跑批类型。"""
+
+    STAGE = "stage"
+    LADDER = "ladder"
+    SUITE_R = "suite_r"
+
+
+class EvalRunStatus(StrEnum):
+    """评测跑批状态。"""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    OK = "ok"
+    FAILED = "failed"
 
 
 class EvalRun(Base):
@@ -25,7 +43,7 @@ class EvalRun(Base):
     dataset_id: Mapped[str] = mapped_column(String(64), index=True)
     run_type: Mapped[str] = mapped_column(String(24))
     stages: Mapped[list[str]] = mapped_column(JSONB)
-    status: Mapped[str] = mapped_column(String(24), index=True, default="queued")
+    status: Mapped[str] = mapped_column(String(24), index=True, default=EvalRunStatus.QUEUED)
     config_snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
     comparability_key: Mapped[dict[str, Any]] = mapped_column(JSONB)
     budget_estimate: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)

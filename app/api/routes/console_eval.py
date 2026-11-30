@@ -33,14 +33,15 @@ from app.core.console_auth import ConsoleIdentity
 from app.core.exceptions import AppError, ErrorCode
 from app.db.async_session import get_async_db, get_async_transaction
 from app.db.base import now
-from app.db.transaction import AsyncTransaction
-from app.eval.budget import estimate_ladder_budget
+from app.db.transaction import AsyncTransaction, async_commit_now
+from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
 from app.eval.compare import compare_runs, render_run_report
 from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
 from app.eval.feedback_export import export_low_score_feedback_draft
 from app.eval.ladder import parse_stage_selection
+from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
-from app.models.eval_run import EvalRun
+from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.schemas.common import ApiResponse, ok
 from app.services.eval_dispatch import enqueue_eval_run
 from app.services.eval_manifest import REPO_ROOT
@@ -258,12 +259,71 @@ def side_evidence_status(
 # ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231）
 
 DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
+DEFAULT_QUESTIONS_PATH = REPO_ROOT / "eval" / "questions.json"
+BUILTIN_DATASET_ID = "golden-v1"
 
 
 def _load_eval_corpus() -> dict[str, str]:
     """读取评测语料库（独立函数便于单测注入）。"""
 
     return load_corpus(DEFAULT_CORPUS_DIR)
+
+
+async def _ensure_builtin_golden_dataset(
+    db: AsyncSession,
+    *,
+    commit: bool = True,
+) -> EvalDataset | None:
+    """确保内置 137 题 ``golden-v1`` 评测集在空库时自动可用。"""
+
+    existing = await db.get(EvalDataset, BUILTIN_DATASET_ID)
+    if existing is not None:
+        return existing
+    if not DEFAULT_QUESTIONS_PATH.is_file():
+        return None
+    try:
+        payload = json.loads(DEFAULT_QUESTIONS_PATH.read_text(encoding="utf-8"))
+        corpus = _load_eval_corpus()
+    except (OSError, ValueError):
+        return None
+
+    c_hash = compute_corpus_hash(corpus)
+    q_count = len(payload.get("questions") or [])
+    k_val = int(payload.get("k") or 5)
+    row = EvalDataset(
+        id=BUILTIN_DATASET_ID,
+        name="黄金评测集 (golden-v1)",
+        version="v1",
+        description="内置 137 题黄金评测集（eval/questions.json）",
+        k=k_val,
+        question_count=q_count,
+        corpus_hash=c_hash,
+        payload_json=payload,
+        validation_stats={"ok": True, "source": "builtin", "questions": q_count, "corpus_hash": c_hash},
+        source="builtin",
+        created_by="system",
+        created_at=now(),
+        updated_at=now(),
+    )
+    db.add(row)
+    await db.flush()
+    if commit:
+        await async_commit_now(db)
+    return row
+
+
+async def _resolve_dataset(
+    db: AsyncSession,
+    dataset_id: str,
+    *,
+    commit: bool = True,
+) -> EvalDataset:
+    row = await db.get(EvalDataset, dataset_id)
+    if row is None and dataset_id == BUILTIN_DATASET_ID:
+        row = await _ensure_builtin_golden_dataset(db, commit=commit)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{dataset_id}")
+    return row
 
 
 def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> dict[str, Any]:
@@ -327,14 +387,20 @@ class FeedbackExportRequest(BaseModel):
 
 
 class RunEstimateRequest(BaseModel):
-    dataset_id: str = Field(..., min_length=1, max_length=64)
+    dataset_id: str = Field(BUILTIN_DATASET_ID, min_length=1, max_length=64)
+    run_type: EvalRunType | None = None
     select: str | list[str] | None = None
+    conditions: list[str] | None = None
+    dry_run: bool = False
     avg_sub_queries: int = Field(3, ge=1, le=10)
 
 
 class RunTriggerRequest(BaseModel):
-    dataset_id: str = Field(..., min_length=1, max_length=64)
+    dataset_id: str = Field(BUILTIN_DATASET_ID, min_length=1, max_length=64)
+    run_type: EvalRunType | None = None
     select: str | list[str] | None = None
+    conditions: list[str] | None = None
+    dry_run: bool = False
     top_k: int | None = Field(None, ge=1, le=50)
     min_overlap: float = Field(0.3, ge=0.0, le=1.0)
     rebuild: bool = False
@@ -351,6 +417,7 @@ async def list_eval_datasets(
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
+    await _ensure_builtin_golden_dataset(db, commit=True)
     rows = (
         await db.execute(select(EvalDataset).order_by(EvalDataset.created_at.desc()))
     ).scalars().all()
@@ -450,16 +517,23 @@ async def estimate_eval_run_budget(
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
-    dataset_row = await db.get(EvalDataset, body.dataset_id)
-    if dataset_row is None:
-        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{body.dataset_id}")
+    dataset_row = await _resolve_dataset(db, body.dataset_id, commit=True)
+    q_count = max(0, int(dataset_row.question_count))
     try:
-        stages = parse_stage_selection(body.select)
-        estimate = estimate_ladder_budget(
-            stages,
-            question_count=max(0, int(dataset_row.question_count)),
-            avg_sub_queries=body.avg_sub_queries,
-        )
+        if body.run_type == EvalRunType.SUITE_R:
+            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            estimate = estimate_suite_r_budget(
+                question_count=q_count,
+                conditions=conditions,
+                dry_run=body.dry_run,
+            )
+        else:
+            stages = parse_stage_selection(body.select)
+            estimate = estimate_ladder_budget(
+                stages,
+                question_count=q_count,
+                avg_sub_queries=body.avg_sub_queries,
+            )
     except ValueError as exc:
         raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
     return ok(estimate.to_dict())
@@ -468,7 +542,7 @@ async def estimate_eval_run_budget(
 @router.post(
     "/eval/runs",
     response_model=ApiResponse[dict],
-    summary="触发单阶段或渐进式阶梯评测（超限需预算确认）",
+    summary="触发单阶段、渐进式阶梯或 Suite R 评测（超限需预算确认）",
 )
 async def trigger_eval_run(
     body: RunTriggerRequest,
@@ -476,16 +550,26 @@ async def trigger_eval_run(
     db: AsyncSession = Depends(get_async_db),
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
-    dataset_row = await db.get(EvalDataset, body.dataset_id)
-    if dataset_row is None:
-        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{body.dataset_id}")
+    dataset_row = await _resolve_dataset(db, body.dataset_id, commit=False)
+    q_count = max(0, int(dataset_row.question_count))
+    is_suite_r = body.run_type == EvalRunType.SUITE_R
     try:
-        stages = parse_stage_selection(body.select)
-        estimate = estimate_ladder_budget(
-            stages,
-            question_count=max(0, int(dataset_row.question_count)),
-            avg_sub_queries=body.avg_sub_queries,
-        )
+        if is_suite_r:
+            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            estimate = estimate_suite_r_budget(
+                question_count=q_count,
+                conditions=conditions,
+                dry_run=body.dry_run,
+            )
+            stages_list = list(conditions)
+        else:
+            stages = parse_stage_selection(body.select)
+            estimate = estimate_ladder_budget(
+                stages,
+                question_count=q_count,
+                avg_sub_queries=body.avg_sub_queries,
+            )
+            stages_list = list(stages)
     except ValueError as exc:
         raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
@@ -498,28 +582,51 @@ async def trigger_eval_run(
 
     run_id = f"{new_run_id()}-{uuid4().hex[:6]}"
     resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
-    total_steps = len(stages) * max(1, int(dataset_row.question_count))
-    run_row = EvalRun(
-        id=run_id,
-        dataset_id=dataset_row.id,
-        run_type="ladder" if len(stages) > 1 else "stage",
-        stages=list(stages),
-        status="queued",
-        config_snapshot={
+    total_steps = max(1, q_count) if is_suite_r else len(stages_list) * max(1, q_count)
+
+    if is_suite_r:
+        run_type_val: str = EvalRunType.SUITE_R
+        config_snapshot: dict[str, Any] = {
+            "conditions": stages_list,
+            "dry_run": body.dry_run,
+            "confirm_budget": body.confirm_budget,
+        }
+        comparability_key: dict[str, Any] = {
+            "dataset_id": dataset_row.id,
+            "dataset_version": dataset_row.version,
+            "corpus_hash": dataset_row.corpus_hash,
+            "scoring_criterion": "suite_r",
+            "conditions": stages_list,
+        }
+    else:
+        run_type_val = EvalRunType.LADDER if len(stages_list) > 1 else EvalRunType.STAGE
+        split_strategies = sorted({get_stage_spec(s).split_strategy for s in stages_list})
+        split_strategy = split_strategies[0] if len(split_strategies) == 1 else "mixed"
+        config_snapshot = {
             "top_k": resolved_top_k,
             "min_overlap": body.min_overlap,
             "rebuild": body.rebuild,
             "avg_sub_queries": body.avg_sub_queries,
             "confirm_budget": body.confirm_budget,
-        },
-        comparability_key={
+        }
+        comparability_key = {
             "dataset_id": dataset_row.id,
             "dataset_version": dataset_row.version,
             "corpus_hash": dataset_row.corpus_hash,
+            "split_strategy": split_strategy,
             "k": resolved_top_k,
             "min_overlap": body.min_overlap,
             "scoring_criterion": "span_overlap",
-        },
+        }
+
+    run_row = EvalRun(
+        id=run_id,
+        dataset_id=dataset_row.id,
+        run_type=run_type_val,
+        stages=stages_list,
+        status=EvalRunStatus.QUEUED,
+        config_snapshot=config_snapshot,
+        comparability_key=comparability_key,
         budget_estimate=estimate.to_dict(),
         progress={"done": 0, "total": total_steps, "current_stage": None},
         created_by=identity.username,
@@ -570,6 +677,7 @@ async def get_eval_run(
 async def compare_eval_runs(
     base_run_id: str = Query(..., min_length=1, description="基线 Run ID"),
     target_run_id: str = Query(..., min_length=1, description="目标 Run ID"),
+    allow_cross_chunking: bool = Query(False, description="是否允许跨切块策略（size vs structure）对比"),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
@@ -579,7 +687,7 @@ async def compare_eval_runs(
     target_row = await db.get(EvalRun, target_run_id)
     if target_row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"目标评测跑批不存在：{target_run_id}")
-    result = compare_runs(base_row, target_row)
+    result = compare_runs(base_row, target_row, allow_cross_chunking=allow_cross_chunking)
     return ok(result.to_dict())
 
 

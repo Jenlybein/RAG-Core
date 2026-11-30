@@ -59,6 +59,7 @@ const stageOptions = [
   { value: 'stage4', label: 'Stage 4: 混合检索 + 重排 + small2big' },
   { value: 'stage5', label: 'Stage 5: small2big + 查询改写' },
   { value: 'stage6', label: 'Stage 6: small2big + 子问题分解' },
+  { value: 'suite_r', label: 'Suite R: 受控 Research 缺口与引用回溯评测' },
 ]
 
 // 导入自定义评测集弹窗
@@ -107,7 +108,8 @@ async function loadDatasets(): Promise<void> {
     datasets.value = res.items
     datasetsError.value = null
     if (!selectedDatasetId.value && res.items.length > 0) {
-      selectedDatasetId.value = res.items[0].id
+      const golden = res.items.find((d) => d.id === 'golden-v1')
+      selectedDatasetId.value = golden ? golden.id : res.items[0].id
     }
   } catch (error) {
     datasetsError.value = errorText(error)
@@ -194,10 +196,12 @@ async function startEvalWithEstimate(): Promise<void> {
   runError.value = null
   runStarting.value = true
   try {
-    const est = await estimateEvalRun({
-      dataset_id: selectedDatasetId.value,
-      select: selectedStage.value,
-    })
+    const isSuiteR = selectedStage.value === 'suite_r'
+    const est = await estimateEvalRun(
+      isSuiteR
+        ? { dataset_id: selectedDatasetId.value, run_type: 'suite_r' }
+        : { dataset_id: selectedDatasetId.value, select: selectedStage.value },
+    )
     if (est.requires_confirmation) {
       pendingBudget.value = est
       budgetDialogOpen.value = true
@@ -218,12 +222,21 @@ async function dispatchEvalRun(confirmBudget: boolean): Promise<void> {
   budgetDialogOpen.value = false
   stopEvalRunPolling()
   try {
-    const created = await triggerEvalRun({
-      dataset_id: selectedDatasetId.value,
-      select: selectedStage.value,
-      rebuild: rebuildIndex.value,
-      confirm_budget: confirmBudget,
-    })
+    const isSuiteR = selectedStage.value === 'suite_r'
+    const created = await triggerEvalRun(
+      isSuiteR
+        ? {
+            dataset_id: selectedDatasetId.value,
+            run_type: 'suite_r',
+            confirm_budget: confirmBudget,
+          }
+        : {
+            dataset_id: selectedDatasetId.value,
+            select: selectedStage.value,
+            rebuild: rebuildIndex.value,
+            confirm_budget: confirmBudget,
+          },
+    )
     activeRun.value = created
     void pollEvalRun(created.id)
   } catch (error) {
@@ -622,6 +635,37 @@ onUnmounted(() => {
               <p v-if="activeRun.error" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
                 {{ activeRun.error }}
               </p>
+
+              <!-- Suite R 汇总指标 -->
+              <div
+                v-if="activeRun.run_type === 'suite_r' && activeRun.summary_metrics?.summary"
+                class="grid grid-cols-2 gap-4 sm:grid-cols-6"
+              >
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.false_gap_rate) }}</p>
+                  <p class="metric-label">假缺口率 (A)</p>
+                </div>
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.gap_detection_rate) }}</p>
+                  <p class="metric-label">缺口检出率 (B)</p>
+                </div>
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.noise_robustness_rate) }}</p>
+                  <p class="metric-label">抗干扰率 (C)</p>
+                </div>
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.unknown_rate) }}</p>
+                  <p class="metric-label">unknown 率</p>
+                </div>
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.invalid_rate) }}</p>
+                  <p class="metric-label">判定作废率</p>
+                </div>
+                <div>
+                  <p class="metric-value">{{ fmtMetric(activeRun.summary_metrics.summary.citation_traceability_rate) }}</p>
+                  <p class="metric-label">引用回溯率</p>
+                </div>
+              </div>
 
               <!-- 汇总指标表 -->
               <el-table

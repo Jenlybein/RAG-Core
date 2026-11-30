@@ -143,3 +143,62 @@ async def test_execute_eval_run_updates_progress_and_summary(tmp_path: Path) -> 
     assert run_row.summary_metrics["stages_detail"][0]["summary"]["ranking"]["hit_at_1"] == 1.0
     assert (tmp_path / "run-1" / "ladder_summary.json").is_file()
     assert session.commits >= 2
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_supports_suite_r(tmp_path: Path) -> None:
+    corpus = {
+        "doc1": "# 标题\n\n## 1. 条款\n\n退款将在 3 个工作日内原路退回。\n\n## 2. 时效\n\n到账后发送短信通知。\n"
+    }
+    dataset_row = EvalDatasetModel(
+        id="ds-sr",
+        name="Suite R 测试集",
+        version="v1",
+        k=5,
+        question_count=1,
+        corpus_hash="sr123",
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "sr-q1",
+                    "type": "coverage",
+                    "query": "退款规则",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+                    "answer_points": ["3 个工作日退回", "发送短信通知"],
+                }
+            ],
+        },
+        source="custom",
+    )
+    run_row = EvalRun(
+        id="run-sr-1",
+        dataset_id="ds-sr",
+        run_type="suite_r",
+        stages=["A", "B"],
+        status="queued",
+        config_snapshot={"conditions": ["A", "B"], "dry_run": True},
+        comparability_key={"dataset_id": "ds-sr", "corpus_hash": "sr123", "scoring_criterion": "suite_r"},
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "ds-sr"): dataset_row,
+            (EvalRun, "run-sr-1"): run_row,
+        }
+    )
+
+    result = await execute_eval_run(
+        "run-sr-1",
+        session_factory=lambda: session,
+        corpus=corpus,
+        output_root=tmp_path,
+    )
+
+    assert result["status"] == "ok"
+    assert run_row.status == "ok"
+    assert run_row.summary_metrics is not None
+    assert run_row.summary_metrics["suite"] == "suite_r"
+    assert "false_gap_rate" in run_row.summary_metrics["summary"]
+    assert (tmp_path / "run-sr-1" / "results.json").is_file()
+    assert (tmp_path / "run-sr-1" / "report.md").is_file()
+

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.eval._helpers import format_metric
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import compute_corpus_hash, derive_heading_spans, load_corpus
 from app.eval.runner import _archive_run_artifacts
@@ -403,12 +404,6 @@ def score_suite_r_verdicts(
     )
 
 
-def _fmt(val: float | None, *, digits: int = 4) -> str:
-    if val is None:
-        return "N/A"
-    return f"{val:.{digits}f}"
-
-
 def render_suite_r_report(
     *,
     dataset_id: str,
@@ -432,12 +427,12 @@ def render_suite_r_report(
         "",
         "| 指标 | 读数 | 说明 |",
         "| --- | --- | --- |",
-        f"| 假缺口率 (`false_gap_rate`) | `{_fmt(summary.false_gap_rate)}` | Condition A 满池误判缺口比例 |",
-        f"| 缺口检出率 (`gap_detection_rate`) | `{_fmt(summary.gap_detection_rate)}` | Condition B 缺一块检出 `none` 比例 |",
-        f"| 抗干扰率 (`noise_robustness_rate`) | `{_fmt(summary.noise_robustness_rate)}` | Condition C 加干扰保持 `supported` 比例 |",
-        f"| `unknown` 率 (`unknown_rate`) | `{_fmt(summary.unknown_rate)}` | 覆盖判定残留 `unknown` 比例 |",
-        f"| 判定作废率 (`invalid_rate`) | `{_fmt(summary.invalid_rate)}` | 输出不合规整份作废比例 |",
-        f"| 引用回溯率 (`citation_traceability_rate`) | `{_fmt(summary.citation_traceability_rate)}` | 引用还原到语料原文比例 |",
+        f"| 假缺口率 (`false_gap_rate`) | `{format_metric(summary.false_gap_rate)}` | Condition A 满池误判缺口比例 |",
+        f"| 缺口检出率 (`gap_detection_rate`) | `{format_metric(summary.gap_detection_rate)}` | Condition B 缺一块检出 `none` 比例 |",
+        f"| 抗干扰率 (`noise_robustness_rate`) | `{format_metric(summary.noise_robustness_rate)}` | Condition C 加干扰保持 `supported` 比例 |",
+        f"| `unknown` 率 (`unknown_rate`) | `{format_metric(summary.unknown_rate)}` | 覆盖判定残留 `unknown` 比例 |",
+        f"| 判定作废率 (`invalid_rate`) | `{format_metric(summary.invalid_rate)}` | 输出不合规整份作废比例 |",
+        f"| 引用回溯率 (`citation_traceability_rate`) | `{format_metric(summary.citation_traceability_rate)}` | 引用还原到语料原文比例 |",
         "",
         "## 分条件明细",
         "",
@@ -447,9 +442,9 @@ def render_suite_r_report(
     for cond, cs in summary.by_condition.items():
         lines.append(
             f"| `{cond}` | {cs.cases} | {cs.point_verdicts} | "
-            f"`{_fmt(cs.false_gap_rate)}` | `{_fmt(cs.gap_detection_rate)}` | "
-            f"`{_fmt(cs.noise_robustness_rate)}` | `{_fmt(cs.unknown_rate)}` | "
-            f"`{_fmt(cs.invalid_rate)}` |"
+            f"`{format_metric(cs.false_gap_rate)}` | `{format_metric(cs.gap_detection_rate)}` | "
+            f"`{format_metric(cs.noise_robustness_rate)}` | `{format_metric(cs.unknown_rate)}` | "
+            f"`{format_metric(cs.invalid_rate)}` |"
         )
 
     calls = operational.get("model_calls", {})
@@ -458,9 +453,9 @@ def render_suite_r_report(
             "",
             "## 运行与成本读数",
             "",
-            f"- 延迟：`P50 = {_fmt(operational.get('p50_ms'), digits=1)} ms`",
+            f"- 延迟：`P50 = {format_metric(operational.get('p50_ms'), digits=1)} ms`",
             f"- 模型调用：`llm={calls.get('llm', 0)}`",
-            f"- 预估费用：`${_fmt(operational.get('estimated_cost_usd'), digits=6)}`",
+            f"- 预估费用：`${format_metric(operational.get('estimated_cost_usd'), digits=6)}`",
             "",
             "## 复现命令",
             "",
@@ -473,15 +468,14 @@ def render_suite_r_report(
     return "\n".join(lines)
 
 
-def load_suite_r_cases(
-    questions_path: Path,
-    corpus_dir: Path,
+def build_suite_r_cases_from_payload(
+    payload: Mapping[str, Any],
+    corpus: Mapping[str, str],
     *,
     conditions: Sequence[str] = ("A", "B", "C"),
-) -> tuple[list[SuiteRCase], dict[str, str]]:
-    """从题集与语料目录构造 Suite R 受控评测用例（A 满池 / B 缺一块 / C 加干扰）。"""
-    corpus = load_corpus(corpus_dir)
-    payload = json.loads(questions_path.read_text(encoding="utf-8"))
+    fallback_to_query: bool = False,
+) -> list[SuiteRCase]:
+    """从题集字典与语料映射构造 Suite R 受控评测用例（A 满池 / B 缺一块 / C 加干扰）。"""
     raw_questions = payload.get("questions") or []
 
     all_sections: list[dict[str, Any]] = []
@@ -501,7 +495,9 @@ def load_suite_r_cases(
         query = str(q["query"])
         points = [str(p) for p in (q.get("answer_points") or [])]
         if not points:
-            continue
+            if not fallback_to_query:
+                continue
+            points = [query]
         expected_docs = set()
         for rel in q.get("relevant") or []:
             if isinstance(rel, Mapping) and rel.get("document"):
@@ -562,6 +558,19 @@ def load_suite_r_cases(
                         expectations=exps,
                     )
                 )
+    return cases
+
+
+def load_suite_r_cases(
+    questions_path: Path,
+    corpus_dir: Path,
+    *,
+    conditions: Sequence[str] = ("A", "B", "C"),
+) -> tuple[list[SuiteRCase], dict[str, str]]:
+    """从题集与语料目录构造 Suite R 受控评测用例（A 满池 / B 缺一块 / C 加干扰）。"""
+    corpus = load_corpus(corpus_dir)
+    payload = json.loads(questions_path.read_text(encoding="utf-8"))
+    cases = build_suite_r_cases_from_payload(payload, corpus, conditions=conditions)
     return cases, corpus
 
 

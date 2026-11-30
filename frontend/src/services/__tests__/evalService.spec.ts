@@ -61,10 +61,24 @@ describe('evalService', () => {
       select: 'all',
     })
 
+    await estimateEvalRun({ dataset_id: 'golden-v1', run_type: 'suite_r', conditions: ['A', 'B'] })
+    expect(postMock).toHaveBeenCalledWith('/console/eval/runs/estimate', {
+      dataset_id: 'golden-v1',
+      run_type: 'suite_r',
+      conditions: ['A', 'B'],
+    })
+
     await triggerEvalRun({ dataset_id: 'ds-1', select: 'stage1', confirm_budget: true })
     expect(postMock).toHaveBeenCalledWith('/console/eval/runs', {
       dataset_id: 'ds-1',
       select: 'stage1',
+      confirm_budget: true,
+    })
+
+    await triggerEvalRun({ dataset_id: 'golden-v1', run_type: 'suite_r', confirm_budget: true })
+    expect(postMock).toHaveBeenCalledWith('/console/eval/runs', {
+      dataset_id: 'golden-v1',
+      run_type: 'suite_r',
       confirm_budget: true,
     })
 

@@ -193,3 +193,43 @@ def test_render_run_report_includes_repro_commands_for_each_metric() -> None:
     assert "uv run python -m app.eval" in md
     assert "--stage stage4" in md
 
+
+def test_compare_runs_blocks_split_strategy_mismatch_for_single_stage() -> None:
+    """非跨切块对比时，单阶段 Run 的 split_strategy 不一致必须阻断 Δ 计算。"""
+    base = _make_run("run-size", stage="stage0")
+    base["summary_metrics"]["stages_detail"][0]["split_strategy"] = "size"
+    base["comparability_key"]["split_strategy"] = "size"
+
+    target = _make_run("run-struct", stage="stage1")
+    target["summary_metrics"]["stages_detail"][0]["split_strategy"] = "structure"
+    target["comparability_key"]["split_strategy"] = "structure"
+
+    blocked = compare_runs(base, target)
+    assert blocked.comparable is False
+    assert blocked.overall_delta is None
+    assert any("split_strategy" in r or "切块策略" in r for r in blocked.reasons)
+
+    # 显式开启跨切块对比时允许在统一 span_overlap 尺子上算 Δ
+    allowed = compare_runs(base, target, allow_cross_chunking=True)
+    assert allowed.comparable is True
+    assert allowed.overall_delta is not None
+
+
+def test_render_run_report_multi_stage_emits_ladder_and_per_stage_commands() -> None:
+    """多阶段阶梯报告应输出 run-ladder 命令，且每个阶段行给出各自 --stage 复现命令。"""
+    base_single = _make_run("run-ladder-1", stage="stage0")
+    detail0 = base_single["summary_metrics"]["stages_detail"][0]
+    detail1 = _make_run("tmp", stage="stage2")["summary_metrics"]["stages_detail"][0]
+    ladder_run = {
+        **base_single,
+        "run_type": "ladder",
+        "stages": ["stage0", "stage2"],
+        "summary_metrics": {"stages_detail": [detail0, detail1]},
+    }
+
+    md = render_run_report(ladder_run)
+    assert "python -m app.eval run-ladder --select stage0,stage2 --dataset-id ds-v1" in md
+    assert "python -m app.eval run-stage --stage stage0 --dataset-id ds-v1" in md
+    assert "python -m app.eval run-stage --stage stage2 --dataset-id ds-v1" in md
+
+

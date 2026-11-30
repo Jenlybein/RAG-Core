@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
+from app.eval._helpers import format_metric, normalize_stage_key
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import EvalDataset, compute_corpus_hash, derive_heading_spans
 from app.eval.isolation import (
@@ -151,12 +152,7 @@ STAGE_SPECS: dict[str, StageSpec] = {
 
 def get_stage_spec(stage: str) -> StageSpec:
     """解析阶段标识（支持 ``stage0`` ~ ``stage6`` 及其简写）。"""
-    key = stage.strip().lower().replace("-", "").replace("_", "")
-    if key.isdigit():
-        key = f"stage{key}"
-    if key not in STAGE_SPECS:
-        raise ValueError(f"不支持的评测阶段 {stage!r}，当前支持: {', '.join(sorted(STAGE_SPECS))}")
-    return STAGE_SPECS[key]
+    return STAGE_SPECS[normalize_stage_key(stage)]
 
 
 RetrieveCallable = Callable[..., Awaitable[dict[str, Any]]]
@@ -359,12 +355,6 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
     return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
-def _fmt_metric(value: float | None, *, digits: int = 4) -> str:
-    if value is None:
-        return "N/A"
-    return f"{value:.{digits}f}"
-
-
 def render_stage_report(
     *,
     spec: StageSpec,
@@ -387,22 +377,22 @@ def render_stage_report(
         "",
         "| 类别 | 指标 | 数值 | 说明 |",
         "| --- | --- | --- | --- |",
-        f"| 直观排序指标 | `hit@1` | {_fmt_metric(summary.hit_at_1)} | 首条命中率 |",
-        f"| 直观排序指标 | `hit@{k}` | {_fmt_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
-        f"| 直观排序指标 | `MRR` | {_fmt_metric(summary.mrr)} | 首个命中倒数均值 |",
-        f"| 直观排序指标 | `R@{k}` | {_fmt_metric(summary.recall_at_k)} | 答案单元召回率 |",
-        f"| 集合门禁指标 | `CP@{k}` | {_fmt_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
-        f"| 集合门禁指标 | `CR@{k}` | {_fmt_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
-        f"| 交付上下文体积 | `avg_delivered_chars` | {_fmt_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
-        f"| 交付上下文体积 | `avg_delivered_tokens` | {_fmt_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
+        f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
+        f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
+        f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
+        f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
+        f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
+        f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
+        f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
+        f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
         "",
         "## 性能与运行成本",
         "",
         f"- 有效计分题数：`{summary.count}` / 总题数：`{summary.total_cases}`",
-        f"- 延迟：`P50 = {_fmt_metric(operational.get('p50_ms'), digits=1)} ms`，`P95 = {_fmt_metric(operational.get('p95_ms'), digits=1)} ms`，`avg = {_fmt_metric(operational.get('avg_ms'), digits=1)} ms`",
-        f"- 降级率：`{_fmt_metric(operational.get('degraded_rate'))}`（`{operational.get('degraded_count', 0)}` 次）",
+        f"- 延迟：`P50 = {format_metric(operational.get('p50_ms'), digits=1)} ms`，`P95 = {format_metric(operational.get('p95_ms'), digits=1)} ms`，`avg = {format_metric(operational.get('avg_ms'), digits=1)} ms`",
+        f"- 降级率：`{format_metric(operational.get('degraded_rate'))}`（`{operational.get('degraded_count', 0)}` 次）",
         f"- 模型调用：`embedding={operational.get('model_calls', {}).get('embedding', 0)}`，`rerank={operational.get('model_calls', {}).get('rerank', 0)}`，`llm={operational.get('model_calls', {}).get('llm', 0)}`",
-        f"- 预估费用：`${_fmt_metric(operational.get('estimated_cost_usd'), digits=6)}`",
+        f"- 预估费用：`${format_metric(operational.get('estimated_cost_usd'), digits=6)}`",
         "",
         "## 复现命令",
         "",

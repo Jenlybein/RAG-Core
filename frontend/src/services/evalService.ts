@@ -113,7 +113,7 @@ export interface StageSummaryDetail {
 export interface EvalRunItem {
   id: string
   dataset_id: string
-  run_type: 'stage' | 'ladder' | string
+  run_type: 'stage' | 'ladder' | 'suite_r' | string
   stages: string[]
   status: 'queued' | 'running' | 'ok' | 'failed' | string
   config_snapshot: Record<string, unknown>
@@ -125,8 +125,12 @@ export interface EvalRunItem {
     current_stage?: string | null
   } | null
   summary_metrics?: {
-    stages_detail: StageSummaryDetail[]
+    stages_detail?: StageSummaryDetail[]
     small2big_delta?: Record<string, number | null> | null
+    suite?: string
+    conditions?: string[]
+    summary?: Record<string, number | null>
+    operational?: Record<string, unknown>
   } | null
   artifact_path?: string | null
   is_baseline: boolean
@@ -152,16 +156,22 @@ export function exportFeedbackDraft(
 }
 
 export function estimateEvalRun(body: {
-  dataset_id: string
+  dataset_id?: string
+  run_type?: 'stage' | 'ladder' | 'suite_r'
   select?: string | string[]
+  conditions?: string[]
+  dry_run?: boolean
   avg_sub_queries?: number
 }): Promise<BudgetEstimate> {
   return consoleHttp.post<BudgetEstimate>('/console/eval/runs/estimate', body)
 }
 
 export function triggerEvalRun(body: {
-  dataset_id: string
+  dataset_id?: string
+  run_type?: 'stage' | 'ladder' | 'suite_r'
   select?: string | string[]
+  conditions?: string[]
+  dry_run?: boolean
   top_k?: number | null
   min_overlap?: number
   rebuild?: boolean

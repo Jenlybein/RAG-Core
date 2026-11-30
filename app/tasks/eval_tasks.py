@@ -20,8 +20,9 @@ from app.eval.isolation import EvalIsolationBackend
 from app.eval.ladder import compute_small2big_delta, render_ladder_report
 from app.eval.runner import DecomposeCallable, RetrieveCallable, StageRunResult, run_stage
 from app.eval.scoring import AnswerUnit
+from app.eval.suite_r import JudgeCallable, build_suite_r_cases_from_payload, run_suite_r
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
-from app.models.eval_run import EvalRun
+from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.services.eval_manifest import REPO_ROOT
 
 logger = structlog.get_logger(__name__)
@@ -77,10 +78,11 @@ async def execute_eval_run(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    judge_fn: JudgeCallable | None = None,
     corpus: Mapping[str, str] | None = None,
     output_root: Path | None = None,
 ) -> dict[str, Any]:
-    """在 Worker 异步会话中执行单阶段或阶梯评测并回写状态、进度与汇总指标。"""
+    """在 Worker 异步会话中执行单阶段、阶梯或 Suite R 评测并回写状态、进度与汇总指标。"""
 
     factory = session_factory or AsyncSessionLocal
     root_dir = output_root or EVAL_RUNS_ROOT
@@ -90,35 +92,36 @@ async def execute_eval_run(
         run_row = await db.get(EvalRun, run_id)
         if run_row is None:
             logger.warning("eval run not found", run_id=run_id)
-            return {"status": "failed", "run_id": run_id, "error": "eval run not found"}
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": "eval run not found"}
 
         stages = [str(s) for s in (run_row.stages or ())]
         if not stages:
-            run_row.status = "failed"
+            run_row.status = EvalRunStatus.FAILED
             run_row.error = "stages 不能为空"
             run_row.finished_at = now()
             await async_commit_now(db)
-            return {"status": "failed", "run_id": run_id}
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id}
 
         dataset_row = await db.get(EvalDatasetModel, run_row.dataset_id)
         if dataset_row is None:
-            run_row.status = "failed"
+            run_row.status = EvalRunStatus.FAILED
             run_row.error = f"评测集不存在: {run_row.dataset_id}"
             run_row.finished_at = now()
             await async_commit_now(db)
-            return {"status": "failed", "run_id": run_id}
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id}
 
+        is_suite_r = run_row.run_type == EvalRunType.SUITE_R
         dataset = _dataset_from_model(dataset_row)
         total_q = max(1, len(dataset.questions))
-        total_steps = len(stages) * total_q
+        total_steps = total_q if is_suite_r else len(stages) * total_q
 
-        run_row.status = "running"
+        run_row.status = EvalRunStatus.RUNNING
         run_row.started_at = now()
         run_row.error = None
         run_row.progress = {
             "done": 0,
             "total": total_steps,
-            "current_stage": stages[0],
+            "current_stage": "suite_r" if is_suite_r else stages[0],
         }
         await async_commit_now(db)
 
@@ -126,6 +129,42 @@ async def execute_eval_run(
             resolved_corpus = corpus if corpus is not None else load_corpus(DEFAULT_CORPUS_DIR)
             corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
             cfg = run_row.config_snapshot or {}
+
+            if is_suite_r:
+                conditions = tuple(str(c).upper() for c in stages) or ("A", "B", "C")
+                dry_run = bool(cfg.get("dry_run", False))
+                cases = build_suite_r_cases_from_payload(
+                    dataset_row.payload_json or {},
+                    resolved_corpus,
+                    conditions=conditions,
+                    fallback_to_query=True,
+                )
+                sr_res = await run_suite_r(
+                    cases,
+                    resolved_corpus,
+                    dataset_id=run_row.dataset_id,
+                    conditions=conditions,
+                    output_dir=run_dir,
+                    judge_fn=judge_fn,
+                    dry_run=dry_run,
+                )
+                run_row.status = EvalRunStatus.OK
+                run_row.progress = {
+                    "done": len(cases),
+                    "total": max(1, len(cases)),
+                    "current_stage": None,
+                }
+                run_row.summary_metrics = {
+                    "suite": "suite_r",
+                    "conditions": list(sr_res.conditions),
+                    "summary": sr_res.summary.to_dict(),
+                    "operational": sr_res.operational,
+                }
+                run_row.artifact_path = str(run_dir)
+                run_row.finished_at = now()
+                await async_commit_now(db)
+                return {"status": EvalRunStatus.OK, "run_id": run_id}
+
             top_k = int(cfg.get("top_k") or dataset.k)
             min_overlap = float(cfg.get("min_overlap", 0.3))
             rebuild = bool(cfg.get("rebuild", False))
@@ -183,7 +222,7 @@ async def execute_eval_run(
                 "small2big_delta": small2big_delta,
             }
 
-            if len(stages) > 1 or run_row.run_type == "ladder":
+            if len(stages) > 1 or run_row.run_type == EvalRunType.LADDER:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 report_md = render_ladder_report(
                     dataset_id=run_row.dataset_id,
@@ -199,7 +238,7 @@ async def execute_eval_run(
                 )
                 (run_dir / "report.md").write_text(report_md, encoding="utf-8")
 
-            run_row.status = "ok"
+            run_row.status = EvalRunStatus.OK
             run_row.progress = {
                 "done": total_steps,
                 "total": total_steps,
@@ -209,14 +248,14 @@ async def execute_eval_run(
             run_row.artifact_path = str(run_dir)
             run_row.finished_at = now()
             await async_commit_now(db)
-            return {"status": "ok", "run_id": run_id}
+            return {"status": EvalRunStatus.OK, "run_id": run_id}
         except Exception as exc:  # noqa: BLE001
             logger.exception("eval run failed", run_id=run_id)
-            run_row.status = "failed"
+            run_row.status = EvalRunStatus.FAILED
             run_row.error = f"{type(exc).__name__}: {exc}"[:1000]
             run_row.finished_at = now()
             await async_commit_now(db)
-            return {"status": "failed", "run_id": run_id, "error": run_row.error}
+            return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": run_row.error}
 
 
 @celery_app.task(bind=True, max_retries=0)

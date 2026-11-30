@@ -403,3 +403,41 @@ def test_admin_compare_runs_baseline_and_report(
     assert "text/markdown" in rep_dl.headers["content-type"]
     assert "attachment" in rep_dl.headers.get("content-disposition", "")
 
+
+def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    """空库下自动列出内置 137 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
+    client, _db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    # 空库下 GET /console/eval/datasets 自动补齐 golden-v1
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    golden = next((item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1"), None)
+    assert golden is not None
+    assert golden["question_count"] == 137
+    assert golden["corpus_hash"]
+
+    # estimate 省略 dataset_id 时默认使用 golden-v1，并支持 suite_r
+    est_resp = client.post(
+        "/console/eval/runs/estimate",
+        json={"run_type": "suite_r", "conditions": ["A", "B"]},
+    ).json()
+    assert est_resp["code"] == 0
+    assert est_resp["data"]["question_count"] == 137
+    assert est_resp["data"]["total_llm_calls"] == 137 * 2
+
+    # 触发 suite_r（超阈值需 confirm_budget=True）
+    trig_resp = client.post(
+        "/console/eval/runs",
+        json={"run_type": "suite_r", "conditions": ["A", "B"], "confirm_budget": True},
+    ).json()
+    assert trig_resp["code"] == 0
+    assert trig_resp["data"]["run_type"] == "suite_r"
+    assert trig_resp["data"]["dataset_id"] == "golden-v1"
+    assert trig_resp["data"]["stages"] == ["A", "B"]
+    assert len(dispatched) == 1
+    assert dispatched[0]["kwargs"] == {"run_id": trig_resp["data"]["id"]}
+
+

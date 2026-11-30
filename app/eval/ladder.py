@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.eval._helpers import format_delta, format_metric
 from app.eval.budget import (
     BudgetEstimate,
     BudgetThresholds,
@@ -95,22 +96,18 @@ def parse_stage_selection(select: str | Sequence[str] | None) -> tuple[str, ...]
 
     selected: set[str] = set()
     for token in tokens:
-        if ".." in token:
-            start_raw, end_raw = token.split("..", 1)
+        sep = (
+            ".."
+            if ".." in token
+            else ("-" if "-" in token and not token.lower().startswith("stage-") else None)
+        )
+        if sep is not None:
+            start_raw, end_raw = token.split(sep, 1)
             start_idx = _stage_index(get_stage_spec(start_raw).stage)
             end_idx = _stage_index(get_stage_spec(end_raw).stage)
             if start_idx > end_idx:
                 raise ValueError(f"无效的阶段区间: {token!r}")
-            for idx in range(start_idx, end_idx + 1):
-                selected.add(ALL_STAGES[idx])
-        elif "-" in token and not token.lower().startswith("stage-"):
-            start_raw, end_raw = token.split("-", 1)
-            start_idx = _stage_index(get_stage_spec(start_raw).stage)
-            end_idx = _stage_index(get_stage_spec(end_raw).stage)
-            if start_idx > end_idx:
-                raise ValueError(f"无效的阶段区间: {token!r}")
-            for idx in range(start_idx, end_idx + 1):
-                selected.add(ALL_STAGES[idx])
+            selected.update(ALL_STAGES[start_idx : end_idx + 1])
         else:
             selected.add(get_stage_spec(token).stage)
 
@@ -154,19 +151,6 @@ def compute_small2big_delta(stage_results: Sequence[StageRunResult]) -> dict[str
     }
 
 
-def _fmt(val: float | None, *, digits: int = 4) -> str:
-    if val is None:
-        return "N/A"
-    return f"{val:.{digits}f}"
-
-
-def _fmt_delta(val: float | None, *, digits: int = 4) -> str:
-    if val is None:
-        return "N/A"
-    sign = "+" if val > 0 else ""
-    return f"{sign}{val:.{digits}f}"
-
-
 def render_ladder_report(
     *,
     dataset_id: str,
@@ -204,11 +188,11 @@ def render_ladder_report(
         calls = op.get("model_calls", {})
         call_str = f"{calls.get('embedding', 0)}/{calls.get('rerank', 0)}/{calls.get('llm', 0)}"
         lines.append(
-            f"| `{r.stage}` | `{r.split_strategy}` | {_fmt(s.hit_at_1)} | {_fmt(s.hit_at_k)} | "
-            f"{_fmt(s.mrr)} | {_fmt(s.recall_at_k)} | {_fmt(s.cp_at_k)} | {_fmt(s.cr_at_k)} | "
-            f"{_fmt(s.avg_delivered_chars, digits=1)} | {_fmt(s.avg_delivered_tokens, digits=1)} | "
-            f"{_fmt(op.get('p50_ms'), digits=1)} | {_fmt(op.get('p95_ms'), digits=1)} | "
-            f"{_fmt(op.get('degraded_rate'))} | `{call_str}` | `${_fmt(op.get('estimated_cost_usd'), digits=6)}` |"
+            f"| `{r.stage}` | `{r.split_strategy}` | {format_metric(s.hit_at_1)} | {format_metric(s.hit_at_k)} | "
+            f"{format_metric(s.mrr)} | {format_metric(s.recall_at_k)} | {format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
+            f"{format_metric(s.avg_delivered_chars, digits=1)} | {format_metric(s.avg_delivered_tokens, digits=1)} | "
+            f"{format_metric(op.get('p50_ms'), digits=1)} | {format_metric(op.get('p95_ms'), digits=1)} | "
+            f"{format_metric(op.get('degraded_rate'))} | `{call_str}` | `${format_metric(op.get('estimated_cost_usd'), digits=6)}` |"
         )
 
     if small2big_delta is not None:
@@ -219,12 +203,12 @@ def render_ladder_report(
                 "",
                 "| 维度 | 变化量 (Δ) | 倍数 / 备注 |",
                 "| --- | --- | --- |",
-                f"| `hit@1` | `{_fmt_delta(small2big_delta.get('hit_at_1_delta'))}` | 首条命中变化 |",
-                f"| `hit@{k}` | `{_fmt_delta(small2big_delta.get('hit_at_k_delta'))}` | Top-{k} 命中变化 |",
-                f"| `MRR` | `{_fmt_delta(small2big_delta.get('mrr_delta'))}` | 排序倒数变化 |",
-                f"| `R@{k}` | `{_fmt_delta(small2big_delta.get('recall_at_k_delta'))}` | 答案单元召回变化 |",
-                f"| `avg_delivered_chars` | `{_fmt_delta(small2big_delta.get('avg_delivered_chars_delta'), digits=1)}` | 膨胀倍数 `{_fmt(small2big_delta.get('avg_delivered_chars_ratio'), digits=2)}x` |",
-                f"| `avg_delivered_tokens` | `{_fmt_delta(small2big_delta.get('avg_delivered_tokens_delta'), digits=1)}` | 膨胀倍数 `{_fmt(small2big_delta.get('avg_delivered_tokens_ratio'), digits=2)}x` |",
+                f"| `hit@1` | `{format_delta(small2big_delta.get('hit_at_1_delta'))}` | 首条命中变化 |",
+                f"| `hit@{k}` | `{format_delta(small2big_delta.get('hit_at_k_delta'))}` | Top-{k} 命中变化 |",
+                f"| `MRR` | `{format_delta(small2big_delta.get('mrr_delta'))}` | 排序倒数变化 |",
+                f"| `R@{k}` | `{format_delta(small2big_delta.get('recall_at_k_delta'))}` | 答案单元召回变化 |",
+                f"| `avg_delivered_chars` | `{format_delta(small2big_delta.get('avg_delivered_chars_delta'), digits=1)}` | 膨胀倍数 `{format_metric(small2big_delta.get('avg_delivered_chars_ratio'), digits=2)}x` |",
+                f"| `avg_delivered_tokens` | `{format_delta(small2big_delta.get('avg_delivered_tokens_delta'), digits=1)}` | 膨胀倍数 `{format_metric(small2big_delta.get('avg_delivered_tokens_ratio'), digits=2)}x` |",
             ]
         )
 
