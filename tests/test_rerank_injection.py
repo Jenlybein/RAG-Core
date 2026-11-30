@@ -161,9 +161,11 @@ def test_the_two_identity_keys_are_additive_on_every_path() -> None:
             "duration_ms",
             "provider",
             "model",
+            "calls",
         }
         assert metadata["provider"] is None
         assert metadata["model"] is None
+        assert metadata["calls"] == 0
 
 
 def test_without_a_factory_the_existing_seam_is_used(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -179,6 +181,28 @@ def test_without_a_factory_the_existing_seam_is_used(monkeypatch: pytest.MonkeyP
 
     assert provider.calls == 1
     assert outcome.as_metadata()["provider"] == "stub"
+
+
+def test_dual_rerank_never_swallows_cancelled_error() -> None:
+    """双路并行重排遇到 ``CancelledError`` 必须直接上抛，绝不吞成业务降级。"""
+
+    class _CancellingRerank(_StubRerank):
+        async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+            if query == "q2":
+                raise asyncio.CancelledError()
+            return await super().rerank(query=query, chunks=chunks, top_n=top_n)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            rerank_stage(
+                query="q1",
+                queries=("q1", "q2"),
+                chunks=[_chunk("c1"), _chunk("c2")],
+                top_n=2,
+                enabled=True,
+                provider_factory=_matching_factory(_CancellingRerank()),
+            )
+        )
 
 
 # ───────────────────────────────────────────── 编排层：把工厂往下传

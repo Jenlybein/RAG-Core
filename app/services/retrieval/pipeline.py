@@ -5,8 +5,8 @@
 ``app.services.rag_service``。
 
 **两条通道拿同一组查询**（第 15 步起）：查询优化在召回之前把用户那句话加工成
-``recall_queries``（原句 + 改写句）。两路**都**逐句搜、各自并成一个池——向量逐句嵌、
-关键词逐句查，合并规则共用 ``merge_rows``（键 ``(kb_id, chunk_id)``、分数取更高）。
+``recall_queries``（单句或原句 + 改写句）。两路**都**逐句搜、各自并成一个池——向量逐句嵌、
+关键词逐句查，合并规则共用 ``merge_rows``（单句原样快路径，多句池内按名次 RRF ``k=60``）。
 第 15 步之前关键词只拿一句（同义词扩展后的改写句），两路对「这次到底问的是什么」
 看法不一致：改写把口语换成文档说法之后，字面路就再也搜不到只含原句词面的切片。
 只有一句时两路都退回单次调用，本模块的行为与票 4 逐字段一致。
@@ -99,6 +99,7 @@ async def hybrid_retrieve(
     kb_ids: Sequence[str],
     recall_queries: Sequence[str],
     rerank_query: str,
+    rerank_queries: Sequence[str] | None = None,
     top_k: int,
     embedding_factory: Callable[[], Any],
     vector_factory: Callable[[], Any],
@@ -124,11 +125,11 @@ async def hybrid_retrieve(
     已经整层删除，可见性由每篇自己的当前代决定）：本模块不再自己造一份——范围是「一次调用」
     的属性，而这条链路会被多查询各调一次。
 
-    **两条通道拿同一组查询**（``vector_queries`` / ``keyword_queries``）：查询优化在召回
-    之前就把一句话加工成「原句 + 改写句」这一组，两路**都**逐句搜、各自并成一个池
-    （#31 起向量如此，第 15 步起关键词也如此）。改写成两句时两路各搜两次；只有一句时
-    两路都退回单次调用，行为与票 4 逐字节一致。重排看的是 ``rerank_query``——它是**原句**
-    （第 15 步：重排与改写无关），不看召回用的那两句。
+    **两条通道拿同一组查询**（``recall_queries``）：查询优化在召回之前把一句话加工成单句
+    （``direct`` / ``keep`` 快路径）或「原句 + 改写句」（``rewrite``），两路**都**逐句搜、
+    各自按池内 RRF（``k=60``）并成一个池（#241）。只有一句时两路都退回单次调用，行为与票 4
+    逐字节一致。重排侧接受 ``rerank_queries``（未传时兼容回落单句 ``rerank_query``）：
+    单句走原句单次重排快路径，两句时对同一融合池并发双路重排并按 ``max(score)`` 取优。
 
     为什么不留 ``vector_query: str`` 的单数别名：唯一调用方是组合根，双形态只会把
     「这次到底是替换还是并集」变成调用方的隐式选择——那不会报错，只会静默地把
@@ -222,11 +223,13 @@ async def hybrid_retrieve(
     with timer.measure(STAGE_FUSION):
         fused_chunks = fuse_by_rrf(vector_rows, keyword_rows, top_n=fuse_pool)
 
-    # 重排是**语义那一侧**的一步：它看到的是 ``effective_query``（改写成功时是改写句），
-    # 扩展出来的同义词只该帮关键词一路做字面匹配，塞进重排提示词只会变成噪音。
-    # ``rerank_enabled`` 来自本次的已解析参数：不要重排的档位在装了重排的机器上也不跑。
+    # 重排阶段（#241）：``direct`` / ``keep``（或未传 ``rerank_queries`` 的既有调用方）
+    # 走原句单次重排快路径；``rewrite`` 传入 ``(原句, 改写句)`` 对同一完整融合池并发执行
+    # 双路重排并按 ``max(score_raw, score_rewritten)`` 融合，兼顾去噪提分与原句实体兜底。
+    # ``rerank_enabled`` 来自本次的已解析参数：不要重排的配置在装了重排的机器上也不跑。
     reranked = await rerank_stage(
         query=rerank_query,
+        queries=rerank_queries,
         chunks=fused_chunks,
         top_n=top_k,
         enabled=rerank_enabled,

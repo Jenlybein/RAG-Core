@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -178,6 +179,64 @@ def _keyword_row(chunk_id: str) -> dict:
     return {**_vector_row(chunk_id), "score": 9.0, "kb_id": KB_A}
 
 
+class _DualStubRerank:
+    """支持按查询分路打分/抛错并探测并发度的重排替身。"""
+
+    provider_name = "stub-dual"
+    model_name = "stub-dual-v1"
+
+    def __init__(
+        self,
+        *,
+        scores_by_query: dict[str, dict[str, float]] | None = None,
+        errors_by_query: dict[str, Exception] | None = None,
+        empty_queries: set[str] | None = None,
+        available: bool = True,
+        concurrent_probe: bool = False,
+    ) -> None:
+        self.scores_by_query = scores_by_query or {}
+        self.errors_by_query = errors_by_query or {}
+        self.empty_queries = empty_queries or set()
+        self.available = available
+        self.concurrent_probe = concurrent_probe
+        self.calls: list[dict[str, Any]] = []
+        self.in_flight = 0
+        self.max_in_flight = 0
+
+    async def rerank(self, *, query: str, chunks: list[dict], top_n: int) -> list[dict]:
+        self.calls.append(
+            {
+                "query": query,
+                "chunk_ids": [c["chunk_id"] for c in chunks],
+                "top_n": top_n,
+            }
+        )
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.concurrent_probe:
+                await asyncio.sleep(0.01)
+            if query in self.errors_by_query:
+                raise self.errors_by_query[query]
+            if query in self.empty_queries:
+                return []
+            scores = self.scores_by_query.get(query, {})
+            ranked = sorted(
+                (
+                    {
+                        **chunk,
+                        "score": scores.get(chunk["chunk_id"], 0.0),
+                        "rerank_score": scores.get(chunk["chunk_id"], 0.0),
+                    }
+                    for chunk in chunks
+                ),
+                key=lambda item: -item["rerank_score"],
+            )
+            return ranked[:top_n]
+        finally:
+            self.in_flight -= 1
+
+
 @contextmanager
 def _offline_client(
     monkeypatch: pytest.MonkeyPatch,
@@ -185,6 +244,8 @@ def _offline_client(
     kb_settings: dict[str, dict] | None = None,
     llm: LLMProvider | None = None,
     keyword: Any = None,
+    vector_rows: list[dict] | None = None,
+    rerank_provider: Any = None,
 ) -> Iterator[dict[str, Any]]:
     """离线客户端：``kb_settings`` 是「kb_id → 那一行的 settings（含同义词表）」。"""
 
@@ -199,8 +260,9 @@ def _offline_client(
         if keyword is not None
         else _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2")])
     )
+    v_rows = vector_rows if vector_rows is not None else [_vector_row("c1")]
     monkeypatch.setattr(service, "get_embedding_provider", lambda: embedding)
-    monkeypatch.setattr(service, "get_vector_store", lambda: _FakeVectorStore([_vector_row("c1")]))
+    monkeypatch.setattr(service, "get_vector_store", lambda: _FakeVectorStore(v_rows))
     monkeypatch.setattr(service, "get_keyword_search_provider", lambda: keyword)
 
     tables = kb_settings or {}
@@ -224,16 +286,21 @@ def _offline_client(
             return llm
 
         monkeypatch.setattr("app.providers.llm.get_llm_provider", _llm_factory)
-        # #116 起生产工厂装的是专用端点，不再返回大模型重排；要测「重排看到哪一句」就得
-        # 显式装配旧实现，并且接在**既有**的工厂出口上（同一个替身大模型）。
+        if rerank_provider is None:
+            # #116 起生产工厂装的是专用端点，不再返回大模型重排；要测「重排看到哪一句」就得
+            # 显式装配旧实现，并且接在**既有**的工厂出口上（同一个替身大模型）。
+            rerank_module = importlib.import_module("app.services.retrieval.rerank")
+            provider = LLMRerankProvider(
+                llm=llm,
+                max_candidates=settings.RERANK_MAX_CANDIDATES,
+                chunk_max_chars=settings.RERANK_CHUNK_MAX_CHARS,
+                timeout_seconds=settings.RERANK_TIMEOUT_SECONDS,
+            )
+            monkeypatch.setattr(rerank_module, "get_rerank_provider", lambda: provider)
+
+    if rerank_provider is not None:
         rerank_module = importlib.import_module("app.services.retrieval.rerank")
-        provider = LLMRerankProvider(
-            llm=llm,
-            max_candidates=settings.RERANK_MAX_CANDIDATES,
-            chunk_max_chars=settings.RERANK_CHUNK_MAX_CHARS,
-            timeout_seconds=settings.RERANK_TIMEOUT_SECONDS,
-        )
-        monkeypatch.setattr(rerank_module, "get_rerank_provider", lambda: provider)
+        monkeypatch.setattr(rerank_module, "get_rerank_provider", lambda: rerank_provider)
 
     from app.api.deps import get_current_key
 
@@ -333,6 +400,7 @@ def test_keep_fastpath_sends_single_raw_query_to_recall_and_rerank(
     assert fake["keyword"].queries == ["退钱怎么弄"]
     assert len(llm.rerank_prompts) == 1
     assert "退钱怎么弄" in llm.rerank_prompts[0]
+    assert _retrieval_metadata(body)["rerank"]["calls"] == 1
     optimization = _retrieval_metadata(body)["query_optimization"]
     assert optimization == {
         "rewrite_applied": True,
@@ -365,28 +433,425 @@ def test_no_content_intent_on_rewrite_endpoint_returns_20033_and_touches_no_chan
     assert llm.rerank_prompts == []
 
 
-def test_rerank_uses_the_raw_query(monkeypatch: pytest.MonkeyPatch) -> None:
-    """重排与改写无关：它看到的是**原句**（改写只负责召回）。
+def test_rewrite_runs_dual_parallel_rerank_and_rescues_noisy_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`action="rewrite"` 并发对完整融合池执行双路重排，按 `max(score_raw, score_rewritten)` 融合。
 
-    这是第 15 步有意改掉的口径：改写是为了「换一种说法去捞切片」，不是「替用户重新
-    表述问题」。让重排按改写句排序，等于让一次字面改写去影响语义排序的判据。
+    验证方向一（改写救回噪音原句）：原句把目标切片 c3 打低分，改写句给 c3 打最高分；
+    融合后 c3 升至第 1，且保留全部五个分列字段，`rerank.calls == 2`。
     """
 
     monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
-    # #116 起能力 = 开关 ∧ 端点配齐：只拨开关等于「说要重排但没接上端点」。
     monkeypatch.setattr(settings, "RERANK_ENABLED", True)
     monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
     monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
 
+    raw_q = "退钱怎么弄"
+    rewritten_q = "退款的处理流程"
+    llm = _SchemaAwareLLM(rewritten=rewritten_q)
+    rerank = _DualStubRerank(
+        scores_by_query={
+            raw_q: {"c1": 0.60, "c2": 0.50, "c3": 0.10},
+            rewritten_q: {"c3": 0.95, "c1": 0.20, "c2": 0.15},
+        },
+        concurrent_probe=True,
+    )
+    keyword = _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2"), _keyword_row("c3")])
+
+    with _offline_client(
+        monkeypatch,
+        llm=llm,
+        keyword=keyword,
+        vector_rows=[_vector_row("c1"), _vector_row("c2")],
+        rerank_provider=rerank,
+    ) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, top_k=2, include_parent=False)
+
+    assert body["code"] == 0
+    assert rerank.max_in_flight == 2, "原句与改写句两路重排必须并发执行"
+    assert [call["query"] for call in rerank.calls] == [raw_q, rewritten_q]
+    assert all(call["top_n"] == 3 for call in rerank.calls), "每路必须对完整融合池打分后再融合"
+
+    chunks = body["data"]["retrieved_chunks"]
+    assert [c["chunk_id"] for c in chunks] == ["c3", "c1"]
+    assert [c["score"] for c in chunks] == [pytest.approx(0.95), pytest.approx(0.60)]
+    assert [c["rerank_score"] for c in chunks] == [pytest.approx(0.95), pytest.approx(0.60)]
+    # 五个分列字段完整保留：c3 只由关键词命中，c1 两路双命中。
+    assert chunks[0]["vector_rank"] is None and chunks[0]["bm25_rank"] == 3
+    assert chunks[0]["rrf_score"] == pytest.approx(1 / 63)
+    assert chunks[1]["vector_rank"] == 1 and chunks[1]["bm25_rank"] == 1
+    assert chunks[1]["rrf_score"] == pytest.approx(2 / 61)
+
+    meta = _retrieval_metadata(body)
+    assert meta["degraded"] is False
+    assert meta["rerank"]["applied"] is True
+    assert meta["rerank"]["calls"] == 2
+    assert meta["rerank"]["returned"] == 2
+
+
+def test_dual_rerank_raw_branch_rescues_broken_chinese_entity_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证方向二（原句兜底改坏的中文实体）：改写丢掉专有实体时，原句高分保住正确第 1 名。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    raw_q = "玄武网关限流阈值是多少"
+    rewritten_q = "网关限流配置参数"
+    llm = _SchemaAwareLLM(rewritten=rewritten_q)
+    rerank = _DualStubRerank(
+        scores_by_query={
+            raw_q: {"c1": 0.92, "c2": 0.40, "c3": 0.10},
+            rewritten_q: {"c2": 0.80, "c3": 0.50, "c1": 0.10},
+        }
+    )
+    keyword = _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2"), _keyword_row("c3")])
+
+    with _offline_client(
+        monkeypatch,
+        llm=llm,
+        keyword=keyword,
+        vector_rows=[_vector_row("c1"), _vector_row("c2"), _vector_row("c3")],
+        rerank_provider=rerank,
+    ) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, query=raw_q, top_k=2, include_parent=False)
+
+    chunks = body["data"]["retrieved_chunks"]
+    assert [c["chunk_id"] for c in chunks] == ["c1", "c2"]
+    assert [c["score"] for c in chunks] == [pytest.approx(0.92), pytest.approx(0.80)]
+    assert _retrieval_metadata(body)["rerank"]["calls"] == 2
+
+
+def test_dual_rerank_tie_breaker_prefers_raw_score_then_original_fused_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """同分兜底序：`(-max_score, -raw_branch_score, original_fused_index)` 确定性可复现。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    raw_q = "退钱怎么弄"
+    rewritten_q = "退款的处理流程"
+    llm = _SchemaAwareLLM(rewritten=rewritten_q)
+    # 融合池顺序：c1(idx=0), c2(idx=1), c3(idx=2)；三者 max_score 均为 0.80。
+    # c1 原句分 0.80 > c2/c3 的 0.50；c2 与 c3 原句分相同，按融合原序 c2 在 c3 前。
+    rerank = _DualStubRerank(
+        scores_by_query={
+            raw_q: {"c1": 0.80, "c2": 0.50, "c3": 0.50},
+            rewritten_q: {"c1": 0.30, "c2": 0.80, "c3": 0.80},
+        }
+    )
+    keyword = _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2"), _keyword_row("c3")])
+
+    with _offline_client(
+        monkeypatch,
+        llm=llm,
+        keyword=keyword,
+        vector_rows=[_vector_row("c1"), _vector_row("c2"), _vector_row("c3")],
+        rerank_provider=rerank,
+    ) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, top_k=3, include_parent=False)
+
+    assert _chunk_ids(body) == ["c1", "c2", "c3"]
+
+
+def test_retrieve_endpoint_keeps_single_rerank_call_and_zero_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/rag/retrieve` 开启重排时 `calls == 1`，关闭重排时 `calls == 0`。"""
+
+    rerank = _DualStubRerank(scores_by_query={"退钱怎么弄": {"c1": 0.8, "c2": 0.6}})
+
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+    with _offline_client(monkeypatch, rerank_provider=rerank) as fake:
+        body_on = _post(fake["client"], path=RETRIEVE_PATH, include_parent=False)
+
+    assert len(rerank.calls) == 1
+    assert _retrieval_metadata(body_on)["rerank"]["calls"] == 1
+
+    monkeypatch.setattr(settings, "RERANK_ENABLED", False)
+    with _offline_client(monkeypatch, rerank_provider=rerank) as fake:
+        body_off = _post(fake["client"], path=RETRIEVE_PATH, include_parent=False)
+
+    assert _retrieval_metadata(body_off)["rerank"]["calls"] == 0
+
+
+@pytest.mark.parametrize(
+    ("failing_side", "failure_kind"),
+    [
+        ("raw", "error"),
+        ("rewritten", "error"),
+        ("raw", "empty"),
+        ("rewritten", "empty"),
+    ],
+)
+def test_dual_rerank_single_branch_failure_uses_surviving_branch_without_degrading(
+    monkeypatch: pytest.MonkeyPatch,
+    failing_side: str,
+    failure_kind: str,
+) -> None:
+    """双路重排单路失败（异常或空返回）：存活路照常生效且不标记整单降级，日志不泄露问句原文。"""
+
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    raw_q = "RAW-SECRET-QUERY-9a1b"
+    rewritten_q = "REWRITTEN-SECRET-QUERY-7c2d"
+    failing_q = raw_q if failing_side == "raw" else rewritten_q
+    surviving_q = rewritten_q if failing_side == "raw" else raw_q
+
+    llm = _SchemaAwareLLM(rewritten=rewritten_q)
+    rerank = _DualStubRerank(
+        scores_by_query={surviving_q: {"c3": 0.91, "c2": 0.72, "c1": 0.15}},
+        errors_by_query={failing_q: RuntimeError("502 upstream")}
+        if failure_kind == "error"
+        else {},
+        empty_queries={failing_q} if failure_kind == "empty" else set(),
+    )
+    keyword = _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2"), _keyword_row("c3")])
+
+    with capture_logs() as logs:
+        with _offline_client(
+            monkeypatch,
+            llm=llm,
+            keyword=keyword,
+            vector_rows=[_vector_row("c1"), _vector_row("c2")],
+            rerank_provider=rerank,
+        ) as fake:
+            body = _post(
+                fake["client"], path=REWRITE_PATH, query=raw_q, top_k=2, include_parent=False
+            )
+
+    assert body["code"] == 0
+    assert _chunk_ids(body) == ["c3", "c2"], "存活路排序截断至 top_k"
+    meta = _retrieval_metadata(body)
+    assert meta["degraded"] is False
+    assert meta["degraded_reason"] is None
+    assert meta["rerank"]["applied"] is True
+    assert meta["rerank"]["calls"] == 2
+    assert meta["rerank"]["returned"] == 2
+    log_dump = str(logs)
+    assert raw_q not in log_dump and rewritten_q not in log_dump, "告警日志绝不泄露原句或改写句"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["both_error", "both_empty", "mixed_error_and_empty"],
+)
+def test_dual_rerank_all_branches_fail_falls_back_to_fusion_order(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """双路重排全部失败或空返回：回退融合顺序并标记 `rerank failed`，`calls == 2`。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    raw_q = "退钱怎么弄"
+    rewritten_q = "退款的处理流程"
+    llm = _SchemaAwareLLM(rewritten=rewritten_q)
+
+    errors: dict[str, Exception] = {}
+    empty: set[str] = set()
+    if mode == "both_error":
+        errors = {raw_q: RuntimeError("timeout"), rewritten_q: RuntimeError("502")}
+    elif mode == "both_empty":
+        empty = {raw_q, rewritten_q}
+    else:
+        errors = {raw_q: RuntimeError("timeout")}
+        empty = {rewritten_q}
+
+    rerank = _DualStubRerank(errors_by_query=errors, empty_queries=empty)
+    keyword = _RecordingKeyword([_keyword_row("c1"), _keyword_row("c2"), _keyword_row("c3")])
+
+    with _offline_client(
+        monkeypatch,
+        llm=llm,
+        keyword=keyword,
+        vector_rows=[_vector_row("c1"), _vector_row("c2")],
+        rerank_provider=rerank,
+    ) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, top_k=2, include_parent=False)
+
+    assert body["code"] == 0
+    assert _chunk_ids(body) == ["c1", "c2"], "融合顺序截断至 top_k"
+    meta = _retrieval_metadata(body)
+    assert meta["degraded"] is True
+    assert meta["degraded_reason"] == "rerank failed"
+    assert meta["rerank"]["applied"] is False
+    assert meta["rerank"]["returned"] == 0
+    assert meta["rerank"]["calls"] == 2
+
+
+def test_rewrite_skips_dual_rerank_when_rerank_quota_is_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重排额度耗尽时 `/rag/rewrite` 跳过双路重排：`calls == 0` 且报 `rerank quota exhausted`。"""
+
+    from app.services import rerank_gate
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    class _ExhaustedLedger:
+        async def has_capacity(self) -> bool:
+            return False
+
+    monkeypatch.setattr(rerank_gate, "rerank_quota", lambda **_kwargs: _ExhaustedLedger())
+
     llm = _SchemaAwareLLM(rewritten="退款的处理流程")
+    rerank = _DualStubRerank(scores_by_query={"退钱怎么弄": {"c2": 0.9}})
 
-    with _offline_client(monkeypatch, llm=llm) as fake:
-        _post(fake["client"], path=REWRITE_PATH)
+    with _offline_client(monkeypatch, llm=llm, rerank_provider=rerank) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, include_parent=False)
 
-    assert llm.schemas[:2] == ["QueryRewrite", "RerankRanking"], "先改写、后重排"
-    assert llm.rerank_prompts, "重排真的调用了模型"
-    assert "退钱怎么弄" in llm.rerank_prompts[0], "重排看到的是原句"
-    assert "退款的处理流程" not in llm.rerank_prompts[0], "改写句只去召回，不进重排"
+    assert body["code"] == 0
+    assert rerank.calls == [], "重排额度耗尽时一次重排端点都不许调"
+    meta = _retrieval_metadata(body)
+    assert meta["degraded"] is True
+    assert meta["degraded_reason"] == "rerank quota exhausted"
+    assert meta["rerank"]["applied"] is False
+    assert meta["rerank"]["calls"] == 0
+
+
+# ─────────────────────────────── 三本账与归属索引：rerank 按真实次数记账
+
+
+class _MemoryQuotaStore:
+    def __init__(self) -> None:
+        self.values: dict[str, int] = {}
+
+    async def incr(self, key: str) -> int:
+        self.values[key] = self.values.get(key, 0) + 1
+        return self.values[key]
+
+    async def incrby(self, key: str, amount: int) -> int:
+        self.values[key] = self.values.get(key, 0) + amount
+        return self.values[key]
+
+    async def get(self, key: str) -> str | None:
+        val = self.values.get(key)
+        return None if val is None else str(val)
+
+    async def expire(self, key: str, ttl: int) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ("path", "action", "rewritten", "rerank_on", "fail_all", "expected_rr"),
+    [
+        (RETRIEVE_PATH, "keep", "退钱怎么弄", True, False, 1),
+        (REWRITE_PATH, "keep", "退钱怎么弄", True, False, 1),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", True, False, 2),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", False, False, 0),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", True, True, 0),
+    ],
+    ids=[
+        "retrieve_single_rerank_1",
+        "rewrite_keep_single_rerank_1",
+        "rewrite_dual_rerank_2",
+        "rewrite_rerank_disabled_0",
+        "rewrite_dual_rerank_all_failed_0",
+    ],
+)
+def test_rerank_quota_and_usage_event_meter_rr_match_actual_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    action: str,
+    rewritten: str,
+    rerank_on: bool,
+    fail_all: bool,
+    expected_rr: int,
+) -> None:
+    """门禁层 `rerank` 计量账与归属索引 `usage_events.meter_rr` 必须按真实重排次数如实记账。"""
+
+    from datetime import datetime, timezone
+
+    from app.models.usage_event import UsageEvent
+    from app.services import quota_gate, rerank_gate, retrieval_gate
+    from tests.fake_db import AsyncRecordingSession
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", rerank_on)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    store = _MemoryQuotaStore()
+    moment = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+    counters = quota_gate.QuotaCounters(
+        store, clock=lambda: moment, namespace=quota_gate.RERANK_NAMESPACE
+    )
+
+    def _fake_rerank_quota(**kwargs: Any) -> quota_gate.QuotaLedger:
+        return quota_gate.QuotaLedger(
+            tenant_id=kwargs["tenant_id"],
+            key_id=kwargs["key_id"],
+            window=counters.window(),
+            limits=quota_gate.QuotaLimits(
+                key_qps=10,
+                tenant_qps=10,
+                key_daily=100,
+                tenant_daily=100,
+                namespace=quota_gate.RERANK_NAMESPACE,
+                label="rerank ",
+            ),
+            counters=counters,
+            enabled=True,
+        )
+
+    monkeypatch.setattr(retrieval_gate, "rerank_quota", _fake_rerank_quota)
+    monkeypatch.setattr(rerank_gate, "rerank_quota", _fake_rerank_quota)
+
+    factory_mod = importlib.import_module("app.db.session_factory")
+    trace_session = AsyncRecordingSession()
+    factory_mod.set_async_session_factory(lambda: trace_session)
+
+    raw_q = "退钱怎么弄"
+    llm = _SchemaAwareLLM(action=action, rewritten=rewritten)
+    rerank = _DualStubRerank(
+        scores_by_query={
+            raw_q: {"c1": 0.7, "c2": 0.4},
+            rewritten: {"c2": 0.9, "c1": 0.3},
+        },
+        errors_by_query=(
+            {raw_q: RuntimeError("502"), rewritten: RuntimeError("502")} if fail_all else {}
+        ),
+    )
+
+    try:
+        with _offline_client(monkeypatch, llm=llm, rerank_provider=rerank) as fake:
+            body = _post(fake["client"], path=path, include_parent=False)
+    finally:
+        factory_mod.set_async_session_factory(None)
+
+    assert body["code"] == 0
+
+    usage_rows = trace_session.added_of(UsageEvent)
+    assert len(usage_rows) == 1
+    assert usage_rows[0].meter_rr == expected_rr
+
+    if expected_rr == 0:
+        assert store.values == {}
+    else:
+        assert len(store.values) == 4, "Key 级与租户级的 QPS / 日额四格均应同步记账"
+        assert all(value == expected_rr for value in store.values.values())
+        assert all(key.startswith(quota_gate.RERANK_NAMESPACE) for key in store.values)
 
 
 # ─────────────────────────────────── 第 13 步：改写模型失败即整单 50003

@@ -138,6 +138,22 @@ def current_meter_counts() -> tuple[int, int, int] | None:
     return counts
 
 
+def metered_rerank_calls(rerank_meta: object) -> int:
+    """从 ``metadata.retrieval.rerank`` 解析应记入 ``rerank`` 账的真实调用次数（#241）。
+
+    * ``applied`` 为假（跳过 / 关闭 / 额度用尽 / 全路失败）或单模式无重排段 → ``0``；
+    * ``applied`` 为真且带正整数 ``calls`` → 按实数记（单句快路径 ``1``，双路并行 ``2``）；
+    * 兼容未填 ``calls`` 的旧替身 → 回落 ``1``。
+    """
+
+    if not isinstance(rerank_meta, dict) or not rerank_meta.get("applied"):
+        return 0
+    raw_calls = rerank_meta.get("calls")
+    if isinstance(raw_calls, int) and not isinstance(raw_calls, bool) and raw_calls > 0:
+        return raw_calls
+    return 1
+
+
 async def record_refusal(
     *,
     endpoint: str,

@@ -23,13 +23,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import structlog
 
 from app.providers.rerank import RerankProvider, get_rerank_provider
+from app.utils.retrieval_fields import with_score_columns
 
 logger = structlog.get_logger(__name__)
 
@@ -61,6 +64,7 @@ class RerankOutcome:
     duration_ms: float | None
     provider: str | None = None
     model: str | None = None
+    calls: int = 0
 
     def as_metadata(self) -> dict[str, object]:
         """给响应 ``metadata.retrieval.rerank`` 用：只放可观测的事实，不放内容。"""
@@ -72,6 +76,7 @@ class RerankOutcome:
             "duration_ms": self.duration_ms,
             "provider": self.provider,
             "model": self.model,
+            "calls": self.calls,
         }
 
 
@@ -90,6 +95,7 @@ async def _default_rerank_provider() -> RerankProvider:
 async def rerank_stage(
     *,
     query: str,
+    queries: Sequence[str] | None = None,
     chunks: list[dict],
     top_n: int,
     enabled: bool,
@@ -134,7 +140,7 @@ async def rerank_stage(
 
     if not chunks:
         # 没有候选：不是失败，也没有「重排发生」可言。
-        return RerankOutcome([], None, False, 0, 0, None)
+        return RerankOutcome([], None, False, 0, 0, None, calls=0)
 
     if not enabled:
         # 这次调用不含重排 = 「没有这一步」，与「本机没装重排」是同一件事的两面：
@@ -149,6 +155,7 @@ async def rerank_stage(
             len(chunks),
             len(kept),
             None,
+            calls=0,
         )
 
     # 缺省走模块级名字（不是默认参数）：既有用例 monkeypatch 的就是这个名字，默认参数
@@ -160,7 +167,42 @@ async def rerank_stage(
         # 关闭重排 = 「没有这一步」，不是「排了一遍恰好没变」：不调用、不记耗时，
         # 融合顺序原样返回（截到 top_n）。日志与元数据里的「重排是否发生」才不会被误读。
         kept = list(chunks)[:top_n]
-        return RerankOutcome(kept, None, False, len(chunks), len(kept), None)
+        return RerankOutcome(kept, None, False, len(chunks), len(kept), None, calls=0)
+
+    effective_queries = _resolve_queries(query=query, queries=queries)
+    if len(effective_queries) == 1:
+        return await _rerank_single(
+            provider=provider,
+            query=effective_queries[0],
+            chunks=chunks,
+            top_n=top_n,
+        )
+    return await _rerank_parallel(
+        provider=provider,
+        queries=effective_queries,
+        chunks=chunks,
+        top_n=top_n,
+    )
+
+
+def _resolve_queries(*, query: str, queries: Sequence[str] | None) -> tuple[str, ...]:
+    """解析重排用句：传入非空 ``queries`` 时按原顺序去重使用，否则回退单句 ``(query,)``。"""
+
+    if queries:
+        cleaned = tuple(dict.fromkeys(item for item in queries if item and item.strip()))
+        if cleaned:
+            return cleaned
+    return (query,)
+
+
+async def _rerank_single(
+    *,
+    provider: RerankProvider,
+    query: str,
+    chunks: list[dict],
+    top_n: int,
+) -> RerankOutcome:
+    """单句快路径（`/rag/retrieve`、Stage 0–4 与 ``keep``）：与既有单次重排行为完全一致。"""
 
     started = time.perf_counter()
     try:
@@ -174,6 +216,7 @@ async def rerank_stage(
             # 只记异常类型，不记原文：异常文案可能夹带提示词或切片内容。
             error=type(exc).__name__,
             provider=provider.provider_name,
+            calls=1,
         )
         return RerankOutcome(
             list(chunks)[:top_n],
@@ -184,6 +227,7 @@ async def rerank_stage(
             duration_ms,
             provider=provider.provider_name,
             model=provider.model_name,
+            calls=1,
         )
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -195,6 +239,7 @@ async def rerank_stage(
             candidates=len(chunks),
             duration_ms=duration_ms,
             provider=provider.provider_name,
+            calls=1,
         )
         return RerankOutcome(
             list(chunks)[:top_n],
@@ -205,6 +250,7 @@ async def rerank_stage(
             duration_ms,
             provider=provider.provider_name,
             model=provider.model_name,
+            calls=1,
         )
 
     logger.info(
@@ -214,6 +260,7 @@ async def rerank_stage(
         duration_ms=duration_ms,
         provider=provider.provider_name,
         model=provider.model_name,
+        calls=1,
     )
     return RerankOutcome(
         ranked_chunks,
@@ -224,4 +271,178 @@ async def rerank_stage(
         duration_ms,
         provider=provider.provider_name,
         model=provider.model_name,
+        calls=1,
     )
+
+
+async def _rerank_parallel(
+    *,
+    provider: RerankProvider,
+    queries: tuple[str, ...],
+    chunks: list[dict],
+    top_n: int,
+) -> RerankOutcome:
+    """双路/多路并行重排（#241）：每路对完整融合池打分，再按同尺度 ``max(score)`` 融合取优。"""
+
+    call_count = len(queries)
+    pool_size = len(chunks)
+    started = time.perf_counter()
+    results: list[Any] = list(
+        await asyncio.gather(
+            *(
+                provider.rerank(query=q, chunks=list(chunks), top_n=pool_size)
+                for q in queries
+            ),
+            return_exceptions=True,
+        )
+    )
+    duration_ms = round((time.perf_counter() - started) * 1000, 2)
+
+    # 非 Exception 的取消 / 系统异常绝不吞掉：必须在处理业务失败之前原样上抛。
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
+
+    succeeded: list[tuple[int, list[dict]]] = []
+    for branch_index, result in enumerate(results):
+        if isinstance(result, Exception):
+            logger.warning(
+                "rerank branch failed",
+                branch=branch_index,
+                candidates=pool_size,
+                duration_ms=duration_ms,
+                # 只记异常类型与分支序号，绝不记原句或改写句原文。
+                error=type(result).__name__,
+                provider=provider.provider_name,
+            )
+            continue
+        branch_chunks = list(result) if result else []
+        if not branch_chunks:
+            logger.warning(
+                "rerank branch returned nothing",
+                branch=branch_index,
+                candidates=pool_size,
+                duration_ms=duration_ms,
+                provider=provider.provider_name,
+            )
+            continue
+        succeeded.append((branch_index, branch_chunks))
+
+    if not succeeded:
+        logger.warning(
+            "rerank failed",
+            candidates=pool_size,
+            duration_ms=duration_ms,
+            provider=provider.provider_name,
+            calls=call_count,
+        )
+        return RerankOutcome(
+            list(chunks)[:top_n],
+            REASON_RERANK_FAILED,
+            False,
+            pool_size,
+            0,
+            duration_ms,
+            provider=provider.provider_name,
+            model=provider.model_name,
+            calls=call_count,
+        )
+
+    if len(succeeded) == 1:
+        _, surviving = succeeded[0]
+        ranked_chunks = surviving[:top_n]
+    else:
+        ranked_chunks = _fuse_rerank_branches(chunks, succeeded, top_n=top_n)
+
+    logger.info(
+        "rerank applied",
+        candidates=pool_size,
+        returned=len(ranked_chunks),
+        duration_ms=duration_ms,
+        provider=provider.provider_name,
+        model=provider.model_name,
+        calls=call_count,
+        branches_succeeded=len(succeeded),
+    )
+    return RerankOutcome(
+        ranked_chunks,
+        None,
+        True,
+        pool_size,
+        len(ranked_chunks),
+        duration_ms,
+        provider=provider.provider_name,
+        model=provider.model_name,
+        calls=call_count,
+    )
+
+
+def _candidate_key(chunk: dict[str, Any]) -> tuple[Any, str]:
+    return (chunk.get("kb_id"), str(chunk["chunk_id"]))
+
+
+def _rerank_score(row: dict[str, Any]) -> float:
+    raw = row.get("rerank_score")
+    if raw is None:
+        raw = row.get("score")
+    return float(raw) if raw is not None else 0.0
+
+
+def _fuse_rerank_branches(
+    original_chunks: list[dict],
+    succeeded_branches: list[tuple[int, list[dict]]],
+    *,
+    top_n: int,
+) -> list[dict]:
+    """按候选键 ``(kb_id, chunk_id)`` 融合多路重排结果：取 ``max(score)``，原五列字段完整保留。
+
+    确定性兜底序：``(-max_score, -raw_branch_score, original_fused_index)``。
+    """
+
+    original_index: dict[tuple[Any, str], int] = {}
+    original_rows: dict[tuple[Any, str], dict[str, Any]] = {}
+    for index, chunk in enumerate(original_chunks):
+        key = _candidate_key(chunk)
+        if key not in original_index:
+            original_index[key] = index
+            original_rows[key] = chunk
+
+    max_scores: dict[tuple[Any, str], float] = {}
+    raw_branch_scores: dict[tuple[Any, str], float] = {}
+    fallback_rows: dict[tuple[Any, str], dict[str, Any]] = {}
+
+    for branch_index, branch_chunks in succeeded_branches:
+        for row in branch_chunks:
+            key = _candidate_key(row)
+            score = _rerank_score(row)
+            if key not in max_scores or score > max_scores[key]:
+                max_scores[key] = score
+            if branch_index == 0 and (
+                key not in raw_branch_scores or score > raw_branch_scores[key]
+            ):
+                raw_branch_scores[key] = score
+            if key not in fallback_rows:
+                fallback_rows[key] = row
+
+    fallback_idx = len(original_chunks)
+    ordered_keys = sorted(
+        max_scores,
+        key=lambda key: (
+            -max_scores[key],
+            -raw_branch_scores.get(key, float("-inf")),
+            original_index.get(key, fallback_idx),
+        ),
+    )
+
+    fused: list[dict] = []
+    for key in ordered_keys[:top_n]:
+        base = original_rows.get(key, fallback_rows[key])
+        fused_score = max_scores[key]
+        fused.append(
+            {
+                **with_score_columns(base),
+                "score": fused_score,
+                "rerank_score": fused_score,
+            }
+        )
+    return fused
