@@ -29,6 +29,17 @@ export const TOP_K_MAX = 50
 export const TOP_K_DEFAULT = 5
 
 /**
+ * 查询分解独立参数的上下限与默认值（#244）：与后端 `app/services/retrieval_options.py`
+ * 同源，前端校验边界与后端 20015 校验保持一致。
+ */
+export const DECOMPOSE_MAX_SUB_QUERIES_MIN = 2
+export const DECOMPOSE_MAX_SUB_QUERIES_MAX = 6
+export const DECOMPOSE_MAX_SUB_QUERIES_DEFAULT = 4
+export const DECOMPOSE_PER_SUB_TOP_K_MIN = 1
+export const DECOMPOSE_PER_SUB_TOP_K_MAX = 5
+export const DECOMPOSE_PER_SUB_TOP_K_DEFAULT = 3
+
+/**
  * 一条结果正文的硬上限（字符，第 16 步 #207）。与后端
  * `KeyPolicySnapshot.max_unit_chars` 的默认值同源；正常情况永不触发（节段 ≤ 库阈值 ≤ 上限），
  * 它管的是老索引、表格单元与「片边界使节段超阈值」。
@@ -58,11 +69,13 @@ export const POLICY_QUOTA_FIELDS = [
 ] as const
 export type PolicyQuotaField = (typeof POLICY_QUOTA_FIELDS)[number]
 
-/** 三项直参数 + 两个形状开关 + 正文上限。 */
+/** 三项直参数 + 查询分解独立参数 + 两个形状开关 + 正文上限。 */
 export const POLICY_PARAM_FIELDS = [
   'retrieval_mode',
   'retrieval_top_k',
   'retrieval_rerank',
+  'decompose_max_sub_queries',
+  'decompose_per_sub_top_k',
   'include_parent',
   'expand_table_rows',
   'max_unit_chars',
@@ -109,10 +122,12 @@ export interface KeyPolicyInput {
   rerank_daily: number
   llm_qps: number
   llm_daily: number
-  /** 第四组：三项直参数。 */
+  /** 第四组：三项直参数 + 查询分解独立参数（#244）。 */
   retrieval_mode: string
   retrieval_top_k: number
   retrieval_rerank: boolean
+  decompose_max_sub_queries: number
+  decompose_per_sub_top_k: number
   /** 第五组：结果形状。 */
   include_parent: boolean
   expand_table_rows: boolean

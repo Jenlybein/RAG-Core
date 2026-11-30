@@ -41,6 +41,8 @@ import {
 import { KNOWLEDGE_BASE_TREE_QUERY_KEY, fetchTree } from '../services/knowledgeBaseService'
 import { useRetrieveStore } from '../stores/retrieve'
 import {
+  DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+  DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
   MAX_UNIT_CHARS_DEFAULT,
   TOP_K_DEFAULT,
   type IssuedKeyData,
@@ -49,7 +51,12 @@ import {
   type KeyPolicyData,
   type PolicyForm,
 } from '../types/key'
-import { buildPolicyPatch, policyFormFrom, toPolicyInput } from '../utils/keyPolicy'
+import {
+  buildPolicyPatch,
+  decomposeParamsValid,
+  policyFormFrom,
+  toPolicyInput,
+} from '../utils/keyPolicy'
 import { isTransitionActive, prevKeyTooltip } from '../utils/keyRotation'
 import { keyStatusLabel, statusPillStyle } from '../utils/statusPill'
 
@@ -205,6 +212,8 @@ function newPolicyForm(): PolicyForm {
     retrieval_mode: 'vector',
     retrieval_top_k: TOP_K_DEFAULT,
     retrieval_rerank: false,
+    decompose_max_sub_queries: DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    decompose_per_sub_top_k: DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: MAX_UNIT_CHARS_DEFAULT,
@@ -245,6 +254,7 @@ const canSave = computed(() => {
   if (saving.value) return false
   if (form.value.retrieve_qps < 1 || form.value.retrieve_daily < 1) return false
   if (form.value.retrieval_top_k < 1) return false
+  if (!decomposeParamsValid(form.value)) return false
   return true
 })
 

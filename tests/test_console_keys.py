@@ -840,3 +840,105 @@ def test_regenerating_someone_elses_key_is_not_found(console: _Harness) -> None:
     response = console.client.post(REGENERATE_PATH.format(key_id=KEY_BETA), headers=WRITE_HEADERS)
 
     assert console.code(response) == int(ErrorCode.NOT_FOUND)
+
+
+# ────────────────────────────────────── 查询分解独立参数（#244）
+
+
+def test_listing_and_issuing_keys_carry_decompose_parameter_defaults(console: _Harness) -> None:
+    """既有配置与省略传参的新签发 Key 默认携带 decompose_max_sub_queries=4 / per_sub_top_k=3。"""
+
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    listed = console.data(console.client.get("/console/keys"))["keys"]
+    alpha_policy = next(item["policy"] for item in listed if item["key_id"] == KEY_ALPHA)
+    assert alpha_policy["decompose_max_sub_queries"] == 4
+    assert alpha_policy["decompose_per_sub_top_k"] == 3
+
+    created = console.data(_issue(console, label="alpha-decompose-default"))
+    assert created["policy"]["decompose_max_sub_queries"] == 4
+    assert created["policy"]["decompose_per_sub_top_k"] == 3
+
+
+@pytest.mark.parametrize(
+    ("max_sub", "per_sub"),
+    [(2, 1), (6, 5)],
+)
+def test_issuing_a_key_accepts_decompose_parameters_at_valid_bounds(
+    console: _Harness, max_sub: int, per_sub: int
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    created = console.data(
+        _issue(
+            console,
+            label=f"bounds-{max_sub}-{per_sub}",
+            decompose_max_sub_queries=max_sub,
+            decompose_per_sub_top_k=per_sub,
+        )
+    )
+    assert created["policy"]["decompose_max_sub_queries"] == max_sub
+    assert created["policy"]["decompose_per_sub_top_k"] == per_sub
+    row = console.policy_row(created["policy"]["policy_id"])
+    assert (row.decompose_max_sub_queries, row.decompose_per_sub_top_k) == (max_sub, per_sub)
+
+
+_INVALID_DECOMPOSE_INPUTS: tuple[dict[str, Any], ...] = (
+    {"decompose_max_sub_queries": 1},
+    {"decompose_max_sub_queries": 7},
+    {"decompose_max_sub_queries": True},
+    {"decompose_max_sub_queries": 3.5},
+    {"decompose_max_sub_queries": "4"},
+    {"decompose_max_sub_queries": "abc"},
+    {"decompose_per_sub_top_k": 0},
+    {"decompose_per_sub_top_k": 6},
+    {"decompose_per_sub_top_k": True},
+    {"decompose_per_sub_top_k": 2.5},
+    {"decompose_per_sub_top_k": "3"},
+    {"decompose_per_sub_top_k": "abc"},
+)
+
+
+def test_issuing_a_key_rejects_invalid_decompose_parameters_with_20015(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+    before_count = len(console.rows(KeyPolicy))
+
+    for bad_fields in _INVALID_DECOMPOSE_INPUTS:
+        response = _issue(console, **bad_fields)
+        assert console.code(response) == int(ErrorCode.PARAM_ERROR), bad_fields
+
+    assert len(console.rows(KeyPolicy)) == before_count
+
+
+def test_patching_decompose_parameters_individually_persists_and_records_changed(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    first = console.data(_patch_policy(console, POLICY_ALPHA, {"decompose_max_sub_queries": 6}))
+    assert first["after"]["decompose_max_sub_queries"] == 6
+    assert first["after"]["decompose_per_sub_top_k"] == 3
+    assert first["changed"] == ["decompose_max_sub_queries"]
+
+    second = console.data(_patch_policy(console, POLICY_ALPHA, {"decompose_per_sub_top_k": 5}))
+    assert second["after"]["decompose_max_sub_queries"] == 6
+    assert second["after"]["decompose_per_sub_top_k"] == 5
+    assert second["changed"] == ["decompose_per_sub_top_k"]
+
+    row = console.policy_row(POLICY_ALPHA)
+    assert (row.decompose_max_sub_queries, row.decompose_per_sub_top_k) == (6, 5)
+
+
+def test_patching_invalid_decompose_parameters_returns_20015_without_mutating(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    for bad_patch in _INVALID_DECOMPOSE_INPUTS:
+        response = _patch_policy(console, POLICY_ALPHA, bad_patch)
+        assert console.code(response) == int(ErrorCode.PARAM_ERROR), bad_patch
+
+    row = console.policy_row(POLICY_ALPHA)
+    assert (row.decompose_max_sub_queries, row.decompose_per_sub_top_k) == (4, 3)
