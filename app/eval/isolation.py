@@ -282,7 +282,7 @@ class PostgresElasticsearchIsolationBackend:
                 select(Document.id).where(
                     Document.tenant_id == tenant_id,
                     Document.kb_id == kb_id,
-                    Document.status == DocumentStatus.READY,
+                    Document.status == DocumentStatus.SUCCESS,
                 )
             )
         ).scalars().all()
