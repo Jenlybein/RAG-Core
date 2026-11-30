@@ -195,6 +195,7 @@ def test_render_run_report_includes_repro_commands_for_each_metric() -> None:
     for metric_token in (
         "hit@1",
         "hit@5",
+        "full_hit@5",
         "MRR",
         "R@5",
         "CP@5",
