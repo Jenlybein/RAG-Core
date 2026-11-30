@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,7 @@ from app.eval.dataset import (
     load_dataset,
     validate_dataset,
 )
+from app.eval.runner import run_stage
 from app.eval.scoring import EvalCase, RetrievedChunk, score_cases
 
 DEFAULT_QUESTIONS_PATH = Path("eval/questions.json")
@@ -86,6 +89,57 @@ def _cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _run_stage_async(args: argparse.Namespace) -> int:
+    from app.db.session_factory import async_session_factory
+
+    questions_path = Path(args.questions)
+    corpus_dir = Path(args.corpus)
+    dataset = load_dataset(questions_path, corpus_dir)
+    corpus = load_corpus(corpus_dir)
+    if args.output_dir:
+        out_dir = Path(args.output_dir)
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_dir = Path("eval/reports") / f"{args.dataset_id}_{args.stage}_{stamp}"
+
+    factory = async_session_factory()
+    async with factory() as db:
+        result = await run_stage(
+            args.stage,
+            dataset,
+            corpus,
+            dataset_id=args.dataset_id,
+            top_k=args.top_k,
+            min_overlap=args.min_overlap,
+            rebuild=bool(args.rebuild),
+            output_dir=out_dir,
+            db=db,
+        )
+
+    print(
+        json.dumps(
+            {
+                "stage": result.stage,
+                "stage_name": result.stage_name,
+                "dataset_id": result.dataset_id,
+                "split_strategy": result.split_strategy,
+                "output_dir": str(out_dir),
+                "reused_index": result.prepared_scope.reused,
+                "indexed_docs": result.prepared_scope.indexed_docs,
+                "summary": result.summary.to_dict(),
+                "operational": result.operational,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_run_stage(args: argparse.Namespace) -> int:
+    return int(asyncio.run(_run_stage_async(args)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.eval", description="RAG-Core 离线评测工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -108,6 +162,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--k", type=int, default=None)
     p_score.add_argument("--min-overlap", type=float, default=0.3)
     p_score.set_defaults(func=_cmd_score)
+
+    p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 / stage1）")
+    p_run.add_argument("--stage", required=True, choices=["stage0", "stage1"])
+    p_run.add_argument("--dataset-id", default="default")
+    p_run.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
+    p_run.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_run.add_argument("--output-dir", default=None)
+    p_run.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
+    p_run.add_argument("--top-k", type=int, default=None)
+    p_run.add_argument("--min-overlap", type=float, default=0.3)
+    p_run.set_defaults(func=_cmd_run_stage)
 
     return parser
 
