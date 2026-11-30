@@ -5,17 +5,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sys
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from app.eval.budget import (
+    BudgetExceededError,
+    BudgetThresholds,
+    estimate_ladder_budget,
+)
 from app.eval.dataset import (
     calibrate_questions_payload,
     load_corpus,
     load_dataset,
     validate_dataset,
 )
+from app.eval.ladder import ALL_STAGES, parse_stage_selection, run_ladder
 from app.eval.runner import run_stage
 from app.eval.scoring import EvalCase, RetrievedChunk, score_cases
 
@@ -140,6 +147,100 @@ def _cmd_run_stage(args: argparse.Namespace) -> int:
     return int(asyncio.run(_run_stage_async(args)))
 
 
+def _build_thresholds(args: argparse.Namespace) -> BudgetThresholds:
+    defaults = BudgetThresholds()
+    return BudgetThresholds(
+        max_total_calls=args.max_calls if args.max_calls is not None else defaults.max_total_calls,
+        max_llm_calls=args.max_llm_calls if args.max_llm_calls is not None else defaults.max_llm_calls,
+        max_estimated_cost_usd=(
+            args.max_cost_usd if args.max_cost_usd is not None else defaults.max_estimated_cost_usd
+        ),
+    )
+
+
+def _cmd_estimate(args: argparse.Namespace) -> int:
+    stages = parse_stage_selection(args.select)
+    if args.question_count is not None:
+        question_count = args.question_count
+    else:
+        dataset = load_dataset(Path(args.questions), Path(args.corpus))
+        question_count = len(dataset.questions)
+    estimate = estimate_ladder_budget(
+        stages,
+        question_count=question_count,
+        avg_sub_queries=args.avg_sub_queries,
+        thresholds=_build_thresholds(args),
+    )
+    print(json.dumps(estimate.to_dict(), ensure_ascii=False, indent=2))
+    return 0
+
+
+async def _run_ladder_async(args: argparse.Namespace) -> int:
+    from app.db.session_factory import async_session_factory
+
+    questions_path = Path(args.questions)
+    corpus_dir = Path(args.corpus)
+    dataset = load_dataset(questions_path, corpus_dir)
+    corpus = load_corpus(corpus_dir)
+    if args.output_dir:
+        out_dir = Path(args.output_dir)
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_dir = Path("eval/reports") / f"{args.dataset_id}_ladder_{stamp}"
+
+    factory = async_session_factory()
+    async with factory() as db:
+        result = await run_ladder(
+            dataset,
+            corpus,
+            select=args.select,
+            dataset_id=args.dataset_id,
+            top_k=args.top_k,
+            min_overlap=args.min_overlap,
+            rebuild=bool(args.rebuild),
+            output_dir=out_dir,
+            confirm_budget=bool(args.confirm_budget),
+            avg_sub_queries=args.avg_sub_queries,
+            thresholds=_build_thresholds(args),
+            db=db,
+        )
+
+    print(
+        json.dumps(
+            {
+                "dataset_id": result.dataset_id,
+                "corpus_hash": result.corpus_hash,
+                "stages": list(result.stages),
+                "output_dir": str(out_dir),
+                "small2big_delta": result.small2big_delta,
+                "budget_estimate": result.budget_estimate.to_dict(),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_run_ladder(args: argparse.Namespace) -> int:
+    try:
+        return int(asyncio.run(_run_ladder_async(args)))
+    except BudgetExceededError as exc:
+        print(
+            json.dumps(
+                {
+                    "error": "budget_exceeded",
+                    "message": str(exc),
+                    "estimate": exc.estimate.to_dict(),
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.eval", description="RAG-Core 离线评测工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -163,8 +264,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--min-overlap", type=float, default=0.3)
     p_score.set_defaults(func=_cmd_score)
 
-    p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 / stage1）")
-    p_run.add_argument("--stage", required=True, choices=["stage0", "stage1"])
+    p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 ~ stage6）")
+    p_run.add_argument("--stage", required=True, choices=list(ALL_STAGES))
     p_run.add_argument("--dataset-id", default="default")
     p_run.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
     p_run.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
@@ -173,6 +274,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--top-k", type=int, default=None)
     p_run.add_argument("--min-overlap", type=float, default=0.3)
     p_run.set_defaults(func=_cmd_run_stage)
+
+    p_est = sub.add_parser("estimate", help="跑前预估阶梯模型调用次数与费用")
+    p_est.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
+    p_est.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
+    p_est.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_est.add_argument("--question-count", type=int, default=None)
+    p_est.add_argument("--avg-sub-queries", type=int, default=3)
+    p_est.add_argument("--max-calls", type=int, default=None)
+    p_est.add_argument("--max-llm-calls", type=int, default=None)
+    p_est.add_argument("--max-cost-usd", type=float, default=None)
+    p_est.set_defaults(func=_cmd_estimate)
+
+    p_ladder = sub.add_parser("run-ladder", help="执行渐进式阶段阶梯（Stage 0 ~ Stage 6）")
+    p_ladder.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
+    p_ladder.add_argument("--dataset-id", default="default")
+    p_ladder.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
+    p_ladder.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_ladder.add_argument("--output-dir", default=None)
+    p_ladder.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
+    p_ladder.add_argument("--top-k", type=int, default=None)
+    p_ladder.add_argument("--min-overlap", type=float, default=0.3)
+    p_ladder.add_argument("--confirm-budget", action="store_true", help="显式确认超出预算阈值后继续执行")
+    p_ladder.add_argument("--avg-sub-queries", type=int, default=3)
+    p_ladder.add_argument("--max-calls", type=int, default=None)
+    p_ladder.add_argument("--max-llm-calls", type=int, default=None)
+    p_ladder.add_argument("--max-cost-usd", type=float, default=None)
+    p_ladder.set_defaults(func=_cmd_run_ladder)
 
     return parser
 

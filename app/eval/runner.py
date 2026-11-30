@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
+from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import EvalDataset, compute_corpus_hash, derive_heading_spans
 from app.eval.isolation import (
     EvalIsolationBackend,
@@ -32,7 +33,7 @@ from app.eval.scoring import (
 )
 from app.models.knowledge_base import DEFAULT_CHUNK_SIZE, SPLIT_SIZE, SPLIT_STRUCTURE
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
-from app.services.retrieval_options import MODE_VECTOR, RetrievalOptions
+from app.services.retrieval_options import MODE_HYBRID, MODE_VECTOR, RetrievalOptions
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +50,7 @@ class StageSpec:
     expand_table_rows: bool = False
     rerank: bool = False
     query_variant: str = "direct"
+    decompose: bool = False
 
 
 STAGE_SPECS: dict[str, StageSpec] = {
@@ -63,6 +65,7 @@ STAGE_SPECS: dict[str, StageSpec] = {
         expand_table_rows=False,
         rerank=False,
         query_variant="direct",
+        decompose=False,
     ),
     "stage1": StageSpec(
         stage="stage1",
@@ -75,23 +78,88 @@ STAGE_SPECS: dict[str, StageSpec] = {
         expand_table_rows=False,
         rerank=False,
         query_variant="direct",
+        decompose=False,
+    ),
+    "stage2": StageSpec(
+        stage="stage2",
+        name="Stage 2: 结构化切块 + 混合检索 (RRF)",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=False,
+        expand_table_rows=False,
+        rerank=False,
+        query_variant="direct",
+        decompose=False,
+    ),
+    "stage3": StageSpec(
+        stage="stage3",
+        name="Stage 3: 混合检索 + 重排",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=False,
+        expand_table_rows=False,
+        rerank=True,
+        query_variant="direct",
+        decompose=False,
+    ),
+    "stage4": StageSpec(
+        stage="stage4",
+        name="Stage 4: 混合检索 + 重排 + small2big 父节折叠",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        rerank=True,
+        query_variant="direct",
+        decompose=False,
+    ),
+    "stage5": StageSpec(
+        stage="stage5",
+        name="Stage 5: small2big + 查询改写",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        rerank=True,
+        query_variant="rewrite",
+        decompose=False,
+    ),
+    "stage6": StageSpec(
+        stage="stage6",
+        name="Stage 6: small2big + 子问题分解",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        rerank=True,
+        query_variant="direct",
+        decompose=True,
     ),
 }
 
 
 def get_stage_spec(stage: str) -> StageSpec:
-    """解析阶段标识（目前支持 ``stage0`` / ``stage1``）。"""
-    key = stage.strip().lower()
-    if key in ("0", "stage0", "stage-0", "stage_0"):
-        key = "stage0"
-    elif key in ("1", "stage1", "stage-1", "stage_1"):
-        key = "stage1"
+    """解析阶段标识（支持 ``stage0`` ~ ``stage6`` 及其简写）。"""
+    key = stage.strip().lower().replace("-", "").replace("_", "")
+    if key.isdigit():
+        key = f"stage{key}"
     if key not in STAGE_SPECS:
-        raise ValueError(f"不支持的评测阶段 {stage!r}，当前仅支持: {', '.join(sorted(STAGE_SPECS))}")
+        raise ValueError(f"不支持的评测阶段 {stage!r}，当前支持: {', '.join(sorted(STAGE_SPECS))}")
     return STAGE_SPECS[key]
 
 
 RetrieveCallable = Callable[..., Awaitable[dict[str, Any]]]
+DecomposeCallable = Callable[..., Awaitable[dict[str, Any]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,7 +380,7 @@ def render_stage_report(
         f"- **评测集**：`{dataset_id}`（语料哈希 `{environment.get('corpus_hash', '')}`）",
         f"- **隔离空间**：租户 `{environment.get('tenant_id', '')}` · 知识库 `{environment.get('kb_id', '')}` · 索引 `{environment.get('index_name', '')}`",
         f"- **切块配置**：`{spec.split_strategy}`（`chunk_size={spec.chunk_size}`, `overlap={spec.chunk_overlap}`）",
-        f"- **检索配置**：`mode={spec.mode}`, `top_k={k}`, `rerank={spec.rerank}`, `fold_to_sections={spec.fold_to_sections}`, `query_variant={spec.query_variant}`",
+        f"- **检索配置**：`mode={spec.mode}`, `top_k={k}`, `rerank={spec.rerank}`, `fold_to_sections={spec.fold_to_sections}`, `query_variant={spec.query_variant}`, `decompose={spec.decompose}`",
         "",
         "## 核心指标",
         "",
@@ -332,7 +400,8 @@ def render_stage_report(
         f"- 有效计分题数：`{summary.count}` / 总题数：`{summary.total_cases}`",
         f"- 延迟：`P50 = {_fmt_metric(operational.get('p50_ms'), digits=1)} ms`，`P95 = {_fmt_metric(operational.get('p95_ms'), digits=1)} ms`，`avg = {_fmt_metric(operational.get('avg_ms'), digits=1)} ms`",
         f"- 降级率：`{_fmt_metric(operational.get('degraded_rate'))}`（`{operational.get('degraded_count', 0)}` 次）",
-        f"- 嵌入调用次数：`{operational.get('model_calls', {}).get('embedding', 0)}`",
+        f"- 模型调用：`embedding={operational.get('model_calls', {}).get('embedding', 0)}`，`rerank={operational.get('model_calls', {}).get('rerank', 0)}`，`llm={operational.get('model_calls', {}).get('llm', 0)}`",
+        f"- 预估费用：`${_fmt_metric(operational.get('estimated_cost_usd'), digits=6)}`",
         "",
         "## 复现命令",
         "",
@@ -377,8 +446,9 @@ async def run_stage(
     db: Any | None = None,
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
+    decompose_fn: DecomposeCallable | None = None,
 ) -> StageRunResult:
-    """执行单阶段端到端评测（Stage 0 / Stage 1）：准备隔离空间 → 检索 → 算分 → 归档。"""
+    """执行单阶段端到端评测（Stage 0 ~ Stage 6）：准备隔离空间 → 检索 → 算分 → 归档。"""
     spec = get_stage_spec(stage)
     resolved_top_k = top_k if top_k is not None else dataset.k
     scope = build_eval_scope(
@@ -396,34 +466,63 @@ async def run_stage(
 
     prepared = await prepare_eval_scope(backend, scope, corpus, rebuild=rebuild)
 
-    if retrieve_fn is None:
-        if db is None:
-            raise ValueError("必须提供 db 会话或 retrieve_fn 替身")
-        from app.services import rag_service
+    if spec.decompose:
+        if decompose_fn is None:
+            if db is None:
+                raise ValueError("必须提供 db 会话或 decompose_fn 替身")
+            from app.services import decompose_gate
 
-        async def _default_retrieve(
-            *,
-            tenant_id: str,
-            kb_ids: list[str],
-            query: str,
-            options: RetrievalOptions,
-            query_variant: str,
-            index_name: str,
-        ) -> dict[str, Any]:
-            with pinned_eval_index(index_name):
-                return await rag_service.retrieve(
-                    db,
-                    tenant_id=tenant_id,
-                    kb_ids=kb_ids,
-                    query=query,
-                    options=options,
-                    query_variant=query_variant,  # type: ignore[arg-type]
-                    write_trace=False,
-                )
+            async def _default_decompose(
+                *,
+                tenant_id: str,
+                kb_ids: list[str],
+                query: str,
+                options: RetrievalOptions,
+                index_name: str,
+                on_rerank: Callable[[], None] | None = None,
+            ) -> dict[str, Any]:
+                with pinned_eval_index(index_name):
+                    return await decompose_gate.decompose_retrieve(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_ids=kb_ids,
+                        query=query,
+                        options=options,
+                        on_rerank=on_rerank,
+                    )
 
-        active_retrieve = _default_retrieve
+            active_decompose = _default_decompose
+        else:
+            active_decompose = decompose_fn
     else:
-        active_retrieve = retrieve_fn
+        if retrieve_fn is None:
+            if db is None:
+                raise ValueError("必须提供 db 会话或 retrieve_fn 替身")
+            from app.services import rag_service
+
+            async def _default_retrieve(
+                *,
+                tenant_id: str,
+                kb_ids: list[str],
+                query: str,
+                options: RetrievalOptions,
+                query_variant: str,
+                index_name: str,
+            ) -> dict[str, Any]:
+                with pinned_eval_index(index_name):
+                    return await rag_service.retrieve(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_ids=kb_ids,
+                        query=query,
+                        options=options,
+                        query_variant=query_variant,  # type: ignore[arg-type]
+                        write_trace=False,
+                    )
+
+            active_retrieve = _default_retrieve
+        else:
+            active_retrieve = retrieve_fn
 
     options = RetrievalOptions(
         mode=spec.mode,
@@ -440,17 +539,36 @@ async def run_stage(
     case_records: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     degraded_count = 0
+    embedding_calls = 0
+    rerank_calls = 0
+    llm_calls = 0
 
     for question in dataset.questions:
+        question_rerank_calls = 0
+
+        def _on_rerank() -> None:
+            nonlocal question_rerank_calls
+            question_rerank_calls += 1
+
         t0 = time.perf_counter()
-        resp = await active_retrieve(
-            tenant_id=scope.tenant_id,
-            kb_ids=[scope.kb_id],
-            query=question.query,
-            options=options,
-            query_variant=spec.query_variant,
-            index_name=scope.index_name,
-        )
+        if spec.decompose:
+            resp = await active_decompose(
+                tenant_id=scope.tenant_id,
+                kb_ids=[scope.kb_id],
+                query=question.query,
+                options=options,
+                index_name=scope.index_name,
+                on_rerank=_on_rerank,
+            )
+        else:
+            resp = await active_retrieve(
+                tenant_id=scope.tenant_id,
+                kb_ids=[scope.kb_id],
+                query=question.query,
+                options=options,
+                query_variant=spec.query_variant,
+                index_name=scope.index_name,
+            )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
 
@@ -458,6 +576,32 @@ async def run_stage(
         is_degraded = bool(retrieval_meta.get("degraded"))
         if is_degraded:
             degraded_count += 1
+
+        if spec.decompose:
+            decomp_meta = retrieval_meta.get("decomposition") or {}
+            sub_queries = decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
+            sub_count = len(sub_queries) if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes)) else 1
+            embedding_calls += max(1, sub_count)
+            rerank_calls += question_rerank_calls
+            llm_calls += 1
+        else:
+            q_opt = retrieval_meta.get("query_optimization")
+            if isinstance(q_opt, Mapping) and isinstance(q_opt.get("recall_queries"), Sequence):
+                embedding_calls += max(1, len(q_opt["recall_queries"]))
+            elif spec.query_variant == "rewrite":
+                embedding_calls += 2
+            else:
+                embedding_calls += 1
+
+            rerank_meta = retrieval_meta.get("rerank")
+            if isinstance(rerank_meta, Mapping):
+                if rerank_meta.get("applied", True):
+                    rerank_calls += 1
+            elif spec.rerank and not is_degraded:
+                rerank_calls += 1
+
+            if spec.query_variant == "rewrite":
+                llm_calls += 1
 
         raw_chunks = resp.get("retrieved_chunks") or []
         returned = convert_retrieved_chunks(
@@ -498,6 +642,9 @@ async def run_stage(
 
     summary = score_cases(cases, k=resolved_top_k, min_overlap=min_overlap)
     total_q = len(dataset.questions)
+    estimated_cost = round(
+        estimate_cost_from_calls(embedding_calls, rerank_calls, llm_calls), 6
+    )
     operational: dict[str, Any] = {
         "p50_ms": _percentile(latencies_ms, 0.50),
         "p95_ms": _percentile(latencies_ms, 0.95),
@@ -505,10 +652,11 @@ async def run_stage(
         "degraded_count": degraded_count,
         "degraded_rate": (degraded_count / total_q) if total_q else 0.0,
         "model_calls": {
-            "embedding": total_q,
-            "rerank": 0,
-            "llm": 0,
+            "embedding": embedding_calls,
+            "rerank": rerank_calls,
+            "llm": llm_calls,
         },
+        "estimated_cost_usd": estimated_cost,
     }
 
     corpus_hash = dataset.corpus_hash or compute_corpus_hash(corpus)
@@ -531,10 +679,20 @@ async def run_stage(
         "expand_table_rows": spec.expand_table_rows,
         "rerank": spec.rerank,
         "query_variant": spec.query_variant,
+        "decompose": spec.decompose,
         "reused_index": prepared.reused,
         "indexed_docs": prepared.indexed_docs,
         "embedding_model": settings.EMBEDDING_MODEL,
         "embedding_provider": settings.EMBEDDING_PROVIDER,
+        "comparability": {
+            "dataset_id": dataset_id,
+            "corpus_hash": corpus_hash,
+            "k": resolved_top_k,
+            "min_overlap": min_overlap,
+            "split_strategy": spec.split_strategy,
+            "chunk_size": spec.chunk_size,
+            "chunk_overlap": spec.chunk_overlap,
+        },
     }
 
     if output_dir is not None:

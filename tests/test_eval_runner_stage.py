@@ -242,7 +242,7 @@ def test_cli_run_stage_parses_args_and_rejects_unsupported_stage(
     from app.eval.runner import get_stage_spec
 
     with pytest.raises(ValueError, match="不支持的评测阶段"):
-        get_stage_spec("stage2")
+        get_stage_spec("stage99")
 
     q_path = tmp_path / "questions.json"
     c_dir = tmp_path / "corpus"
@@ -302,4 +302,147 @@ def test_cli_run_stage_parses_args_and_rejects_unsupported_stage(
         "output_dir": str(out_dir),
     }
     assert json.loads(capsys.readouterr().out)["stage"] == "stage1"
+
+
+def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> None:
+    """Stage 0~6 配置按单变量递进展开。"""
+    from app.eval.runner import get_stage_spec
+
+    s0 = get_stage_spec("0")
+    s1 = get_stage_spec("stage1")
+    s2 = get_stage_spec("stage-2")
+    s3 = get_stage_spec("stage_3")
+    s4 = get_stage_spec("stage4")
+    s5 = get_stage_spec("stage5")
+    s6 = get_stage_spec("stage6")
+
+    assert (s0.split_strategy, s0.chunk_size, s0.mode) == ("size", 800, "vector")
+    assert (s1.split_strategy, s1.chunk_size, s1.mode) == ("structure", 512, "vector")
+    assert (s2.mode, s2.rerank, s2.fold_to_sections) == ("hybrid", False, False)
+    assert (s3.mode, s3.rerank, s3.fold_to_sections) == ("hybrid", True, False)
+    assert (s4.mode, s4.rerank, s4.fold_to_sections, s4.expand_table_rows) == ("hybrid", True, True, True)
+    assert (s5.query_variant, s5.decompose) == ("rewrite", False)
+    assert (s6.query_variant, s6.decompose, s6.fold_to_sections, s6.rerank) == ("direct", True, True, True)
+
+
+@pytest.mark.asyncio
+async def test_run_stage_5_and_6_track_model_calls_cost_and_degraded_rate(tmp_path: Path) -> None:
+    """Stage 5 (rewrite) 与 Stage 6 (decompose) 正确统计模型调用次数、预估成本与降级率。"""
+    doc_text = "# 手册\n\n## 限制\n单库上限 1000 篇。\n"
+    corpus = {"manual": doc_text}
+    span_start = doc_text.index("## 限制")
+    span_end = len(doc_text.rstrip())
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q1",
+                type="fact",
+                query="单库上限是多少？",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+            EvalQuestion(
+                id="q2",
+                type="fact",
+                query="另一个限制是什么？",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+
+    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
+        is_q2 = "另一个" in kwargs["query"]
+        return {
+            "query": kwargs["query"],
+            "kb_ids": kwargs["kb_ids"],
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "单库上限 1000 篇。",
+                    "heading_path": "手册 > 限制",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {
+                "retrieval": {
+                    "mode": kwargs["options"].mode,
+                    "degraded": is_q2,
+                    "rerank": None if is_q2 else {"applied": True, "candidates": 10},
+                    "query_optimization": {
+                        "rewrite_applied": True,
+                        "recall_queries": [kwargs["query"], kwargs["query"] + " 改写"],
+                    },
+                }
+            },
+        }
+
+    async def fake_decompose(
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        query: str,
+        options: Any,
+        index_name: str,
+        on_rerank: Any = None,
+    ) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kb_ids[0])
+        # 每题分解为 2 个子查询，各自触发一次重排
+        if on_rerank is not None:
+            on_rerank()
+            on_rerank()
+        return {
+            "query": query,
+            "kb_ids": kb_ids,
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "单库上限 1000 篇。",
+                    "heading_path": "手册 > 限制",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {
+                "retrieval": {
+                    "mode": options.mode,
+                    "degraded": False,
+                    "decomposition": {
+                        "points": ["p1", "p2"],
+                        "queries": [query + " 子1", query + " 子2"],
+                    },
+                }
+            },
+        }
+
+    res5 = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="s5-bench",
+        output_dir=tmp_path / "s5",
+        isolation_backend=backend,
+        retrieve_fn=fake_retrieve,
+    )
+    assert res5.operational["degraded_count"] == 1
+    assert res5.operational["degraded_rate"] == pytest.approx(0.5)
+    assert res5.operational["model_calls"] == {"embedding": 4, "rerank": 1, "llm": 2}
+    assert res5.operational["estimated_cost_usd"] > 0
+
+    res6 = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-bench",
+        output_dir=tmp_path / "s6",
+        isolation_backend=backend,
+        decompose_fn=fake_decompose,
+    )
+    assert res6.operational["degraded_count"] == 0
+    assert res6.operational["model_calls"] == {"embedding": 4, "rerank": 4, "llm": 2}
+    assert res6.operational["estimated_cost_usd"] > 0
+
 
