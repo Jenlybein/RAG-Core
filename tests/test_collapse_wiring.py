@@ -48,25 +48,35 @@ class _Rows:
 
 
 class _Session:
-    """按调用顺序回答：meta → 单元行 → 定位用的 meta。
+    """按调用顺序回答：meta → 单元行（→ 可选父 h2 引言行 / 可选无标题邻居行）。
 
     顺序与 `collapse_results` 的调用顺序一致；用队列而不是解析 SQL，是为了让
-    「多查了一次」这种回归立刻表现为 IndexError 而不是静默通过。
+    「多查了一次」这种回归立刻表现为 AssertionError 而不是静默通过。
 
     替身行上带 ``doc_version``（#174）：真行上它是一列（``chunks.doc_version``，
     NOT NULL），回查时折叠读的就是这一列——题面里 ``meta`` 里那份 JSONB 副本自
     #172 起已经不可信。替身缺这一列就不再等价于真行。
     """
 
-    def __init__(self, *, metas: dict[str, dict], rows: list[tuple]) -> None:
+    def __init__(
+        self,
+        *,
+        metas: dict[str, dict],
+        rows: list[tuple],
+        parent_rows: list[tuple] | None = None,
+        neighbor_rows: list[tuple] | None = None,
+    ) -> None:
         self.metas = metas
         self.rows = rows
+        self.parent_rows = parent_rows
+        self.neighbor_rows = neighbor_rows
         self.calls = 0
-        # 按调用顺序记下 SQL 文本：需要断言「这一次查的是什么」时（如不折叠分支）用它。
+        # 按调用顺序记下 SQL 文本：需要断言「这一次查的是什么」时用它。
         self.statements: list[str] = []
 
-    def execute(self, _statement: Any) -> Any:
+    def execute(self, statement: Any) -> Any:
         self.calls += 1
+        self.statements.append(str(statement))
         if self.calls == 1:
             return _Rows(
                 [
@@ -80,8 +90,16 @@ class _Session:
                 ]
             )
         if self.calls == 2:
+            if not self.rows and self.neighbor_rows is not None:
+                return _Rows(self.neighbor_rows)
             return _Rows(self.rows)
-        raise AssertionError("折叠路径不该再查第三次：meta 已经查过一次了")
+        if self.calls == 3 and self.parent_rows is not None:
+            return _Rows(self.parent_rows)
+        if self.calls == 3 and self.neighbor_rows is not None:
+            return _Rows(self.neighbor_rows)
+        if self.calls == 4 and self.parent_rows is not None and self.neighbor_rows is not None:
+            return _Rows(self.neighbor_rows)
+        raise AssertionError(f"折叠路径不该再查第 {self.calls} 次")
 
 
 def _run(session: _Session, chunks: list[dict], **kwargs) -> list[dict]:
@@ -147,7 +165,7 @@ def test_two_hits_in_one_unit_occupy_one_slot() -> None:
     assert len(results) == 1
     assert results[0]["chunk_id"] == "c-1", "代表片是分最高的那片"
     assert results[0]["section_id"] == UNIT_A, "身份是节，不是片"
-    assert results[0]["expansion"] == "neighbors", "命中两片给覆盖窗口（第 16 步 #207），不再整节"
+    assert results[0]["expansion"] == "parent", "叶子节段完整交付（#236）"
     assert results[0]["source_chunk_ids"] == ["c-1", "c-2"]
     assert results[0]["content"] == "第零片。\n\n第一片。\n\n第二片。"
     assert results[0]["page"] == 3 and results[0]["doc_version"] == 1
@@ -165,12 +183,8 @@ def test_collapsed_result_has_no_parent_or_table_field() -> None:
     assert "table_context" not in results[0]
 
 
-def test_single_hit_gets_the_neighbour_window() -> None:
-    """只命中一片时给「该片 + 前后各一片」。
-
-    刻意用**五片**：三片的节里「前后各一片」正好等于整节，两个断言会同时通过，
-    写成 always-whole-section 也能骗过测试。
-    """
+def test_single_hit_in_leaf_section_delivers_whole_section_part() -> None:
+    """叶子节段内命中一片时完整交付该节段，不丢弃同段其余片（#236）。"""
 
     session = _Session(
         metas={"c-2": _meta(HEAD_A)},
@@ -185,10 +199,8 @@ def test_single_hit_gets_the_neighbour_window() -> None:
 
     results = _run(session, [_chunk("c-2", "第二片。", 0.9)])
 
-    assert results[0]["expansion"] == "neighbors"
-    assert results[0]["content"] == "第一片。\n\n第二片。\n\n第三片。"
-    assert "第零片" not in results[0]["content"], "窗口外的不该给"
-    assert "第四片" not in results[0]["content"]
+    assert results[0]["expansion"] == "parent"
+    assert results[0]["content"] == "第零片。\n\n第一片。\n\n第二片。\n\n第三片。\n\n第四片。"
 
 
 def test_rows_of_one_table_occupy_one_slot() -> None:
@@ -289,3 +301,141 @@ def test_overfetch_factor_is_a_constant_not_a_knob() -> None:
     """over-fetch 因子写死：15 道题的样本量下，可调旋钮必然被调成过拟合值。"""
 
     assert OVERFETCH_FACTOR == 3
+
+
+# ─────────────────────────────────────── 叶子节 Small-to-Big 回归（#236）
+
+
+def test_multi_h3_under_one_h2_never_overwrites_or_leaks_sibling() -> None:
+    """同一 h2 下含两个 h3，命中第一个 h3 时必须返回第一个 h3 且绝不混入第二个 h3。"""
+
+    head_h3_1 = "指南 > 上架 > 机架款"
+    head_h3_2 = "指南 > 上架 > 壁挂款"
+    # 模拟旧 Bug 现场：即便数据库返回行里同时带出两个 h3，装配层也绝不能让后一 h3 覆盖前一 h3。
+    session = _Session(
+        metas={"h3-1a": _meta(head_h3_1)},
+        rows=[
+            _row(1, "机架款第一片。", "h3-1a", head_h3_1),
+            _row(2, "机架款第二片。", "h3-1b", head_h3_1),
+            _row(3, "壁挂款正文。", "h3-2a", head_h3_2),
+        ],
+        parent_rows=[],
+    )
+
+    results = _run(session, [_chunk("h3-1a", "机架款第一片。", 0.95)])
+
+    assert len(results) == 1
+    assert results[0]["heading_path"] == head_h3_1
+    assert results[0]["section_id"] == result_collapse.unit_id_of(head_h3_1)
+    assert "机架款第一片。" in results[0]["content"]
+    assert "机架款第二片。" in results[0]["content"]
+    assert "壁挂款" not in results[0]["content"]
+    # 单元查询必须精确匹配，不得用 LIKE 前缀把兄弟 h3 拉出来。
+    assert "LIKE" not in session.statements[1]
+
+
+def test_rows_with_same_unit_key_accumulate_instead_of_overwriting() -> None:
+    """规范化后落入同一 (doc, unit_id, section_part) 的多批行必须按 chunk_index 累积，绝不覆盖。"""
+
+    head_norm = "指南 > 上架 > 机架款"
+    head_spaced = "指南  >  上架  >  机架款"
+    session = _Session(
+        metas={"c-1": _meta(head_norm)},
+        rows=[
+            _row(2, "第二片。", "c-2", head_spaced),
+            _row(0, "第零片。", "c-0", head_norm),
+            _row(1, "第一片。", "c-1", head_norm),
+        ],
+        parent_rows=[],
+    )
+
+    results = _run(session, [_chunk("c-1", "第一片。", 0.9)])
+
+    assert results[0]["content"] == "第零片。\n\n第一片。\n\n第二片。"
+
+
+def test_oversized_h3_multiple_section_parts_stay_independent() -> None:
+    """超长 h3 切为多个 section_part 后，分别命中时互不覆盖、均完整交付。"""
+
+    head_h3 = "指南 > 上架 > 机架款"
+    session = _Session(
+        metas={
+            "p0-1": _meta(head_h3, section_part=0),
+            "p1-1": _meta(head_h3, section_part=1),
+        },
+        rows=[
+            _row(0, "第零段片一。", "p0-0", head_h3, section_part=0),
+            _row(1, "第零段片二。", "p0-1", head_h3, section_part=0),
+            _row(2, "第一段片一。", "p1-0", head_h3, section_part=1),
+            _row(3, "第一段片二。", "p1-1", head_h3, section_part=1),
+        ],
+        parent_rows=[],
+    )
+    chunks = [_chunk("p0-1", "第零段片二。", 0.92), _chunk("p1-1", "第一段片二。", 0.85)]
+
+    results = _run(session, chunks)
+
+    assert len(results) == 2
+    assert [r["section_part"] for r in results] == [0, 1]
+    assert results[0]["content"] == "第零段片一。\n\n第零段片二。"
+    assert results[1]["content"] == "第一段片一。\n\n第一段片二。"
+
+
+def test_h3_hit_prepends_parent_h2_intro_and_respects_budget_priority() -> None:
+    """命中 h3 时自动回查父 h2 引言并前置；超预算时先裁父引言，绝不裁命中片。"""
+
+    head_h2 = "指南 > 上架"
+    head_h3 = "指南 > 上架 > 机架款"
+    session = _Session(
+        metas={"h3-1": _meta(head_h3)},
+        rows=[
+            _row(1, "机架款命中片。", "h3-1", head_h3),
+            _row(2, "机架款同节片。", "h3-2", head_h3),
+        ],
+        parent_rows=[(DOC, head_h2, 0, "父级上架通用引言。")],
+    )
+
+    results = _run(session, [_chunk("h3-1", "机架款命中片。", 0.9)], max_unit_chars=200)
+
+    assert len(results) == 1
+    assert results[0]["heading_path"] == head_h3
+    assert results[0]["content"] == "父级上架通用引言。\n\n机架款命中片。\n\n机架款同节片。"
+    assert results[0]["truncated"] is False
+
+    # 预算收紧到刚好只够本节两片（16 字）：省略父引言，完整保住本节两片。
+    session_tight = _Session(
+        metas={"h3-1": _meta(head_h3)},
+        rows=[
+            _row(1, "机架款命中片。", "h3-1", head_h3),
+            _row(2, "机架款同节片。", "h3-2", head_h3),
+        ],
+        parent_rows=[(DOC, head_h2, 0, "父级上架通用引言。")],
+    )
+    tight = _run(session_tight, [_chunk("h3-1", "机架款命中片。", 0.9)], max_unit_chars=16)
+    assert tight[0]["content"] == "机架款命中片。\n\n机架款同节片。"
+    assert tight[0]["truncated"] is True
+
+
+def test_untitled_size_chunk_expands_via_plus_minus_one_neighbor_window() -> None:
+    """无标题 / size 固定切块在开启折叠时，走 ±1 邻居滑动窗口扩展并受预算限制。"""
+
+    session = _Session(
+        metas={"c-2": _meta("", chunk_index=2, split_strategy="size")},
+        rows=[],
+        neighbor_rows=[
+            (DOC, 1, "上一片内容。", "c-1"),
+            (DOC, 2, "命中片内容。", "c-2"),
+            (DOC, 3, "下一片内容。", "c-3"),
+        ],
+    )
+
+    results = _run(session, [_chunk("c-2", "命中片内容。", 0.9)])
+
+    assert len(results) == 1
+    assert results[0]["expansion"] == "neighbors"
+    assert results[0]["section_id"] is None
+    assert results[0]["heading_path"] is None
+    assert results[0]["content"] == "上一片内容。\n\n命中片内容。\n\n下一片内容。"
+    # 邻居查询必须带当前稿与当前代过滤。
+    assert "chunks.doc_version = documents.current_version" in session.statements[1]
+    assert "chunks.generation = documents.current_index_generation" in session.statements[1]
