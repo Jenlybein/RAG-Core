@@ -1949,6 +1949,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="跑全量并写 eval/reports/t165/")
     run.add_argument("--groups", nargs="+", default=list(ALL_GROUPS), choices=list(ALL_GROUPS))
     run.add_argument("--out-dir", default=str(REPORT_DIR), help="产物目录")
+    run.add_argument("--suite-r", action="store_true", help="委托统一评测引擎执行 Suite R")
 
     recompute = subparsers.add_parser(
         "recompute", help="按当前口径重算已有产物的指标并重出报告（0 次模型调用）"
@@ -1977,6 +1978,15 @@ def _recompute(out_dir: Path) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "run" and getattr(args, "suite_r", False):
+        from app.eval.cli import main as eval_cli_main
+
+        conditions = ",".join(g for g in args.groups if g in ("A", "B", "C")) or "A,B,C"
+        return int(
+            eval_cli_main(
+                ["run-suite-r", "--conditions", conditions, "--output-dir", str(args.out_dir)]
+            )
+        )
     out_dir = Path(args.out_dir)
     if sys.platform == "win32" and args.command == "run":
         # psycopg 的异步连接在 Windows 的缺省 Proactor 循环上跑不起来（第一条查询就
