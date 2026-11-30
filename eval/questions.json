@@ -32,13 +32,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）",
+          "start": 305,
+          "end": 600
         }
       ],
       "note": "精确编号题。标题里没有编号（编号只在正文），所以向量只能靠正文里那串字去分辨 E1024 与 E1025——而两节正文 90% 相同。"
@@ -50,13 +54,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）",
+          "start": 305,
+          "end": 600
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         }
       ],
       "note": "陷阱对的另一半：问 E1025 时看会不会把 E1024 排第一。exact_hit@1 就是为这一题设的。"
@@ -68,7 +76,9 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 回调与签名类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 回调与签名类错误（一）",
+          "start": 3649,
+          "end": 3839
         }
       ],
       "note": "精确编号题，编号族不同（E3xxx），且同族还有五个极易混淆的签名类错误。"
@@ -80,7 +90,9 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）",
+          "start": 2441,
+          "end": 2661
         }
       ],
       "note": "精确编号题。同族六节都在讲配额，向量很难只凭语义把「分钟级」那节挑出来。"
@@ -92,7 +104,9 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 存储与介质类告警（一）"
+          "heading_path": "售后故障与错误码速查 > 存储与介质类告警（一）",
+          "start": 4795,
+          "end": 4967
         }
       ],
       "note": "编号族换成 W 开头，且问句是「要不要紧」这种非标准问法；考编号仍是检索键。"
@@ -104,7 +118,9 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "型号题。XR-2000 是 XR-2000 Pro 的前缀，召回标准款规格就是答错（4 个 vs 6 个）。"
@@ -116,7 +132,9 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "note": "型号题。三款里只有机架款有万兆光口，考「后缀差异改变答案」。"
@@ -128,7 +146,9 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "型号题的反向陷阱：不能因为问句里出现 XR-2000 就召回 Pro 那一节（64 vs 256）。"
@@ -140,7 +160,9 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）",
+          "start": 2441,
+          "end": 2661
         }
       ],
       "note": "口语题。文档写「限流」，问句说「限速」；目标节正文里写明了「现场口语常称限速」这个映射。"
@@ -152,7 +174,9 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 人员背景审查"
+          "heading_path": "安全合规与审计说明 > 人员背景审查",
+          "start": 3144,
+          "end": 3349
         }
       ],
       "note": "口语 + 简称：语料里只写「背景调查」，从不出现「背调」。关键词一路必漏，语义一路应当能补。"
@@ -164,7 +188,9 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 夜间批量掉线复盘"
+          "heading_path": "值班处置手册 > 夜间批量掉线复盘",
+          "start": 920,
+          "end": 1085
         }
       ],
       "note": "口语题，且答案在运维库而不是支持库：考「用户描述」到「运维术语（夜间批量掉线）」的跨库语义跳跃。"
@@ -176,7 +202,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         }
       ],
       "note": "同义词题。语料写「退款」，问句用「退钱」；同篇还有「押金退还」（1 个工作日）作为真实竞争者。"
@@ -188,7 +216,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款申请入口"
+          "heading_path": "退款与售后受理规则 > 退款申请入口",
+          "start": 665,
+          "end": 812
         }
       ],
       "note": "同义词题。问句用「退还货款」，文档标题是「退款申请入口」；计费文档里的「退费申请流程」是另一条线（退到余额），是刻意设置的干扰项。"
@@ -200,7 +230,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款适用范围"
+          "heading_path": "退款与售后受理规则 > 退款适用范围",
+          "start": 13,
+          "end": 171
         }
       ],
       "note": "同义词题。问句用「货款」，文档写「退款」；计费文档里的「退费」是另一条线（退到余额），是刻意设置的干扰项。"
@@ -212,7 +244,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 换货流程"
+          "heading_path": "退款与售后受理规则 > 换货流程",
+          "start": 2269,
+          "end": 2415
         }
       ],
       "note": "同义词 + 口语。语料写「换货」，问句说「换一台」；同篇还有维修、以旧换新两节作为竞争者。"
@@ -224,11 +258,15 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         },
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 证书轮换操作步骤"
+          "heading_path": "值班处置手册 > 证书轮换操作步骤",
+          "start": 761,
+          "end": 918
         }
       ],
       "note": "跨章节：现象与入口在错误码节，四步流程与「不重启平台入口」在运维手册。两节都要进 top-5。"
@@ -240,11 +278,15 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         },
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 配件兼容性（一）"
+          "heading_path": "终端型号与配件指南 > 配件兼容性（一）",
+          "start": 2746,
+          "end": 2915
         }
       ],
       "note": "跨章节：Pro 规格节说明「唯一不能互换的是电源适配器」，配件兼容节给出通用规则。两节都要进 top-5。"
@@ -256,11 +298,15 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 告警分级与响应时限"
+          "heading_path": "值班处置手册 > 告警分级与响应时限",
+          "start": 150,
+          "end": 310
         },
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 升级与通报路径"
+          "heading_path": "值班处置手册 > 升级与通报路径",
+          "start": 312,
+          "end": 478
         }
       ],
       "note": "跨章节：时限在一节、升级对象与动作在另一节。只召回其中一节算部分命中。"
@@ -272,11 +318,15 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         },
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款申请入口"
+          "heading_path": "退款与售后受理规则 > 退款申请入口",
+          "start": 665,
+          "end": 812
         }
       ],
       "note": "跨章节：时限与入口在相邻两节，且同篇还有「审核时限」「押金退还」两个时间数字作为干扰。"
@@ -309,7 +359,9 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 内部专项计划（一）"
+          "heading_path": "安全合规与审计说明 > 内部专项计划（一）",
+          "start": 2824,
+          "end": 2987
         }
       ],
       "note": "罕见词盲区：PRJ-4K7T2M 是嵌入模型没见过的随机串，语义上没有任何线索，只能靠字面。"
@@ -321,7 +373,9 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 内部专项计划（二）"
+          "heading_path": "安全合规与审计说明 > 内部专项计划（二）",
+          "start": 2989,
+          "end": 3142
         }
       ],
       "note": "罕见词盲区的对照题：两个随机串只差几个字符，且两节结构相似（目标 / 验收标准）。"
@@ -333,13 +387,17 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 固件签名核对（一）"
+          "heading_path": "安全合规与审计说明 > 固件签名核对（一）",
+          "start": 3701,
+          "end": 4028
         }
       ],
       "trap": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 固件签名核对（二）"
+          "heading_path": "安全合规与审计说明 > 固件签名核对（二）",
+          "start": 4030,
+          "end": 4357
         }
       ],
       "note": "纯哈希串。两片正文逐字相同、只有摘要不同——这是「向量分不开的是内容近邻，不是标识符本身」的直接实验：内容一模一样时向量只能靠那串没见过的十六进制，而它恰好是嵌入模型最没把握的东西。"
@@ -351,7 +409,9 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 隐患整改编号规则"
+          "heading_path": "安全合规与审计说明 > 隐患整改编号规则",
+          "start": 4568,
+          "end": 4795
         }
       ],
       "note": "中文与字母数字混排、中间带连字符的编号。IK 会把「隐患-2026-0417-A」切成两段（隐患 / 2026-0417-a），所以关键词一路要么命中整串、要么只命中「隐患」——后者是典型的单常见词噪声，正好考 minimum_should_match。"
@@ -363,13 +423,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（三）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（三）",
+          "start": 602,
+          "end": 906
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（二）",
+          "start": 305,
+          "end": 600
         }
       ],
       "note": "同族八节正文 90% 相同，靠 certificate name mismatch 这串字分辨。"
@@ -381,13 +445,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（四）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（四）",
+          "start": 908,
+          "end": 1215
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         }
       ],
       "note": "缺中间证书。与「证书过期」语义接近，容易串到（一）。"
@@ -399,13 +467,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（六）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（六）",
+          "start": 1527,
+          "end": 1823
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（四）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（四）",
+          "start": 908,
+          "end": 1215
         }
       ],
       "note": "「链太长」与「链不完整」是相反方向，考细分。"
@@ -417,13 +489,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（七）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（七）",
+          "start": 1825,
+          "end": 2132
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（五）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（五）",
+          "start": 1217,
+          "end": 1525
         }
       ],
       "note": "处置是先升级固件，不是续期——与同族其它节的最简答案不同。"
@@ -435,13 +511,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（八）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（八）",
+          "start": 2134,
+          "end": 2439
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         }
       ],
       "note": "末位章节，与首节距离最远，考长文档内的精确命中。"
@@ -453,13 +533,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（二）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（二）",
+          "start": 2663,
+          "end": 2860
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）",
+          "start": 2441,
+          "end": 2661
         }
       ],
       "note": "限流族六节结构一致只有编号与结论不同。"
@@ -471,13 +555,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（四）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（四）",
+          "start": 3054,
+          "end": 3247
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（一）",
+          "start": 2441,
+          "end": 2661
         }
       ],
       "note": "「每日上限」与「分钟级限流」结论不同（查重复投递 vs 加退避）。"
@@ -489,13 +577,17 @@
       "relevant": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（六）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（六）",
+          "start": 3448,
+          "end": 3647
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（五）"
+          "heading_path": "售后故障与错误码速查 > 配额与限流类错误（五）",
+          "start": 3249,
+          "end": 3446
         }
       ],
       "note": "结论是申请独立配额，与同族「加退避」不同。"
@@ -507,13 +599,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "三款章节都以「面向…」开头，只有标准款自称「上一代主力机型」。"
@@ -525,13 +621,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "「外观一致但内部不同」只在增强款一节写明。"
@@ -543,13 +643,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "trap": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 端口定义"
+          "heading_path": "产品规格说明书 > 端口定义",
+          "start": 303,
+          "end": 435
         }
       ],
       "note": "答案是「另配、不附带」，考否定细节而非型号参数本身。"
@@ -561,13 +665,17 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 保修范围"
+          "heading_path": "退款与售后受理规则 > 保修范围",
+          "start": 2816,
+          "end": 2951
         }
       ],
       "trap": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 换货流程"
+          "heading_path": "退款与售后受理规则 > 换货流程",
+          "start": 2269,
+          "end": 2415
         }
       ],
       "note": "同一节里三条规则并列：整机新算、换货重新算、维修沿用原期。"
@@ -579,7 +687,9 @@
       "relevant": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 性能指标（一）吞吐"
+          "heading_path": "产品规格说明书 > 性能指标（一）吞吐",
+          "start": 2567,
+          "end": 2709
         }
       ],
       "note": "900 Mbps。同节还有开启 VPN / QoS 的衰减比例。"
@@ -591,7 +701,9 @@
       "relevant": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 性能指标（二）并发会话"
+          "heading_path": "产品规格说明书 > 性能指标（二）并发会话",
+          "start": 2711,
+          "end": 2847
         }
       ],
       "note": "10 万条。三款容量在同一句里并列，考能否定位到增强款那一档。"
@@ -603,7 +715,9 @@
       "relevant": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 性能指标（二）并发会话"
+          "heading_path": "产品规格说明书 > 性能指标（二）并发会话",
+          "start": 2711,
+          "end": 2847
         }
       ],
       "note": "300 秒，且 TCP 与 UDP 分别计时。"
@@ -615,7 +729,9 @@
       "relevant": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 尺寸与重量（标准款）"
+          "heading_path": "产品规格说明书 > 尺寸与重量（标准款）",
+          "start": 724,
+          "end": 853
         }
       ],
       "note": "160×110×30 毫米、420 克；与机架款一节同构。"
@@ -627,7 +743,9 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 日志留存"
+          "heading_path": "安全合规与审计说明 > 日志留存",
+          "start": 948,
+          "end": 1071
         }
       ],
       "note": "12 个月。同节并列访问日志 6 个月、调试日志 7 天，考第几档。"
@@ -639,7 +757,9 @@
       "relevant": [
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更审批"
+          "heading_path": "发布与变更管理规范 > 变更审批",
+          "start": 268,
+          "end": 377
         }
       ],
       "note": "12 个月，与审计日志的 12 个月数字相同但归属不同文档。"
@@ -651,7 +771,9 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 告警分级与响应时限"
+          "heading_path": "值班处置手册 > 告警分级与响应时限",
+          "start": 150,
+          "end": 310
         }
       ],
       "note": "30 分钟。P1 是 15 分钟，两级并列。"
@@ -663,7 +785,9 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 配件兼容性（一）"
+          "heading_path": "终端型号与配件指南 > 配件兼容性（一）",
+          "start": 2746,
+          "end": 2915
         }
       ],
       "note": "三条规则里只有电源适配器不能混用，网线与壁挂件反而通用。"
@@ -675,7 +799,9 @@
       "relevant": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 蜂窝与备份链路"
+          "heading_path": "产品规格说明书 > 蜂窝与备份链路",
+          "start": 2155,
+          "end": 2284
         }
       ],
       "note": "答案是「视频类大流量业务」，同节只说承载管理与关键业务。"
@@ -687,7 +813,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 保修范围"
+          "heading_path": "退款与售后受理规则 > 保修范围",
+          "start": 2816,
+          "end": 2951
         }
       ],
       "note": "进水、跌落、私自拆机、电压误接四项排除。"
@@ -699,7 +827,9 @@
       "relevant": [
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更分级"
+          "heading_path": "发布与变更管理规范 > 变更分级",
+          "start": 135,
+          "end": 266
         }
       ],
       "note": "三级由值班确认、四级自助；一二级才要审批。"
@@ -711,7 +841,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         }
       ],
       "note": "「退回来」对「到账」，且要区分到账从执行日算而非申请日。"
@@ -723,7 +855,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 维修流程"
+          "heading_path": "退款与售后受理规则 > 维修流程",
+          "start": 2417,
+          "end": 2555
         }
       ],
       "note": "「寄回去修」对「寄修」，前置动作是导出配置并解绑。"
@@ -735,7 +869,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 押金退还"
+          "heading_path": "退款与售后受理规则 > 押金退还",
+          "start": 1241,
+          "end": 1367
         }
       ],
       "note": "押金退还不走退款审核队列，由资产部门处理。"
@@ -747,7 +883,9 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 以旧换新"
+          "heading_path": "退款与售后受理规则 > 以旧换新",
+          "start": 2557,
+          "end": 2685
         }
       ],
       "note": "「抵钱」对「估价抵扣」，且不产生现金退款。"
@@ -759,7 +897,9 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 磁盘写满应急处置"
+          "heading_path": "值班处置手册 > 磁盘写满应急处置",
+          "start": 1087,
+          "end": 1232
         }
       ],
       "note": "「救急」对「应急处置」，且要点是先清导出文件与滚动日志。"
@@ -771,7 +911,9 @@
       "relevant": [
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更分级"
+          "heading_path": "发布与变更管理规范 > 变更分级",
+          "start": 135,
+          "end": 266
         }
       ],
       "note": "答案是「一级变更需双人复核」，需要把口语映射到变更分级。"
@@ -783,7 +925,9 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 消息队列积压"
+          "heading_path": "值班处置手册 > 消息队列积压",
+          "start": 3030,
+          "end": 3145
         }
       ],
       "note": "先分容量问题还是消费者问题，且不能清空队列。"
@@ -795,7 +939,9 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 缓存击穿与降级"
+          "heading_path": "值班处置手册 > 缓存击穿与降级",
+          "start": 3147,
+          "end": 3267
         }
       ],
       "note": "「不生效 + 数据库压力」指向缓存击穿，要分热点键过期与实例故障。"
@@ -807,11 +953,15 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 密钥轮换"
+          "heading_path": "安全合规与审计说明 > 密钥轮换",
+          "start": 296,
+          "end": 432
         },
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 证书轮换操作步骤"
+          "heading_path": "值班处置手册 > 证书轮换操作步骤",
+          "start": 761,
+          "end": 918
         }
       ],
       "note": "周期在安全文档、操作与灰度比例在值班手册，两节都要。"
@@ -823,11 +973,15 @@
       "relevant": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         },
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账异常排查"
+          "heading_path": "退款与售后受理规则 > 退款到账异常排查",
+          "start": 3500,
+          "end": 3646
         }
       ],
       "note": "先说承诺时效，再说四步排查，同一文档两节。"
@@ -839,11 +993,15 @@
       "relevant": [
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更窗口"
+          "heading_path": "发布与变更管理规范 > 变更窗口",
+          "start": 625,
+          "end": 742
         },
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更后验证"
+          "heading_path": "发布与变更管理规范 > 变更后验证",
+          "start": 2228,
+          "end": 2338
         }
       ],
       "note": "窗口时间与验证三层分别在两节。"
@@ -855,11 +1013,15 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 设备离线批量排查"
+          "heading_path": "值班处置手册 > 设备离线批量排查",
+          "start": 1968,
+          "end": 2118
         },
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 升级与通报路径"
+          "heading_path": "值班处置手册 > 升级与通报路径",
+          "start": 312,
+          "end": 478
         }
       ],
       "note": "排查顺序与升级阈值分属两节。"
@@ -892,13 +1054,17 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 固件签名核对（二）"
+          "heading_path": "安全合规与审计说明 > 固件签名核对（二）",
+          "start": 4030,
+          "end": 4357
         }
       ],
       "trap": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 固件签名核对（一）"
+          "heading_path": "安全合规与审计说明 > 固件签名核对（一）",
+          "start": 3701,
+          "end": 4028
         }
       ],
       "note": "与（一）的 sha256:9f2a… 只差前缀，考长串精确匹配。"
@@ -910,13 +1076,17 @@
       "relevant": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 内部专项计划（二）"
+          "heading_path": "安全合规与审计说明 > 内部专项计划（二）",
+          "start": 2989,
+          "end": 3142
         }
       ],
       "trap": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 内部专项计划（一）"
+          "heading_path": "安全合规与审计说明 > 内部专项计划（一）",
+          "start": 2824,
+          "end": 2987
         }
       ],
       "note": "与 PRJ-4K7T2M 编号形状一致，靠字母数字区分。"
@@ -928,13 +1098,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "512 台。与 XR-2000 / XR-2000 Pro 的 64 / 256 并列。"
@@ -946,13 +1120,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "2 GB。增强款 4 GB、机架款 16 GB。"
@@ -964,13 +1142,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "标准款只有 Wi-Fi 5；考「哪个型号具备」而不是「参数是多少」。"
@@ -982,7 +1164,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 计费周期"
+          "heading_path": "计费与账务政策 > 计费周期",
+          "start": 144,
+          "end": 271
         }
       ],
       "note": "次月 3 日。同节还有出账后 5 个工作日内扣款。"
@@ -994,7 +1178,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 发票开具时限"
+          "heading_path": "计费与账务政策 > 发票开具时限",
+          "start": 1563,
+          "end": 1668
         }
       ],
       "note": "5 个工作日。与「出账后 5 个工作日扣款」是同一数字、不同含义。"
@@ -1006,7 +1192,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 抵扣券使用"
+          "heading_path": "计费与账务政策 > 抵扣券使用",
+          "start": 1214,
+          "end": 1331
         }
       ],
       "note": "不找零、不兑现、不叠加，单笔只能用一张。"
@@ -1018,7 +1206,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 退费申请流程"
+          "heading_path": "计费与账务政策 > 退费申请流程",
+          "start": 948,
+          "end": 1074
         }
       ],
       "note": "「取现」对「提现」，退费只进账户余额，提现要单独申请。"
@@ -1030,7 +1220,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 欠费与停机"
+          "heading_path": "计费与账务政策 > 欠费与停机",
+          "start": 1784,
+          "end": 1913
         }
       ],
       "note": "账单到期后 7 天标欠费、欠费后 3 天停机、停机保留 15 天，三个数字要分清。"
@@ -1042,13 +1234,17 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 退费与退款的区别"
+          "heading_path": "计费与账务政策 > 退费与退款的区别",
+          "start": 1076,
+          "end": 1212
         }
       ],
       "trap": [
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         }
       ],
       "note": "退费进余额、退款回原渠道；两个词在语料里高频混用，专设一节辨析。"
@@ -1060,7 +1256,9 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 套餐变更"
+          "heading_path": "计费与账务政策 > 套餐变更",
+          "start": 550,
+          "end": 672
         }
       ],
       "note": "升配即时生效补差价，降配下个周期生效且当期不退——同一节里两个相反规则。"
@@ -1072,11 +1270,15 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 计费争议"
+          "heading_path": "计费与账务政策 > 计费争议",
+          "start": 2240,
+          "end": 2360
         },
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 账单出账时间"
+          "heading_path": "计费与账务政策 > 账单出账时间",
+          "start": 2496,
+          "end": 2614
         }
       ],
       "note": "争议时限与出账时间分属两节，缺一节就答不全。"
@@ -1088,7 +1290,9 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 整机指导价"
+          "heading_path": "价格与折扣对照表 > 整机指导价",
+          "start": 12,
+          "end": 324
         }
       ],
       "note": "9600 元。三款指导价在同一张表里，且都有套装价干扰。"
@@ -1100,7 +1304,9 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 配件价格"
+          "heading_path": "价格与折扣对照表 > 配件价格",
+          "start": 423,
+          "end": 710
         }
       ],
       "note": "1180 元。同表还有千兆光模块 320 元，是两个不同配件。"
@@ -1112,7 +1318,9 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 阶梯折扣"
+          "heading_path": "价格与折扣对照表 > 阶梯折扣",
+          "start": 797,
+          "end": 997
         }
       ],
       "note": "9 折。阶梯表五档相邻，60 台落在 50-199 档，容易串到相邻档。"
@@ -1124,7 +1332,9 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 阶梯折扣"
+          "heading_path": "价格与折扣对照表 > 阶梯折扣",
+          "start": 797,
+          "end": 997
         }
       ],
       "note": "互斥，系统自动取更优的一种。"
@@ -1136,7 +1346,9 @@
       "relevant": [
         {
           "document": "sla_terms",
-          "heading_path": "服务等级协议条款 > 可用性承诺"
+          "heading_path": "服务等级协议条款 > 可用性承诺",
+          "start": 159,
+          "end": 302
         }
       ],
       "note": "99.9%。四档并列，且赔偿比例与档位一一对应。"
@@ -1148,13 +1360,17 @@
       "relevant": [
         {
           "document": "sla_terms",
-          "heading_path": "服务等级协议条款 > 常见争议"
+          "heading_path": "服务等级协议条款 > 常见争议",
+          "start": 1196,
+          "end": 1366
         }
       ],
       "trap": [
         {
           "document": "sla_terms",
-          "heading_path": "服务等级协议条款 > 可用性承诺"
+          "heading_path": "服务等级协议条款 > 可用性承诺",
+          "start": 159,
+          "end": 302
         }
       ],
       "note": "判据是「有没有提前 48 小时通知」，不是维护本身。这条只写在争议一节。"
@@ -1166,7 +1382,9 @@
       "relevant": [
         {
           "document": "sla_terms",
-          "heading_path": "服务等级协议条款 > 免责情形"
+          "heading_path": "服务等级协议条款 > 免责情形",
+          "start": 901,
+          "end": 1042
         }
       ],
       "note": "六类免责情形，与「可用性承诺」一节的排除项互补。"
@@ -1178,7 +1396,9 @@
       "relevant": [
         {
           "document": "faq_short",
-          "heading_path": "高频问答速查 > 设备与网络"
+          "heading_path": "高频问答速查 > 设备与网络",
+          "start": 539,
+          "end": 719
         }
       ],
       "note": "FAQ 每节五问，问题都短，考「短问句在长文档里怎么被召回」。"
@@ -1190,7 +1410,9 @@
       "relevant": [
         {
           "document": "faq_short",
-          "heading_path": "高频问答速查 > 下单与发货"
+          "heading_path": "高频问答速查 > 下单与发货",
+          "start": 10,
+          "end": 182
         }
       ],
       "note": "「货到再付钱」对「货到付款」，且答案是「对公可申请、个人不支持」。"
@@ -1202,7 +1424,9 @@
       "relevant": [
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 影响范围"
+          "heading_path": "故障复盘报告 > 影响范围",
+          "start": 472,
+          "end": 632
         }
       ],
       "note": "2300 台、占 18%。与摘要里的「约 2300 台」呼应，需区分峰值与总数。"
@@ -1214,11 +1438,15 @@
       "relevant": [
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 改进项与负责人"
+          "heading_path": "故障复盘报告 > 改进项与负责人",
+          "start": 1044,
+          "end": 1314
         },
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 根因分析"
+          "heading_path": "故障复盘报告 > 根因分析",
+          "start": 634,
+          "end": 857
         }
       ],
       "note": "改进项在表格里、动机在根因一节，两节合起来才是完整答案。"
@@ -1230,13 +1458,17 @@
       "relevant": [
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 根因分析"
+          "heading_path": "故障复盘报告 > 根因分析",
+          "start": 634,
+          "end": 857
         }
       ],
       "trap": [
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 事件摘要"
+          "heading_path": "故障复盘报告 > 事件摘要",
+          "start": 10,
+          "end": 180
         }
       ],
       "note": "根因一节点明「只做了临时扩容、没有形成机制」，是本次复发的直接教训。"
@@ -1248,13 +1480,17 @@
       "relevant": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v5.1.0（上一版）"
+          "heading_path": "版本发布说明 > v5.1.0（上一版）",
+          "start": 414,
+          "end": 604
         }
       ],
       "trap": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v5.2.0（当前版本）"
+          "heading_path": "版本发布说明 > v5.2.0（当前版本）",
+          "start": 201,
+          "end": 412
         }
       ],
       "note": "v5.1.0。当前版是 v5.2.0，容易答成「当前版本」。"
@@ -1266,13 +1502,17 @@
       "relevant": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v5.1.0（上一版）"
+          "heading_path": "版本发布说明 > v5.1.0（上一版）",
+          "start": 414,
+          "end": 604
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "明确写「标准款在 5.1.0 之后仍然不支持」，与「整机规格」一节互证。"
@@ -1284,13 +1524,17 @@
       "relevant": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v5.2.0（当前版本）"
+          "heading_path": "版本发布说明 > v5.2.0（当前版本）",
+          "start": 201,
+          "end": 412
         }
       ],
       "trap": [
         {
           "document": "product_spec",
-          "heading_path": "产品规格说明书 > 性能指标（二）并发会话"
+          "heading_path": "产品规格说明书 > 性能指标（二）并发会话",
+          "start": 2711,
+          "end": 2847
         }
       ],
       "note": "240 秒。product_spec 里写的是默认 300 秒，两处数字不同——考「哪个是最新的」。"
@@ -1302,13 +1546,17 @@
       "relevant": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > 升级路径与兼容性"
+          "heading_path": "版本发布说明 > 升级路径与兼容性",
+          "start": 997,
+          "end": 1174
         }
       ],
       "trap": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v4.x 与 v5.x 的差异"
+          "heading_path": "版本发布说明 > v4.x 与 v5.x 的差异",
+          "start": 710,
+          "end": 901
         }
       ],
       "note": "不能，必须先升 v5.0.0 过渡版本；且跨大版本升级会清空自定义配置。"
@@ -1320,7 +1568,9 @@
       "relevant": [
         {
           "document": "onboarding",
-          "heading_path": "新员工入职与权限指引 > 账号开通清单"
+          "heading_path": "新员工入职与权限指引 > 账号开通清单",
+          "start": 161,
+          "end": 403
         }
       ],
       "note": "团队负责人。六项账号的审批人各不相同，只有第 1 项无需审批。"
@@ -1332,7 +1582,9 @@
       "relevant": [
         {
           "document": "onboarding",
-          "heading_path": "新员工入职与权限指引 > 常见问题"
+          "heading_path": "新员工入职与权限指引 > 常见问题",
+          "start": 898,
+          "end": 1091
         }
       ],
       "note": "不能，实习期只能拿只读。这条只在 FAQ 一节里。"
@@ -1344,11 +1596,15 @@
       "relevant": [
         {
           "document": "onboarding",
-          "heading_path": "新员工入职与权限指引 > 转正与考核"
+          "heading_path": "新员工入职与权限指引 > 转正与考核",
+          "start": 1093,
+          "end": 1222
         },
         {
           "document": "onboarding",
-          "heading_path": "新员工入职与权限指引 > 权限申请流程"
+          "heading_path": "新员工入职与权限指引 > 权限申请流程",
+          "start": 469,
+          "end": 690
         }
       ],
       "note": "考核三项在考核节，而「独立完成标准变更」需要可写权限，两者相关。"
@@ -1360,7 +1616,9 @@
       "relevant": [
         {
           "document": "meeting_minutes",
-          "heading_path": "架构评审会议纪要 > 议题一：证书台账合并"
+          "heading_path": "架构评审会议纪要 > 议题一：证书台账合并",
+          "start": 166,
+          "end": 426
         }
       ],
       "note": "资产系统为主、安全组补丁留痕。节内有争议过程，结论在段末。"
@@ -1372,13 +1630,17 @@
       "relevant": [
         {
           "document": "meeting_minutes",
-          "heading_path": "架构评审会议纪要 > 议题二：日志留存策略调整"
+          "heading_path": "架构评审会议纪要 > 议题二：日志留存策略调整",
+          "start": 428,
+          "end": 673
         }
       ],
       "trap": [
         {
           "document": "security_compliance",
-          "heading_path": "安全合规与审计说明 > 日志留存"
+          "heading_path": "安全合规与审计说明 > 日志留存",
+          "start": 948,
+          "end": 1071
         }
       ],
       "note": "没有延长，仍是 7 天；改为新增脱敏摘要入工单。"
@@ -1390,7 +1652,9 @@
       "relevant": [
         {
           "document": "meeting_minutes",
-          "heading_path": "架构评审会议纪要 > 决议汇总"
+          "heading_path": "架构评审会议纪要 > 决议汇总",
+          "start": 910,
+          "end": 1140
         }
       ],
       "note": "R3、4 月 23 日。四条决议编号相邻，考编号与内容的对应。"
@@ -1402,13 +1666,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 常见误配（一）"
+          "heading_path": "终端型号与配件指南 > 常见误配（一）",
+          "start": 5057,
+          "end": 5207
         }
       ],
       "trap": [
         {
           "document": "support_errors",
-          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）"
+          "heading_path": "售后故障与错误码速查 > 连接与证书类错误（一）",
+          "start": 14,
+          "end": 303
         }
       ],
       "note": "假前提：E1024 是证书过期，不会导致重启；反复重启是电源适配器错配。"
@@ -1420,13 +1688,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "假前提：标准款不支持双机热备，硬件上没有同步接口。"
@@ -1438,13 +1710,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 配件兼容性（一）"
+          "heading_path": "终端型号与配件指南 > 配件兼容性（一）",
+          "start": 2746,
+          "end": 2915
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 壁挂与桌面安装"
+          "heading_path": "终端型号与配件指南 > 壁挂与桌面安装",
+          "start": 1892,
+          "end": 2040
         }
       ],
       "note": "假前提：机架款是 1U 上柜，不需要也不支持壁挂件。"
@@ -1456,13 +1732,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "note": "假前提：标准款只有千兆网口，没有万兆光口。"
@@ -1474,11 +1754,15 @@
       "relevant": [
         {
           "document": "billing_policy",
-          "heading_path": "计费与账务政策 > 退费与退款的区别"
+          "heading_path": "计费与账务政策 > 退费与退款的区别",
+          "start": 1076,
+          "end": 1212
         },
         {
           "document": "support_refund",
-          "heading_path": "退款与售后受理规则 > 退款到账时间"
+          "heading_path": "退款与售后受理规则 > 退款到账时间",
+          "start": 495,
+          "end": 663
         }
       ],
       "note": "跨两篇文档：退费进余额在计费文档，退款回原渠道在售后文档。"
@@ -1490,11 +1774,15 @@
       "relevant": [
         {
           "document": "ops_runbook",
-          "heading_path": "值班处置手册 > 固件升级值班要求"
+          "heading_path": "值班处置手册 > 固件升级值班要求",
+          "start": 2522,
+          "end": 2651
         },
         {
           "document": "ops_change",
-          "heading_path": "发布与变更管理规范 > 变更分级"
+          "heading_path": "发布与变更管理规范 > 变更分级",
+          "start": 135,
+          "end": 266
         }
       ],
       "note": "值班手册说「升级由变更流程驱动」，变更规范给分级；跨两篇文档。"
@@ -1506,11 +1794,15 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 配件价格"
+          "heading_path": "价格与折扣对照表 > 配件价格",
+          "start": 423,
+          "end": 710
         },
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "note": "价格在价格表、必须与端口速率匹配的约束在型号指南；跨两篇文档。"
@@ -1522,11 +1814,15 @@
       "relevant": [
         {
           "document": "incident_report",
-          "heading_path": "故障复盘报告 > 改进项与负责人"
+          "heading_path": "故障复盘报告 > 改进项与负责人",
+          "start": 1044,
+          "end": 1314
         },
         {
           "document": "meeting_minutes",
-          "heading_path": "架构评审会议纪要 > 议题三：会话配额隔离的验证"
+          "heading_path": "架构评审会议纪要 > 议题三：会话配额隔离的验证",
+          "start": 675,
+          "end": 908
         }
       ],
       "note": "复盘报告给整改项，会议纪要给验证方式；同一件事分散在两篇文档。"
@@ -1538,7 +1834,9 @@
       "relevant": [
         {
           "document": "deploy_guide",
-          "heading_path": "部署实施指南 > 现场勘查与方案确认"
+          "heading_path": "部署实施指南 > 现场勘查与方案确认",
+          "start": 10,
+          "end": 157
         }
       ],
       "note": "长章节（967 字）。一节的四块内容（位置/拓扑/供电/时间窗）都在同一段长文里。"
@@ -1550,7 +1848,9 @@
       "relevant": [
         {
           "document": "deploy_guide",
-          "heading_path": "部署实施指南 > 综合布线与链路测试"
+          "heading_path": "部署实施指南 > 综合布线与链路测试",
+          "start": 1058,
+          "end": 1158
         }
       ],
       "note": "长章节（968 字）。三步测试法散在三段里，且前面还有一大段「先测通再固定」。"
@@ -1562,7 +1862,9 @@
       "relevant": [
         {
           "document": "deploy_guide",
-          "heading_path": "部署实施指南 > 设备上架与供电接入 > 上架形态"
+          "heading_path": "部署实施指南 > 设备上架与供电接入 > 上架形态",
+          "start": 2140,
+          "end": 2556
         }
       ],
       "note": "长章节（974 字）。答案是若干个「不要」散布在全节各处。（h3 边界生效后重标：过热问题集中在「型号与位置匹配」与「机架安装」两个 h4 里，二者都在上架形态下）"
@@ -1574,7 +1876,9 @@
       "relevant": [
         {
           "document": "deploy_guide",
-          "heading_path": "部署实施指南 > 配置下发与验收"
+          "heading_path": "部署实施指南 > 配置下发与验收",
+          "start": 3204,
+          "end": 3291
         }
       ],
       "note": "长章节（923 字）。三层验证与验收报告都在同一节，但隔着好几段。"
@@ -1586,7 +1890,9 @@
       "relevant": [
         {
           "document": "troubleshoot_deep",
-          "heading_path": "深度排障案例集 > 案例一：证书链断裂导致的批量离线 > 现象与初查"
+          "heading_path": "深度排障案例集 > 案例一：证书链断裂导致的批量离线 > 现象与初查",
+          "start": 32,
+          "end": 258
         }
       ],
       "note": "长章节（975 字）。「缓存 12 小时」这个解释埋在第三段，前半段全是排查过程。（h3 边界生效后重标：「凌晨集中离线、次日营业前自动恢复」是该案例的现象描述，不是排查过程）"
@@ -1598,7 +1904,9 @@
       "relevant": [
         {
           "document": "troubleshoot_deep",
-          "heading_path": "深度排障案例集 > 案例二：会话表打满引发的连锁掉线 > 处置与改进"
+          "heading_path": "深度排障案例集 > 案例二：会话表打满引发的连锁掉线 > 处置与改进",
+          "start": 1681,
+          "end": 1960
         }
       ],
       "note": "长章节（892 字）。止血与根因处置分属两段，中间隔着一大段排查叙述。（h3 边界生效后重标：「先做什么再做什么」对应处置分两步：止血调高配额、根因打散集中任务）"
@@ -1610,7 +1918,9 @@
       "relevant": [
         {
           "document": "troubleshoot_deep",
-          "heading_path": "深度排障案例集 > 案例三：上行拥塞造成的伪故障 > 现象与初查 > 表面现象"
+          "heading_path": "深度排障案例集 > 案例三：上行拥塞造成的伪故障 > 现象与初查 > 表面现象",
+          "start": 2123,
+          "end": 2201
         }
       ],
       "note": "长章节（670 字）。「传不上去」对「上行拥塞」，且答案强调「在线不等于可用」。（h3 边界生效后重标：「设备显示在线但传不上数据」原句就是该案例的表面现象；该 h3 下只有一个 h4，故路径四段）"
@@ -1622,7 +1932,9 @@
       "relevant": [
         {
           "document": "troubleshoot_deep",
-          "heading_path": "深度排障案例集 > 案例四：时间偏移引发的签名失效 > 排查与定位"
+          "heading_path": "深度排障案例集 > 案例四：时间偏移引发的签名失效 > 排查与定位",
+          "start": 2956,
+          "end": 3268
         }
       ],
       "note": "长章节（788 字）。死锁链条（时间错→签名失败→注册失败→拿不到 NTP）是本节核心。（h3 边界生效后重标：「断电恢复 + 签名校验失败」的因果是差异对比得出的：设备时间是出厂默认值）"
@@ -1634,7 +1946,9 @@
       "relevant": [
         {
           "document": "integration_api",
-          "heading_path": "接口对接与鉴权说明 > 鉴权方式与签名算法 > 签名计算"
+          "heading_path": "接口对接与鉴权说明 > 鉴权方式与签名算法 > 签名计算",
+          "start": 343,
+          "end": 1000
         }
       ],
       "note": "长章节（1085 字）。±300 秒这个数字夹在五个签名细节中间，前后都是文字。（h3 边界生效后重标：时间戳偏差窗口写在「待签字符串」下的时间戳小节里，属签名计算）"
@@ -1646,7 +1960,9 @@
       "relevant": [
         {
           "document": "integration_api",
-          "heading_path": "接口对接与鉴权说明 > 回调通知与重试策略 > 超时与重试"
+          "heading_path": "接口对接与鉴权说明 > 回调通知与重试策略 > 超时与重试",
+          "start": 1457,
+          "end": 1911
         }
       ],
       "note": "长章节（982 字）。七次退避的完整序列写在段落里，不是表格。（h3 边界生效后重标：重试次数与退避间隔在重试序列小节，属超时与重试）"
@@ -1658,7 +1974,9 @@
       "relevant": [
         {
           "document": "integration_api",
-          "heading_path": "接口对接与鉴权说明 > 错误码分层与排查路径 > 错误处理约定"
+          "heading_path": "接口对接与鉴权说明 > 错误码分层与排查路径 > 错误处理约定",
+          "start": 4113,
+          "end": 4389
         }
       ],
       "note": "长章节（1017 字）。答案在最后一段，列举了「不能一刀切重试」的四类。（h3 边界生效后重标：「哪些错误码重试没有意义」是重试分类的内容，在错误处理约定下）"
@@ -1670,7 +1988,9 @@
       "relevant": [
         {
           "document": "integration_api",
-          "heading_path": "接口对接与鉴权说明 > 鉴权方式与签名算法 > 密钥轮换 > 轮换周期"
+          "heading_path": "接口对接与鉴权说明 > 鉴权方式与签名算法 > 密钥轮换 > 轮换周期",
+          "start": 1012,
+          "end": 1185
         }
       ],
       "note": "长章节（1085 字）。三个数字在最后一整段，前面讲的全是签名算法。（h3 边界生效后重标：轮换周期、宽限期、未切完的后果都在轮换周期小节；该 h3 下唯一 h4，故路径四段）"
@@ -1682,13 +2002,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "4 个。增强款 6 个、机架款 8 个，三款并列在同一类章节。"
@@ -1700,13 +2024,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "8 核。标准款 4 核、机架款 16 核。"
@@ -1718,13 +2046,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "16 GB。与「XR-2000 内存 2 GB」是同一类问法、不同档位。"
@@ -1736,13 +2068,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "32 GB eMMC。标准款 8 GB eMMC、机架款 128 GB SSD。"
@@ -1754,13 +2090,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（机架款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（机架款）",
+          "start": 447,
+          "end": 662
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "note": "128 GB SSD。这是三款里唯一用 SSD 的，另两款都是 eMMC。"
@@ -1772,13 +2112,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（增强款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（增强款）",
+          "start": 218,
+          "end": 445
         }
       ],
       "trap": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "note": "约 24 瓦。标准款 12 瓦、机架款 65 瓦；且必须用随机的 24 瓦适配器。"
@@ -1790,13 +2134,17 @@
       "relevant": [
         {
           "document": "support_models",
-          "heading_path": "终端型号与配件指南 > 整机规格（标准款）"
+          "heading_path": "终端型号与配件指南 > 整机规格（标准款）",
+          "start": 13,
+          "end": 216
         }
       ],
       "trap": [
         {
           "document": "release_notes",
-          "heading_path": "版本发布说明 > v5.2.0（当前版本）"
+          "heading_path": "版本发布说明 > v5.2.0（当前版本）",
+          "start": 201,
+          "end": 412
         }
       ],
       "note": "3.x。增强款 4.x、机架款 5.x——与 release_notes 里的 v5.x 是两套编号，易混。"
@@ -1808,7 +2156,9 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 整机指导价"
+          "heading_path": "价格与折扣对照表 > 整机指导价",
+          "start": 12,
+          "end": 324
         }
       ],
       "note": "停产机型，只对老客户开放。这道题的答案在价格表而不是型号指南。"
@@ -1820,13 +2170,17 @@
       "relevant": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 整机指导价"
+          "heading_path": "价格与折扣对照表 > 整机指导价",
+          "start": 12,
+          "end": 324
         }
       ],
       "trap": [
         {
           "document": "price_list",
-          "heading_path": "价格与折扣对照表 > 配件价格"
+          "heading_path": "价格与折扣对照表 > 配件价格",
+          "start": 423,
+          "end": 710
         }
       ],
       "note": "标准款 + 壁挂件 + 网线。同表还有增强款套装，价格不同。"
@@ -1838,7 +2192,9 @@
       "relevant": [
         {
           "document": "api_reference",
-          "heading_path": "对外接口参考 > 知识库接口 > 创建知识库"
+          "heading_path": "对外接口参考 > 知识库接口 > 创建知识库",
+          "start": 1991,
+          "end": 2198
         }
       ],
       "note": "路径 2 段。答案是「能改，但只对之后上传的文档生效」，存量不重切。（h3 边界生效后重标：「创建后还能不能改」写在创建知识库的请求说明里）"
@@ -1850,7 +2206,9 @@
       "relevant": [
         {
           "document": "api_reference",
-          "heading_path": "对外接口参考 > 健康检查接口 > 健康检查"
+          "heading_path": "对外接口参考 > 健康检查接口 > 健康检查",
+          "start": 2374,
+          "end": 2571
         }
       ],
       "note": "路径 3 段。答案是「不会，只查进程存活」，依赖检查另有接口。"
@@ -1862,7 +2220,9 @@
       "relevant": [
         {
           "document": "api_reference",
-          "heading_path": "对外接口参考 > 版本查询接口 > 版本 > 请求"
+          "heading_path": "对外接口参考 > 版本查询接口 > 版本 > 请求",
+          "start": 2592,
+          "end": 2792
         }
       ],
       "note": "路径 4 段（h1>h2>h3>h4 单链到底）。四层嵌套下检索文本最长的一条。"
@@ -1874,7 +2234,9 @@
       "relevant": [
         {
           "document": "api_reference",
-          "heading_path": "对外接口参考 > 通用约定 > 错误返回格式"
+          "heading_path": "对外接口参考 > 通用约定 > 错误返回格式",
+          "start": 2803,
+          "end": 2907
         }
       ],
       "note": "路径 2 段。答案是统一 200，错误放在 code 字段，与直觉相反。（h3 边界生效后重标：业务错误一律 HTTP 200 的约定写在错误返回格式小节）"
@@ -1886,7 +2248,9 @@
       "relevant": [
         {
           "document": "config_reference",
-          "heading_path": "配置项参考手册 > 检索服务配置 > 融合参数"
+          "heading_path": "配置项参考手册 > 检索服务配置 > 融合参数",
+          "start": 692,
+          "end": 866
         }
       ],
       "note": "路径 2 段。答案是写死 60、不开放配置，要改必须出新 ADR。（h3 边界生效后重标：RRF 的 k 固定 60、不开放配置，写在融合参数小节）"
@@ -1898,7 +2262,9 @@
       "relevant": [
         {
           "document": "config_reference",
-          "heading_path": "配置项参考手册 > 异步任务配置 > Celery"
+          "heading_path": "配置项参考手册 > 异步任务配置 > Celery",
+          "start": 1143,
+          "end": 1408
         }
       ],
       "note": "路径 2 段。答案是 OCR 耗时长会吃满并发，索引任务被拖住。（h3 边界生效后重标：「OCR 吃满索引并发」写在 Celery 的并发与队列小节，不在 OCR 小节）"
@@ -1910,7 +2276,9 @@
       "relevant": [
         {
           "document": "config_reference",
-          "heading_path": "配置项参考手册 > 观测配置 > 日志"
+          "heading_path": "配置项参考手册 > 观测配置 > 日志",
+          "start": 1654,
+          "end": 1823
         }
       ],
       "note": "路径 2 段。7 天，与审计日志 12 个月、访问日志 6 个月并列。（h3 边界生效后重标：调试日志留存 7 天写在日志的级别与格式小节）"
@@ -1922,7 +2290,9 @@
       "relevant": [
         {
           "document": "config_reference",
-          "heading_path": "配置项参考手册 > 常见配置错误 > 静默失效的配置"
+          "heading_path": "配置项参考手册 > 常见配置错误 > 静默失效的配置",
+          "start": 1974,
+          "end": 2146
         }
       ],
       "note": "路径 3 段。四项静默失效集中在一节里，是这份文档最容易踩的坑。"
@@ -1934,7 +2304,9 @@
       "relevant": [
         {
           "document": "config_reference",
-          "heading_path": "配置项参考手册 > 检索服务配置 > 重排"
+          "heading_path": "配置项参考手册 > 检索服务配置 > 重排",
+          "start": 868,
+          "end": 1130
         }
       ],
       "note": "路径 2 段。答案是「不报错，丢掉重排结果并标记 degraded」。（h3 边界生效后重标：「重排超时不返回错误而是降级」写在重排的超时后的行为小节）"
