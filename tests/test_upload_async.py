@@ -115,7 +115,7 @@ def offline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleN
         id=KB_ID,
         tenant_id=TENANT_ID,
         split_strategy=SPLIT_STRUCTURE,
-        allowed_formats=[FORMAT_MARKDOWN],
+        allowed_formats=list(ALL_FORMATS),
         settings={},
     )
 
@@ -346,23 +346,38 @@ def test_multipart_without_kb_id_returns_validation_error(offline: SimpleNamespa
         ("policy.docx", b"PK\x03\x04 fake", "docx"),
         ("policy.txt", b"plain text", "text"),
         ("policy.html", b"<html><body><h1>R</h1></body></html>", "html"),
+        ("Notes.md", FILE_BODY, "markdown"),
     ],
 )
-def test_structure_kb_rejects_formats_outside_its_whitelist(
+def test_structure_kb_accepts_all_supported_formats_by_default(
     offline: SimpleNamespace, filename: str, payload: bytes, source_type: str
 ) -> None:
-    """structure 只收 markdown：别的格式当场 422 + 专用错误码。
-
-    被拒的请求不留存储文件、不产生文档记录、不投递索引任务——否则库里会多出一份
-    注定切不出章节的文档，调用方却以为上传成功。
-    """
+    """structure 库默认开放全部受支持格式（#234）：解析器统一输出规范化 Markdown。"""
 
     response = _upload_file(offline, filename, payload)
 
     body = response.json()
+    assert response.status_code == 200
+    assert body["code"] == 0
+    assert body["data"]["source_type"] == source_type
+    assert offline.session.documents["doc-1"].source_type == source_type
+    assert len(offline.session.added) == 1
+    assert len(offline.enqueued) == 1
+
+
+def test_structure_kb_rejects_formats_outside_narrowed_whitelist(
+    offline: SimpleNamespace,
+) -> None:
+    """当 structure 库显式收窄白名单时，白名单外的格式仍当场 422 + 专用错误码。"""
+
+    offline.kb.allowed_formats = [FORMAT_MARKDOWN]
+
+    response = _upload_file(offline, "policy.pdf", b"%PDF-1.4 fake")
+
+    body = response.json()
     assert response.status_code == 422
     assert body["code"] == ErrorCode.UNSUPPORTED_DOCUMENT_FORMAT
-    assert body["data"] == {"source_type": source_type, "allowed_formats": [FORMAT_MARKDOWN]}
+    assert body["data"] == {"source_type": "pdf", "allowed_formats": [FORMAT_MARKDOWN]}
     assert FORMAT_MARKDOWN in body["msg"], "错误信息要告诉调用方这个库收什么"
     assert offline.session.added == []
     assert offline.session.documents == {}
@@ -370,35 +385,21 @@ def test_structure_kb_rejects_formats_outside_its_whitelist(
     assert not offline.uploads_dir.exists(), "被拒的上传不留存储文件"
 
 
-def test_structure_kb_accepts_markdown_file(offline: SimpleNamespace) -> None:
-    """markdown 是 structure 库唯一想要的输入：传 .md 正常入库。"""
-
-    response = _upload_file(offline, "Notes.md", FILE_BODY)
-
-    body = response.json()
-    assert response.status_code == 200
-    assert body["code"] == 0
-    assert body["data"]["source_type"] == FORMAT_MARKDOWN
-    assert (offline.uploads_dir / TENANT_ID / "doc-1.md").read_bytes() == FILE_BODY
-    assert offline.enqueued and len(offline.session.added) == 1
-
-
-def test_structure_kb_ignores_a_tampered_whitelist(offline: SimpleNamespace) -> None:
-    """策略是唯一决策者：把 structure 库的白名单手工改成 [pdf]，它照样只收 markdown。
-
-    建库时的 `resolve_formats` 拦得住矛盾组合，但列可以被手工改。若读取侧照着列
-    原样放行，那个库就会悄悄收下 pdf 并退化成窗口硬切——正是本次要消除的现象。
-    """
+def test_structure_kb_respects_configured_whitelist_and_falls_back_on_corrupted_value(
+    offline: SimpleNamespace,
+) -> None:
+    """structure 库读取侧按列配置的白名单判定；列值被改坏时回落默认全开。"""
 
     offline.kb.allowed_formats = ["pdf"]
 
-    response = _upload_file(offline, "policy.pdf", b"%PDF-1.4 fake")
+    accepted = _upload_file(offline, "policy.pdf", b"%PDF-1.4 fake")
+    assert accepted.status_code == 200
+    assert accepted.json()["code"] == 0
 
-    body = response.json()
-    assert response.status_code == 422
-    assert body["code"] == ErrorCode.UNSUPPORTED_DOCUMENT_FORMAT
-    assert body["data"]["allowed_formats"] == [FORMAT_MARKDOWN], "读到的白名单必须按策略强制"
-    assert offline.session.added == []
+    offline.kb.allowed_formats = ["bogus"]
+    fallback_accepted = _upload_file(offline, "policy.txt", b"plain text")
+    assert fallback_accepted.status_code == 200
+    assert fallback_accepted.json()["code"] == 0
 
 
 @pytest.mark.parametrize(

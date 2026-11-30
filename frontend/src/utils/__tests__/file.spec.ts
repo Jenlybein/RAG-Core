@@ -7,7 +7,7 @@ import { isBinaryFile, isSupportedUploadFile } from '../file'
  * 选一个含 .DS_Store、.git/config、图片和五份 md 的目录，只应剩五份 md。
  */
 describe('isSupportedUploadFile', () => {
-  it('只放行 .md/.markdown/.txt/.docx/.pdf，并过滤隐藏文件', () => {
+  it('只放行 .md/.markdown/.txt/.docx/.pdf/.html/.htm，并过滤隐藏文件', () => {
     // 放行：扩展名大小写不敏感。
     expect(isSupportedUploadFile({ name: 'guide.md' })).toBe(true)
     expect(isSupportedUploadFile({ name: 'GUIDE.MD' })).toBe(true)
@@ -15,6 +15,8 @@ describe('isSupportedUploadFile', () => {
     expect(isSupportedUploadFile({ name: 'todo.txt' })).toBe(true)
     expect(isSupportedUploadFile({ name: 'spec.docx' })).toBe(true)
     expect(isSupportedUploadFile({ name: 'manual.pdf' })).toBe(true)
+    expect(isSupportedUploadFile({ name: 'help.html' })).toBe(true)
+    expect(isSupportedUploadFile({ name: 'HELP.HTM' })).toBe(true)
 
     // 隐藏文件：文件名以点开头，以及放在隐藏目录里的普通文件名。
     expect(isSupportedUploadFile({ name: '.DS_Store' })).toBe(false)

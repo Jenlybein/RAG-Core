@@ -687,7 +687,7 @@ def test_create_kb_uses_the_session_tenant_and_writes_one_audit(kbs: _Harness) -
     assert data["tenant_id"] == TENANT_ALPHA, "租户只能来自会话，不能来自请求体"
     assert data["name"] == "Handbook"
     assert data["split_strategy"] == "structure"
-    assert data["allowed_formats"] == ["markdown"]
+    assert data["allowed_formats"] == ["markdown", "text", "docx", "pdf", "html"]
     assert data["chunk_size"] == 300
     assert data["created_at"]
 
@@ -700,7 +700,7 @@ def test_create_kb_uses_the_session_tenant_and_writes_one_audit(kbs: _Harness) -
         "kb_id": data["kb_id"],
         "name": "Handbook",
         "split_strategy": "structure",
-        "allowed_formats": ["markdown"],
+        "allowed_formats": ["markdown", "text", "docx", "pdf", "html"],
         "chunk_size": 300,
         # 第 16 步 #207：切块参数也是「改了就必然要重建」的那一类，进审计快照。
         "section_part_max_chars": 2000,

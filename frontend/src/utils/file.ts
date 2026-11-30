@@ -5,8 +5,8 @@
  * 「隐藏文件不算用户主动选的语料」两类规则，写进模板就会变成测不到的字符串比较。
  */
 
-/** 本步数据面接受的扩展名。与后端 `source_type_of` 的映射一一对应（html 不在选文件范围）。 */
-const SUPPORTED_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.docx', '.pdf'])
+/** 本步数据面接受的扩展名，与后端 `source_type_of` 的映射一一对应。 */
+const SUPPORTED_EXTENSIONS = new Set(['.md', '.markdown', '.txt', '.docx', '.pdf', '.html', '.htm'])
 
 /** 二进制解析路径（Worker 从落盘文件读字节）的格式。 */
 const BINARY_EXTENSIONS = new Set(['.pdf', '.docx'])
@@ -39,8 +39,8 @@ export interface UploadFileCandidate {
 /**
  * 选出可上传的候选：非隐藏 + 扩展名在准入列表。
  *
- * 判定只做「本地预筛」，真正的准入仍是后端按知识库 `allowed_formats` 决定
- * （比如 structure 库会拒绝 .txt）；这里提前过滤只是为了不让用户白等串行队列。
+ * 判定只做「本地预筛」，真正的准入仍是后端按知识库 `allowed_formats` 决定；
+ * 这里提前过滤只是为了不让用户白等串行队列。
  */
 export function isSupportedUploadFile(file: UploadFileCandidate): boolean {
   if (hasHiddenSegment(file.webkitRelativePath?.trim() || file.name)) {

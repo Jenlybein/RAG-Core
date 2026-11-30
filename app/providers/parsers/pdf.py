@@ -23,6 +23,7 @@ import pdf_inspector
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.normalize import normalize_markdown
 
 # Settings 里 OCR_MODE 是普通 str（来自环境变量），库的类型存根要求字面量联合；
 # 合法值由部署配置保证，这里只做类型收窄，不做运行期校验。
@@ -71,15 +72,17 @@ class PdfParser(DocumentParser):
             model_directory=settings.OCR_MODEL_DIRECTORY or None,
         )
 
-        # 库没有「带页号输出」的开关，只能按 result.pages 自己拼；空白页整页丢弃。
-        pages = [(page.page_number, page.markdown.strip()) for page in result.pages]
+        # 库没有「带页号输出」的开关，只能按 result.pages 自己拼；空白页（含仅控制字符）整页丢弃。
+        pages = [(page.page_number, normalize_markdown(page.markdown)) for page in result.pages]
         pages = [(number, markdown) for number, markdown in pages if markdown]
         if not pages:
             raise AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "OCR 之后仍无可提取文字")
 
-        content = "\n\n".join(
-            f"## 第 {number} 页\n\n{_demote_heading_only_page(markdown)}"
-            for number, markdown in pages
+        content = normalize_markdown(
+            "\n\n".join(
+                f"## 第 {number} 页\n\n{_demote_heading_only_page(markdown)}"
+                for number, markdown in pages
+            )
         )
 
         # 每页 provenance.warnings 拍平成字符串：metadata 要能直接 JSON 序列化。
