@@ -210,7 +210,12 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     apply_framework_telemetry_switches()
 
     def _cached_assembly(
-        *, vendor: _Vendor, api_key: str, model_name: str, base_url: str
+        *,
+        vendor_name: str,
+        vendor: _Vendor,
+        api_key: str,
+        model_name: str,
+        base_url: str,
     ) -> LLMProvider:
         """按指纹取 / 装一次远端接入。
 
@@ -220,10 +225,20 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
 
         return _cached(
             _assembly_key(
-                role, vendor=vendor, api_key=api_key, model_name=model_name, base_url=base_url
+                role,
+                vendor_name=vendor_name,
+                vendor=vendor,
+                api_key=api_key,
+                model_name=model_name,
+                base_url=base_url,
             ),
             lambda: _assemble(
-                role, vendor=vendor, api_key=api_key, model_name=model_name, base_url=base_url
+                role,
+                vendor_name=vendor_name,
+                vendor=vendor,
+                api_key=api_key,
+                model_name=model_name,
+                base_url=base_url,
             ),
         )
 
@@ -231,7 +246,8 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     #    指针为空 / 行已消失 / 解析器没注入时返回 None，落到下面的 `.env`。
     endpoint = await _resolved_endpoint(role)
     if endpoint is not None:
-        vendor = _VENDORS.get(endpoint.provider.strip().lower())
+        endpoint_vendor_name = endpoint.provider.strip().lower()
+        vendor = _VENDORS.get(endpoint_vendor_name)
         if vendor is None:
             # 行是绕过写入校验造出来的（手工改库 / 旧版本迁移）。与「指针指向的行消失」
             # 同一条处理：告警 + 回落 `.env`，不在请求链路上抛。
@@ -253,6 +269,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
             return _cached(_NOOP_KEY + (role,), NoopLLMProvider)
         else:
             return _cached_assembly(
+                vendor_name=endpoint_vendor_name,
                 vendor=vendor,
                 api_key=endpoint.api_key,
                 model_name=endpoint.model,
@@ -260,7 +277,8 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
             )
 
     # 2. `.env` 的单供应商（改造前的行为，逐字保留）。
-    vendor = _VENDORS.get(settings.LLM_PROVIDER.strip().lower())
+    env_vendor_name = settings.LLM_PROVIDER.strip().lower()
+    vendor = _VENDORS.get(env_vendor_name)
     if vendor is None:
         raise ValueError(f"未知的大模型供应商 {settings.LLM_PROVIDER!r}，只支持 {tuple(_VENDORS)}")
 
@@ -273,6 +291,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     # 单一角色：模型名只有一个来源（LLM_MODEL），不再按 fast/strong 分叉。
     model_name = settings.LLM_MODEL
     return _cached_assembly(
+        vendor_name=env_vendor_name,
         vendor=vendor,
         api_key=api_key,
         model_name=model_name,
@@ -280,9 +299,19 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
     )
 
 
+def _ark_thinking_disabled(vendor_name: str) -> bool:
+    """Ark 供应商在思考强度处于关闭集合时，需显式下发禁用隐藏思考参数（#239）。"""
+
+    return (
+        vendor_name == "ark"
+        and settings.LLM_REASONING_EFFORT.strip().lower() in _REASONING_OFF
+    )
+
+
 def _assembly_key(
     role: str,
     *,
+    vendor_name: str,
     vendor: _Vendor,
     api_key: str,
     model_name: str,
@@ -306,6 +335,8 @@ def _assembly_key(
         settings.LLM_TIMEOUT_SECONDS,
         # 单一角色：思考强度由部署配置决定，进装配参数与缓存键。
         settings.LLM_REASONING_EFFORT,
+        # Ark 关闭思考时会注入 extra_body={"thinking": {"type": "disabled"}}，纳入指纹防串缓存。
+        _ark_thinking_disabled(vendor_name),
     )
 
 
@@ -330,6 +361,7 @@ def _init_chat_model(model_name: str, **kwargs: Any) -> BaseChatModel:
 def _assemble(
     role: str,
     *,
+    vendor_name: str,
     vendor: _Vendor,
     api_key: str,
     model_name: str,
@@ -360,6 +392,8 @@ def _assemble(
     effort = settings.LLM_REASONING_EFFORT.strip().lower()
     if effort not in _REASONING_OFF:
         options["reasoning_effort"] = effort
+    elif _ark_thinking_disabled(vendor_name):
+        options["extra_body"] = {"thinking": {"type": "disabled"}}
     options["temperature"] = 0
 
     # OpenAI 兼容的那几家接受调用方提供的连接（LangChain 的 ``http_client`` /

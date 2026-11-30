@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from app.core.config import Settings
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.llm.base import LLMProvider
 from app.services.query.rewrite import QueryRewrite, rewrite_query
@@ -80,12 +81,90 @@ def test_rewrite_uses_the_single_default_role(monkeypatch: pytest.MonkeyPatch) -
     outcome = asyncio.run(rewrite_query(query="退钱怎么弄", hint="人事制度库"))
 
     assert outcome.query == "退款多久到账"
+    assert outcome.action == "rewrite"
     assert outcome.duration_ms >= 0
     assert roles == ["default"]
 
 
+def test_default_rewrite_timeout_is_6000ms() -> None:
+    """默认改写超时预算放宽至 6000ms，避免正常网络抖动触发 50003（#239）。"""
+
+    assert Settings(_env_file=None).QUERY_REWRITE_TIMEOUT_MS == 6000
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_action"),
+    [
+        ({}, "rewrite"),
+        ({"action": None}, "rewrite"),
+        ({"action": "unknown_action"}, "rewrite"),
+        ({"action": "rewrite"}, "rewrite"),
+        ({"action": "keep"}, "keep"),
+        ({"action": " KEEP "}, "keep"),
+    ],
+)
+def test_query_rewrite_schema_action_validator_is_tolerant(
+    payload: dict[str, Any], expected_action: str
+) -> None:
+    """``action`` 字段缺省或未知取值宽容回落 ``rewrite``，``keep`` 原样识别。"""
+
+    parsed = QueryRewrite.model_validate({"query": "退款到账时限", **payload})
+
+    assert parsed.action == expected_action
+    assert parsed.intent == "search"
+    assert parsed.reason is None
+
+
+def test_keep_action_forces_original_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型判 ``keep`` 时强制使用原句作为最终查询，即使模型顺手改了 query 或留空。"""
+
+    _install_llm(
+        monkeypatch,
+        _FakeLLM(result=QueryRewrite(intent="search", action="keep", query="")),
+    )
+
+    outcome = asyncio.run(rewrite_query(query="E1025 故障处理步骤", hint=None))
+
+    assert outcome.action == "keep"
+    assert outcome.query == "E1025 故障处理步骤"
+
+
+def test_identical_rewrite_text_normalizes_to_keep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """模型标 ``rewrite`` 但去首尾空白后与原句完全一致时，自动归一为 ``keep``。"""
+
+    _install_llm(
+        monkeypatch,
+        _FakeLLM(result=QueryRewrite(intent="search", action="rewrite", query="  E1025 故障处理步骤  ")),
+    )
+
+    outcome = asyncio.run(rewrite_query(query="E1025 故障处理步骤", hint=None))
+
+    assert outcome.action == "keep"
+    assert outcome.query == "E1025 故障处理步骤"
+
+
+def test_no_content_intent_raises_20033_instead_of_50003(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """无检索意图时以 20033 提前拦截，不被包成 50003。"""
+
+    _install_llm(
+        monkeypatch,
+        _FakeLLM(
+            result=QueryRewrite(
+                intent="no_content", action="keep", query="", reason="仅情绪感叹无检索意图"
+            )
+        ),
+    )
+
+    with pytest.raises(AppError) as caught:
+        asyncio.run(rewrite_query(query="啊啊啊啊啊", hint=None))
+
+    assert caught.value.code is ErrorCode.QUERY_HAS_NO_CONTENT
+
+
 def test_rewrite_prompt_only_asks_for_a_rewrite(monkeypatch: pytest.MonkeyPatch) -> None:
-    """提示词只描述改写，不给答题角色；可选 hint 带上知识库名称 / 描述。"""
+    """提示词只描述通用改写、去留判定与输出约束，不给答题角色；可选 hint 带上知识库名称 / 描述。"""
 
     llm = _FakeLLM(result=QueryRewrite(query="退款到账时限"))
     _install_llm(monkeypatch, llm)
@@ -94,6 +173,9 @@ def test_rewrite_prompt_only_asks_for_a_rewrite(monkeypatch: pytest.MonkeyPatch)
 
     system, user = llm.calls[0]["system"], llm.calls[0]["user"]
     assert "不回答" in system and "不编造" in system
+    assert "keep" in system and "rewrite" in system
+    assert "10~25" in system or ("10" in system and "25" in system)
+    assert "null" in system and "reason" in system
     assert "退钱怎么弄" in user
     assert "人事制度库（入职与离职制度）" in user
 

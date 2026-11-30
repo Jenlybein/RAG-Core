@@ -12,19 +12,29 @@
 """
 
 from app.services.query.optimizer import (
+    ACTION_DIRECT,
+    QueryAction,
     QueryProcessResult,
     direct_query,
     optimize_for_rewrite,
 )
 from app.services.query.rewrite import (
+    ACTION_KEEP,
+    ACTION_REWRITE,
     QueryRewrite,
+    RewriteAction,
     RewriteOutcome,
     rewrite_query,
 )
 
 __all__ = [
+    "ACTION_DIRECT",
+    "ACTION_KEEP",
+    "ACTION_REWRITE",
+    "QueryAction",
     "QueryProcessResult",
     "QueryRewrite",
+    "RewriteAction",
     "RewriteOutcome",
     "direct_query",
     "optimize_for_rewrite",

@@ -123,8 +123,19 @@ class _SchemaAwareLLM(LLMProvider):
     把两次调用的 user 提示词都记下来，各自断言。
     """
 
-    def __init__(self, *, rewritten: str | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        rewritten: str | None = None,
+        action: str = "rewrite",
+        intent: str = "search",
+        reason: str | None = None,
+        error: Exception | None = None,
+    ) -> None:
         self._rewritten = rewritten
+        self._action = action
+        self._intent = intent
+        self._reason = reason
         self._error = error
         self.rewrite_prompts: list[str] = []
         self.rerank_prompts: list[str] = []
@@ -137,7 +148,12 @@ class _SchemaAwareLLM(LLMProvider):
             self.rewrite_prompts.append(user)
             if self._error is not None:
                 raise self._error
-            return QueryRewrite(query=self._rewritten or "")
+            return QueryRewrite(
+                intent=self._intent,
+                action=self._action,
+                query=self._rewritten or "",
+                reason=self._reason,
+            )
         # 重排：返回一个空排序（够用即可——本文件不关心排出来的顺序）。
         from app.providers.rerank.llm import RerankRanking
 
@@ -280,8 +296,73 @@ def test_hybrid_mode_feeds_both_channels_the_same_pair(
     # 实际检索用句也留档——没有它，「这题为什么变差」无法归因。
     optimization = _retrieval_metadata(body)["query_optimization"]
     assert optimization["rewrite_applied"] is True
+    assert optimization["action"] == "rewrite"
     assert optimization["effective_query"] == "退款的处理流程"
     assert optimization["recall_queries"] == ["退钱怎么弄", "退款的处理流程"]
+    assert optimization["rerank_queries"] == ["退钱怎么弄", "退款的处理流程"]
+
+
+@pytest.mark.parametrize(
+    ("action", "rewritten"),
+    [
+        ("keep", "退钱怎么弄"),
+        ("keep", ""),
+        ("rewrite", "退钱怎么弄"),
+    ],
+    ids=["explicit_keep", "keep_with_empty_query", "identical_rewrite_normalized"],
+)
+def test_keep_fastpath_sends_single_raw_query_to_recall_and_rerank(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    rewritten: str,
+) -> None:
+    """`keep` 快路径（含改写与原句完全一致）：两路召回与重排均只收到原句一句（#239）。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    llm = _SchemaAwareLLM(action=action, rewritten=rewritten)
+
+    with _offline_client(monkeypatch, llm=llm) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH)
+
+    assert body["code"] == 0
+    assert fake["embedding"].queries == ["退钱怎么弄"]
+    assert fake["keyword"].queries == ["退钱怎么弄"]
+    assert len(llm.rerank_prompts) == 1
+    assert "退钱怎么弄" in llm.rerank_prompts[0]
+    optimization = _retrieval_metadata(body)["query_optimization"]
+    assert optimization == {
+        "rewrite_applied": True,
+        "action": "keep",
+        "effective_query": "退钱怎么弄",
+        "recall_queries": ["退钱怎么弄"],
+        "rerank_queries": ["退钱怎么弄"],
+    }
+
+
+def test_no_content_intent_on_rewrite_endpoint_returns_20033_and_touches_no_channel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/rag/rewrite` 判出 `no_content` 时以 20033 提前拦截，零下游召回与重排。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    llm = _SchemaAwareLLM(intent="no_content", action="keep", rewritten="", reason="纯感叹无意图")
+
+    with _offline_client(monkeypatch, llm=llm) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH)
+
+    assert body["code"] == 20033
+    assert body["data"] is None
+    assert fake["embedding"].queries == []
+    assert fake["keyword"].queries == []
+    assert llm.rerank_prompts == []
 
 
 def test_rerank_uses_the_raw_query(monkeypatch: pytest.MonkeyPatch) -> None:

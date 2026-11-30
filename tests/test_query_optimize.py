@@ -52,7 +52,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, llm: LLMProvider) -> None:
 
 
 def test_direct_query_is_an_identity_transform() -> None:
-    """`/rag/retrieve`：用句就是原句，单元素——两路都只查一次。"""
+    """`/rag/retrieve`：用句就是原句，单元素——两路都只查一次，action 为 direct。"""
 
     result = direct_query("退款怎么走")
 
@@ -60,6 +60,8 @@ def test_direct_query_is_an_identity_transform() -> None:
     assert result.raw_query == "退款怎么走"
     assert result.effective_query == "退款怎么走"
     assert result.recall_queries == ("退款怎么走",)
+    assert result.rerank_queries == ("退款怎么走",)
+    assert result.action == "direct"
     assert result.rewrite_applied is False
     assert result.duration_ms == 0.0
 
@@ -70,14 +72,35 @@ def test_direct_query_is_an_identity_transform() -> None:
 def test_rewrite_returns_the_original_and_the_rewritten_sentence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """改写成功：召回用句是「原句 + 改写句」两句，顺序固定（原句在前）。"""
+    """改写成功：召回用句与重排用句均为「原句 + 改写句」两句，顺序固定（原句在前）。"""
 
     _install(monkeypatch, _FakeLLM(result=QueryRewrite(query="退款到账时限")))
 
     result = asyncio.run(optimize_for_rewrite(query="退钱怎么弄"))
 
+    assert result.action == "rewrite"
     assert result.recall_queries == ("退钱怎么弄", "退款到账时限")
+    assert result.rerank_queries == ("退钱怎么弄", "退款到账时限")
     assert result.effective_query == "退款到账时限"
+    assert result.rewrite_applied is True
+
+
+def test_keep_action_returns_single_element_recall_and_rerank_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模型判 keep 时：召回与重排用句均收敛为单元素原句，rewrite_applied 仍为 True。"""
+
+    _install(
+        monkeypatch,
+        _FakeLLM(result=QueryRewrite(action="keep", query="E1025 故障处理步骤")),
+    )
+
+    result = asyncio.run(optimize_for_rewrite(query="E1025 故障处理步骤"))
+
+    assert result.action == "keep"
+    assert result.effective_query == "E1025 故障处理步骤"
+    assert result.recall_queries == ("E1025 故障处理步骤",)
+    assert result.rerank_queries == ("E1025 故障处理步骤",)
     assert result.rewrite_applied is True
 
 
@@ -97,13 +120,17 @@ def test_there_is_no_third_sentence_any_more(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_identical_rewrite_is_deduplicated(monkeypatch: pytest.MonkeyPatch) -> None:
-    """模型原样返回时去重成一句：两路都只查一次（不是白跑两遍）。"""
+    """模型原样返回时归一为 keep 且去重成一句：召回与重排都只看原句。"""
 
     _install(monkeypatch, _FakeLLM(result=QueryRewrite(query="退款怎么走")))
 
     result = asyncio.run(optimize_for_rewrite(query="退款怎么走"))
 
+    assert result.action == "keep"
+    assert result.effective_query == "退款怎么走"
     assert result.recall_queries == ("退款怎么走",)
+    assert result.rerank_queries == ("退款怎么走",)
+    assert result.rewrite_applied is True
 
 
 def test_a_failed_rewrite_is_a_50003(monkeypatch: pytest.MonkeyPatch) -> None:
