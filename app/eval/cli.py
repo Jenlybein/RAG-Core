@@ -25,9 +25,12 @@ from app.eval.dataset import (
 from app.eval.ladder import ALL_STAGES, parse_stage_selection, run_ladder
 from app.eval.runner import run_stage
 from app.eval.scoring import EvalCase, RetrievedChunk, score_cases
+from app.eval.suite_r import load_suite_r_cases, run_suite_r
 
 DEFAULT_QUESTIONS_PATH = Path("eval/questions.json")
 DEFAULT_CORPUS_DIR = Path("eval/corpus")
+DEFAULT_REFS_QUESTIONS_PATH = Path("eval/refs-questions.json")
+DEFAULT_REFS_CORPUS_DIR = Path("eval/corpus-refs")
 
 
 def _parse_chunk(raw: dict[str, Any]) -> RetrievedChunk:
@@ -241,6 +244,48 @@ def _cmd_run_ladder(args: argparse.Namespace) -> int:
         return 2
 
 
+async def _run_suite_r_async(args: argparse.Namespace) -> int:
+    conditions = tuple(c.strip().upper() for c in str(args.conditions).split(",") if c.strip())
+    cases, corpus = load_suite_r_cases(
+        Path(args.questions),
+        Path(args.corpus),
+        conditions=conditions,
+    )
+    if args.output_dir:
+        out_dir = Path(args.output_dir)
+    else:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        out_dir = Path("eval/reports") / f"{args.dataset_id}_suite_r_{stamp}"
+
+    result = await run_suite_r(
+        cases,
+        corpus,
+        dataset_id=args.dataset_id,
+        conditions=conditions,
+        output_dir=out_dir,
+        dry_run=bool(args.dry_run),
+    )
+    print(
+        json.dumps(
+            {
+                "suite": result.suite,
+                "dataset_id": result.dataset_id,
+                "conditions": list(result.conditions),
+                "output_dir": str(out_dir),
+                "summary": result.summary.to_dict(),
+                "operational": result.operational,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _cmd_run_suite_r(args: argparse.Namespace) -> int:
+    return int(asyncio.run(_run_suite_r_async(args)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.eval", description="RAG-Core 离线评测工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -301,6 +346,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_ladder.add_argument("--max-llm-calls", type=int, default=None)
     p_ladder.add_argument("--max-cost-usd", type=float, default=None)
     p_ladder.set_defaults(func=_cmd_run_ladder)
+
+    p_suite_r = sub.add_parser("run-suite-r", help="执行受控 Research 缺口评测套件（Suite R）")
+    p_suite_r.add_argument("--dataset-id", default="suite_r")
+    p_suite_r.add_argument("--questions", default=str(DEFAULT_REFS_QUESTIONS_PATH))
+    p_suite_r.add_argument("--corpus", default=str(DEFAULT_REFS_CORPUS_DIR))
+    p_suite_r.add_argument("--conditions", default="A,B,C", help="评测条件（如 A,B,C）")
+    p_suite_r.add_argument("--output-dir", default=None)
+    p_suite_r.add_argument("--dry-run", action="store_true", help="离线空跑（零 LLM 调用）")
+    p_suite_r.set_defaults(func=_cmd_run_suite_r)
 
     return parser
 
