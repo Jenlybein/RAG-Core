@@ -23,14 +23,18 @@ import {
   type SideEvidenceRun,
 } from '../services/sideEvidenceService'
 import {
+  compareEvalRuns,
   estimateEvalRun,
   exportFeedbackDraft,
   fetchEvalDatasets,
   fetchEvalRun,
+  fetchEvalRunReport,
   fetchEvalRuns,
   importEvalDataset,
+  setEvalRunBaseline,
   triggerEvalRun,
   type BudgetEstimate,
+  type EvalCompareResult,
   type EvalDatasetItem,
   type EvalRunItem,
 } from '../services/evalService'
@@ -232,6 +236,109 @@ async function dispatchEvalRun(confirmBudget: boolean): Promise<void> {
 function fmtMetric(val: number | null | undefined, digits = 3): string {
   if (val === null || val === undefined || Number.isNaN(val)) return '—'
   return val.toFixed(digits)
+}
+
+function fmtDelta(val: number | null | undefined, digits = 4): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—'
+  const sign = val > 0 ? '+' : ''
+  return `${sign}${val.toFixed(digits)}`
+}
+
+// ──────────────────────────────────────────────── 双 Run 对比、基线与报告导出（#232）
+
+const compareBaseRunId = ref<string>('')
+const compareTargetRunId = ref<string>('')
+const compareLoading = ref(false)
+const compareError = ref<string | null>(null)
+const compareResult = ref<EvalCompareResult | null>(null)
+const baselineSubmittingId = ref<string | null>(null)
+const reportDownloadingId = ref<string | null>(null)
+
+const compareOverallRows = computed(() => {
+  if (!compareResult.value?.comparable || !compareResult.value.overall_delta) return []
+  const baseMetrics = compareResult.value.base_summary?.metrics ?? {}
+  const targetMetrics = compareResult.value.target_summary?.metrics ?? {}
+  const delta = compareResult.value.overall_delta
+  return Object.keys(delta).map((key) => ({
+    metric: key,
+    base: baseMetrics[key],
+    target: targetMetrics[key],
+    delta: delta[key],
+  }))
+})
+
+const compareByTypeRows = computed(() => {
+  if (!compareResult.value?.comparable) return []
+  const byType = compareResult.value.by_type_delta ?? {}
+  return Object.entries(byType).map(([qType, metrics]) => ({
+    type: qType,
+    ...metrics,
+  }))
+})
+
+async function handleCompareRuns(): Promise<void> {
+  if (!compareBaseRunId.value || !compareTargetRunId.value || compareLoading.value) return
+  compareLoading.value = true
+  compareError.value = null
+  try {
+    compareResult.value = await compareEvalRuns(compareBaseRunId.value, compareTargetRunId.value)
+  } catch (error) {
+    compareError.value = errorText(error)
+    compareResult.value = null
+  } finally {
+    compareLoading.value = false
+  }
+}
+
+async function handleSetBaseline(runId: string): Promise<void> {
+  if (baselineSubmittingId.value) return
+  baselineSubmittingId.value = runId
+  evalRunsError.value = null
+  try {
+    await setEvalRunBaseline(runId)
+    await loadEvalRuns()
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+  } finally {
+    baselineSubmittingId.value = null
+  }
+}
+
+async function handleDownloadEvalReport(runId: string): Promise<void> {
+  if (reportDownloadingId.value) return
+  reportDownloadingId.value = runId
+  evalRunsError.value = null
+  try {
+    const payload = await fetchEvalRunReport(runId)
+    const blob = new Blob([payload.report], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = payload.filename || `eval-report-${runId}.md`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+  } finally {
+    reportDownloadingId.value = null
+  }
+}
+
+async function openEvalReport(runId: string): Promise<void> {
+  reportRunId.value = runId
+  reportText.value = null
+  reportError.value = null
+  reportLoading.value = true
+  try {
+    const payload = await fetchEvalRunReport(runId)
+    reportText.value = payload.report
+  } catch (error) {
+    reportError.value = errorText(error)
+  } finally {
+    reportLoading.value = false
+  }
 }
 
 /**
@@ -555,26 +662,146 @@ onUnmounted(() => {
           </section>
 
           <!-- 历史跑批 -->
-          <section class="card card-body">
-            <div class="flex items-baseline justify-between gap-2">
-              <h2 class="section-title">阶梯跑批历史</h2>
+          <section class="card card-body space-y-4">
+            <div class="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 class="section-title">阶梯跑批历史与 Side-by-Side 对比</h2>
               <el-button link size="small" @click="loadEvalRuns">刷新</el-button>
             </div>
-            <p v-if="evalRunsError" class="mt-2 text-xs text-red-700">{{ evalRunsError }}</p>
-            <p v-else-if="evalRuns.length === 0" class="mt-2 text-sm text-muted">还没有跑批记录。</p>
-            <ul v-else class="mt-3 divide-y divide-line">
-              <li v-for="run in evalRuns" :key="run.id" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
-                <div class="flex items-center gap-3">
-                  <span class="font-mono text-xs text-muted">{{ run.id }}</span>
-                  <span>{{ run.dataset_id }}</span>
-                  <span class="text-xs text-muted">{{ run.stages.join(', ') }}</span>
+            <p v-if="evalRunsError" class="text-xs text-red-700">{{ evalRunsError }}</p>
+            <p v-else-if="evalRuns.length === 0" class="text-sm text-muted">还没有跑批记录。</p>
+            <template v-else>
+              <div class="flex flex-wrap items-center gap-3 rounded-control border border-line bg-surface p-3">
+                <el-select v-model="compareBaseRunId" placeholder="选择基线 Run (Base)" class="w-60" size="small">
+                  <el-option
+                    v-for="run in evalRuns"
+                    :key="`base-${run.id}`"
+                    :label="`${run.id} (${run.dataset_id}${run.is_baseline ? ' · 基线' : ''})`"
+                    :value="run.id"
+                  />
+                </el-select>
+                <span class="text-xs text-muted">vs</span>
+                <el-select v-model="compareTargetRunId" placeholder="选择目标 Run (Target)" class="w-60" size="small">
+                  <el-option
+                    v-for="run in evalRuns"
+                    :key="`target-${run.id}`"
+                    :label="`${run.id} (${run.dataset_id}${run.is_baseline ? ' · 基线' : ''})`"
+                    :value="run.id"
+                  />
+                </el-select>
+                <el-button
+                  type="primary"
+                  size="small"
+                  :loading="compareLoading"
+                  :disabled="!compareBaseRunId || !compareTargetRunId"
+                  @click="handleCompareRuns"
+                >
+                  Side-by-Side 对比
+                </el-button>
+              </div>
+
+              <p v-if="compareError" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {{ compareError }}
+              </p>
+
+              <!-- 不可比阻断提示 -->
+              <div
+                v-if="compareResult && !compareResult.comparable"
+                class="rounded-control border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900"
+              >
+                <p class="font-medium">不可比：已阻断指标 Δ 计算</p>
+                <ul class="mt-1 list-disc pl-5 text-xs">
+                  <li v-for="reason in compareResult.reasons" :key="reason">{{ reason }}</li>
+                </ul>
+              </div>
+
+              <!-- 可比 Side-by-Side 总体与分题型 Δ -->
+              <div v-if="compareResult && compareResult.comparable" class="space-y-4">
+                <el-table :data="compareOverallRows" size="small">
+                  <el-table-column prop="metric" label="指标" width="180" />
+                  <el-table-column label="Base" width="120">
+                    <template #default="{ row }">{{ fmtMetric(row.base, 4) }}</template>
+                  </el-table-column>
+                  <el-table-column label="Target" width="120">
+                    <template #default="{ row }">{{ fmtMetric(row.target, 4) }}</template>
+                  </el-table-column>
+                  <el-table-column label="Δ (Target - Base)" width="150">
+                    <template #default="{ row }">
+                      <span class="font-mono font-medium">{{ fmtDelta(row.delta, 4) }}</span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+
+                <div v-if="compareByTypeRows.length > 0" class="space-y-2">
+                  <h3 class="text-xs font-medium text-muted">分题型指标 Δ</h3>
+                  <el-table :data="compareByTypeRows" size="small">
+                    <el-table-column prop="type" label="题型" width="120" />
+                    <el-table-column label="Δ hit@1" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.hit_at_1) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ MRR" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.mrr) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ R@K" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.recall_at_k) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ CP@K" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.cp_at_k) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ CR@K" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.cr_at_k) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ 字符" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.avg_delivered_chars, 1) }}</template>
+                    </el-table-column>
+                    <el-table-column label="Δ Token" width="100">
+                      <template #default="{ row }">{{ fmtDelta(row.avg_delivered_tokens, 1) }}</template>
+                    </el-table-column>
+                  </el-table>
                 </div>
-                <div class="flex items-center gap-3">
-                  <span class="text-xs font-medium">{{ run.status }}</span>
-                  <el-button link size="small" type="primary" @click="activeRun = run">查看</el-button>
-                </div>
-              </li>
-            </ul>
+              </div>
+
+              <ul class="divide-y divide-line">
+                <li v-for="run in evalRuns" :key="run.id" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                  <div class="flex items-center gap-3">
+                    <span class="font-mono text-xs text-muted">{{ run.id }}</span>
+                    <span>{{ run.dataset_id }}</span>
+                    <span class="text-xs text-muted">{{ run.stages.join(', ') }}</span>
+                    <el-tag v-if="run.is_baseline" size="small" type="success">当前基线</el-tag>
+                  </div>
+                  <div class="flex items-center gap-3">
+                    <span class="text-xs font-medium">{{ run.status }}</span>
+                    <el-button link size="small" type="primary" @click="activeRun = run">查看</el-button>
+                    <el-button
+                      link
+                      size="small"
+                      :disabled="run.is_baseline || run.status !== 'ok'"
+                      :loading="baselineSubmittingId === run.id"
+                      @click="handleSetBaseline(run.id)"
+                    >
+                      设为基线
+                    </el-button>
+                    <el-button
+                      link
+                      size="small"
+                      :disabled="run.status !== 'ok'"
+                      @click="openEvalReport(run.id)"
+                    >
+                      看报告
+                    </el-button>
+                    <el-button
+                      link
+                      size="small"
+                      type="primary"
+                      :disabled="run.status !== 'ok'"
+                      :loading="reportDownloadingId === run.id"
+                      @click="handleDownloadEvalReport(run.id)"
+                    >
+                      下载证据报告
+                    </el-button>
+                  </div>
+                </li>
+              </ul>
+            </template>
           </section>
         </div>
       </el-tab-pane>

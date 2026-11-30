@@ -180,3 +180,60 @@ export function fetchEvalRuns(limit = 20): Promise<{ items: EvalRunItem[]; limit
 export function fetchEvalRun(runId: string): Promise<EvalRunItem> {
   return consoleHttp.get<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}`)
 }
+
+export interface EvalCompareSummarySide {
+  stage: string
+  is_baseline: boolean
+  metrics: Record<string, number | null>
+}
+
+export interface EvalCompareStageDelta {
+  stage: string
+  base_stage: string
+  target_stage: string
+  base: Record<string, number | null>
+  target: Record<string, number | null>
+  delta: Record<string, number | null>
+  by_type_delta: Record<string, Record<string, number | null>>
+}
+
+export interface EvalCompareResult {
+  base_run_id: string
+  target_run_id: string
+  comparable: boolean
+  reasons: string[]
+  comparability: {
+    comparable: boolean
+    reasons: string[]
+    base: Record<string, unknown>
+    target: Record<string, unknown>
+  }
+  base_summary?: EvalCompareSummarySide | null
+  target_summary?: EvalCompareSummarySide | null
+  overall_delta?: Record<string, number | null> | null
+  by_type_delta: Record<string, Record<string, number | null>>
+  stage_deltas: EvalCompareStageDelta[]
+}
+
+export interface EvalRunReportPayload {
+  run_id: string
+  filename: string
+  report: string
+  content: string
+}
+
+export function compareEvalRuns(baseRunId: string, targetRunId: string): Promise<EvalCompareResult> {
+  return consoleHttp.get<EvalCompareResult>('/console/eval/compare', {
+    params: { base_run_id: baseRunId, target_run_id: targetRunId },
+  })
+}
+
+export function setEvalRunBaseline(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/baseline`)
+}
+
+export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
+  return consoleHttp.get<EvalRunReportPayload>(
+    `/console/eval/runs/${encodeURIComponent(runId)}/report`,
+  )
+}

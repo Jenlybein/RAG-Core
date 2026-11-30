@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Path as PathParam
+from fastapi import APIRouter, Depends, Path as PathParam, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +35,7 @@ from app.db.async_session import get_async_db, get_async_transaction
 from app.db.base import now
 from app.db.transaction import AsyncTransaction
 from app.eval.budget import estimate_ladder_budget
+from app.eval.compare import compare_runs, render_run_report
 from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
 from app.eval.feedback_export import export_low_score_feedback_draft
 from app.eval.ladder import parse_stage_selection
@@ -559,3 +560,73 @@ async def get_eval_run(
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
     return ok(_serialize_run(row))
+
+
+@router.get(
+    "/eval/compare",
+    response_model=ApiResponse[dict],
+    summary="双 Run 可比性校验与 Side-by-Side 指标对比",
+)
+async def compare_eval_runs(
+    base_run_id: str = Query(..., min_length=1, description="基线 Run ID"),
+    target_run_id: str = Query(..., min_length=1, description="目标 Run ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    base_row = await db.get(EvalRun, base_run_id)
+    if base_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"基线评测跑批不存在：{base_run_id}")
+    target_row = await db.get(EvalRun, target_run_id)
+    if target_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"目标评测跑批不存在：{target_run_id}")
+    result = compare_runs(base_row, target_row)
+    return ok(result.to_dict())
+
+
+@router.post(
+    "/eval/runs/{run_id}/baseline",
+    response_model=ApiResponse[dict],
+    summary="将指定评测 Run 设为当前评测集基线",
+)
+async def set_eval_run_baseline(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+
+    siblings = (
+        await db.execute(select(EvalRun).where(EvalRun.dataset_id == row.dataset_id))
+    ).scalars().all()
+    for sibling in siblings:
+        sibling.is_baseline = sibling.id == row.id
+    row.is_baseline = True
+    return ok(_serialize_run(row))
+
+
+@router.get(
+    "/eval/runs/{run_id}/report",
+    response_model=None,
+    summary="导出单次评测 Run 的 Markdown 证据报告（含逐项 CLI 复现命令）",
+)
+async def get_eval_run_report(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    download: bool = Query(False, description="为 true 时以 text/markdown 附件直接下载"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict] | Response:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    markdown = render_run_report(row)
+    filename = f"eval-report-{run_id}.md"
+    if download:
+        return Response(
+            content=markdown,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return ok({"run_id": run_id, "filename": filename, "report": markdown, "content": markdown})

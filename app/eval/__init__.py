@@ -12,6 +12,13 @@ from app.eval.budget import (
     estimate_cost_from_calls,
     estimate_ladder_budget,
 )
+from app.eval.compare import (
+    ComparabilityResult,
+    RunCompareResult,
+    check_comparability,
+    compare_runs,
+    render_run_report,
+)
 from app.eval.dataset import (
     EvalDataset,
     EvalQuestion,
@@ -93,6 +100,11 @@ __all__ = [
     "BudgetEstimate",
     "BudgetExceededError",
     "BudgetThresholds",
+    "ComparabilityResult",
+    "RunCompareResult",
+    "check_comparability",
+    "compare_runs",
+    "render_run_report",
     "CaseScore",
     "CharSpan",
     "CostRates",

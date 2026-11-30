@@ -61,6 +61,7 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/console/model-configs/{config_id}/secret"),
     ("POST", "/console/eval/datasets"),
     ("POST", "/console/eval/runs"),
+    ("POST", "/console/eval/runs/{run_id}/baseline"),
 )
 
 #: 仓库根（``tests/`` 的上一级）。

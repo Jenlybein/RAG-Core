@@ -1,0 +1,195 @@
+"""评测双 Run 可比性校验、指标对比（Δ）与 Markdown 证据报告单元测试（#232）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.eval.compare import compare_runs, render_run_report
+
+
+def _make_run(
+    run_id: str,
+    *,
+    dataset_id: str = "ds-v1",
+    dataset_version: str = "v1",
+    corpus_hash: str = "hash-aaa",
+    scoring_basis: str = "span_overlap@k=5,min_overlap=0.3",
+    k: int = 5,
+    min_overlap: float = 0.3,
+    hit_at_1: float = 0.6,
+    hit_at_5: float = 0.8,
+    mrr: float = 0.7,
+    recall_at_5: float = 0.75,
+    cp_at_5: float = 0.2,
+    cr_at_5: float = 0.75,
+    avg_chars: float = 1200.0,
+    avg_tokens: float = 300.0,
+    p50_ms: float = 100.0,
+    p95_ms: float = 200.0,
+    by_type: dict[str, Any] | None = None,
+    stage: str = "stage3",
+    is_baseline: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "dataset_id": dataset_id,
+        "run_type": "stage",
+        "stages": [stage],
+        "status": "ok",
+        "is_baseline": is_baseline,
+        "comparability_key": {
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "corpus_hash": corpus_hash,
+            "scoring_basis": scoring_basis,
+            "scoring_criterion": "span_overlap",
+            "k": k,
+            "min_overlap": min_overlap,
+        },
+        "summary_metrics": {
+            "stages_detail": [
+                {
+                    "stage": stage,
+                    "stage_name": f"Stage {stage}",
+                    "split_strategy": "structure",
+                    "summary": {
+                        "count": 10,
+                        "total_cases": 10,
+                        "k": k,
+                        "ranking": {
+                            "hit_at_1": hit_at_1,
+                            f"hit_at_{k}": hit_at_5,
+                            "mrr": mrr,
+                            f"recall_at_{k}": recall_at_5,
+                        },
+                        "set_gate": {
+                            f"cp_at_{k}": cp_at_5,
+                            f"cr_at_{k}": cr_at_5,
+                        },
+                        "delivered_volume": {
+                            "avg_delivered_chars": avg_chars,
+                            "avg_delivered_tokens": avg_tokens,
+                        },
+                        "by_type": by_type or {},
+                    },
+                    "operational": {
+                        "p50_ms": p50_ms,
+                        "p95_ms": p95_ms,
+                        "avg_ms": (p50_ms + p95_ms) / 2,
+                        "degraded_count": 0,
+                        "degraded_rate": 0.0,
+                        "model_calls": {"embedding": 10, "rerank": 10, "llm": 0},
+                        "estimated_cost_usd": 0.01,
+                    },
+                }
+            ]
+        },
+    }
+
+
+def test_compare_runs_blocks_delta_when_incompatible() -> None:
+    base = _make_run("run-base", dataset_version="v1", corpus_hash="hash-1", scoring_basis="span_overlap")
+    target = _make_run("run-target", dataset_version="v2", corpus_hash="hash-2", scoring_basis="heading_path")
+
+    result = compare_runs(base, target)
+
+    assert result.comparable is False
+    assert result.overall_delta is None
+    assert result.by_type_delta == {}
+    assert result.stage_deltas == []
+    assert len(result.reasons) >= 3
+    joined = " ".join(result.reasons)
+    assert "版本" in joined or "dataset_version" in joined
+    assert "语料" in joined or "corpus_hash" in joined
+    assert "判据" in joined or "scoring" in joined
+
+
+def test_compare_runs_computes_overall_by_type_and_stage_deltas() -> None:
+    base = _make_run(
+        "run-base",
+        hit_at_1=0.60,
+        hit_at_5=0.80,
+        mrr=0.70,
+        recall_at_5=0.75,
+        cp_at_5=0.20,
+        cr_at_5=0.75,
+        avg_chars=1200.0,
+        avg_tokens=300.0,
+        p50_ms=100.0,
+        p95_ms=220.0,
+        by_type={
+            "fact": {
+                "count": 6,
+                "hit_at_1": 0.5,
+                "hit_at_k": 0.8333,
+                "mrr": 0.65,
+                "recall_at_k": 0.8,
+                "cp_at_k": 0.2,
+                "cr_at_k": 0.8,
+                "avg_delivered_chars": 1000.0,
+                "avg_delivered_tokens": 250.0,
+            }
+        },
+    )
+    target = _make_run(
+        "run-target",
+        hit_at_1=0.75,
+        hit_at_5=0.90,
+        mrr=0.82,
+        recall_at_5=0.85,
+        cp_at_5=0.24,
+        cr_at_5=0.85,
+        avg_chars=1800.0,
+        avg_tokens=450.0,
+        p50_ms=130.0,
+        p95_ms=260.0,
+        by_type={
+            "fact": {
+                "count": 6,
+                "hit_at_1": 0.6667,
+                "hit_at_k": 0.9167,
+                "mrr": 0.78,
+                "recall_at_k": 0.9,
+                "cp_at_k": 0.24,
+                "cr_at_k": 0.9,
+                "avg_delivered_chars": 1500.0,
+                "avg_delivered_tokens": 375.0,
+            }
+        },
+    )
+
+    result = compare_runs(base, target)
+
+    assert result.comparable is True
+    assert result.reasons == ()
+    assert result.overall_delta is not None
+    assert result.overall_delta["hit_at_1"] == 0.15
+    assert result.overall_delta["hit_at_5"] == 0.1
+    assert result.overall_delta["mrr"] == 0.12
+    assert result.overall_delta["recall_at_5"] == 0.1
+    assert result.overall_delta["cp_at_5"] == 0.04
+    assert result.overall_delta["cr_at_5"] == 0.1
+    assert result.overall_delta["p50_ms"] == 30.0
+    assert result.overall_delta["p95_ms"] == 40.0
+    assert result.overall_delta["avg_delivered_chars"] == 600.0
+    assert result.overall_delta["avg_delivered_tokens"] == 150.0
+
+    assert "fact" in result.by_type_delta
+    assert result.by_type_delta["fact"]["hit_at_1"] == 0.1667
+    assert result.by_type_delta["fact"]["avg_delivered_chars"] == 500.0
+    assert len(result.stage_deltas) == 1
+    assert result.stage_deltas[0]["stage"] == "stage3"
+
+
+def test_render_run_report_includes_repro_commands_for_each_metric() -> None:
+    run = _make_run("run-20261130", stage="stage4", is_baseline=True)
+    md = render_run_report(run)
+
+    assert "run-20261130" in md
+    assert "基线" in md
+    assert "hash-aaa" in md
+    for metric_token in ("hit@1", "hit@5", "MRR", "R@5", "CP@5", "CR@5", "P50", "P95", "avg_delivered_chars", "avg_delivered_tokens"):
+        assert metric_token in md
+    assert "uv run python -m app.eval" in md
+    assert "--stage stage4" in md
+

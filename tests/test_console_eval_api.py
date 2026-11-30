@@ -117,6 +117,9 @@ def test_eval_admin_endpoints_reject_unauthenticated_and_non_admin(
     assert client.post("/console/eval/runs", json={}).json()["code"] == 20010
     assert client.get("/console/eval/runs").json()["code"] == 20010
     assert client.get("/console/eval/runs/run-1").json()["code"] == 20010
+    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20010
+    assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20010
+    assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20010
 
     # 普通租户用户 -> 20011
     _login(client, "tenant-user", "UserPass123!")
@@ -127,6 +130,9 @@ def test_eval_admin_endpoints_reject_unauthenticated_and_non_admin(
     assert client.post("/console/eval/runs", json={}).json()["code"] == 20011
     assert client.get("/console/eval/runs").json()["code"] == 20011
     assert client.get("/console/eval/runs/run-1").json()["code"] == 20011
+    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20011
+    assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20011
+    assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20011
 
 
 def test_admin_dataset_import_validation_and_list(
@@ -285,3 +291,115 @@ def test_admin_export_feedback_draft(
     assert resp["code"] == 0
     assert resp["data"]["draft"]["meta"]["exported_count"] == 1
     assert resp["data"]["draft"]["questions"][0]["id"] == "fb-1"
+
+
+def _seed_eval_run(
+    run_id: str,
+    *,
+    dataset_id: str = "ds-v1",
+    dataset_version: str = "v1",
+    corpus_hash: str = "hash-a",
+    hit_at_1: float = 0.6,
+    is_baseline: bool = False,
+) -> EvalRun:
+    return EvalRun(
+        id=run_id,
+        dataset_id=dataset_id,
+        run_type="stage",
+        stages=["stage3"],
+        status="ok",
+        is_baseline=is_baseline,
+        config_snapshot={"top_k": 5, "min_overlap": 0.3},
+        comparability_key={
+            "dataset_id": dataset_id,
+            "dataset_version": dataset_version,
+            "corpus_hash": corpus_hash,
+            "k": 5,
+            "min_overlap": 0.3,
+            "scoring_criterion": "span_overlap",
+        },
+        summary_metrics={
+            "stages_detail": [
+                {
+                    "stage": "stage3",
+                    "stage_name": "Stage 3",
+                    "split_strategy": "structure",
+                    "summary": {
+                        "count": 10,
+                        "total_cases": 10,
+                        "k": 5,
+                        "ranking": {
+                            "hit_at_1": hit_at_1,
+                            "hit_at_5": 0.85,
+                            "mrr": 0.72,
+                            "recall_at_5": 0.8,
+                        },
+                        "set_gate": {"cp_at_5": 0.2, "cr_at_5": 0.8},
+                        "delivered_volume": {
+                            "avg_delivered_chars": 1200.0,
+                            "avg_delivered_tokens": 300.0,
+                        },
+                        "by_type": {
+                            "fact": {
+                                "count": 10,
+                                "hit_at_1": hit_at_1,
+                                "hit_at_k": 0.85,
+                                "mrr": 0.72,
+                                "recall_at_k": 0.8,
+                                "cp_at_k": 0.2,
+                                "cr_at_k": 0.8,
+                                "avg_delivered_chars": 1200.0,
+                                "avg_delivered_tokens": 300.0,
+                            }
+                        },
+                    },
+                    "operational": {"p50_ms": 100.0, "p95_ms": 200.0},
+                }
+            ]
+        },
+    )
+
+
+def test_admin_compare_runs_baseline_and_report(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    client, db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    r1 = _seed_eval_run("run-1", hit_at_1=0.6, is_baseline=True)
+    r2 = _seed_eval_run("run-2", hit_at_1=0.75, is_baseline=False)
+    r3 = _seed_eval_run("run-3", corpus_hash="hash-different", hit_at_1=0.9)
+    db._rows[EvalRun].extend([r1, r2, r3])
+
+    # 可比对比
+    cmp_ok = client.get("/console/eval/compare?base_run_id=run-1&target_run_id=run-2").json()
+    assert cmp_ok["code"] == 0
+    assert cmp_ok["data"]["comparable"] is True
+    assert cmp_ok["data"]["overall_delta"]["hit_at_1"] == 0.15
+    assert "fact" in cmp_ok["data"]["by_type_delta"]
+
+    # 不可比阻断
+    cmp_bad = client.get("/console/eval/compare?base_run_id=run-1&target_run_id=run-3").json()
+    assert cmp_bad["code"] == 0
+    assert cmp_bad["data"]["comparable"] is False
+    assert cmp_bad["data"]["overall_delta"] is None
+    assert len(cmp_bad["data"]["reasons"]) >= 1
+
+    # 切换基线
+    bl_resp = client.post("/console/eval/runs/run-2/baseline").json()
+    assert bl_resp["code"] == 0
+    assert bl_resp["data"]["is_baseline"] is True
+    assert r1.is_baseline is False
+    assert r2.is_baseline is True
+
+    # 下载/读取 Markdown 证据报告
+    rep_json = client.get("/console/eval/runs/run-2/report").json()
+    assert rep_json["code"] == 0
+    assert "uv run python -m app.eval" in rep_json["data"]["report"]
+    assert "hit@1" in rep_json["data"]["report"]
+
+    rep_dl = client.get("/console/eval/runs/run-2/report?download=true")
+    assert rep_dl.status_code == 200
+    assert "text/markdown" in rep_dl.headers["content-type"]
+    assert "attachment" in rep_dl.headers.get("content-disposition", "")
+

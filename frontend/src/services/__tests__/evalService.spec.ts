@@ -13,12 +13,15 @@ vi.mock('../../lib/consoleHttp', () => ({
 }))
 
 import {
+  compareEvalRuns,
   estimateEvalRun,
   exportFeedbackDraft,
   fetchEvalDatasets,
   fetchEvalRun,
+  fetchEvalRunReport,
   fetchEvalRuns,
   importEvalDataset,
+  setEvalRunBaseline,
   triggerEvalRun,
 } from '../evalService'
 
@@ -70,5 +73,16 @@ describe('evalService', () => {
 
     await fetchEvalRun('run-123')
     expect(getMock).toHaveBeenCalledWith('/console/eval/runs/run-123')
+
+    await compareEvalRuns('run-1', 'run-2')
+    expect(getMock).toHaveBeenCalledWith('/console/eval/compare', {
+      params: { base_run_id: 'run-1', target_run_id: 'run-2' },
+    })
+
+    await setEvalRunBaseline('run-2')
+    expect(postMock).toHaveBeenCalledWith('/console/eval/runs/run-2/baseline')
+
+    await fetchEvalRunReport('run-2')
+    expect(getMock).toHaveBeenCalledWith('/console/eval/runs/run-2/report')
   })
 })
