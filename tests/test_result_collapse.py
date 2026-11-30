@@ -361,7 +361,8 @@ def test_unit_path_of_preserves_full_leaf_path(heading: str, expected: str) -> N
     ("heading", "expected"),
     [
         ("指南 > 上架 > 机架款", "指南 > 上架"),
-        ("指南 > 上架 > 供电 > 空开", "指南 > 上架 > 供电"),
+        # 即使历史索引遗留 4 段路径，也纵深防御只指向父 h2（前两段）
+        ("指南 > 上架 > 供电 > 空开", "指南 > 上架"),
         ("指南 > 上架", None),
         ("只管一章", None),
         ("", None),
@@ -497,28 +498,55 @@ def test_parent_h2_intro_is_trimmed_before_section_chunks() -> None:
     }
     parent_intros = {key: "父引言很长" * 6}
 
-    # 预算 24 字：刚好容纳整节（22 字），不够放父引言 + 分隔符 → 完整保住本节两片，省略父引言。
+    # 预算 24 字：刚好容纳整节（22 字），不够放父引言 + 分隔符 → 完整保住本节两片，省略父引言，
+    # 且叶子节正文完整交付，不误报 truncated。
     units = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=24)
 
     assert len(units[0].content) <= 24
     assert "机架款命中片内容一。" in units[0].content
     assert "机架款同节兄弟片二。" in units[0].content
     assert "父引言" not in units[0].content
-    assert units[0].truncated is True
+    assert units[0].truncated is False
 
-    # 预算 30 字：本节 22 字完整保留，剩余 6 字给父引言前缀（22 + 2 + 6 = 30）。
-    units_partial = collapse(
+    # 预算 30 字：剩余 6 字（< 16 最小可读长度）→ 不拼接残缺父引言碎片，叶子节完整交付且 truncated=False。
+    units_tiny_gap = collapse(
         hits, sections=sections, parent_intros=parent_intros, max_unit_chars=30
     )
-    assert len(units_partial[0].content) <= 30
+    assert units_tiny_gap[0].content == "机架款命中片内容一。\n\n机架款同节兄弟片二。"
+    assert units_tiny_gap[0].truncated is False
+
+    # 预算 44 字：本节 22 字 + 分隔符 2 字，剩余 20 字（>= 16）→ 拼接父引言前缀，叶子节仍完整故 truncated=False。
+    units_partial = collapse(
+        hits, sections=sections, parent_intros=parent_intros, max_unit_chars=44
+    )
+    assert len(units_partial[0].content) <= 44
     assert units_partial[0].content.endswith("机架款命中片内容一。\n\n机架款同节兄弟片二。")
     assert units_partial[0].content.startswith("父引言")
-    assert units_partial[0].truncated is True
+    assert units_partial[0].truncated is False
 
-    # 预算 15 字：连本节兄弟片都装不下 → 优先保住命中片，裁掉同节兄弟片与父引言。
+    # 预算 15 字：连本节兄弟片都装不下 → 优先保住命中片，裁掉同节兄弟片与父引言，此时叶子节被裁故 truncated=True。
     units_tight = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=15)
     assert units_tight[0].content == "机架款命中片内容一。"
     assert units_tight[0].truncated is True
+
+
+def test_tiny_parent_intro_stub_is_skipped_without_marking_intact_leaf_truncated() -> None:
+    """父引言含标题行且剩余预算仅够残缺标记（如 '## '）时直接跳过，绝不拼残片且不误置 truncated。"""
+
+    head_h3 = "指南 > 上架 > 机架款"
+    key = UnitKey(UNIT_SECTION, DOC, unit_id_of(head_h3))
+    leaf_text = "机架款安装步骤正文说明。"  # 12 字
+    hits = [_hit("h3-1", 0.9, heading=head_h3, content=leaf_text)]
+    sections = {key: _rows((1, leaf_text, "h3-1"))}
+    parent_intros = {key: "## 上架通用准备\n\n本节介绍安装前必备工具与接地检查规范。"}
+
+    # 剩余预算 = 18 - 12 - 2 = 4 字（若不拦截会拼出 "## 上"）
+    units = collapse(hits, sections=sections, parent_intros=parent_intros, max_unit_chars=18)
+
+    assert len(units) == 1
+    assert units[0].content == leaf_text
+    assert "## " not in units[0].content
+    assert units[0].truncated is False
 
 
 def test_untitled_chunk_expands_with_plus_minus_one_neighbors_within_budget() -> None:

@@ -195,7 +195,7 @@ const strategyHint = computed(() =>
           :disabled="confirming"
         />
         <p class="mt-1 w-full text-xs text-muted">
-          一个 h2 超过这个字数就在片边界切成若干「节段」。它是「一条结果不会上万字」的根，
+          单个章节（h1～h3）超过这个字数时，在块边界拆成多段（section_part）。它是「一条结果不会上万字」的根，
           默认 2000。
         </p>
       </el-form-item>

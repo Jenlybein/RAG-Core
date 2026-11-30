@@ -7,15 +7,16 @@
 三件事在这里一次做完，顺序不能换：
 
 1. **回查**：先按 ``(kb_id, chunk_id)`` 取这批命中的 ``meta``（章节路径、类型、表格行号），
-   再按章节路径取回整个单元的全部切片。单元 id 由路径算出来（``sha256(前两段)``），
-   所以不需要新增列，重建索引前后都稳定。
+   再按精确 ``(heading_path, section_part)`` 取回整个叶子节段的全部切片。单元 id 由规范化后的
+   完整叶子节路径算出来（``sha256(unit_path_of(heading_path))``，#236），所以不需要新增列，
+   重建索引前后都稳定。
 2. **折叠算法**本身在 ``result_collapse`` 里——**评测调同一个函数**，口径不会再和生产分叉。
 3. **补定位字段**（页码 / 稿号 / 切块策略）：引用要能说清「哪一页、哪一稿、怎么切的」。
 
 **折叠被关掉时还有第四件**（#144 / ADR-0027 决策 7）：交付单元此时小于「节」，于是补一次
 **父节自己的**正文（``parent_content``）。它只附加内容——不改分数、不改排名、不替换
-``content``：小片读不懂的原因是缺上下文，不是缺一条新名次。折叠开着时不补：折叠已经
-把整节给了，再补一份父节就是材料量翻倍。
+``content``：小片读不懂的原因是缺上下文，不是缺一条新名次。折叠开着时不另挂 ``parent_content``：
+折叠已完整交付叶子节段，并在命中 ``h3`` 时按预算把父 ``h2`` 引言前置到 ``content``。
 
 **哪一代的正文由 SQL 按文档行求值，不是调用方传进来的常量**（现场九·第四步）：折叠取
 整节、补父节这两处都走 :func:`app.models.chunk.current_generation_filter`。改造前按
@@ -112,14 +113,17 @@ async def collapse_results(
             kb_id=chunk.get("kb_id"),
         )
         hits.append(hit)
-        # 只有真在库里回查到 meta（带整数 chunk_index）且无标题路径的切片才走 ±1 窗口；
-        # 已被替换的过期切片 meta 为空，绝不回查当前稿正文。
+        # 只有真在库里回查到 meta（带整数 chunk_index，排除 bool 与 table_row）且无标题路径的
+        # 切片才走 ±1 窗口；已被替换的过期切片 meta 为空，绝不回查当前稿正文；无标题 table_row
+        # 在 expand_table_rows=False 时需守住精确单行契约，也不应混入整表 + 行级片重复。
         raw_chunk_index = meta.get("chunk_index")
         if (
             not hit.heading_path
+            and hit.chunk_type != result_collapse.CHUNK_TABLE_ROW
             and hit.document_id
             and hit.chunk_id
             and isinstance(raw_chunk_index, int)
+            and not isinstance(raw_chunk_index, bool)
         ):
             untitled_targets.append((hit.document_id, hit.chunk_id, raw_chunk_index))
 
@@ -140,7 +144,7 @@ async def collapse_results(
             await chunk_repository.fetch_unit_rows(
                 db,
                 tenant_id=tenant_id,
-                document_ids=[str(c["document_id"]) for c in chunks if c.get("document_id")],
+                document_ids=document_ids,
                 units=unit_keys,
             )
         )

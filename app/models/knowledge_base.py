@@ -53,7 +53,7 @@ DEFAULT_CHUNK_SIZE = 512
 MIN_CHUNK_SIZE = 200
 MAX_CHUNK_SIZE = 2000
 
-#: 一个**节段**的字数上限（第 16 步 #207）：超长 h2 会在片边界被切成若干段。
+#: 一个**节段**的字数上限（第 16 步 #207）：超长章节（h1～h3）会在片边界被切成若干段。
 #: 下界 500 是为了不让一个「段」比几片还短（那样等于关掉折叠）；上界 10000
 #: 是「再大就没有意义」的界线——它已经超过检索期那条硬上限的常识取值。
 DEFAULT_SECTION_PART_MAX_CHARS = 2000
@@ -74,12 +74,11 @@ class KnowledgeBase(Base):
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
     name: Mapped[str] = mapped_column(String(255))
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # 切块策略是**知识库级**属性，建库时必须显式选择、没有默认值：它同时决定
-    # 这个库收哪些格式（见 allowed_formats）。本步不支持改。
+    # 切块策略是**知识库级**属性，建库时必须显式选择、没有默认值；
+    # 两种策略均默认放行全部五种已支持格式（#234），允许按需收窄 allowed_formats。
     split_strategy: Mapped[str] = mapped_column(String(32), nullable=False)
-    # 允许上传的格式白名单。与策略的一致性由 resolve_formats 保证，**不在数据库
-    # 加 CHECK**：JSONB 的包含判断写进约束后报错不友好，也表达不出
-    # 「structure 必须恰好是 [markdown]」这种形状。
+    # 允许上传的格式白名单。校验与默认补全由 resolve_formats 保证，**不在数据库
+    # 加 CHECK**：JSONB 数组元素校验写进约束后报错不友好，也难表达去重与枚举提示。
     allowed_formats: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
     # chunk_size 存在 settings 里，读取统一走 settings_of()。
     settings: Mapped[dict] = mapped_column(JSONB, default=dict)

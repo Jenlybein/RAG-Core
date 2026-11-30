@@ -2354,8 +2354,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=SPLIT_STRUCTURE,
         help=(
             "chunking strategy for the evaluation knowledge bases (required by the API, "
-            f"default {SPLIT_STRUCTURE}). 'structure' also pins the format whitelist to "
-            "[markdown]; 'size' produces no heading_path, so the question labels cannot be "
+            f"default {SPLIT_STRUCTURE}). Both strategies accept all supported formats by "
+            "default (#234); 'size' produces no heading_path, so the question labels cannot be "
             "resolved"
         ),
     )

@@ -68,6 +68,8 @@ describe('CreateKbDialog：structure 策略默认放行全部格式（#234）', 
     const checkboxes = wrapper.findAll('.format-checkbox')
     expect(checkboxes.map((cb) => cb.attributes('data-value'))).toEqual([...KB_FORMATS])
     expect(checkboxes.every((cb) => cb.attributes('data-disabled') === 'false')).toBe(true)
+    expect(wrapper.text()).toContain('PDF（.pdf）')
+    expect(wrapper.text()).toContain('HTML（.html / .htm）')
   })
 
   it('以默认 structure 策略提交时，allowed_formats 包含全部五种格式', async () => {

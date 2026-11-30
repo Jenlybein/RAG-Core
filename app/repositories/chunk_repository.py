@@ -153,7 +153,7 @@ def _group_unit_rows(
 ) -> dict[tuple[str, str, int], list[tuple[int, str, str, str, int]]]:
     """按 ``(文档, 单元路径, 节段号)`` 归组。
 
-    节段号进键（第 16 步 #207）：一个超长 h2 在索引期被切成若干段，段与段是不同的节；
+    节段号进键（第 16 步 #207）：一个超长章节（h1～h3）在索引期被切成若干段，段与段是不同的节；
     只按路径归组会把整节的片又拼回来，正是这次要消灭的「上万字」。
     """
 
@@ -193,23 +193,29 @@ async def fetch_unit_rows(
     return _group_unit_rows(list((await db.execute(stmt)).all()))
 
 
+def _not_table_row_filter() -> Any:
+    """过滤掉 ``table_row`` 检索投影行：父节引言与无标题邻居扩展只拼真实正文/整表/代码片。"""
+
+    chunk_type = Chunk.meta["chunk_type"].astext
+    return or_(chunk_type.is_(None), chunk_type != "table_row")
+
+
 def build_parent_rows_statement(
     *,
     tenant_id: str,
     document_ids: Sequence[str],
     heading_paths: Sequence[str],
 ) -> Select[tuple[str, str, int, str]]:
-    """**父节自己的**正文：按 ``(文档, 精确标题路径)`` 取，供「折叠关闭时补父节」用（#144）。
+    """**父节自己的**正文：按 ``(文档, 精确标题路径)`` 取（排除 ``table_row`` 投影行）。
 
-    为什么要一条新查询、而不是复用 :func:`_unit_rows_statement`：那条是**前缀**语义
-    （``path = p OR path LIKE 'p > %'``），拿它取父节会把命中片自己与它的兄弟节一起
-    拼回来——材料量翻倍，而 ADR-0027 决策 7 说的正是「不要再翻一倍」。所以这里只认
-    **等值**：父节自己那几片，不多不少。
+    供「折叠命中 h3 时前置父 h2 引言（#236）」与「折叠关闭时补父节正文（#144）」复用：
+    与 :func:`_unit_rows_statement` 区分在于这里按精确 ``heading_path`` 取父节跨段正文且不拉取
+    ``table_row`` 合成投影行，避免父节含表格时把「列名=值」重复拼进引言。
 
     排序按 ``chunk_index``：父节正文拼回去必须与文档里的顺序一致（ADR-0010 的确定性）。
 
-    同样**只取当前稿**（#174）：它是 collapsed 关闭分支的第 6 个调用点，交付口径与
-    折叠取整节相同——补的父节正文若来自旧稿，读者拿到的是「这一段当初不是这样写的」。
+    同样**只取当前稿与当前代**（#174 + 现场九·第四步）：补的父节正文若来自旧稿或旧代，
+    读者拿到的是「这一段当初不是这样写的」。
     """
 
     heading = Chunk.meta["heading_path"].astext
@@ -218,6 +224,7 @@ def build_parent_rows_statement(
         Chunk.tenant_id == tenant_id,
         Chunk.document_id.in_(sorted({str(item) for item in document_ids})),
         heading.in_(sorted({str(item) for item in heading_paths})),
+        _not_table_row_filter(),
         current_draft_filter(),
     )
     stmt = stmt.order_by(Chunk.document_id, chunk_index, Chunk.id)
@@ -265,7 +272,7 @@ def build_neighbor_rows_statement(
     """无标题 / ``size`` 固定切块在开启折叠时的 ``±1`` 邻居查询（#236）。
 
     按 ``(document_id, chunk_index ∈ [idx-1, idx+1])`` 精确圈定相邻切片，
-    同样强制 ``current_draft_filter()`` 与 ``current_generation_filter()``，
+    过滤掉 ``table_row`` 投影行，并强制 ``current_draft_filter()`` 与 ``current_generation_filter()``，
     按文档内 ``chunk_index`` 升序返回。
     """
 
@@ -283,6 +290,7 @@ def build_neighbor_rows_statement(
         .where(
             Chunk.tenant_id == tenant_id,
             or_(*clauses),
+            _not_table_row_filter(),
             current_draft_filter(),
             current_generation_filter(),
         )
