@@ -137,20 +137,20 @@ def _extract_raw_intent(raw: Any) -> tuple[str | None, str | None]:
     """在计划形状校验之前先读 ``intent`` 与 ``reason``，避免 ``no_content`` 被翻成 ``50003``。"""
 
     if isinstance(raw, DecomposePlan):
-        return raw.intent, raw.reason
+        return raw.intent.strip().lower(), raw.reason
     if isinstance(raw, BaseModel):
         dumped = raw.model_dump()
         intent = dumped.get("intent")
         reason = dumped.get("reason")
         return (
-            intent if isinstance(intent, str) else None,
+            intent.strip().lower() if isinstance(intent, str) else None,
             reason if isinstance(reason, str) else None,
         )
     if isinstance(raw, dict):
         intent = raw.get("intent")
         reason = raw.get("reason")
         return (
-            intent if isinstance(intent, str) else None,
+            intent.strip().lower() if isinstance(intent, str) else None,
             reason if isinstance(reason, str) else None,
         )
     return None, None
@@ -239,6 +239,9 @@ async def plan_decompose(
             error=type(exc).__name__,
         )
         raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+
+    # 纵深防御：模型校验规范化后再复核一次意图，杜绝任何 no_content 绕过。
+    ensure_search_intent(intent=plan.intent, reason=plan.reason)
 
     if plan.action == ACTION_DIRECT:
         logger.info("decompose planned direct", duration_ms=duration_ms)

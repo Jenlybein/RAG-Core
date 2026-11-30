@@ -63,11 +63,16 @@ def resolve_retrieval_options(
     plan: PlanSpec,
     kb_count: int,
     rerank_capable: bool | None = None,
+    include_decompose_clip: bool = False,
 ) -> RetrievalOptions:
     """两道与套餐有关的判定走完，给出这次调用**实际生效**的参数与回显事实。
 
     ``kb_count`` 是这次请求要查几个库——判定要看的是**数量**，不是哪些库；
     「哪些库」由白名单关卡（更早的一道）判。
+
+    ``include_decompose_clip`` 默认 ``False``：仅 ``/rag/decompose`` 端点将其设为 ``True``，
+    使 ``decompose_per_sub_top_k`` 的裁剪回显只出现在分解端点，不污染 ``/rag/retrieve``、
+    ``/rag/rewrite`` 或 ``/rag/research`` 的 ``tenant_policy.clipped``（ADR-0010 零回归）。
 
     失败一律抛 ``AppError``：越权与超限是业务失败（ADR-0007），不是协议错误，也不是
     500。参数非法（配置里根本读不出的东西）由写入时的自洽校验挡住，这里不重复判。
@@ -77,7 +82,7 @@ def resolve_retrieval_options(
     decompose_per_sub_top_k, decompose_clipped = _clip_decompose_per_sub_top_k(
         policy.decompose_per_sub_top_k, plan
     )
-    clipped = top_k_clipped + decompose_clipped
+    clipped = top_k_clipped + (decompose_clipped if include_decompose_clip else ())
 
     # 第 5 道：单次检索库数。拒绝而不是裁剪——把 3 个库悄悄截成 1 个，改的是「查什么」，
     # 调用方会拿到一份看起来完整、其实范围少了一半的答案（作用域不许被静默改写）。

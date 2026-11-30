@@ -254,7 +254,7 @@ const canSave = computed(() => {
   if (saving.value) return false
   if (form.value.retrieve_qps < 1 || form.value.retrieve_daily < 1) return false
   if (form.value.retrieval_top_k < 1) return false
-  if (!decomposeParamsValid(form.value)) return false
+  if (form.value.decompose_allowed && !decomposeParamsValid(form.value)) return false
   return true
 })
 

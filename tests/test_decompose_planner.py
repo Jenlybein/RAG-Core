@@ -200,6 +200,24 @@ async def test_plan_decompose_checks_no_content_before_plan_coercion() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_intent",
+    ["NO_CONTENT", " no_content ", "  No_Content\n"],
+)
+async def test_plan_decompose_rejects_case_and_whitespace_no_content_with_20033(
+    raw_intent: str,
+) -> None:
+    """大小写或首尾空白包裹的 ``no_content`` 同样必须触发 ``20033``，不可被绕过。"""
+
+    llm = _StubLLM({"intent": raw_intent, "reason": "无实质内容"})
+
+    with pytest.raises(AppError) as caught:
+        await plan_decompose(query="？？？", llm_factory=_factory(llm))
+
+    assert caught.value.code == ErrorCode.QUERY_HAS_NO_CONTENT
+
+
+@pytest.mark.asyncio
 async def test_plan_decompose_timeout_raises_50003() -> None:
     llm = _StubLLM(
         DecomposePlan(intent="search", action="direct"),

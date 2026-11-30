@@ -324,6 +324,18 @@ def policy_values_of(policy: KeyPolicy) -> dict[str, Any]:
     return _values_of(policy, policy_snapshot_of(policy))
 
 
+def _validate_int_range(
+    values: Mapping[str, Any], field: str, *, low: int, high: int
+) -> None:
+    """校验可选整型字段落在闭区间 ``[low, high]`` 内（排除 ``bool``）。"""
+
+    if field not in values:
+        return
+    limit = values[field]
+    if isinstance(limit, bool) or not isinstance(limit, int) or not low <= limit <= high:
+        raise ValueError(f"{field} 必须是 {low}~{high} 的整数，收到：{limit!r}")
+
+
 def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
     """校验并规整入参，返回**只含快照字段**的值（``name`` 也在其中，单独处理）。
 
@@ -359,38 +371,21 @@ def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
     if "retrieval_rerank" in values and not isinstance(values["retrieval_rerank"], bool):
         raise ValueError(f"retrieval_rerank 必须是布尔值，收到：{values['retrieval_rerank']!r}")
 
-    if "decompose_max_sub_queries" in values:
-        limit = values["decompose_max_sub_queries"]
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not DECOMPOSE_MAX_SUB_QUERIES_MIN <= limit <= DECOMPOSE_MAX_SUB_QUERIES_MAX
-        ):
-            raise ValueError(
-                f"decompose_max_sub_queries 必须是 "
-                f"{DECOMPOSE_MAX_SUB_QUERIES_MIN}~{DECOMPOSE_MAX_SUB_QUERIES_MAX} 的整数，"
-                f"收到：{limit!r}"
-            )
-
-    if "decompose_per_sub_top_k" in values:
-        limit = values["decompose_per_sub_top_k"]
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not DECOMPOSE_PER_SUB_TOP_K_MIN <= limit <= DECOMPOSE_PER_SUB_TOP_K_MAX
-        ):
-            raise ValueError(
-                f"decompose_per_sub_top_k 必须是 "
-                f"{DECOMPOSE_PER_SUB_TOP_K_MIN}~{DECOMPOSE_PER_SUB_TOP_K_MAX} 的整数，"
-                f"收到：{limit!r}"
-            )
-
-    if "max_unit_chars" in values:
-        # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的
-        # 最小长度」，比它还小就等于永远只给半片；上界 20000 已经远超任何合理的上下文预算。
-        limit = values["max_unit_chars"]
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 200 <= limit <= 20000:
-            raise ValueError(f"max_unit_chars 必须是 200~20000 的整数，收到：{limit!r}")
+    _validate_int_range(
+        values,
+        "decompose_max_sub_queries",
+        low=DECOMPOSE_MAX_SUB_QUERIES_MIN,
+        high=DECOMPOSE_MAX_SUB_QUERIES_MAX,
+    )
+    _validate_int_range(
+        values,
+        "decompose_per_sub_top_k",
+        low=DECOMPOSE_PER_SUB_TOP_K_MIN,
+        high=DECOMPOSE_PER_SUB_TOP_K_MAX,
+    )
+    # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的
+    # 最小长度」，比它还小就等于永远只给半片；上界 20000 已经远超任何合理的上下文预算。
+    _validate_int_range(values, "max_unit_chars", low=200, high=20000)
 
     for column in NUMERIC_FIELDS:
         if column in values:

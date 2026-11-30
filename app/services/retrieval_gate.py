@@ -265,11 +265,12 @@ async def _gated_decompose(
     ensure_endpoint_allowed(policy=key.policy, plan=key.plan, endpoint="decompose")
     # 第 1.6 步：问题里没有可检索的内容 → 20033，在任何模型调用与配额之前。
     ensure_query_has_content(query)
-    # 第 2 步：套餐复核 + 参数展开 + 单次库数。
+    # 第 2 步：套餐复核 + 参数展开 + 单次库数（仅分解端点回显 decompose_per_sub_top_k 裁剪）。
     options = resolve_retrieval_options(
         policy=key.policy,
         plan=key.plan,
         kb_count=len(kb_ids),
+        include_decompose_clip=True,
     )
     # 第 3 步：秒级限流 → 日配额。retrieve 那本账记**内核调用次数**，所以进门按 1 次
     # 预检、成功之后按实际执行的 ``len(result.sub_results)`` 记账（见第 5 步）。

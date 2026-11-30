@@ -248,3 +248,29 @@ def test_render_run_report_multi_stage_emits_ladder_and_per_stage_commands() -> 
     assert "相邻阶段收益与代价（Δ）" in md
     assert "`stage0 → stage2`" in md
     assert "python -m app.eval" not in md
+
+
+def test_render_run_report_reuses_delivered_comparison_section_for_stage6() -> None:
+    """含 delivered_metrics 的 Stage 6 报告复用共享对照表渲染函数。"""
+    run = _make_run("run-stage6", stage="stage6")
+    run["summary_metrics"]["stages_detail"][0]["delivered_metrics"] = {
+        "hit_at_delivered": 0.95,
+        "full_hit_at_delivered": 0.9,
+        "recall_at_delivered": 0.92,
+        "avg_top_k_chunks": 4.2,
+        "avg_delivered_chunks": 6.5,
+        "avg_delivered_chars": 1950.0,
+        "avg_delivered_tokens": 480.0,
+    }
+
+    md = render_run_report(run)
+    for token in (
+        "Stage 6 `@k=5` vs `@delivered` 对照表",
+        "`hit@delivered`",
+        "`full_hit@delivered`",
+        "`R@delivered`",
+        "0.9500",
+        "6.50",
+        "480.0",
+    ):
+        assert token in md

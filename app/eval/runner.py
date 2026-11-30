@@ -442,32 +442,52 @@ def _percentile(values: Sequence[float], pct: float) -> float | None:
 
 def render_delivered_comparison_section(
     *,
-    summary: ScoreSummary,
-    delivered_summary: ScoreSummary,
+    summary: ScoreSummary | Mapping[str, Any],
+    delivered_summary: ScoreSummary | Mapping[str, Any] | None = None,
     delivered_metrics: Mapping[str, Any] | None = None,
+    k: int | None = None,
 ) -> list[str]:
     """渲染 Stage 6 ``@k=5``（公平预算）vs ``@delivered``（完整去重交付）对照表。"""
-    k = summary.k
+    if isinstance(summary, ScoreSummary):
+        resolved_k = summary.k if k is None else k
+        hit_k: Any = summary.hit_at_k
+        full_hit_k: Any = summary.full_hit_at_k
+        recall_k: Any = summary.recall_at_k
+        avg_chars_k: Any = summary.avg_delivered_chars
+        avg_tokens_k: Any = summary.avg_delivered_tokens
+    else:
+        resolved_k = int(summary.get("k") or 5) if k is None else k
+        hit_k = summary.get(f"hit_at_{resolved_k}", summary.get("hit_at_k"))
+        full_hit_k = summary.get(f"full_hit_at_{resolved_k}", summary.get("full_hit_at_k"))
+        recall_k = summary.get(f"recall_at_{resolved_k}", summary.get("recall_at_k"))
+        avg_chars_k = summary.get("avg_delivered_chars")
+        avg_tokens_k = summary.get("avg_delivered_tokens")
+
     dm = delivered_metrics or {}
-    hit_deliv = dm.get("hit_at_delivered", delivered_summary.hit_at_k)
-    full_hit_deliv = dm.get("full_hit_at_delivered", delivered_summary.full_hit_at_k)
-    recall_deliv = dm.get("recall_at_delivered", delivered_summary.recall_at_k)
+    ds = delivered_summary if isinstance(delivered_summary, ScoreSummary) else None
+    hit_deliv = dm.get("hit_at_delivered", ds.hit_at_k if ds is not None else None)
+    full_hit_deliv = dm.get("full_hit_at_delivered", ds.full_hit_at_k if ds is not None else None)
+    recall_deliv = dm.get("recall_at_delivered", ds.recall_at_k if ds is not None else None)
     avg_chunks_deliv = dm.get("avg_delivered_chunks")
-    avg_chars_deliv = dm.get("avg_delivered_chars", delivered_summary.avg_delivered_chars)
-    avg_tokens_deliv = dm.get("avg_delivered_tokens", delivered_summary.avg_delivered_tokens)
+    avg_chars_deliv = dm.get(
+        "avg_delivered_chars", ds.avg_delivered_chars if ds is not None else None
+    )
+    avg_tokens_deliv = dm.get(
+        "avg_delivered_tokens", ds.avg_delivered_tokens if ds is not None else None
+    )
     avg_chunks_topk = dm.get("avg_top_k_chunks")
 
     return [
-        f"## Stage 6 `@k={k}` vs `@delivered` 对照表",
+        f"## Stage 6 `@k={resolved_k}` vs `@delivered` 对照表",
         "",
-        f"| 指标 | `@k={k}`（主阶梯公平预算） | `@delivered`（完整去重交付） | 完整交付指标名 |",
+        f"| 指标 | `@k={resolved_k}`（主阶梯公平预算） | `@delivered`（完整去重交付） | 完整交付指标名 |",
         "| --- | --- | --- | --- |",
-        f"| 命中率 (`hit`) | {format_metric(summary.hit_at_k)} | {format_metric(hit_deliv)} | `hit@delivered` |",
-        f"| 全要点覆盖率 (`full_hit`) | {format_metric(summary.full_hit_at_k)} | {format_metric(full_hit_deliv)} | `full_hit@delivered` |",
-        f"| 答案单元召回率 (`R`) | {format_metric(summary.recall_at_k)} | {format_metric(recall_deliv)} | `R@delivered` |",
-        f"| 平均交付切片数 | {format_metric(avg_chunks_topk, digits=2) if avg_chunks_topk is not None else f'≤ {k}'} | {format_metric(avg_chunks_deliv, digits=2)} | `avg_delivered_chunks` |",
-        f"| 平均交付字符数 | {format_metric(summary.avg_delivered_chars, digits=1)} | {format_metric(avg_chars_deliv, digits=1)} | `avg_delivered_chars` |",
-        f"| 平均交付 Token 数 | {format_metric(summary.avg_delivered_tokens, digits=1)} | {format_metric(avg_tokens_deliv, digits=1)} | `avg_delivered_tokens` |",
+        f"| 命中率 (`hit`) | {format_metric(hit_k)} | {format_metric(hit_deliv)} | `hit@delivered` |",
+        f"| 全要点覆盖率 (`full_hit`) | {format_metric(full_hit_k)} | {format_metric(full_hit_deliv)} | `full_hit@delivered` |",
+        f"| 答案单元召回率 (`R`) | {format_metric(recall_k)} | {format_metric(recall_deliv)} | `R@delivered` |",
+        f"| 平均交付切片数 | {format_metric(avg_chunks_topk, digits=2) if avg_chunks_topk is not None else f'≤ {resolved_k}'} | {format_metric(avg_chunks_deliv, digits=2)} | `avg_delivered_chunks` |",
+        f"| 平均交付字符数 | {format_metric(avg_chars_k, digits=1)} | {format_metric(avg_chars_deliv, digits=1)} | `avg_delivered_chars` |",
+        f"| 平均交付 Token 数 | {format_metric(avg_tokens_k, digits=1)} | {format_metric(avg_tokens_deliv, digits=1)} | `avg_delivered_tokens` |",
     ]
 
 
@@ -624,7 +644,6 @@ async def run_stage(
                 options: RetrievalOptions,
                 index_name: str,
                 on_rerank: Callable[[], None] | None = None,
-                write_trace: bool = False,
             ) -> dict[str, Any]:
                 with pinned_eval_index(index_name):
                     return await decompose_gate.decompose_retrieve(
@@ -634,16 +653,12 @@ async def run_stage(
                         query=query,
                         options=options,
                         on_rerank=on_rerank,
-                        write_trace=write_trace,
+                        write_trace=False,
                     )
 
             active_decompose: DecomposeCallable = _default_decompose
         else:
             active_decompose = decompose_fn
-        decompose_params = inspect.signature(active_decompose).parameters
-        decompose_accepts_write_trace = "write_trace" in decompose_params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in decompose_params.values()
-        )
     else:
         if retrieve_fn is None:
             if db is None:
@@ -710,17 +725,14 @@ async def run_stage(
         case_error: str | None = None
         try:
             if spec.decompose:
-                decompose_kwargs: dict[str, Any] = {
-                    "tenant_id": scope.tenant_id,
-                    "kb_ids": [scope.kb_id],
-                    "query": question.query,
-                    "options": options,
-                    "index_name": scope.index_name,
-                    "on_rerank": _on_rerank,
-                }
-                if decompose_accepts_write_trace:
-                    decompose_kwargs["write_trace"] = False
-                resp = await active_decompose(**decompose_kwargs)
+                resp = await active_decompose(
+                    tenant_id=scope.tenant_id,
+                    kb_ids=[scope.kb_id],
+                    query=question.query,
+                    options=options,
+                    index_name=scope.index_name,
+                    on_rerank=_on_rerank,
+                )
             else:
                 resp = await active_retrieve(
                     tenant_id=scope.tenant_id,
@@ -744,11 +756,9 @@ async def run_stage(
 
         if spec.decompose:
             decomp_meta = retrieval_meta.get("decomposition") or {}
-            sub_queries: Any = None
-            if isinstance(decomp_meta, Mapping):
-                sub_queries = decomp_meta.get("queries")
-                if sub_queries is None:
-                    sub_queries = decomp_meta.get("sub_queries")
+            sub_queries: Any = (
+                decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
+            )
             sub_count = (
                 len(sub_queries)
                 if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes))
