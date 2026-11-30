@@ -22,6 +22,217 @@ import {
   triggerSideEvidence,
   type SideEvidenceRun,
 } from '../services/sideEvidenceService'
+import {
+  estimateEvalRun,
+  exportFeedbackDraft,
+  fetchEvalDatasets,
+  fetchEvalRun,
+  fetchEvalRuns,
+  importEvalDataset,
+  triggerEvalRun,
+  type BudgetEstimate,
+  type EvalDatasetItem,
+  type EvalRunItem,
+} from '../services/evalService'
+
+const activeTab = ref<'ladder' | 'side-evidence'>('ladder')
+
+// ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231）
+
+const datasets = ref<EvalDatasetItem[]>([])
+const datasetsLoading = ref(false)
+const datasetsError = ref<string | null>(null)
+
+const selectedDatasetId = ref<string>('')
+const selectedStage = ref<string>('all')
+const rebuildIndex = ref(false)
+const stageOptions = [
+  { value: 'all', label: '全阶梯 (Stage 0 ~ Stage 6)' },
+  { value: 'stage0', label: 'Stage 0: 固定切块 + 单向量' },
+  { value: 'stage1', label: 'Stage 1: 结构化切块 + 单向量' },
+  { value: 'stage2', label: 'Stage 2: 结构化切块 + 混合检索 (RRF)' },
+  { value: 'stage3', label: 'Stage 3: 混合检索 + 重排' },
+  { value: 'stage4', label: 'Stage 4: 混合检索 + 重排 + small2big' },
+  { value: 'stage5', label: 'Stage 5: small2big + 查询改写' },
+  { value: 'stage6', label: 'Stage 6: small2big + 子问题分解' },
+]
+
+// 导入自定义评测集弹窗
+const importDialogOpen = ref(false)
+const importId = ref('')
+const importName = ref('')
+const importVersion = ref('v1')
+const importJsonText = ref('')
+const importSubmitting = ref(false)
+const importError = ref<string | null>(null)
+
+// 低分反馈导出草稿弹窗
+const feedbackDialogOpen = ref(false)
+const feedbackMaxScore = ref(2)
+const feedbackDays = ref(30)
+const feedbackLimit = ref(50)
+const feedbackLoading = ref(false)
+const feedbackError = ref<string | null>(null)
+const feedbackDraftJson = ref<string | null>(null)
+
+// 预算预估确认弹窗
+const budgetDialogOpen = ref(false)
+const pendingBudget = ref<BudgetEstimate | null>(null)
+const runStarting = ref(false)
+const runError = ref<string | null>(null)
+
+// 阶梯跑批状态与轮询
+const activeRun = ref<EvalRunItem | null>(null)
+const evalRuns = ref<EvalRunItem[]>([])
+const evalRunsError = ref<string | null>(null)
+let evalRunTimer: ReturnType<typeof setTimeout> | null = null
+
+const EVAL_RUN_TERMINAL = new Set(['ok', 'failed'])
+
+function stopEvalRunPolling(): void {
+  if (evalRunTimer !== null) {
+    clearTimeout(evalRunTimer)
+    evalRunTimer = null
+  }
+}
+
+async function loadDatasets(): Promise<void> {
+  datasetsLoading.value = true
+  try {
+    const res = await fetchEvalDatasets()
+    datasets.value = res.items
+    datasetsError.value = null
+    if (!selectedDatasetId.value && res.items.length > 0) {
+      selectedDatasetId.value = res.items[0].id
+    }
+  } catch (error) {
+    datasetsError.value = errorText(error)
+  } finally {
+    datasetsLoading.value = false
+  }
+}
+
+async function loadEvalRuns(): Promise<void> {
+  try {
+    evalRuns.value = (await fetchEvalRuns(20)).items
+    evalRunsError.value = null
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+  }
+}
+
+async function pollEvalRun(runId: string): Promise<void> {
+  try {
+    const state = await fetchEvalRun(runId)
+    if (activeRun.value && activeRun.value.id !== runId) return
+    activeRun.value = state
+    if (EVAL_RUN_TERMINAL.has(state.status)) {
+      stopEvalRunPolling()
+      void loadEvalRuns()
+      return
+    }
+  } catch (error) {
+    runError.value = errorText(error)
+    stopEvalRunPolling()
+    return
+  }
+  evalRunTimer = setTimeout(() => void pollEvalRun(runId), 2500)
+}
+
+async function handleImportDataset(): Promise<void> {
+  if (importSubmitting.value) return
+  importError.value = null
+  let parsed: Record<string, unknown>
+  try {
+    parsed = JSON.parse(importJsonText.value)
+  } catch {
+    importError.value = 'JSON 格式不合法，请检查后重试'
+    return
+  }
+  importSubmitting.value = true
+  try {
+    const res = await importEvalDataset({
+      id: importId.value.trim(),
+      name: importName.value.trim(),
+      version: importVersion.value.trim() || 'v1',
+      payload: parsed,
+    })
+    importDialogOpen.value = false
+    selectedDatasetId.value = res.dataset.id
+    await loadDatasets()
+  } catch (error) {
+    importError.value = errorText(error)
+  } finally {
+    importSubmitting.value = false
+  }
+}
+
+async function handleExportFeedback(): Promise<void> {
+  if (feedbackLoading.value) return
+  feedbackLoading.value = true
+  feedbackError.value = null
+  try {
+    const res = await exportFeedbackDraft({
+      max_score: feedbackMaxScore.value,
+      days: feedbackDays.value,
+      limit: feedbackLimit.value,
+    })
+    feedbackDraftJson.value = JSON.stringify(res.draft, null, 2)
+  } catch (error) {
+    feedbackError.value = errorText(error)
+  } finally {
+    feedbackLoading.value = false
+  }
+}
+
+async function startEvalWithEstimate(): Promise<void> {
+  if (!selectedDatasetId.value || runStarting.value) return
+  runError.value = null
+  runStarting.value = true
+  try {
+    const est = await estimateEvalRun({
+      dataset_id: selectedDatasetId.value,
+      select: selectedStage.value,
+    })
+    if (est.requires_confirmation) {
+      pendingBudget.value = est
+      budgetDialogOpen.value = true
+      return
+    }
+    await dispatchEvalRun(false)
+  } catch (error) {
+    runError.value = errorText(error)
+  } finally {
+    runStarting.value = false
+  }
+}
+
+async function dispatchEvalRun(confirmBudget: boolean): Promise<void> {
+  if (!selectedDatasetId.value) return
+  runStarting.value = true
+  runError.value = null
+  budgetDialogOpen.value = false
+  stopEvalRunPolling()
+  try {
+    const created = await triggerEvalRun({
+      dataset_id: selectedDatasetId.value,
+      select: selectedStage.value,
+      rebuild: rebuildIndex.value,
+      confirm_budget: confirmBudget,
+    })
+    activeRun.value = created
+    void pollEvalRun(created.id)
+  } catch (error) {
+    runError.value = errorText(error)
+  } finally {
+    runStarting.value = false
+  }
+}
+
+function fmtMetric(val: number | null | undefined, digits = 3): string {
+  if (val === null || val === undefined || Number.isNaN(val)) return '—'
+  return val.toFixed(digits)
+}
 
 /**
  * 触发一次旁证跑批并轮询状态。
@@ -184,6 +395,8 @@ async function startSideEvidence(): Promise<void> {
 }
 
 onMounted(() => {
+  void loadDatasets()
+  void loadEvalRuns()
   void loadSideEvidenceRuns()
   // 每秒推进一次「已排队多久」：只在 queued 时才有人读它，但计时器本身开销可以忽略，
   // 比「按需启停」少一条要维护的状态。
@@ -193,6 +406,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  stopEvalRunPolling()
   stopSideEvidencePolling()
   if (sideEvidenceClock !== null) {
     clearInterval(sideEvidenceClock)
@@ -204,9 +418,14 @@ onUnmounted(() => {
 
 <template>
   <section class="space-y-6">
-    <PageHeader title="语义评测">
+    <PageHeader title="评测中心">
       <template #actions>
+        <template v-if="activeTab === 'ladder'">
+          <el-button @click="feedbackDialogOpen = true">导出低分反馈草稿</el-button>
+          <el-button @click="importDialogOpen = true">导入评测集</el-button>
+        </template>
         <el-button
+          v-else
           type="primary"
           :loading="sideEvidenceStarting"
           :disabled="sideEvidenceStatus === 'running' || sideEvidenceStatus === 'queued'"
@@ -217,6 +436,150 @@ onUnmounted(() => {
       </template>
     </PageHeader>
 
+    <el-tabs v-model="activeTab">
+      <el-tab-pane label="阶梯评测与数据集" name="ladder">
+        <div class="space-y-6">
+          <!-- 数据集列表 -->
+          <section class="card card-body">
+            <div class="flex items-baseline justify-between gap-2">
+              <h2 class="section-title">评测数据集</h2>
+              <el-button link size="small" :loading="datasetsLoading" @click="loadDatasets">刷新</el-button>
+            </div>
+            <p v-if="datasetsError" class="mt-2 text-xs text-red-700">{{ datasetsError }}</p>
+            <p v-else-if="datasets.length === 0" class="mt-2 text-sm text-muted">
+              暂无已导入的数据集，请先点击右上角「导入评测集」。
+            </p>
+            <el-table v-else :data="datasets" size="small" class="mt-3">
+              <el-table-column prop="id" label="ID" width="140" />
+              <el-table-column prop="name" label="名称" min-width="140" />
+              <el-table-column prop="version" label="版本" width="80" />
+              <el-table-column prop="question_count" label="题数" width="80" />
+              <el-table-column prop="k" label="Top-K" width="80" />
+              <el-table-column prop="corpus_hash" label="语料哈希" width="130" />
+              <el-table-column prop="source" label="来源" width="100" />
+            </el-table>
+          </section>
+
+          <!-- 阶段 / 阶梯触发与实时进度 -->
+          <section class="card card-body space-y-4">
+            <h2 class="section-title">阶梯跑批触发器</h2>
+            <div class="flex flex-wrap items-center gap-3">
+              <el-select v-model="selectedDatasetId" placeholder="选择数据集" class="w-56">
+                <el-option
+                  v-for="ds in datasets"
+                  :key="ds.id"
+                  :label="`${ds.name} (${ds.question_count}题)`"
+                  :value="ds.id"
+                />
+              </el-select>
+              <el-select v-model="selectedStage" placeholder="选择阶段" class="w-72">
+                <el-option
+                  v-for="opt in stageOptions"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
+              <el-checkbox v-model="rebuildIndex">强制重建隔离索引</el-checkbox>
+              <el-button
+                type="primary"
+                :loading="runStarting"
+                :disabled="!selectedDatasetId || (activeRun !== null && !EVAL_RUN_TERMINAL.has(activeRun.status))"
+                @click="startEvalWithEstimate"
+              >
+                预估并运行
+              </el-button>
+            </div>
+            <p v-if="runError" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
+              {{ runError }}
+            </p>
+
+            <div v-if="activeRun" class="space-y-3 border-t border-line pt-4">
+              <div class="flex flex-wrap items-center gap-4 text-sm">
+                <span class="font-mono text-muted">{{ activeRun.id }}</span>
+                <span class="font-medium text-ink">{{ activeRun.status }}</span>
+                <span v-if="activeRun.progress?.current_stage" class="text-muted">
+                  当前阶段: <span class="font-mono text-ink">{{ activeRun.progress.current_stage }}</span>
+                </span>
+              </div>
+              <div v-if="activeRun.progress && !EVAL_RUN_TERMINAL.has(activeRun.status)" class="space-y-1">
+                <p class="text-xs text-muted">
+                  进度 {{ activeRun.progress.done }} / {{ activeRun.progress.total }}
+                </p>
+                <el-progress
+                  :percentage="Math.round((activeRun.progress.done / Math.max(1, activeRun.progress.total)) * 100)"
+                  :stroke-width="6"
+                  :show-text="false"
+                />
+              </div>
+              <p v-if="activeRun.error" class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                {{ activeRun.error }}
+              </p>
+
+              <!-- 汇总指标表 -->
+              <el-table
+                v-if="activeRun.summary_metrics?.stages_detail?.length"
+                :data="activeRun.summary_metrics.stages_detail"
+                size="small"
+              >
+                <el-table-column prop="stage" label="阶段" width="80" />
+                <el-table-column prop="split_strategy" label="切块" width="90" />
+                <el-table-column label="hit@1" width="75">
+                  <template #default="{ row }">{{ fmtMetric(row.summary.ranking.hit_at_1) }}</template>
+                </el-table-column>
+                <el-table-column label="MRR" width="75">
+                  <template #default="{ row }">{{ fmtMetric(row.summary.ranking.mrr) }}</template>
+                </el-table-column>
+                <el-table-column label="CP@K" width="75">
+                  <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cp_at_${row.summary.k}`]) }}</template>
+                </el-table-column>
+                <el-table-column label="CR@K" width="75">
+                  <template #default="{ row }">{{ fmtMetric(row.summary.set_gate[`cr_at_${row.summary.k}`]) }}</template>
+                </el-table-column>
+                <el-table-column label="交付字符/Token" width="130">
+                  <template #default="{ row }">
+                    {{ fmtMetric(row.summary.delivered_volume.avg_delivered_chars, 0) }} /
+                    {{ fmtMetric(row.summary.delivered_volume.avg_delivered_tokens, 0) }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="P50/P95(ms)" width="120">
+                  <template #default="{ row }">
+                    {{ fmtMetric(row.operational.p50_ms, 1) }} / {{ fmtMetric(row.operational.p95_ms, 1) }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="成本(USD)" width="100">
+                  <template #default="{ row }">${{ fmtMetric(row.operational.estimated_cost_usd, 5) }}</template>
+                </el-table-column>
+              </el-table>
+            </div>
+          </section>
+
+          <!-- 历史跑批 -->
+          <section class="card card-body">
+            <div class="flex items-baseline justify-between gap-2">
+              <h2 class="section-title">阶梯跑批历史</h2>
+              <el-button link size="small" @click="loadEvalRuns">刷新</el-button>
+            </div>
+            <p v-if="evalRunsError" class="mt-2 text-xs text-red-700">{{ evalRunsError }}</p>
+            <p v-else-if="evalRuns.length === 0" class="mt-2 text-sm text-muted">还没有跑批记录。</p>
+            <ul v-else class="mt-3 divide-y divide-line">
+              <li v-for="run in evalRuns" :key="run.id" class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
+                <div class="flex items-center gap-3">
+                  <span class="font-mono text-xs text-muted">{{ run.id }}</span>
+                  <span>{{ run.dataset_id }}</span>
+                  <span class="text-xs text-muted">{{ run.stages.join(', ') }}</span>
+                </div>
+                <div class="flex items-center gap-3">
+                  <span class="text-xs font-medium">{{ run.status }}</span>
+                  <el-button link size="small" type="primary" @click="activeRun = run">查看</el-button>
+                </div>
+              </li>
+            </ul>
+          </section>
+        </div>
+      </el-tab-pane>
+
+      <el-tab-pane label="语义旁证 (LLM)" name="side-evidence">
     <div class="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_400px]">
       <!-- 当前这一轮 -->
       <section class="card card-body">
@@ -320,6 +683,65 @@ onUnmounted(() => {
         </ul>
       </section>
     </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 导入评测集弹窗 -->
+    <el-dialog append-to-body v-model="importDialogOpen" title="导入评测集 JSON" width="640px">
+      <div class="space-y-3">
+        <el-input v-model="importId" placeholder="数据集 ID（如 custom-v1）" />
+        <el-input v-model="importName" placeholder="数据集名称" />
+        <el-input v-model="importVersion" placeholder="版本号（如 v1）" />
+        <el-input
+          v-model="importJsonText"
+          type="textarea"
+          :rows="8"
+          placeholder='粘贴评测集 JSON，如 {"k": 5, "questions": [...]}'
+        />
+        <p v-if="importError" class="text-xs text-red-700">{{ importError }}</p>
+      </div>
+      <template #footer>
+        <el-button @click="importDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="importSubmitting" @click="handleImportDataset">校验并导入</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 导出低分反馈草稿弹窗 -->
+    <el-dialog append-to-body v-model="feedbackDialogOpen" title="从低分反馈导出待标注草稿" width="640px">
+      <div class="space-y-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="text-xs text-muted">最高分 ≤</span>
+          <el-input-number v-model="feedbackMaxScore" :min="1" :max="5" size="small" />
+          <span class="text-xs text-muted">最近天数</span>
+          <el-input-number v-model="feedbackDays" :min="1" :max="365" size="small" />
+          <span class="text-xs text-muted">条数上限</span>
+          <el-input-number v-model="feedbackLimit" :min="1" :max="500" size="small" />
+          <el-button type="primary" size="small" :loading="feedbackLoading" @click="handleExportFeedback">生成草稿</el-button>
+        </div>
+        <p v-if="feedbackError" class="text-xs text-red-700">{{ feedbackError }}</p>
+        <el-input v-if="feedbackDraftJson" v-model="feedbackDraftJson" type="textarea" :rows="10" readonly />
+      </div>
+    </el-dialog>
+
+    <!-- 预算超限确认弹窗 -->
+    <el-dialog append-to-body v-model="budgetDialogOpen" title="跑前预算确认" width="520px">
+      <div v-if="pendingBudget" class="space-y-2 text-sm">
+        <p class="text-amber-700">本次跑批超出默认预算阈值，请确认后继续：</p>
+        <ul class="list-disc pl-5 text-xs text-muted">
+          <li v-for="r in pendingBudget.exceeded_reasons" :key="r">{{ r }}</li>
+        </ul>
+        <p class="text-xs">
+          预估调用：Embedding {{ pendingBudget.total_embedding_calls }} /
+          Rerank {{ pendingBudget.total_rerank_calls }} /
+          LLM {{ pendingBudget.total_llm_calls }}，
+          预估费用 ${{ pendingBudget.estimated_cost_usd.toFixed(4) }}
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="budgetDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="runStarting" @click="dispatchEvalRun(true)">确认并触发</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 报告弹窗 -->
     <el-dialog

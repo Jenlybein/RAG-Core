@@ -66,6 +66,7 @@ celery_app = Celery(
     include=[
         "app.tasks.indexing",
         "app.tasks.side_evidence",
+        "app.tasks.eval_tasks",
     ],
 )
 celery_app.conf.update(

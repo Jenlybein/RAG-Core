@@ -1,0 +1,36 @@
+"""评测跑批的 Celery 投递缝（#231）：与旁证任务同型，支持离线注入假发布器。"""
+
+from __future__ import annotations
+
+from app.services.index_dispatch import PublisherSlot, TaskPublisher
+
+
+def _eval_task() -> TaskPublisher:
+    from app.tasks.eval_tasks import run_eval_task
+
+    return run_eval_task
+
+
+#: 评测子系统任务的发布器槽。
+_eval_slot = PublisherSlot(_eval_task, name="eval-run")
+
+
+def set_eval_publisher(publisher: TaskPublisher | None) -> None:
+    """注入评测任务的发布器（离线单测设为记账版；``None`` 复原生产实现）。"""
+
+    _eval_slot.set(publisher)
+
+
+def eval_publisher_is_injected() -> bool:
+    """评测投递缝是否处于注入状态。"""
+
+    return _eval_slot.is_injected()
+
+
+def enqueue_eval_run(*, run_id: str) -> None:
+    """把一次单阶段或阶梯评测投递给 Worker。"""
+
+    _eval_slot.current().apply_async(
+        kwargs={"run_id": run_id},
+        task_id=f"eval:{run_id}",
+    )

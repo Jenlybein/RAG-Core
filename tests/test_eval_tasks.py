@@ -1,0 +1,145 @@
+"""Celery 阶梯评测任务与投递缝离线单测（#231）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from app.celery_app import celery_app
+from app.eval.scoring import RetrievedChunk
+from app.models.eval_dataset import EvalDataset as EvalDatasetModel
+from app.models.eval_run import EvalRun
+from app.tasks.eval_tasks import execute_eval_run
+
+
+class _ScalarResult:
+    def __init__(self, item: Any) -> None:
+        self._item = item
+
+    def scalar_one_or_none(self) -> Any:
+        return self._item
+
+
+class _FakeAsyncSession:
+    def __init__(self, objects: dict[tuple[type[Any], str], Any]) -> None:
+        self._objects = objects
+        self.commits = 0
+
+    async def __aenter__(self) -> _FakeAsyncSession:
+        return self
+
+    async def __aexit__(self, *_args: Any) -> None:
+        return None
+
+    async def get(self, model: type[Any], pk: str) -> Any:
+        return self._objects.get((model, pk))
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+def test_eval_tasks_registered_in_celery_include() -> None:
+    assert "app.tasks.eval_tasks" in celery_app.conf.include
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_updates_progress_and_summary(tmp_path: Path) -> None:
+    corpus = {"doc1": "# 标题\n\n退款将在 3 个工作日内原路退回。\n"}
+    dataset_row = EvalDatasetModel(
+        id="ds-1",
+        name="测试集",
+        version="v1",
+        k=5,
+        question_count=1,
+        corpus_hash="abc123",
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "fact",
+                    "query": "退款几天到账？",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+                }
+            ],
+        },
+        source="custom",
+    )
+    run_row = EvalRun(
+        id="run-1",
+        dataset_id="ds-1",
+        run_type="ladder",
+        stages=["stage0", "stage1"],
+        status="queued",
+        config_snapshot={"top_k": 5, "min_overlap": 0.3, "rebuild": False},
+        comparability_key={"dataset_id": "ds-1", "corpus_hash": "abc123", "k": 5},
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "ds-1"): dataset_row,
+            (EvalRun, "run-1"): run_row,
+        }
+    )
+
+    from app.eval.isolation import eval_document_id
+
+    doc1_size = eval_document_id("ds-1", "size", "doc1")
+    doc1_struct = eval_document_id("ds-1", "structure", "doc1")
+
+    class _FakeIsolation:
+        async def get_kb(self, tenant_id: str, kb_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def delete_scope_data(self, tenant_id: str, kb_id: str) -> dict[str, int]:
+            return {}
+
+        async def ensure_kb(self, **_kwargs: Any) -> None:
+            return None
+
+        async def list_ready_doc_ids(self, tenant_id: str, kb_id: str) -> set[str]:
+            return {doc1_size, doc1_struct}
+
+        async def upsert_queued_document(self, **_kwargs: Any) -> None:
+            return None
+
+        async def index_document(self, **_kwargs: Any) -> int:
+            return 1
+
+    async def _fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        index_name = str(kwargs.get("index_name") or "")
+        doc_id = doc1_size if "size" in index_name else doc1_struct
+        return {
+            "metadata": {"retrieval": {"degraded": False}},
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "chunk_type": "text",
+                    "text": corpus["doc1"],
+                    "start_offset": 0,
+                    "end_offset": len(corpus["doc1"]),
+                    "heading_path": "标题",
+                }
+            ],
+        }
+
+    result = await execute_eval_run(
+        "run-1",
+        session_factory=lambda: session,
+        isolation_backend=_FakeIsolation(),
+        retrieve_fn=_fake_retrieve,
+        corpus=corpus,
+        output_root=tmp_path,
+    )
+
+    assert result["status"] == "ok"
+    assert run_row.status == "ok"
+    assert run_row.progress == {"done": 2, "total": 2, "current_stage": None}
+    assert run_row.summary_metrics is not None
+    assert len(run_row.summary_metrics["stages_detail"]) == 2
+    assert run_row.summary_metrics["stages_detail"][0]["summary"]["ranking"]["hit_at_1"] == 1.0
+    assert (tmp_path / "run-1" / "ladder_summary.json").is_file()
+    assert session.commits >= 2

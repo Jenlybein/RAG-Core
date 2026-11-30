@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -447,6 +448,7 @@ async def run_stage(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    on_progress: Callable[[int, int], Awaitable[None] | None] | None = None,
 ) -> StageRunResult:
     """执行单阶段端到端评测（Stage 0 ~ Stage 6）：准备隔离空间 → 检索 → 算分 → 归档。"""
     spec = get_stage_spec(stage)
@@ -543,7 +545,8 @@ async def run_stage(
     rerank_calls = 0
     llm_calls = 0
 
-    for question in dataset.questions:
+    total_questions = len(dataset.questions)
+    for q_idx, question in enumerate(dataset.questions, start=1):
         question_rerank_calls = 0
 
         def _on_rerank() -> None:
@@ -620,6 +623,10 @@ async def run_stage(
         cases.append(eval_case)
         c_score = score_case(eval_case, k=resolved_top_k, min_overlap=min_overlap)
         case_scores.append(c_score)
+        if on_progress is not None:
+            maybe_awaitable = on_progress(q_idx, total_questions)
+            if inspect.isawaitable(maybe_awaitable):
+                await maybe_awaitable
         case_records.append(
             {
                 **asdict(c_score),

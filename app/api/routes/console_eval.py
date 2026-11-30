@@ -19,13 +19,29 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Path as PathParam
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.console_deps import get_console_admin
 from app.core.config import settings
 from app.core.console_auth import ConsoleIdentity
+from app.core.exceptions import AppError, ErrorCode
+from app.db.async_session import get_async_db, get_async_transaction
+from app.db.base import now
+from app.db.transaction import AsyncTransaction
+from app.eval.budget import estimate_ladder_budget
+from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
+from app.eval.feedback_export import export_low_score_feedback_draft
+from app.eval.ladder import parse_stage_selection
+from app.models.eval_dataset import EvalDataset
+from app.models.eval_run import EvalRun
 from app.schemas.common import ApiResponse, ok
+from app.services.eval_dispatch import enqueue_eval_run
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
@@ -236,3 +252,310 @@ def side_evidence_status(
             "progress": status.get("progress"),
         }
     )
+
+
+# ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231）
+
+DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
+
+
+def _load_eval_corpus() -> dict[str, str]:
+    """读取评测语料库（独立函数便于单测注入）。"""
+
+    return load_corpus(DEFAULT_CORPUS_DIR)
+
+
+def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "id": row.id,
+        "name": row.name,
+        "version": row.version,
+        "description": row.description,
+        "k": row.k,
+        "question_count": row.question_count,
+        "corpus_hash": row.corpus_hash,
+        "validation_stats": row.validation_stats,
+        "source": row.source,
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+    if include_payload:
+        data["payload"] = row.payload_json
+    return data
+
+
+def _serialize_run(row: EvalRun) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "dataset_id": row.dataset_id,
+        "run_type": row.run_type,
+        "stages": list(row.stages or ()),
+        "status": row.status,
+        "config_snapshot": row.config_snapshot,
+        "comparability_key": row.comparability_key,
+        "budget_estimate": row.budget_estimate,
+        "progress": row.progress,
+        "summary_metrics": row.summary_metrics,
+        "artifact_path": row.artifact_path,
+        "is_baseline": row.is_baseline,
+        "error": row.error,
+        "created_by": row.created_by,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+    }
+
+
+class DatasetImportRequest(BaseModel):
+    id: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=128)
+    version: str = Field("v1", min_length=1, max_length=32)
+    description: str | None = Field(None, max_length=512)
+    source: str = Field("custom", max_length=32)
+    payload: dict[str, Any]
+
+
+class FeedbackExportRequest(BaseModel):
+    max_score: int = Field(2, ge=1, le=5)
+    days: int = Field(30, ge=1, le=365)
+    limit: int = Field(50, ge=1, le=500)
+    k: int = Field(5, ge=1, le=50)
+    kb_ids: list[str] | None = None
+    tenant_id: str | None = None
+
+
+class RunEstimateRequest(BaseModel):
+    dataset_id: str = Field(..., min_length=1, max_length=64)
+    select: str | list[str] | None = None
+    avg_sub_queries: int = Field(3, ge=1, le=10)
+
+
+class RunTriggerRequest(BaseModel):
+    dataset_id: str = Field(..., min_length=1, max_length=64)
+    select: str | list[str] | None = None
+    top_k: int | None = Field(None, ge=1, le=50)
+    min_overlap: float = Field(0.3, ge=0.0, le=1.0)
+    rebuild: bool = False
+    avg_sub_queries: int = Field(3, ge=1, le=10)
+    confirm_budget: bool = False
+
+
+@router.get(
+    "/eval/datasets",
+    response_model=ApiResponse[dict],
+    summary="列出已导入的评测数据集",
+)
+async def list_eval_datasets(
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    rows = (
+        await db.execute(select(EvalDataset).order_by(EvalDataset.created_at.desc()))
+    ).scalars().all()
+    return ok({"items": [_serialize_dataset(r) for r in rows]})
+
+
+@router.post(
+    "/eval/datasets",
+    response_model=ApiResponse[dict],
+    summary="校验并导入自定义评测集 JSON",
+)
+async def import_eval_dataset(
+    body: DatasetImportRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    corpus = _load_eval_corpus()
+    report = validate_dataset(body.payload, corpus)
+    if not report.ok:
+        raise AppError(
+            ErrorCode.REQUEST_VALIDATION_ERROR,
+            "评测集校验失败：" + "；".join(report.problems[:5]),
+            data=report.to_dict(),
+        )
+
+    c_hash = str(report.stats.get("corpus_hash") or compute_corpus_hash(corpus))
+    q_count = int(report.stats.get("questions") or len(body.payload.get("questions", [])))
+    k_val = int(body.payload.get("k") or 5)
+
+    existing = await db.get(EvalDataset, body.id)
+    if existing is None:
+        row = EvalDataset(
+            id=body.id,
+            name=body.name,
+            version=body.version,
+            description=body.description,
+            k=k_val,
+            question_count=q_count,
+            corpus_hash=c_hash,
+            payload_json=body.payload,
+            validation_stats=report.to_dict(),
+            source=body.source,
+            created_by=identity.username,
+            created_at=now(),
+            updated_at=now(),
+        )
+        db.add(row)
+    else:
+        existing.name = body.name
+        existing.version = body.version
+        existing.description = body.description
+        existing.k = k_val
+        existing.question_count = q_count
+        existing.corpus_hash = c_hash
+        existing.payload_json = body.payload
+        existing.validation_stats = report.to_dict()
+        existing.source = body.source
+        existing.updated_at = now()
+        row = existing
+
+    return ok({"dataset": _serialize_dataset(row), "validation": report.to_dict()})
+
+
+@router.post(
+    "/eval/datasets/export-feedback",
+    response_model=ApiResponse[dict],
+    summary="从线上低分检索反馈导出待标注草稿集",
+)
+async def export_feedback_dataset_draft(
+    body: FeedbackExportRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    try:
+        draft = await export_low_score_feedback_draft(
+            db,
+            max_score=body.max_score,
+            days=body.days,
+            limit=body.limit,
+            k=body.k,
+            kb_ids=body.kb_ids,
+            tenant_id=body.tenant_id,
+        )
+    except RuntimeError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+    return ok({"draft": draft})
+
+
+@router.post(
+    "/eval/runs/estimate",
+    response_model=ApiResponse[dict],
+    summary="跑前预算预估（计算预估调用次数与费用）",
+)
+async def estimate_eval_run_budget(
+    body: RunEstimateRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    dataset_row = await db.get(EvalDataset, body.dataset_id)
+    if dataset_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{body.dataset_id}")
+    try:
+        stages = parse_stage_selection(body.select)
+        estimate = estimate_ladder_budget(
+            stages,
+            question_count=max(0, int(dataset_row.question_count)),
+            avg_sub_queries=body.avg_sub_queries,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+    return ok(estimate.to_dict())
+
+
+@router.post(
+    "/eval/runs",
+    response_model=ApiResponse[dict],
+    summary="触发单阶段或渐进式阶梯评测（超限需预算确认）",
+)
+async def trigger_eval_run(
+    body: RunTriggerRequest,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    dataset_row = await db.get(EvalDataset, body.dataset_id)
+    if dataset_row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测集不存在：{body.dataset_id}")
+    try:
+        stages = parse_stage_selection(body.select)
+        estimate = estimate_ladder_budget(
+            stages,
+            question_count=max(0, int(dataset_row.question_count)),
+            avg_sub_queries=body.avg_sub_queries,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+
+    if estimate.requires_confirmation and not body.confirm_budget:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "评测预算超出阈值，请先查看预算预估并显式确认后执行",
+            data=estimate.to_dict(),
+        )
+
+    run_id = f"{new_run_id()}-{uuid4().hex[:6]}"
+    resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
+    total_steps = len(stages) * max(1, int(dataset_row.question_count))
+    run_row = EvalRun(
+        id=run_id,
+        dataset_id=dataset_row.id,
+        run_type="ladder" if len(stages) > 1 else "stage",
+        stages=list(stages),
+        status="queued",
+        config_snapshot={
+            "top_k": resolved_top_k,
+            "min_overlap": body.min_overlap,
+            "rebuild": body.rebuild,
+            "avg_sub_queries": body.avg_sub_queries,
+            "confirm_budget": body.confirm_budget,
+        },
+        comparability_key={
+            "dataset_id": dataset_row.id,
+            "dataset_version": dataset_row.version,
+            "corpus_hash": dataset_row.corpus_hash,
+            "k": resolved_top_k,
+            "min_overlap": body.min_overlap,
+            "scoring_criterion": "span_overlap",
+        },
+        budget_estimate=estimate.to_dict(),
+        progress={"done": 0, "total": total_steps, "current_stage": None},
+        created_by=identity.username,
+        created_at=now(),
+    )
+    db.add(run_row)
+    tx.after_commit(lambda: enqueue_eval_run(run_id=run_id))
+    return ok(_serialize_run(run_row))
+
+
+@router.get(
+    "/eval/runs",
+    response_model=ApiResponse[dict],
+    summary="列出评测跑批记录",
+)
+async def list_eval_runs(
+    limit: int = 20,
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    rows = (
+        await db.execute(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(limit))
+    ).scalars().all()
+    return ok({"items": [_serialize_run(r) for r in rows], "limit": limit})
+
+
+@router.get(
+    "/eval/runs/{run_id}",
+    response_model=ApiResponse[dict],
+    summary="查询单次评测跑批的状态、进度与汇总指标",
+)
+async def get_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    return ok(_serialize_run(row))
