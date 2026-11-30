@@ -168,7 +168,7 @@ class StageRunResult:
     stage_name: str
     dataset_id: str
     split_strategy: str
-    prepared_scope: PreparedEvalScope
+    prepared_scope: PreparedEvalScope | None
     summary: ScoreSummary
     case_scores: tuple[CaseScore, ...]
     operational: dict[str, Any]
@@ -362,7 +362,8 @@ def convert_retrieved_chunks(
     converted: list[RetrievedChunk] = []
 
     for raw in raw_chunks:
-        meta = raw.get("meta") if isinstance(raw.get("meta"), Mapping) else {}
+        raw_meta = raw.get("meta")
+        meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
         doc_id = str(raw.get("document_id") or "")
         doc_stem = str(raw.get("document") or "")
         if doc_stem not in corpus:
@@ -564,7 +565,7 @@ async def run_stage(
                         on_rerank=on_rerank,
                     )
 
-            active_decompose = _default_decompose
+            active_decompose: DecomposeCallable = _default_decompose
         else:
             active_decompose = decompose_fn
     else:
@@ -593,7 +594,7 @@ async def run_stage(
                         write_trace=False,
                     )
 
-            active_retrieve = _default_retrieve
+            active_retrieve: RetrieveCallable = _default_retrieve
         else:
             active_retrieve = retrieve_fn
 

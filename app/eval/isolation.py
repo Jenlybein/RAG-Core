@@ -14,7 +14,6 @@ from app.models.knowledge_base import (
     DEFAULT_CHUNK_SIZE,
     SPLIT_SIZE,
     SPLIT_STRATEGIES,
-    SPLIT_STRUCTURE,
     resolve_formats,
 )
 

@@ -97,13 +97,27 @@ async def test_run_stage_0_and_1_archive_environment_results_and_report(tmp_path
                 id="q1",
                 type="concept",
                 query="结构化切块怎么切分？",
-                relevant=(AnswerUnit(document="guide", start=sec_start, end=sec_end, heading_path="架构指南 > 切块策略"),),
+                relevant=(
+                    AnswerUnit(
+                        document="guide",
+                        start=sec_start,
+                        end=sec_end,
+                        heading_path="架构指南 > 切块策略",
+                    ),
+                ),
             ),
             EvalQuestion(
                 id="q2",
                 type="table_lookup",
                 query="Pro 套餐多少钱？",
-                relevant=(AnswerUnit(document="guide", start=tbl_start, end=tbl_end, heading_path="架构指南 > 价格表"),),
+                relevant=(
+                    AnswerUnit(
+                        document="guide",
+                        start=tbl_start,
+                        end=tbl_end,
+                        heading_path="架构指南 > 价格表",
+                    ),
+                ),
             ),
             EvalQuestion(
                 id="q3",
@@ -320,9 +334,19 @@ def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> No
     assert (s1.split_strategy, s1.chunk_size, s1.mode) == ("structure", 512, "vector")
     assert (s2.mode, s2.rerank, s2.fold_to_sections) == ("hybrid", False, False)
     assert (s3.mode, s3.rerank, s3.fold_to_sections) == ("hybrid", True, False)
-    assert (s4.mode, s4.rerank, s4.fold_to_sections, s4.expand_table_rows) == ("hybrid", True, True, True)
+    assert (s4.mode, s4.rerank, s4.fold_to_sections, s4.expand_table_rows) == (
+        "hybrid",
+        True,
+        True,
+        True,
+    )
     assert (s5.query_variant, s5.decompose) == ("rewrite", False)
-    assert (s6.query_variant, s6.decompose, s6.fold_to_sections, s6.rerank) == ("direct", True, True, True)
+    assert (s6.query_variant, s6.decompose, s6.fold_to_sections, s6.rerank) == (
+        "direct",
+        True,
+        True,
+        True,
+    )
 
 
 @pytest.mark.asyncio
@@ -748,5 +772,3 @@ def test_cli_run_stage_and_run_ladder_wire_eval_runtime_before_execution(
     )
     assert rc_ladder == 0
     assert observed_in_ladder == [(model_config_service.role_endpoint, 2)]
-
-

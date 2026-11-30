@@ -324,4 +324,3 @@ def test_cli_estimate_and_run_ladder(
     assert rc_ok == 0
     assert captured["confirm_budget"] is True
     assert json.loads(capsys.readouterr().out)["stages"] == ["stage5"]
-

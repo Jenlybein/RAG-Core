@@ -88,8 +88,12 @@ def _make_run(
 
 
 def test_compare_runs_blocks_delta_when_incompatible() -> None:
-    base = _make_run("run-base", dataset_version="v1", corpus_hash="hash-1", scoring_basis="span_overlap")
-    target = _make_run("run-target", dataset_version="v2", corpus_hash="hash-2", scoring_basis="heading_path")
+    base = _make_run(
+        "run-base", dataset_version="v1", corpus_hash="hash-1", scoring_basis="span_overlap"
+    )
+    target = _make_run(
+        "run-target", dataset_version="v2", corpus_hash="hash-2", scoring_basis="heading_path"
+    )
 
     result = compare_runs(base, target)
 
@@ -188,7 +192,18 @@ def test_render_run_report_includes_repro_commands_for_each_metric() -> None:
     assert "run-20261130" in md
     assert "基线" in md
     assert "hash-aaa" in md
-    for metric_token in ("hit@1", "hit@5", "MRR", "R@5", "CP@5", "CR@5", "P50", "P95", "平均字符", "平均 Token"):
+    for metric_token in (
+        "hit@1",
+        "hit@5",
+        "MRR",
+        "R@5",
+        "CP@5",
+        "CR@5",
+        "P50",
+        "P95",
+        "平均字符",
+        "平均 Token",
+    ):
         assert metric_token in md
     assert "阶段指标总览" in md
     assert "`stage4`" in md
@@ -232,5 +247,3 @@ def test_render_run_report_multi_stage_emits_ladder_and_per_stage_commands() -> 
     assert "相邻阶段收益与代价（Δ）" in md
     assert "`stage0 → stage2`" in md
     assert "python -m app.eval" not in md
-
-

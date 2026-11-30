@@ -114,7 +114,9 @@ def test_eval_admin_endpoints_reject_unauthenticated_and_non_admin(
     assert client.post("/console/eval/runs", json={}).json()["code"] == 20010
     assert client.get("/console/eval/runs").json()["code"] == 20010
     assert client.get("/console/eval/runs/run-1").json()["code"] == 20010
-    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20010
+    assert (
+        client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20010
+    )
     assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20010
     assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20010
 
@@ -127,7 +129,9 @@ def test_eval_admin_endpoints_reject_unauthenticated_and_non_admin(
     assert client.post("/console/eval/runs", json={}).json()["code"] == 20011
     assert client.get("/console/eval/runs").json()["code"] == 20011
     assert client.get("/console/eval/runs/run-1").json()["code"] == 20011
-    assert client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20011
+    assert (
+        client.get("/console/eval/compare?base_run_id=r1&target_run_id=r2").json()["code"] == 20011
+    )
     assert client.post("/console/eval/runs/run-1/baseline").json()["code"] == 20011
     assert client.get("/console/eval/runs/run-1/report").json()["code"] == 20011
 
@@ -587,7 +591,9 @@ def test_admin_cold_seed_golden_v1_uses_to_thread_and_dynamic_description(
     _login(client, "admin", "AdminPass123!")
 
     repo_questions = json.loads(
-        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
+        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(
+            encoding="utf-8"
+        )
     )
     expected_count = len(repo_questions["questions"])
 
@@ -620,7 +626,9 @@ async def test_sync_builtin_golden_dataset_explicitly_updates_stale_row(
     from app.api.routes import console_eval
 
     repo_questions = json.loads(
-        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
+        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(
+            encoding="utf-8"
+        )
     )
     expected_count = len(repo_questions["questions"])
 
@@ -657,7 +665,3 @@ async def test_sync_builtin_golden_dataset_explicitly_updates_stale_row(
     assert synced.question_count == expected_count
     assert synced.description == f"仓库内置黄金评测集（{expected_count} 题，跨粒度区间重叠判据）"
     assert synced.corpus_hash != "stalehash000"
-
-
-
-

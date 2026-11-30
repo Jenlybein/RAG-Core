@@ -36,7 +36,9 @@ def test_derive_heading_spans_ignores_code_fences_and_respects_section_levels() 
     assert "## 第二节" not in sub_a
 
     # h4 只包含自身到下一个 h4
-    det1 = md[spans["文档 > 第一节 > 子节A > 细节1"].start : spans["文档 > 第一节 > 子节A > 细节1"].end]
+    det1 = md[
+        spans["文档 > 第一节 > 子节A > 细节1"].start : spans["文档 > 第一节 > 子节A > 细节1"].end
+    ]
     assert det1 == "#### 细节1\n内容1"
 
 

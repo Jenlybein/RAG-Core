@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -99,8 +98,18 @@ def test_citation_traceability_resolves_sections_and_reports_untraceable() -> No
 
     report = evaluate_citation_traceability(
         [
-            {"question": "q1", "document": "refund_policy", "section": "3. 到账时间", "snippet": "银行卡一般 3 个工作日"},
-            {"question": "q2", "document": "refund_policy", "section": "3. 到账时间", "snippet": "不存在的句子"},
+            {
+                "question": "q1",
+                "document": "refund_policy",
+                "section": "3. 到账时间",
+                "snippet": "银行卡一般 3 个工作日",
+            },
+            {
+                "question": "q2",
+                "document": "refund_policy",
+                "section": "3. 到账时间",
+                "snippet": "不存在的句子",
+            },
         ],
         corpus=corpus,
     )
@@ -176,7 +185,9 @@ def test_cli_run_suite_r_and_reexports(tmp_path: Path, capsys: pytest.CaptureFix
 
     corpus_dir = tmp_path / "corpus"
     corpus_dir.mkdir()
-    (corpus_dir / "doc1.md").write_text("# 指南\n\n## 1. 规则\n\n银卡上限 500 元。\n", encoding="utf-8")
+    (corpus_dir / "doc1.md").write_text(
+        "# 指南\n\n## 1. 规则\n\n银卡上限 500 元。\n", encoding="utf-8"
+    )
     q_path = tmp_path / "questions.json"
     q_path.write_text(
         json.dumps(

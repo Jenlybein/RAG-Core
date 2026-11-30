@@ -19,7 +19,6 @@ from app.core.config import settings
 from app.models.knowledge_base import (
     ALL_FORMATS,
     DEFAULT_CHUNK_SIZE,
-    FORMAT_MARKDOWN,
     SPLIT_SIZE,
     SPLIT_STRUCTURE,
     resolve_formats,

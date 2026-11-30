@@ -598,20 +598,29 @@ async def _default_dry_judge(case: SuiteRCase) -> SuiteRVerdict:
 
 async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
     """生产路径覆盖判定器：调用 app.services.research._Run._judge。"""
-    from app.services import research
-    from app.services.research_llm import build_research_providers
+    import time
 
-    providers = await build_research_providers()
-    fast_provider = providers.get("fast") or providers.get("strong")
-    run_obj = research._Run(  # type: ignore[attr-defined]
+    from app.core.config import settings
+    from app.services import research
+
+    async def _noop_search(_query: str) -> list[dict[str, Any]]:
+        return []
+
+    run_obj = research._Run(
         query=case.query,
-        search_fn=lambda _q: [],
-        fast_provider=fast_provider,
-        strong_provider=providers.get("strong") or fast_provider,
+        tenant_id=settings.DEV_TENANT_ID,
+        search=_noop_search,
+        llm_factory=None,
+        sub_search_degraded=(),
+        clock=time.monotonic,
     )
-    points_text = [exp.text for exp in case.expectations]
-    verdicts = await run_obj._judge(case.query, points_text, list(case.pool))
-    statuses = tuple(str(v.get("status", UNKNOWN)) for v in verdicts)
+    run_obj.points = [
+        research.PlanPoint(point_id=f"A{idx}", text=exp.text)
+        for idx, exp in enumerate(case.expectations, start=1)
+    ]
+    run_obj.materials = [dict(row) for row in case.pool]
+    verdicts, _ = await run_obj._judge()
+    statuses = tuple(str(v.status or UNKNOWN) for v in verdicts)
     citations = tuple(
         {
             "question": case.case_id,
@@ -627,7 +636,7 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
         condition=case.condition,
         statuses=statuses,
         citations=citations,
-        model_calls=1,
+        model_calls=max(1, run_obj.model_calls),
     )
 
 

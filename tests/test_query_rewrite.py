@@ -176,7 +176,9 @@ def test_identical_rewrite_text_normalizes_to_keep(monkeypatch: pytest.MonkeyPat
 
     _install_llm(
         monkeypatch,
-        _FakeLLM(result=QueryRewrite(intent="search", action="rewrite", query="  E1025 故障处理步骤  ")),
+        _FakeLLM(
+            result=QueryRewrite(intent="search", action="rewrite", query="  E1025 故障处理步骤  ")
+        ),
     )
 
     outcome = asyncio.run(rewrite_query(query="E1025 故障处理步骤", hint=None))

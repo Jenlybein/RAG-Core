@@ -145,8 +145,12 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
                 "dataset_id": result.dataset_id,
                 "split_strategy": result.split_strategy,
                 "output_dir": str(out_dir),
-                "reused_index": result.prepared_scope.reused,
-                "indexed_docs": result.prepared_scope.indexed_docs,
+                "reused_index": (
+                    result.prepared_scope.reused if result.prepared_scope is not None else False
+                ),
+                "indexed_docs": (
+                    result.prepared_scope.indexed_docs if result.prepared_scope is not None else 0
+                ),
                 "summary": result.summary.to_dict(),
                 "operational": result.operational,
             },

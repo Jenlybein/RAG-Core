@@ -117,7 +117,9 @@ class _FakeIsolationBackend(EvalIsolationBackend):
             status="queued",
         )
 
-    async def index_document(self, *, tenant_id: str, kb_id: str, document_id: str, index_name: str) -> int:
+    async def index_document(
+        self, *, tenant_id: str, kb_id: str, document_id: str, index_name: str
+    ) -> int:
         doc = self.docs[document_id]
         doc.status = "ready"
         self.chunks.setdefault(kb_id, []).append({"document_id": document_id, "title": doc.title})
@@ -138,7 +140,9 @@ class _FakeIsolationBackend(EvalIsolationBackend):
 
 
 @pytest.mark.asyncio
-async def test_eval_isolation_separates_strategies_reuses_cache_and_protects_business_tenant() -> None:
+async def test_eval_isolation_separates_strategies_reuses_cache_and_protects_business_tenant() -> (
+    None
+):
     """size 与 structure 隔离空间互不覆盖，支持缓存复用与幂等重建，且不污染业务租户。"""
 
     backend = _FakeIsolationBackend()
@@ -244,4 +248,3 @@ async def test_prepare_eval_scope_sets_neutral_domain_kb_name_and_description() 
         "涵盖硬件产品型号与规格、售后故障码与退换修政策、计费账务与SLA条款、"
         "部署实施、变更发布与值班排障、安全合规及接口配置说明"
     )
-

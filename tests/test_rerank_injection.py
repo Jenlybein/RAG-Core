@@ -387,7 +387,11 @@ def test_rerank_parallel_passes_independent_chunk_copies_to_each_branch() -> Non
                 await asyncio.sleep(0.01)
                 observed_contents[query] = [c["content"] for c in chunks]
             return [
-                {**chunk, "score": 0.9 if query == "q2" else 0.5, "rerank_score": 0.9 if query == "q2" else 0.5}
+                {
+                    **chunk,
+                    "score": 0.9 if query == "q2" else 0.5,
+                    "rerank_score": 0.9 if query == "q2" else 0.5,
+                }
                 for chunk in chunks[:top_n]
             ]
 
@@ -440,4 +444,3 @@ def test_rerank_single_failure_reports_zero_effective_calls() -> None:
 
     assert failed.applied is False and failed.calls == 0
     assert empty.applied is False and empty.calls == 0
-

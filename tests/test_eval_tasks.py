@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from app.celery_app import celery_app
-from app.eval.scoring import RetrievedChunk
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
 from app.models.eval_run import EvalRun
 from app.tasks.eval_tasks import execute_eval_run
@@ -178,7 +176,11 @@ async def test_execute_eval_run_supports_suite_r(tmp_path: Path) -> None:
         stages=["A", "B"],
         status="queued",
         config_snapshot={"conditions": ["A", "B"], "dry_run": True},
-        comparability_key={"dataset_id": "ds-sr", "corpus_hash": "sr123", "scoring_criterion": "suite_r"},
+        comparability_key={
+            "dataset_id": "ds-sr",
+            "corpus_hash": "sr123",
+            "scoring_criterion": "suite_r",
+        },
     )
     session = _FakeAsyncSession(
         {
@@ -201,4 +203,3 @@ async def test_execute_eval_run_supports_suite_r(tmp_path: Path) -> None:
     assert "false_gap_rate" in run_row.summary_metrics["summary"]
     assert (tmp_path / "run-sr-1" / "results.json").is_file()
     assert (tmp_path / "run-sr-1" / "report.md").is_file()
-

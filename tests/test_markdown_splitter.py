@@ -641,10 +641,14 @@ def test_oversized_h3_packs_into_bounded_section_parts_with_shared_parent() -> N
         ids_by_part.setdefault(part, set()).add(str(p.metadata["section_id"]))
     for part, texts in by_part.items():
         joined_len = len("\n\n".join(texts))
-        assert joined_len <= 2000 or len(texts) == 1, f"section_part={part} 合计 {joined_len} 字超限"
+        assert joined_len <= 2000 or len(texts) == 1, (
+            f"section_part={part} 合计 {joined_len} 字超限"
+        )
         assert len(ids_by_part[part]) == 1
     all_section_ids = [next(iter(ids)) for ids in ids_by_part.values()]
-    assert len(set(all_section_ids)) == len(all_section_ids), "不同 section_part 必须拥有不同 section_id"
+    assert len(set(all_section_ids)) == len(all_section_ids), (
+        "不同 section_part 必须拥有不同 section_id"
+    )
 
 
 def test_table_rows_inherit_parent_table_section_part_and_section_id() -> None:
@@ -676,7 +680,9 @@ def test_table_rows_inherit_parent_table_section_part_and_section_id() -> None:
 
 def test_untitled_long_plain_text_packs_cleanly_into_section_parts() -> None:
     """无标题长纯文本归入根节（heading_path=''），并按 section_part_max_chars 顺序装箱。"""
-    paragraphs = [f"第 {i} 段纯文本记录，用于验证无标题文档的平滑切块与装箱。" * 10 for i in range(12)]
+    paragraphs = [
+        f"第 {i} 段纯文本记录，用于验证无标题文档的平滑切块与装箱。" * 10 for i in range(12)
+    ]
     plain_text = "\n\n".join(paragraphs)
 
     pieces = MarkdownStructuredSplitter(
@@ -715,7 +721,9 @@ def test_oversized_h4_or_h5_never_drops_leading_parent_heading() -> None:
     pieces = MarkdownStructuredSplitter(chunk_size=90, chunk_overlap=10).split(markdown)
 
     assert len(pieces) >= 3
-    assert pieces[0].text.startswith("### 主节标题"), f"前导 ### 标题被丢弃：{pieces[0].text[:40]!r}"
+    assert pieces[0].text.startswith("### 主节标题"), (
+        f"前导 ### 标题被丢弃：{pieces[0].text[:40]!r}"
+    )
     assert "#### 超窗子节一" in pieces[0].text
     assert {p.metadata["heading_path"] for p in pieces} == {"手册 > 配置 > 主节标题"}
 
@@ -823,7 +831,3 @@ def test_multiple_tables_in_same_leaf_section_get_distinct_table_parts() -> None
     assert [r.metadata["table_part"] for r in rows] == [1, 2]
     assert rows[0].text == "接口=万兆光口，数量=4"
     assert rows[1].text == "电源=双冗余 AC，功耗=65W"
-
-
-
-

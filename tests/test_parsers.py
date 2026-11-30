@@ -549,5 +549,3 @@ def test_normalize_markdown_enforces_commonmark_0_to_3_space_closing_fence() -> 
     assert "   ```\n\n围栏外正文。" in normalized
     # 代码块内 4 空格缩进的 ``` 不能闭合围栏，因此其后的连续空行仍原样保留
     assert "    ```\n\n\n    kept_after_indented_fence = 1" in normalized
-
-
