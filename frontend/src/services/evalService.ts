@@ -242,6 +242,10 @@ export function setEvalRunBaseline(runId: string): Promise<EvalRunItem> {
   return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/baseline`)
 }
 
+export function resumeEvalRun(runId: string): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/resume`)
+}
+
 export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
   return consoleHttp.get<EvalRunReportPayload>(
     `/console/eval/runs/${encodeURIComponent(runId)}/report`,

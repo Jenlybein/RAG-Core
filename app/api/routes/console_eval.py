@@ -715,6 +715,31 @@ async def set_eval_run_baseline(
     return ok(_serialize_run(row))
 
 
+@router.post(
+    "/eval/runs/{run_id}/resume",
+    response_model=ApiResponse[dict],
+    summary="从中断阶段续跑失败的评测任务（复用已完成阶段产物）",
+)
+async def resume_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status != EvalRunStatus.FAILED:
+        raise AppError(ErrorCode.PARAM_ERROR, f"仅失败状态的跑批支持续跑（当前：{row.status}）")
+
+    row.status = EvalRunStatus.QUEUED
+    row.error = None
+    row.finished_at = None
+    await tx.commit()
+    enqueue_eval_run(run_id=row.id, resume=True)
+    return ok(_serialize_run(row))
+
+
 @router.get(
     "/eval/runs/{run_id}/report",
     response_model=None,

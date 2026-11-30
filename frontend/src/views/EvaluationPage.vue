@@ -31,6 +31,7 @@ import {
   fetchEvalRunReport,
   fetchEvalRuns,
   importEvalDataset,
+  resumeEvalRun,
   setEvalRunBaseline,
   triggerEvalRun,
   type BudgetEstimate,
@@ -265,6 +266,7 @@ const compareLoading = ref(false)
 const compareError = ref<string | null>(null)
 const compareResult = ref<EvalCompareResult | null>(null)
 const baselineSubmittingId = ref<string | null>(null)
+const resumingRunId = ref<string | null>(null)
 const reportDownloadingId = ref<string | null>(null)
 
 const compareOverallRows = computed(() => {
@@ -314,6 +316,22 @@ async function handleSetBaseline(runId: string): Promise<void> {
     evalRunsError.value = errorText(error)
   } finally {
     baselineSubmittingId.value = null
+  }
+}
+
+async function handleResumeRun(runId: string): Promise<void> {
+  if (resumingRunId.value) return
+  resumingRunId.value = runId
+  evalRunsError.value = null
+  try {
+    const resumed = await resumeEvalRun(runId)
+    activeRun.value = resumed
+    void pollEvalRun(resumed.id)
+    await loadEvalRuns()
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+  } finally {
+    resumingRunId.value = null
   }
 }
 
@@ -815,6 +833,16 @@ onUnmounted(() => {
                   <div class="flex items-center gap-3">
                     <span class="text-xs font-medium">{{ run.status }}</span>
                     <el-button link size="small" type="primary" @click="activeRun = run">查看</el-button>
+                    <el-button
+                      v-if="run.status === 'failed'"
+                      link
+                      size="small"
+                      type="warning"
+                      :loading="resumingRunId === run.id"
+                      @click="handleResumeRun(run.id)"
+                    >
+                      续跑
+                    </el-button>
                     <el-button
                       link
                       size="small"

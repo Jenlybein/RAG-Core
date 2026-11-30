@@ -18,8 +18,8 @@ from app.db.worker_loop import run_in_worker_loop
 from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
 from app.eval.isolation import EvalIsolationBackend
 from app.eval.ladder import compute_small2big_delta, render_ladder_report
-from app.eval.runner import DecomposeCallable, RetrieveCallable, StageRunResult, run_stage
-from app.eval.scoring import AnswerUnit
+from app.eval.runner import DecomposeCallable, RetrieveCallable, StageRunResult, get_stage_spec, run_stage
+from app.eval.scoring import AnswerUnit, ScoreSummary
 from app.eval.suite_r import JudgeCallable, build_suite_r_cases_from_payload, run_suite_r
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
@@ -71,9 +71,59 @@ def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
     )
 
 
+def _load_completed_stage_result(stage_dir: Path, stage_key: str) -> StageRunResult | None:
+    """续跑时从磁盘归档恢复已完成阶段的结果，避免重复调用模型。"""
+
+    results_path = stage_dir / "results.json"
+    if not results_path.is_file():
+        return None
+    try:
+        payload = json.loads(results_path.read_text(encoding="utf-8"))
+        summary_raw = payload.get("summary") or {}
+        ranking = summary_raw.get("ranking") or {}
+        set_gate = summary_raw.get("set_gate") or {}
+        volume = summary_raw.get("delivered_volume") or {}
+        spec = get_stage_spec(stage_key)
+        k_val = int(summary_raw.get("k") or 5)
+        summary = ScoreSummary(
+            count=int(summary_raw.get("count") or 0),
+            total_cases=int(summary_raw.get("total_cases") or 0),
+            k=k_val,
+            hit_at_1=float(ranking.get("hit_at_1") or 0.0),
+            hit_at_k=float(ranking.get("hit_at_k") or ranking.get(f"hit_at_{k_val}") or 0.0),
+            mrr=float(ranking.get("mrr") or 0.0),
+            recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
+            cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
+            cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
+            avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
+            avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
+            excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
+            by_type=dict(summary_raw.get("by_type") or {}),
+            absent_report=dict(summary_raw.get("absent_report") or {}),
+            trap_report=dict(summary_raw.get("trap_report") or {}),
+        )
+        env_path = stage_dir / "environment.json"
+        env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
+        report_path = stage_dir / "report.md"
+        report_md = report_path.read_text(encoding="utf-8") if report_path.is_file() else ""
+        return StageRunResult(
+            stage=spec.stage,
+            stage_name=spec.name,
+            split_strategy=spec.split_strategy,
+            summary=summary,
+            operational=dict(payload.get("operational") or {}),
+            environment=env_data,
+            cases=list(payload.get("cases") or []),
+            report_markdown=report_md,
+        )
+    except (ValueError, OSError, KeyError, TypeError):
+        return None
+
+
 async def execute_eval_run(
     run_id: str,
     *,
+    resume: bool = False,
     session_factory: Callable[[], Any] | None = None,
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
@@ -172,6 +222,19 @@ async def execute_eval_run(
             stage_results: list[StageRunResult] = []
             for stage_idx, stage_key in enumerate(stages):
                 base_done = stage_idx * total_q
+                stage_dir = run_dir / stage_key
+                if resume:
+                    cached_res = _load_completed_stage_result(stage_dir, stage_key)
+                    if cached_res is not None:
+                        stage_results.append(cached_res)
+                        run_row.progress = {
+                            "done": (stage_idx + 1) * total_q,
+                            "total": total_steps,
+                            "current_stage": stage_key,
+                        }
+                        await async_commit_now(db)
+                        continue
+
                 run_row.progress = {
                     "done": base_done,
                     "total": total_steps,
@@ -198,7 +261,7 @@ async def execute_eval_run(
                     top_k=top_k,
                     min_overlap=min_overlap,
                     rebuild=rebuild,
-                    output_dir=run_dir / stage_key,
+                    output_dir=stage_dir,
                     db=db,
                     isolation_backend=isolation_backend,
                     retrieve_fn=retrieve_fn,
@@ -259,7 +322,7 @@ async def execute_eval_run(
 
 
 @celery_app.task(bind=True, max_retries=0)
-def run_eval_task(self, *, run_id: str) -> dict[str, Any]:
+def run_eval_task(self, *, run_id: str, resume: bool = False) -> dict[str, Any]:
     """Celery 任务入口：在 Worker 常驻事件循环中执行评测跑批。"""
 
     from app.providers.llm import set_role_resolver
@@ -268,4 +331,4 @@ def run_eval_task(self, *, run_id: str) -> dict[str, Any]:
     # Worker 进程不经过 FastAPI 中间件与 lifespan，必须同步加载控制台保存的运行时配置与模型角色解析器。
     runtime_settings.ensure_runtime_overrides()
     set_role_resolver(model_config_service.role_endpoint)
-    return run_in_worker_loop(lambda: execute_eval_run(run_id=run_id))
+    return run_in_worker_loop(lambda: execute_eval_run(run_id=run_id, resume=resume))

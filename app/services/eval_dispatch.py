@@ -27,10 +27,13 @@ def eval_publisher_is_injected() -> bool:
     return _eval_slot.is_injected()
 
 
-def enqueue_eval_run(*, run_id: str) -> None:
+def enqueue_eval_run(*, run_id: str, resume: bool = False) -> None:
     """把一次单阶段或阶梯评测投递给 Worker。"""
 
+    kwargs: dict[str, object] = {"run_id": run_id}
+    if resume:
+        kwargs["resume"] = True
     _eval_slot.current().apply_async(
-        kwargs={"run_id": run_id},
+        kwargs=kwargs,
         task_id=f"eval:{run_id}",
     )
