@@ -531,9 +531,12 @@ async def run_stage(
     case_records: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     degraded_count = 0
+    error_count = 0
     embedding_calls = 0
     rerank_calls = 0
     llm_calls = 0
+
+    from app.core.exceptions import AppError
 
     total_questions = len(dataset.questions)
     for q_idx, question in enumerate(dataset.questions, start=1):
@@ -544,24 +547,30 @@ async def run_stage(
             question_rerank_calls += 1
 
         t0 = time.perf_counter()
-        if spec.decompose:
-            resp = await active_decompose(
-                tenant_id=scope.tenant_id,
-                kb_ids=[scope.kb_id],
-                query=question.query,
-                options=options,
-                index_name=scope.index_name,
-                on_rerank=_on_rerank,
-            )
-        else:
-            resp = await active_retrieve(
-                tenant_id=scope.tenant_id,
-                kb_ids=[scope.kb_id],
-                query=question.query,
-                options=options,
-                query_variant=spec.query_variant,
-                index_name=scope.index_name,
-            )
+        case_error: str | None = None
+        try:
+            if spec.decompose:
+                resp = await active_decompose(
+                    tenant_id=scope.tenant_id,
+                    kb_ids=[scope.kb_id],
+                    query=question.query,
+                    options=options,
+                    index_name=scope.index_name,
+                    on_rerank=_on_rerank,
+                )
+            else:
+                resp = await active_retrieve(
+                    tenant_id=scope.tenant_id,
+                    kb_ids=[scope.kb_id],
+                    query=question.query,
+                    options=options,
+                    query_variant=spec.query_variant,
+                    index_name=scope.index_name,
+                )
+        except AppError as exc:
+            error_count += 1
+            case_error = f"{exc.code}: {exc.message}"
+            resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
 
@@ -622,6 +631,7 @@ async def run_stage(
                 **asdict(c_score),
                 "latency_ms": round(elapsed_ms, 2),
                 "degraded": is_degraded,
+                "error": case_error,
                 "returned": [
                     {
                         "chunk_id": ch.chunk_id,
@@ -648,6 +658,7 @@ async def run_stage(
         "avg_ms": (sum(latencies_ms) / len(latencies_ms)) if latencies_ms else None,
         "degraded_count": degraded_count,
         "degraded_rate": (degraded_count / total_q) if total_q else 0.0,
+        "error_count": error_count,
         "model_calls": {
             "embedding": embedding_calls,
             "rerank": rerank_calls,
