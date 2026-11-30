@@ -824,7 +824,7 @@ def test_rerank_runs_when_requested_and_installed(
 
 
 def test_decompose_per_sub_top_k_is_clipped_to_plan_max_top_k_and_echoed() -> None:
-    """decompose_per_sub_top_k 超过 plan.max_top_k 时裁剪为 plan.max_top_k，并在 clipped 回显。"""
+    """decompose_per_sub_top_k 超过 plan.max_top_k 时裁剪为 plan.max_top_k，并在分解端点回显。"""
 
     options = resolve_retrieval_options(
         policy=_policy(
@@ -834,6 +834,7 @@ def test_decompose_per_sub_top_k_is_clipped_to_plan_max_top_k_and_echoed() -> No
         ),
         plan=_plan(PLAN_PLUS, max_top_k=2),
         kb_count=1,
+        include_decompose_clip=True,
     )
 
     assert options.decompose_max_sub_queries == 5
@@ -846,8 +847,33 @@ def test_decompose_per_sub_top_k_is_clipped_to_plan_max_top_k_and_echoed() -> No
     assert echo["clipped"] == ["decompose_per_sub_top_k"]
 
 
+def test_decompose_per_sub_top_k_clipping_does_not_leak_when_include_decompose_clip_is_false() -> (
+    None
+):
+    """默认（非分解端点）仍会计算封顶后的 decompose_per_sub_top_k，但不向 clipped 泄露字段名。"""
+
+    options = resolve_retrieval_options(
+        policy=_policy(
+            custom_options=(("top_k", 2),),
+            decompose_allowed=False,
+            decompose_max_sub_queries=4,
+            decompose_per_sub_top_k=3,
+        ),
+        plan=_plan(PLAN_PLUS, max_top_k=2),
+        kb_count=1,
+    )
+
+    assert options.top_k == 2
+    assert options.decompose_per_sub_top_k == 2
+    assert options.tenant_policy is not None
+    assert options.tenant_policy.clipped == ()
+    echo = tenant_policy_echo(options, kb_count=1)
+    assert echo is not None
+    assert echo["clipped"] == []
+
+
 def test_both_top_k_and_decompose_per_sub_top_k_appear_in_clipped_when_both_exceed_plan() -> None:
-    """retrieval_top_k 与 decompose_per_sub_top_k 同时超套餐封顶时，两者均裁剪并记入 clipped。"""
+    """retrieval_top_k 与 decompose_per_sub_top_k 同时超套餐封顶时，分解端点两者均记入 clipped。"""
 
     options = resolve_retrieval_options(
         policy=_policy(
@@ -857,6 +883,7 @@ def test_both_top_k_and_decompose_per_sub_top_k_appear_in_clipped_when_both_exce
         ),
         plan=_plan(PLAN_PLUS, max_top_k=2),
         kb_count=1,
+        include_decompose_clip=True,
     )
 
     assert options.top_k == 2
@@ -879,9 +906,78 @@ def test_decompose_per_sub_top_k_is_not_clipped_when_plan_has_no_extra_cap() -> 
         ),
         plan=_plan(PLAN_PLUS, max_top_k=0),
         kb_count=1,
+        include_decompose_clip=True,
     )
 
     assert options.decompose_max_sub_queries == 6
     assert options.decompose_per_sub_top_k == 5
     assert options.tenant_policy is not None
     assert options.tenant_policy.clipped == ()
+
+
+def test_decompose_per_sub_top_k_clipping_only_emits_on_decompose_endpoint(
+    entry: _Entry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归测试（ADR-0010）：/rag/retrieve 与 /rag/rewrite 不泄露 decompose_per_sub_top_k 裁剪，/rag/decompose 照常回显。"""
+
+    from app.services.query.decompose import DecomposePlan
+    from app.services.query.rewrite import QueryRewrite
+
+    class _DualLLM:
+        async def chat_structured(self, schema: Any, *, system: str, user: str) -> Any:
+            if schema is DecomposePlan:
+                return DecomposePlan(intent="search", action="direct", sub_queries=[])
+            return QueryRewrite(query="错误码 E1024 排查").model_dump()
+
+    async def _llm_factory(_role: str = "default") -> _DualLLM:
+        return _DualLLM()
+
+    rg = importlib.import_module("app.services.research_gate")
+    monkeypatch.setattr(rg, "get_embedding_provider", _FakeEmbedding)
+    monkeypatch.setattr(rg, "get_vector_store", _FakeVectorStore)
+    monkeypatch.setattr(rg, "get_keyword_search_provider", _FakeKeyword)
+    monkeypatch.setattr("app.providers.llm.get_llm_provider", _llm_factory)
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", False)
+
+    plan_cap_2 = _plan(PLAN_PRO, max_top_k=2)
+
+    # 1) /rag/retrieve 与 /rag/rewrite：retrieval_top_k=2、默认 decompose_per_sub_top_k=3、decompose_allowed=False
+    entry.use(
+        policy=_policy(
+            custom_options=(("top_k", 2),),
+            rewrite_allowed=True,
+            decompose_allowed=False,
+            decompose_per_sub_top_k=3,
+        ),
+        plan=plan_cap_2,
+    )
+    retrieve_body = entry.client.post(
+        "/api/v1/rag/retrieve", json={"kb_ids": [KB], "query": "E1024"}
+    ).json()
+    assert retrieve_body["code"] == 0, retrieve_body
+    assert retrieve_body["data"]["metadata"]["tenant_policy"]["clipped"] == []
+
+    rewrite_body = entry.client.post(
+        "/api/v1/rag/rewrite", json={"kb_ids": [KB], "query": "E1024 怎么排查"}
+    ).json()
+    assert rewrite_body["code"] == 0, rewrite_body
+    assert rewrite_body["data"]["metadata"]["tenant_policy"]["clipped"] == []
+
+    # 2) /rag/decompose：同一份 plan.max_top_k=2 与 decompose_per_sub_top_k=3 必须回显裁剪
+    entry.use(
+        policy=_policy(
+            custom_options=(("top_k", 2),),
+            decompose_allowed=True,
+            decompose_per_sub_top_k=3,
+        ),
+        plan=plan_cap_2,
+    )
+    decompose_body = entry.client.post(
+        "/api/v1/rag/decompose", json={"kb_ids": [KB], "query": "E1024 怎么排查"}
+    ).json()
+    assert decompose_body["code"] == 0, decompose_body
+    assert decompose_body["data"]["metadata"]["decompose_per_sub_top_k"] == 2
+    assert decompose_body["data"]["metadata"]["tenant_policy"]["clipped"] == [
+        "decompose_per_sub_top_k"
+    ]

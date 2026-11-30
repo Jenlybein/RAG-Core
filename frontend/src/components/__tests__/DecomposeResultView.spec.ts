@@ -135,4 +135,35 @@ describe('DecomposeResultView', () => {
     expect(text).toContain('top_k=5')
     expect(wrapper.findAll('[data-testid="sub-query-group"]')).toHaveLength(1)
   })
+
+  it('retrieved_chunks 为空时仍展示动作/参数徽章与各子查询的降级原因', () => {
+    const emptyDecompose = makeDecomposeData({
+      action: 'decompose',
+      sub_results: [
+        {
+          sub_query: '方案 A 价格',
+          chunks: [],
+          degraded_reason: 'keyword search failed',
+        },
+        {
+          sub_query: '方案 B 价格',
+          chunks: [],
+          degraded_reason: null,
+        },
+      ],
+      retrieved_chunks: [],
+    })
+
+    const wrapper = mount(DecomposeResultView, {
+      props: { data: emptyDecompose },
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('已分解为 2 个子问题')
+    expect(text).toContain('max_sub_queries=4')
+    expect(text).toContain('per_sub_top_k=3')
+    expect(text).toContain('keyword search failed')
+    expect(text).toContain('该子问题未命中切片。')
+    expect(wrapper.findAll('[data-testid="sub-query-group"]')).toHaveLength(2)
+  })
 })

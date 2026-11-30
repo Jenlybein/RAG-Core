@@ -89,7 +89,7 @@ export interface RetrievalBlock {
   /**
    * 问题分解检索：本次执行动作与实际执行的子查询原句。只有 /rag/decompose 有。
    */
-  decomposition?: { action?: DecomposeAction; queries: string[]; points?: string[] }
+  decomposition?: { action?: DecomposeAction; queries: string[] }
 }
 
 /** `metadata.tenant_policy`：这次调用**实际生效**了什么（GLOSSARY）。 */

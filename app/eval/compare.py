@@ -474,24 +474,19 @@ def render_run_report(run: Any) -> str:
             f"{format_metric(degraded_rate)} |"
         )
 
+    from app.eval.runner import render_delivered_comparison_section
+
     for detail in details:
         dm = detail.get("delivered_metrics")
         if isinstance(dm, Mapping):
             m = _extract_stage_metrics(detail)
+            lines.append("")
             lines.extend(
-                [
-                    "",
-                    f"## Stage 6 `@k={k}` vs `@delivered` 对照表",
-                    "",
-                    f"| 指标 | `@k={k}`（主阶梯公平预算） | `@delivered`（完整去重交付） | 完整交付指标名 |",
-                    "| --- | --- | --- | --- |",
-                    f"| 命中率 (`hit`) | {format_metric(m.get(f'hit_at_{k}'))} | {format_metric(dm.get('hit_at_delivered'))} | `hit@delivered` |",
-                    f"| 全要点覆盖率 (`full_hit`) | {format_metric(m.get(f'full_hit_at_{k}'))} | {format_metric(dm.get('full_hit_at_delivered'))} | `full_hit@delivered` |",
-                    f"| 答案单元召回率 (`R`) | {format_metric(m.get(f'recall_at_{k}'))} | {format_metric(dm.get('recall_at_delivered'))} | `R@delivered` |",
-                    f"| 平均交付切片数 | {format_metric(dm.get('avg_top_k_chunks'), digits=2) if dm.get('avg_top_k_chunks') is not None else f'≤ {k}'} | {format_metric(dm.get('avg_delivered_chunks'), digits=2)} | `avg_delivered_chunks` |",
-                    f"| 平均交付字符数 | {format_metric(m.get('avg_delivered_chars'), digits=1)} | {format_metric(dm.get('avg_delivered_chars'), digits=1)} | `avg_delivered_chars` |",
-                    f"| 平均交付 Token 数 | {format_metric(m.get('avg_delivered_tokens'), digits=1)} | {format_metric(dm.get('avg_delivered_tokens'), digits=1)} | `avg_delivered_tokens` |",
-                ]
+                render_delivered_comparison_section(
+                    summary=m,
+                    delivered_metrics=dm,
+                    k=k,
+                )
             )
 
     if len(details) >= 2:

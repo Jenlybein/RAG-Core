@@ -985,7 +985,8 @@ async function sendRating(): Promise<void> {
       </div>
 
       <DecomposeResultView
-        v-if="decomposeResult !== null && emptyCopy === null"
+        v-if="decomposeResult !== null"
+        :class="{ 'mt-4': emptyCopy !== null }"
         :data="decomposeResult"
       />
 

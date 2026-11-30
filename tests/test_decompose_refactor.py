@@ -586,6 +586,69 @@ async def test_parallel_sub_queries_never_overlap_db_execute_and_respect_write_t
     assert emitted_traces == []
 
 
+@pytest.mark.asyncio
+async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> None:
+    """支持 savepoint 的事务会话下，单次 SQL 失败仅回滚该 savepoint，不污染后续兄弟子查询。"""
+
+    from contextlib import asynccontextmanager
+
+    from app.services.decompose_gate import _LockedAsyncSession
+
+    class _SavepointSession:
+        def __init__(self, *, active_tx: bool = True) -> None:
+            self._active_tx = active_tx
+            self._in_savepoint = False
+            self.aborted = False
+            self.savepoints_created = 0
+            self.savepoints_rolled_back = 0
+            self.savepoints_committed = 0
+
+        def in_transaction(self) -> bool:
+            return self._active_tx
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            self.savepoints_created += 1
+            self._in_savepoint = True
+            try:
+                yield
+            except BaseException:
+                self.savepoints_rolled_back += 1
+                raise
+            else:
+                self.savepoints_committed += 1
+            finally:
+                self._in_savepoint = False
+
+        async def execute(self, sql: str) -> str:
+            if self.aborted:
+                raise RuntimeError("InFailedSQLTransactionError: current transaction is aborted")
+            if sql == "BAD SQL":
+                if not self._in_savepoint:
+                    self.aborted = True
+                raise RuntimeError("syntax error at BAD SQL")
+            return f"ok:{sql}"
+
+    session = _SavepointSession(active_tx=True)
+    locked = _LockedAsyncSession(session, asyncio.Lock())  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError, match="syntax error"):
+        await locked.execute("BAD SQL")
+
+    # 失败仅回滚 savepoint，未把外层共享事务打成 aborted，后续调用仍成功
+    assert session.aborted is False
+    assert session.savepoints_rolled_back == 1
+    assert await locked.execute("SELECT 1") == "ok:SELECT 1"
+    assert session.savepoints_created == 2
+    assert session.savepoints_committed == 1
+
+    # 非事务态下不开启 savepoint，保持对轻替身会话的兼容
+    no_tx = _SavepointSession(active_tx=False)
+    locked_no_tx = _LockedAsyncSession(no_tx, asyncio.Lock())  # type: ignore[arg-type]
+    assert await locked_no_tx.execute("SELECT 2") == "ok:SELECT 2"
+    assert no_tx.savepoints_created == 0
+
+
 # ──────────────────────────────────────────────── 5. HTTP 与 MCP 返回一致 DecomposeData
 
 

@@ -819,7 +819,6 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
         ),
     )
     backend = _FakeIsolationBackend()
-    observed_write_trace: list[bool] = []
     returned_decomps: list[dict[str, Any]] = []
 
     async def fake_decompose(
@@ -830,14 +829,12 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
         options: Any,
         index_name: str,
         on_rerank: Any = None,
-        write_trace: bool = True,
     ) -> dict[str, Any]:
-        observed_write_trace.append(write_trace)
         doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kb_ids[0])
         if "要点三" in query:
             decomp: dict[str, Any] = {
                 "action": "decompose",
-                "sub_queries": ["要点一规则", "要点二规则", "要点三规则"],
+                "queries": ["要点一规则", "要点二规则", "要点三规则"],
             }
             returned_decomps.append(decomp)
             # 前 5 条只含要点一与要点二 + 3 条干扰；第 6 条重复要点一；第 7 条含要点三
@@ -907,7 +904,7 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
                 },
             }
 
-        decomp = {"action": "direct", "sub_queries": [query]}
+        decomp = {"action": "direct", "queries": [query]}
         returned_decomps.append(decomp)
         if on_rerank is not None:
             on_rerank()
@@ -943,7 +940,6 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
         decompose_fn=fake_decompose,
     )
 
-    assert observed_write_trace == [False, False]
     # @k=5 主口径：q_multi R=2/3, full_hit=0; q_single R=1, full_hit=1
     assert res.summary.recall_at_k == pytest.approx(5.0 / 6.0)
     assert res.summary.full_hit_at_k == pytest.approx(0.5)
@@ -976,11 +972,11 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
     cases_by_id = {c["id"]: c for c in results_json["cases"]}
     assert cases_by_id["q_multi"]["decomposition"] == {
         "action": "decompose",
-        "sub_queries": ["要点一规则", "要点二规则", "要点三规则"],
+        "queries": ["要点一规则", "要点二规则", "要点三规则"],
     }
     assert cases_by_id["q_single"]["decomposition"] == {
         "action": "direct",
-        "sub_queries": ["要点一是什么"],
+        "queries": ["要点一是什么"],
     }
 
     report_md = (out_dir / "report.md").read_text(encoding="utf-8")
@@ -995,3 +991,67 @@ async def test_run_stage_6_computes_dual_view_delivered_summary_records_decompos
         "cross_doc_compound",
     ):
         assert token in report_md
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_default_decompose_passes_write_trace_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """默认 Stage 6 路径直接向 decompose_gate.decompose_retrieve 传入 write_trace=False。"""
+
+    from app.services import decompose_gate
+
+    doc_text = "# 手册\n\n## 要点一\n这是第一条核心规则内容。\n"
+    corpus = {"manual": doc_text}
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q1",
+                type="fact",
+                query="要点一是什么",
+                relevant=(AnswerUnit(document="manual", start=0, end=len(doc_text.rstrip())),),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+    observed: list[bool] = []
+
+    async def _fake_decompose_retrieve(
+        _db: Any,
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        query: str,
+        options: Any,
+        on_rerank: Any = None,
+        write_trace: bool = True,
+    ) -> dict[str, Any]:
+        observed.append(write_trace)
+        return {
+            "query": query,
+            "kb_ids": kb_ids,
+            "action": "direct",
+            "sub_results": [],
+            "retrieved_chunks": [],
+            "metadata": {
+                "retrieval": {
+                    "mode": options.mode,
+                    "degraded": False,
+                    "decomposition": {"action": "direct", "queries": [query]},
+                }
+            },
+        }
+
+    monkeypatch.setattr(decompose_gate, "decompose_retrieve", _fake_decompose_retrieve)
+
+    await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-default-wt",
+        db=object(),
+        isolation_backend=backend,
+    )
+    assert observed == [False]
