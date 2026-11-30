@@ -446,3 +446,300 @@ async def test_run_stage_5_and_6_track_model_calls_cost_and_degraded_rate(tmp_pa
     assert res6.operational["estimated_cost_usd"] > 0
 
 
+@pytest.mark.asyncio
+async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank_calls(
+    tmp_path: Path,
+) -> None:
+    """Stage 5 逐题归档 query_optimization 快照，并优先按 rerank.calls 如实累计重排调用次数。"""
+    doc_text = "# 手册\n\n## 限制\n单库上限 1000 篇。\n"
+    corpus = {"manual": doc_text}
+    span_start = doc_text.index("## 限制")
+    span_end = len(doc_text.rstrip())
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q1",
+                type="noisy_context",
+                query="背景噪音很多，单库上限是多少？",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+            EvalQuestion(
+                id="q2",
+                type="exact_code",
+                query="单库上限",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+            EvalQuestion(
+                id="q3",
+                type="fact",
+                query="配额用尽时的查询",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+            EvalQuestion(
+                id="q4",
+                type="fact",
+                query="旧响应口径不带 calls 字段",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+    returned_q_opts: list[dict[str, Any]] = []
+
+    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
+        query = kwargs["query"]
+        if "背景噪音" in query:
+            q_opt: dict[str, Any] = {
+                "rewrite_applied": True,
+                "action": "rewrite",
+                "effective_query": "单库文档数量上限",
+                "recall_queries": [query, "单库文档数量上限"],
+                "rerank_queries": [query, "单库文档数量上限"],
+            }
+            rerank_meta: dict[str, Any] = {"applied": True, "calls": 2, "candidates": 10}
+            degraded = False
+        elif query == "单库上限":
+            q_opt = {
+                "rewrite_applied": True,
+                "action": "keep",
+                "effective_query": query,
+                "recall_queries": [query],
+                "rerank_queries": [query],
+            }
+            rerank_meta = {"applied": True, "calls": 1, "candidates": 10}
+            degraded = False
+        elif "配额用尽" in query:
+            q_opt = {
+                "rewrite_applied": True,
+                "action": "keep",
+                "effective_query": query,
+                "recall_queries": [query],
+                "rerank_queries": [query],
+            }
+            rerank_meta = {"applied": False, "calls": 0, "candidates": 0}
+            degraded = True
+        else:
+            q_opt = {
+                "rewrite_applied": True,
+                "action": "keep",
+                "effective_query": query,
+                "recall_queries": [query],
+                "rerank_queries": [query],
+            }
+            rerank_meta = {"applied": True, "candidates": 10}
+            degraded = False
+
+        returned_q_opts.append(q_opt)
+        return {
+            "query": query,
+            "kb_ids": kwargs["kb_ids"],
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "单库上限 1000 篇。",
+                    "heading_path": "手册 > 限制",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {
+                "retrieval": {
+                    "mode": kwargs["options"].mode,
+                    "degraded": degraded,
+                    "rerank": rerank_meta,
+                    "query_optimization": q_opt,
+                }
+            },
+        }
+
+    out_dir = tmp_path / "s5_dual"
+    res = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="s5-dual",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        retrieve_fn=fake_retrieve,
+    )
+
+    # rerank_calls: q1(2) + q2(1) + q3(0) + q4(fallback 1) = 4
+    # embedding_calls: q1(2) + q2(1) + q3(1) + q4(1) = 5
+    # llm_calls: 4
+    assert res.operational["model_calls"] == {"embedding": 5, "rerank": 4, "llm": 4}
+    assert res.operational["degraded_count"] == 1
+
+    # 事后修改响应里的原 dict 不应影响已归档快照
+    returned_q_opts[0]["action"] = "mutated"
+
+    archived = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    by_id = {c["id"]: c for c in archived["cases"]}
+    assert by_id["q1"]["query_optimization"] == {
+        "rewrite_applied": True,
+        "action": "rewrite",
+        "effective_query": "单库文档数量上限",
+        "recall_queries": ["背景噪音很多，单库上限是多少？", "单库文档数量上限"],
+        "rerank_queries": ["背景噪音很多，单库上限是多少？", "单库文档数量上限"],
+    }
+    assert by_id["q2"]["query_optimization"]["action"] == "keep"
+    assert by_id["q3"]["query_optimization"]["action"] == "keep"
+    assert by_id["q4"]["query_optimization"]["action"] == "keep"
+
+
+def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """离线评测 CLI 在执行 run-stage 与 run-ladder 前必须注入数据库模型角色解析器，离线命令不注入。"""
+    from contextlib import asynccontextmanager
+
+    from app.db import session_factory as sf_mod
+    from app.eval import cli
+    from app.eval.budget import estimate_ladder_budget
+    from app.eval.isolation import EvalIsolationScope, PreparedEvalScope
+    from app.eval.ladder import LadderRunResult
+    from app.eval.runner import StageRunResult
+    from app.eval.scoring import ScoreSummary
+    from app.providers import llm as llm_module
+    from app.services import model_config_service
+
+    monkeypatch.setattr(llm_module, "_role_resolver", None)
+
+    q_path = tmp_path / "questions.json"
+    c_dir = tmp_path / "corpus"
+    c_dir.mkdir()
+    (c_dir / "doc_a.md").write_text("# 标题\n\n## 节\n正文内容。\n", encoding="utf-8")
+    q_path.write_text(
+        json.dumps(
+            {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "q1",
+                        "type": "concept",
+                        "query": "正文是什么",
+                        "relevant": [{"document": "doc_a", "start": 0, "end": 16}],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 离线 validate 命令不注入角色解析器
+    assert cli.main(["validate", "--questions", str(q_path), "--corpus", str(c_dir)]) == 0
+    assert llm_module._role_resolver is None
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield object()
+
+    monkeypatch.setattr(sf_mod, "async_session_factory", lambda: _fake_session)
+
+    observed_in_stage: list[Any] = []
+    observed_in_ladder: list[Any] = []
+
+    dummy_summary = ScoreSummary(
+        count=1,
+        total_cases=1,
+        k=5,
+        hit_at_1=1.0,
+        hit_at_k=1.0,
+        mrr=1.0,
+        recall_at_k=1.0,
+        cp_at_k=1.0,
+        cr_at_k=1.0,
+        cp_denominator_note="unique_returned_chunks_in_top_k",
+        cr_denominator_note="golden_answer_units_count",
+        avg_delivered_chars=10.0,
+        avg_delivered_tokens=5.0,
+    )
+    dummy_scope = EvalIsolationScope(
+        dataset_id="demo",
+        split_strategy="structure",
+        tenant_id="dev",
+        kb_id="eval-demo-structure",
+        index_name="rag_chunks_eval_demo_structure",
+        chunk_size=512,
+    )
+
+    async def _fake_run_stage(*_args: Any, **_kwargs: Any) -> StageRunResult:
+        observed_in_stage.append(llm_module._role_resolver)
+        return StageRunResult(
+            stage="stage5",
+            stage_name="Stage 5",
+            dataset_id="demo",
+            split_strategy="structure",
+            prepared_scope=PreparedEvalScope(
+                scope=dummy_scope,
+                reused=True,
+                indexed_docs=0,
+                deleted_counts={},
+                doc_id_to_stem={},
+            ),
+            summary=dummy_summary,
+            case_scores=(),
+            operational={},
+            environment={},
+        )
+
+    async def _fake_run_ladder(*_args: Any, **_kwargs: Any) -> LadderRunResult:
+        observed_in_ladder.append(llm_module._role_resolver)
+        return LadderRunResult(
+            dataset_id="demo",
+            corpus_hash="abcd12345678",
+            stages=("stage5",),
+            stage_results=(),
+            budget_estimate=estimate_ladder_budget(["stage5"], question_count=1),
+            comparability={},
+            small2big_delta=None,
+            report_markdown="",
+        )
+
+    monkeypatch.setattr(cli, "run_stage", _fake_run_stage)
+    monkeypatch.setattr(cli, "run_ladder", _fake_run_ladder)
+
+    rc_stage = cli.main(
+        [
+            "run-stage",
+            "--stage",
+            "stage5",
+            "--dataset-id",
+            "demo",
+            "--questions",
+            str(q_path),
+            "--corpus",
+            str(c_dir),
+            "--output-dir",
+            str(tmp_path / "stage_out"),
+        ]
+    )
+    assert rc_stage == 0
+    assert observed_in_stage == [model_config_service.role_endpoint]
+
+    monkeypatch.setattr(llm_module, "_role_resolver", None)
+
+    rc_ladder = cli.main(
+        [
+            "run-ladder",
+            "--select",
+            "stage5",
+            "--dataset-id",
+            "demo",
+            "--questions",
+            str(q_path),
+            "--corpus",
+            str(c_dir),
+            "--output-dir",
+            str(tmp_path / "ladder_out"),
+            "--confirm-budget",
+        ]
+    )
+    assert rc_ladder == 0
+    assert observed_in_ladder == [model_config_service.role_endpoint]
+
+
