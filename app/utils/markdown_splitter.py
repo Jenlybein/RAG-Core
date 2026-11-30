@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from app.utils.provenance import page_from_heading
 from app.utils.section_identity import parent_section_id_of, section_id_of
 from app.utils.text_splitter import SplitPiece, TextSplitter
+from app.utils.tokenizer import token_count
 from app.utils.window_splitter import Slicer, default_slicer
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)")
@@ -201,13 +202,16 @@ class MarkdownStructuredSplitter(TextSplitter):
             section_part = 0
             part_chars = 0
             for order_index, piece in enumerate(kept):
-                # 一个 h2 可能上万字，而「一条结果代表一节」意味着检索期会把它整节交出去。
-                # 所以在这里就把超长的节**切成节段**：只在片边界下刀，永不切句；
-                # 段与段是不同的节（`section_id` 含段号），折叠时不会又并回去。
-                if part_chars and part_chars + len(piece.text) > self.section_part_max_chars:
-                    section_part += 1
-                    part_chars = 0
-                part_chars += len(piece.text) + 2
+                # table_row 是整表片的检索投影，折叠时折回所属 table（不拼入节正文）；
+                # 它必须继承紧邻整表片的 section_part 与 section_id，不重复计入节段字数预算。
+                if piece.chunk_type != "table_row":
+                    # 一个 h2/h3 可能上万字，而「一条结果代表一节」意味着检索期会把它整节交出去。
+                    # 所以在这里就把超长的节**切成节段**：只在片边界下刀，永不切句；
+                    # 段与段是不同的节（`section_id` 含段号），折叠时不会又并回去。
+                    if part_chars and part_chars + len(piece.text) > self.section_part_max_chars:
+                        section_part += 1
+                        part_chars = 0
+                    part_chars += len(piece.text) + 2
                 pieces.append(
                     SplitPiece(
                         text=piece.text,
@@ -234,19 +238,31 @@ class MarkdownStructuredSplitter(TextSplitter):
                 # 未分片时序号为 0，分片后才从 1 开始编号——「0 表示整块」这条
                 # 语义让消费方不用先数总数才知道该不该拼回。
                 #
-                # 剥掉首尾两根围栏行：每片应当是**纯代码**，否则 `from_language`
-                # 的语法分隔符匹配不上行首（围栏行以 ``` 开头，会打断规则）。
-                code_pieces = self._slicer(
-                    _code_body(block.lines),
-                    self.chunk_size,
-                    self.chunk_overlap,
-                    block.language,
-                )
+                # 切分前剥掉首尾两根围栏行，让 `from_language` 的语法分隔符匹配行首；
+                # 切分后再按语言标记重新补齐围栏，保证每片代码都是合法的 Markdown 代码块。
+                body = _code_body(block.lines)
+                if not body.strip():
+                    continue
+                fence_overhead = token_count(f"{_FENCE}{block.language}\n\n{_FENCE}")
+                code_window = max(1, self.chunk_size - fence_overhead)
+                code_overlap = min(self.chunk_overlap, max(0, code_window - 1))
+                code_pieces = self._slicer(body, code_window, code_overlap, block.language)
                 if len(code_pieces) == 1:
-                    produced.append(_Piece(text=code_pieces[0], chunk_type="code"))
+                    produced.append(
+                        _Piece(
+                            text=_wrap_code_fence(code_pieces[0], block.language),
+                            chunk_type="code",
+                        )
+                    )
                 else:
-                    for code_part, text in enumerate(code_pieces, start=1):
-                        produced.append(_Piece(text=text, chunk_type="code", code_part=code_part))
+                    for code_part, piece_body in enumerate(code_pieces, start=1):
+                        produced.append(
+                            _Piece(
+                                text=_wrap_code_fence(piece_body, block.language),
+                                chunk_type="code",
+                                code_part=code_part,
+                            )
+                        )
                 continue
             if block.kind == "table":
                 for table_part, group in enumerate(self._table_groups(block.lines), start=1):
@@ -275,14 +291,70 @@ class MarkdownStructuredSplitter(TextSplitter):
                         )
                 continue
             if block.kind == "normal":
-                for text in self._slicer(
-                    "\n".join(block.lines),
-                    self.chunk_size,
-                    self.chunk_overlap,
-                    "",
-                ):
+                for text in self._split_normal_block("\n".join(block.lines)):
                     produced.append(_Piece(text=text, chunk_type=_classify_text(text)))
         return produced
+
+    def _fits_window(self, text: str) -> bool:
+        """判断一段正文是否能在单个 ``chunk_size`` 窗口内完整容纳。"""
+        stripped = text.strip("\n")
+        if not stripped:
+            return True
+        return len(self._slicer(stripped, self.chunk_size, self.chunk_overlap, "")) <= 1
+
+    def _split_normal_block(self, text: str) -> list[str]:
+        """切分普通正文块：未超窗整块保留；超窗时优先按 h4→h5→h6 边界递归切分。"""
+        initial = self._slicer(text, self.chunk_size, self.chunk_overlap, "")
+        if len(initial) <= 1:
+            return initial
+        return self._split_by_deep_headings(text.strip("\n"), level=self.SECTION_LEVEL + 1)
+
+    def _split_by_deep_headings(self, text: str, *, level: int) -> list[str]:
+        """在超窗正文内依次以 h4 / h5 / h6 为优先断点递归切分，保标题在子块开头。"""
+        for heading_level in range(level, 7):
+            segments = _split_at_heading_level(text, heading_level)
+            if len(segments) < 2:
+                continue
+            packed = self._pack_segments(segments)
+            result: list[str] = []
+            for group in packed:
+                if self._fits_window(group):
+                    result.append(group)
+                else:
+                    result.extend(self._split_by_deep_headings(group, level=heading_level + 1))
+            return result
+        return self._split_preserving_lists(text)
+
+    def _split_preserving_lists(self, text: str) -> list[str]:
+        """将列表条目组视为优先原子块，超窗时尽量在列表边界断开而非从列表中间切断。"""
+        units = _group_prose_and_lists(text)
+        if len(units) < 2:
+            return self._slicer(text, self.chunk_size, self.chunk_overlap, "")
+        result: list[str] = []
+        for group in self._pack_segments(units):
+            if self._fits_window(group):
+                result.append(group)
+            else:
+                result.extend(self._slicer(group, self.chunk_size, self.chunk_overlap, ""))
+        return result
+
+    def _pack_segments(self, segments: list[str]) -> list[str]:
+        """将相邻子段贪心合入同一窗口，不拆碎短子段，也不把下一段标题拖进上一段。"""
+        packed: list[str] = []
+        current = ""
+        for segment in segments:
+            if not current:
+                current = segment
+                continue
+            candidate = f"{current}\n\n{segment}"
+            if self._fits_window(candidate):
+                current = candidate
+            else:
+                packed.append(current)
+                current = segment
+        if current:
+            packed.append(current)
+        return packed
 
     def _table_groups(self, rows: list[str]) -> list[list[str]]:
         """把表格切成若干组；每组顶部保留表头（header + 分隔行）。"""
@@ -399,6 +471,12 @@ def _code_body(lines: list[str]) -> str:
     return "\n".join(tail)
 
 
+def _wrap_code_fence(body: str, language: str) -> str:
+    """为代码切片补齐 ```` ```lang ```` ... ```` ``` ```` 围栏。"""
+    open_fence = f"{_FENCE}{language}" if language else _FENCE
+    return f"{open_fence}\n{body}\n{_FENCE}"
+
+
 def _collect_code_block(lines: list[str], start: int) -> tuple[list[str], int]:
     """从开围栏行收集到闭围栏行；未闭合时保留到文末。"""
     index = start + 1
@@ -443,6 +521,69 @@ def _append_normal_line(blocks: list[_Block], line: str) -> None:
 def _is_heading_only(text: str) -> bool:
     lines = [line for line in text.split("\n") if line.strip()]
     return bool(lines) and all(_HEADING_RE.match(line) for line in lines)
+
+
+def _split_at_heading_level(text: str, level: int) -> list[str]:
+    """按指定层级标题（如 h4=`#### `）切分正文，标题行保留在各自子块开头。"""
+    segments: list[str] = []
+    current: list[str] = []
+    for line in text.split("\n"):
+        match = _HEADING_RE.match(line)
+        if match and len(match.group(1)) == level and current:
+            chunk = "\n".join(current).strip("\n")
+            if chunk:
+                segments.append(chunk)
+            current = [line]
+        else:
+            current.append(line)
+    tail = "\n".join(current).strip("\n")
+    if tail:
+        segments.append(tail)
+    return segments
+
+
+def _group_prose_and_lists(text: str) -> list[str]:
+    """把一段文本按「非列表正文 / 连续列表组（含条目间空行与缩进续行）」拆成原子块序列。"""
+    lines = text.split("\n")
+    units: list[str] = []
+    current: list[str] = []
+    in_list = False
+    has_list = False
+
+    def flush() -> None:
+        chunk = "\n".join(current).strip("\n")
+        if chunk:
+            units.append(chunk)
+        current.clear()
+
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        is_list_item = bool(_LIST_LINE_RE.match(line))
+        if in_list:
+            if is_list_item or (stripped and line[:1] in (" ", "\t")):
+                current.append(line)
+                continue
+            if not stripped:
+                # 空行后面若仍是列表项或缩进续行，则归属同一松散列表组。
+                next_non_blank = next((ln for ln in lines[idx + 1 :] if ln.strip()), "")
+                if _LIST_LINE_RE.match(next_non_blank) or next_non_blank[:1] in (" ", "\t"):
+                    current.append(line)
+                    continue
+            flush()
+            in_list = False
+            if stripped:
+                current.append(line)
+        else:
+            if is_list_item:
+                flush()
+                in_list = True
+                has_list = True
+                current.append(line)
+            else:
+                current.append(line)
+
+    flush()
+    return units if has_list else [text]
 
 
 def _classify_text(text: str) -> str:

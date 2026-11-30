@@ -256,10 +256,10 @@ def test_separator_line_is_dropped() -> None:
 
 
 def test_short_code_block_kept_whole() -> None:
-    """短代码块整块保留，分片序号为 0，且**不含围栏行**。
+    """短代码块整块保留，分片序号为 0，并完整保留围栏行。
 
-    围栏被剥掉是刻意的：保留它会让每片都以 ```` ``` ```` 开头，而按语言切分的
-    分隔符是按行首匹配的，会被围栏行打断。
+    围栏在切分前临时剥离以让按语言的语法分隔符生效，切分后重新补齐，
+    保证每片代码在折叠交付给 LLM 时仍是合法的 Markdown 代码块。
     """
     markdown = "# 示例\n\n```python\ndef add(a, b):\n    return a + b\n```\n"
     splitter = MarkdownStructuredSplitter(chunk_size=800, chunk_overlap=100)
@@ -268,9 +268,10 @@ def test_short_code_block_kept_whole() -> None:
 
     code_pieces = [piece for piece in pieces if piece.metadata["chunk_type"] == "code"]
     assert len(code_pieces) == 1
+    assert code_pieces[0].text.startswith("```python\n")
+    assert code_pieces[0].text.endswith("\n```")
     assert "def add(a, b):" in code_pieces[0].text
     assert "return a + b" in code_pieces[0].text
-    assert not code_pieces[0].text.lstrip().startswith("```"), "围栏不该进切片正文"
     assert code_pieces[0].metadata["heading_path"] == "示例"
     assert code_pieces[0].metadata["code_part"] == 0
 
@@ -305,7 +306,7 @@ def test_code_pieces_have_ascending_part_numbers() -> None:
 
 
 def test_code_splits_on_blank_lines_not_mid_statement() -> None:
-    """切点优先落在空行，不切在语句中间。"""
+    """切点优先落在空行，不切在语句中间；每片按行切后均补齐 ```lang 围栏。"""
     blocks = "\n\n".join(f"def function_{number}():\n    return {number}" for number in range(40))
     markdown = f"# 示例\n\n```python\n{blocks}\n```\n"
     splitter = MarkdownStructuredSplitter(chunk_size=300, chunk_overlap=50)
@@ -315,18 +316,22 @@ def test_code_splits_on_blank_lines_not_mid_statement() -> None:
     code_pieces = [piece for piece in pieces if piece.metadata["chunk_type"] == "code"]
     assert len(code_pieces) > 1
 
-    # 每片都必须是**原文的连续子串**（重叠是刻意的：代码片与正文共用同一套
-    # overlap，片间会有重复行，所以不能要求「首尾相接拼回原文」）。
+    # 每片都必须补齐 ```python ... ``` 围栏，且围栏内部是原文的连续子串。
+    bodies: list[str] = []
     for piece in code_pieces:
-        assert blocks.find(piece.text.strip("\n")) >= 0, "切片必须是原文的子串"
+        assert piece.text.startswith("```python\n"), piece.text[:30]
+        assert piece.text.endswith("\n```"), piece.text[-20:]
+        body = piece.text[len("```python\n") : -len("\n```")]
+        bodies.append(body)
+        assert blocks.find(body.strip("\n")) >= 0, "切片围栏内部必须是原文的子串"
 
     # 首片从第一行开始，末片到最后一个语句结束——说明既没漏头也没漏尾。
-    assert code_pieces[0].text.lstrip("\n").startswith("def function_0():")
-    assert code_pieces[-1].text.rstrip().endswith("return 39")
+    assert bodies[0].lstrip("\n").startswith("def function_0():")
+    assert bodies[-1].rstrip().endswith("return 39")
 
     # 每片去掉前导空行后，首行必须是完整的语句起点，不能是续行。
-    for piece in code_pieces[1:]:
-        first_line = piece.text.lstrip("\n").split("\n")[0]
+    for body in bodies[1:]:
+        first_line = body.lstrip("\n").split("\n")[0]
         assert first_line.startswith("def function_"), first_line
 
 
@@ -504,3 +509,191 @@ def test_each_part_gets_its_own_section_id() -> None:
     for piece in pieces:
         by_part[int(piece.metadata["section_part"])] = str(piece.metadata["section_id"])
     assert len(set(by_part.values())) == len(by_part), "每段一个身份"
+
+
+# ─────────────────────────────── #235：h4–h6 优先断点 / 原子块 / 超长 h3 装箱
+
+
+def test_short_h3_with_h4_to_h6_is_never_fragmented() -> None:
+    """含 h4–h6 的短 h3 保持整片，不被切碎。"""
+    markdown = (
+        "# 接口手册\n\n"
+        "## 文档接口\n\n"
+        "### 创建文档\n\n"
+        "概览说明。\n\n"
+        "#### 请求参数\n\n"
+        "字段 name 必填。\n\n"
+        "##### 嵌套字段\n\n"
+        "子字段 tag 可选。\n\n"
+        "###### 补充说明\n\n"
+        "长度不超过 64。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=512, chunk_overlap=50).split(markdown)
+
+    assert len(pieces) == 1
+    assert "#### 请求参数" in pieces[0].text
+    assert "##### 嵌套字段" in pieces[0].text
+    assert "###### 补充说明" in pieces[0].text
+
+
+def test_oversized_h3_prefers_h4_breakpoints_over_mid_subsection_paragraphs() -> None:
+    """超窗 h3 优先在 h4 边界切分，保留 h4 标题在子块开头，不把单个 h4 拦腰切断。"""
+    # 每个 h4 含两个段落，总计约 65 token；两个 h4 合起来超过 chunk_size=110，
+    # 但每个 h4 自身都远小于 110。若不把 h4 当优先断点，递归切分会在段落间断开。
+    sub_a = (
+        "#### 请求参数\n\n"
+        + "请求参数说明第一段，描述租户标识与文档标题的校验规则。" * 2
+        + "\n\n"
+        + "请求参数说明第二段，描述可选元数据字段的格式与长度限制。" * 2
+    )
+    sub_b = (
+        "#### 响应结构\n\n"
+        + "响应结构说明第一段，描述成功返回时的任务编号与状态码。" * 2
+        + "\n\n"
+        + "响应结构说明第二段，描述异步索引完成后的切片数量与耗时。" * 2
+    )
+    sub_c = (
+        "#### 错误码\n\n"
+        + "错误码说明第一段，描述权限不足与配额耗尽时的返回体。" * 2
+        + "\n\n"
+        + "错误码说明第二段，描述上游模型超时后的降级处理策略。" * 2
+    )
+    markdown = f"# 接口手册\n\n## 文档接口\n\n### 上传文档\n\n{sub_a}\n\n{sub_b}\n\n{sub_c}\n"
+
+    pieces = MarkdownStructuredSplitter(chunk_size=110, chunk_overlap=20).split(markdown)
+
+    assert len(pieces) == 3, f"应按三个 h4 边界切成 3 片，实际 {len(pieces)} 片"
+    assert pieces[0].text.startswith("### 上传文档")
+    assert "#### 请求参数" in pieces[0].text
+    assert "#### 响应结构" not in pieces[0].text
+    assert pieces[1].text.startswith("#### 响应结构")
+    assert "响应结构说明第二段" in pieces[1].text
+    assert pieces[2].text.startswith("#### 错误码")
+    assert "错误码说明第二段" in pieces[2].text
+    assert {p.metadata["heading_path"] for p in pieces} == {"接口手册 > 文档接口 > 上传文档"}
+
+
+def test_oversized_h4_falls_through_to_h5_and_h6_breakpoints() -> None:
+    """单个 h4 自身超窗时，继续优先按 h5 / h6 边界切分。"""
+    h5_a = "##### 鉴权头\n\n" + "鉴权头携带 Bearer 密钥并在网关完成哈希核验。" * 3
+    h5_b = "##### 签名串\n\n" + "签名串按时间窗与随机串拼接后计算摘要防重放。" * 3
+    h6_a = "###### 头部字段\n\n" + "头部字段必须全部小写并按字典序排列后再参与签名计算。" * 4
+    h6_b = "###### 过期窗口\n\n" + "过期窗口默认五分钟，超过时间窗口的签名请求直接拒绝。" * 4
+    markdown = (
+        "# 安全规范\n\n## 鉴权\n\n### 签名校验\n\n"
+        f"#### 校验细则\n\n{h5_a}\n\n{h5_b}\n\n{h6_a}\n\n{h6_b}\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=90, chunk_overlap=15).split(markdown)
+
+    assert len(pieces) >= 4
+    assert any(p.text.startswith("##### 签名串") for p in pieces), [p.text[:30] for p in pieces]
+    assert any(p.text.startswith("###### 头部字段") for p in pieces), [p.text[:30] for p in pieces]
+    assert any(p.text.startswith("###### 过期窗口") for p in pieces), [p.text[:30] for p in pieces]
+
+
+def test_list_block_stays_grouped_when_section_exceeds_window() -> None:
+    """超窗节内的列表尽量整组保留，不因前后正文超窗而被拦腰劈断。"""
+    intro = "前置说明段落，详细阐述上线前的环境核对、配置备份与回滚预案准备事项。" * 2
+    # 松散列表（条目间有空行）：若仅靠 \n\n 递归切分，前两项会被吸进 intro 片、后两项落入下一片
+    checklist = (
+        "1. 第一步：确认数据库连接池配置与只读副本延迟正常。\n\n"
+        "2. 第二步：执行增量迁移并核对表结构与索引状态。\n\n"
+        "3. 第三步：灰度放量百分之十并观测错误率与延迟。\n\n"
+        "4. 第四步：全量切流并在控制台标记发布完成。"
+    )
+    outro = "后续说明段落，描述发布完成后的值守窗口、告警静默解除与复盘文档归档流程。" * 2
+    markdown = f"# 发布手册\n\n## 灰度流程\n\n### 操作清单\n\n{intro}\n\n{checklist}\n\n{outro}\n"
+
+    pieces = MarkdownStructuredSplitter(chunk_size=100, chunk_overlap=15).split(markdown)
+
+    list_pieces = [p for p in pieces if p.metadata["chunk_type"] == "list"]
+    assert len(list_pieces) == 1, f"列表应整体保留为 1 个 list 片，实际 {[p.text for p in pieces]}"
+    for step in ("第一步", "第二步", "第三步", "第四步"):
+        assert step in list_pieces[0].text
+
+
+def test_oversized_h3_packs_into_bounded_section_parts_with_shared_parent() -> None:
+    """超过默认 2000 字的超长 h3 按自然边界顺序装箱为 section_part = 0, 1, 2...。"""
+    # 6 个 h4 子节，每节约 500 字，总计 ~3000 字 > 默认 2000 字上限
+    subsections = "\n\n".join(
+        f"#### 子项 {i}\n\n" + f"第 {i} 项详细说明，包含配置参数与注意事项以及排障步骤。" * 18
+        for i in range(6)
+    )
+    markdown = f"# 系统指南\n\n## 核心模块\n\n### 超长配置节\n\n{subsections}\n"
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-h3-pack").split(markdown)
+
+    parts = [int(p.metadata["section_part"]) for p in pieces]
+    assert parts == sorted(parts)
+    assert parts[0] == 0
+    assert parts[-1] >= 1, "超过 2000 字的 h3 必须拆出多个 section_part"
+    assert {p.metadata["heading_path"] for p in pieces} == {"系统指南 > 核心模块 > 超长配置节"}
+    assert len({p.metadata["parent_section_id"] for p in pieces}) == 1
+    assert pieces[0].metadata["parent_section_id"] is not None
+
+    # 每段累计字数不超 2000（单片自身超阈值除外）
+    by_part: dict[int, list[str]] = {}
+    ids_by_part: dict[int, set[str]] = {}
+    for p in pieces:
+        part = int(p.metadata["section_part"])
+        by_part.setdefault(part, []).append(p.text)
+        ids_by_part.setdefault(part, set()).add(str(p.metadata["section_id"]))
+    for part, texts in by_part.items():
+        joined_len = len("\n\n".join(texts))
+        assert joined_len <= 2000 or len(texts) == 1, f"section_part={part} 合计 {joined_len} 字超限"
+        assert len(ids_by_part[part]) == 1
+    all_section_ids = [next(iter(ids)) for ids in ids_by_part.values()]
+    assert len(set(all_section_ids)) == len(all_section_ids), "不同 section_part 必须拥有不同 section_id"
+
+
+def test_table_rows_inherit_parent_table_section_part_and_section_id() -> None:
+    """表格的行级片必须与其所属整表片共享同一 section_part 与 section_id，不被装箱拆散。"""
+    header = "| 型号 | 规格说明 | 适用场景 |\n| --- | --- | --- |"
+    rows = "\n".join(
+        f"| XR-{2000 + i} | 万兆双光口高可用网关模块第 {i} 款 | 适用于中型分支机构接入场景 |"
+        for i in range(8)
+    )
+    markdown = f"# 硬件清单\n\n## 网关选型\n\n### 型号对比\n\n{header}\n{rows}\n"
+
+    # 整表约 400 字，8 个行级片合计约 380 字；若行级片被重复计入字数预算，
+    # 在 section_part_max_chars=500 下后几行会被推到 section_part=1，导致无法折回整表。
+    pieces = MarkdownStructuredSplitter(
+        document_id="doc-table-part",
+        section_part_max_chars=500,
+    ).split(markdown)
+
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    row_pieces = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    assert len(tables) == 1
+    assert len(row_pieces) == 8
+    table_part_no = tables[0].metadata["section_part"]
+    table_section_id = tables[0].metadata["section_id"]
+    for row in row_pieces:
+        assert row.metadata["section_part"] == table_part_no, "行级片不能被切进另一个 section_part"
+        assert row.metadata["section_id"] == table_section_id, "行级片必须与整表片共享 section_id"
+
+
+def test_untitled_long_plain_text_packs_cleanly_into_section_parts() -> None:
+    """无标题长纯文本归入根节（heading_path=''），并按 section_part_max_chars 顺序装箱。"""
+    paragraphs = [f"第 {i} 段纯文本记录，用于验证无标题文档的平滑切块与装箱。" * 10 for i in range(12)]
+    plain_text = "\n\n".join(paragraphs)
+
+    pieces = MarkdownStructuredSplitter(
+        chunk_size=120,
+        chunk_overlap=20,
+        document_id="doc-untitled",
+        section_part_max_chars=600,
+    ).split(plain_text)
+
+    assert len(pieces) >= 4
+    assert {p.metadata["heading_path"] for p in pieces} == {""}
+    assert all(p.metadata["parent_section_id"] is None for p in pieces)
+    parts = [int(p.metadata["section_part"]) for p in pieces]
+    assert parts == sorted(parts)
+    assert parts[0] == 0
+    assert parts[-1] >= 1
+
+
+
