@@ -1,12 +1,12 @@
 """查询改写：把用户那句口语问法改写成文档表述。
 
 第 13 步起 `/rag/rewrite` 是一条**独立端点**：调用方选它就是要花这一次大模型调用，
-所以「同义词 + 改写」这条加工链只在这里发生，`/rag/retrieve` 恒等原句直查。
+所以「意图/去留判定 + 单句改写」这条加工链只在这里发生，`/rag/retrieve` 恒等原句直查。
 
 四条约定：
 
-1. **只做改写，不做问答**：提示词明确「不回答、不解释、不扩展、不编造」，并要求一条
-   不超过 30 字的中文短句。改写错了只是召回得不好；让模型顺手答一句，检索就会拿一段
+1. **只做改写，不做问答**：提示词明确「不回答、不解释、不扩展、不编造」，并在需要改写时要求一条
+   10~25 字的规范书面中文短句。改写错了只是召回得不好；让模型顺手答一句，检索就会拿一段
    编造的内容去查库。
 2. **失败即整单失败**：超时 / 抛错 / 空返回 / 空串 / 结构不合法一律抛
    ``AppError(ErrorCode.MODEL_CALL_FAILED)``（50003，客户重试），绝不静默回退成
@@ -59,6 +59,7 @@ _SYSTEM_PROMPT = (
     '3. 改写规范（仅 action="rewrite" 时）：\n'
     "- 将原句去噪提炼为一条 10~25 字的规范书面中文检索短句，聚焦 3~5 个核心实词，避免堆砌冗长同义词。\n"
     "- 必须完整保留原句中的关键实体、型号、版本、编号、错误码、时间/数值范围以及否定、排除或免责等限定条件，严禁丢失约束。\n"
+    "- 知识库名称与描述仅作领域语境参考，切勿将其中的泛化大类词机械拼接到改写句中。\n"
     "- 只做改写，不回答用户的问题、不解释、不扩展无关话题、不编造用户未提供的信息。"
 )
 
@@ -77,8 +78,15 @@ class QueryRewrite(BaseModel):
 
     intent: QueryIntent = INTENT_SEARCH
     action: RewriteAction = ACTION_REWRITE
-    query: str
+    query: str = ""
     reason: str | None = None
+
+    @field_validator("query", mode="before")
+    @classmethod
+    def _none_query_means_empty(cls, value: Any) -> Any:
+        """``keep`` / ``no_content`` 时模型可能省略 ``query`` 或回 ``null``，归一为空串再交下游判定。"""
+
+        return "" if value is None else value
 
     @field_validator("intent", mode="before")
     @classmethod

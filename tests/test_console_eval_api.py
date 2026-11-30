@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -11,13 +10,11 @@ import pytest
 
 from app.core.config import settings
 from app.core.passwords import hash_password
+from app.core.runtime_settings_cache import reset_settings_cache, set_settings_cache
 from app.db.session_factory import set_async_session_factory
 from app.models.account import Account
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun
-from app.models.retrieval_feedback import RetrievalFeedback
-from app.models.usage_event import UsageEvent
-from app.core.runtime_settings_cache import reset_settings_cache, set_settings_cache
 from app.services import eval_dispatch, runtime_settings
 from tests.fake_db import AsyncRecordingSession, RecordingSession, override_all_db
 
@@ -502,27 +499,22 @@ def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
     assert len(to_thread_calls) == 3
 
 
-def test_admin_builtin_golden_v1_syncs_when_existing_row_is_stale(
+def test_admin_get_datasets_and_estimate_do_not_mutate_existing_golden_v1(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """库里已有旧版 builtin golden-v1 记录时，读取列表自动同步为仓库最新题库。"""
-    import json
-    from pathlib import Path
+    """库里已有 golden-v1 时，GET /datasets 与 POST /runs/estimate 直接读库，不读盘、不改写行。"""
+    from app.api.routes import console_eval
 
     client, db, _dispatched = console_env
     _login(client, "admin", "AdminPass123!")
-
-    repo_questions = json.loads(
-        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
-    )
-    expected_count = len(repo_questions["questions"])
 
     db._rows[EvalDataset].append(
         EvalDataset(
             id="golden-v1",
             name="黄金评测集 (golden-v1)",
             version="v1",
-            description="内置 100 题黄金评测集（旧版）",
+            description="仓库内置黄金评测集（100 题，跨粒度区间重叠判据）",
             k=5,
             question_count=100,
             corpus_hash="stalehash000",
@@ -532,12 +524,140 @@ def test_admin_builtin_golden_v1_syncs_when_existing_row_is_stale(
         )
     )
 
+    def _forbid_disk_read() -> dict[str, str]:
+        raise AssertionError("已有 golden-v1 时不应再同步或异步读盘")
+
+    monkeypatch.setattr(console_eval, "_load_eval_corpus", _forbid_disk_read)
+
     ds_resp = client.get("/console/eval/datasets").json()
     assert ds_resp["code"] == 0
     golden = next(item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1")
+    assert golden["question_count"] == 100
+    assert golden["corpus_hash"] == "stalehash000"
+    assert db._rows[EvalDataset][0].question_count == 100
+
+    est_resp = client.post(
+        "/console/eval/runs/estimate",
+        json={"dataset_id": "golden-v1", "select": "stage1"},
+    ).json()
+    assert est_resp["code"] == 0
+    assert est_resp["data"]["question_count"] == 100
+    assert db._rows[EvalDataset][0].corpus_hash == "stalehash000"
+
+
+def test_admin_estimate_on_cold_db_is_read_only_and_offloads_disk_io(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空库调用 POST /console/eval/runs/estimate 必须通过 to_thread 读盘且保持只读不落库。"""
+    import asyncio
+
+    client, db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    est_resp = client.post(
+        "/console/eval/runs/estimate",
+        json={"select": "stage1"},
+    ).json()
+    assert est_resp["code"] == 0
+    assert est_resp["data"]["question_count"] == 171
+    assert len(to_thread_calls) >= 1
+    assert db._rows[EvalDataset] == [], "estimate 属于 NON_DB_WRITE_ROUTES，不得在空库写入 DB"
+
+
+def test_admin_cold_seed_golden_v1_uses_to_thread_and_dynamic_description(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """空库首次 GET /datasets 通过 to_thread 读取仓库题库并生成动态题数描述。"""
+    import asyncio
+    import json
+    from pathlib import Path
+
+    client, _db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    repo_questions = json.loads(
+        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
+    )
+    expected_count = len(repo_questions["questions"])
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    assert len(to_thread_calls) >= 1
+    golden = next(item for item in ds_resp["data"]["items"] if item["id"] == "golden-v1")
     assert golden["question_count"] == expected_count
-    assert f"{expected_count} 题" in golden["description"]
-    assert golden["corpus_hash"] != "stalehash000"
+    assert golden["description"] == f"仓库内置黄金评测集（{expected_count} 题，跨粒度区间重叠判据）"
+
+
+@pytest.mark.asyncio
+async def test_sync_builtin_golden_dataset_explicitly_updates_stale_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """显式调用 sync_builtin_golden_dataset(db) 通过 to_thread 同步已过期的 builtin golden-v1 行。"""
+    import asyncio
+    import json
+    from pathlib import Path
+
+    from app.api.routes import console_eval
+
+    repo_questions = json.loads(
+        (Path(__file__).resolve().parents[1] / "eval" / "questions.json").read_text(encoding="utf-8")
+    )
+    expected_count = len(repo_questions["questions"])
+
+    rows = {
+        EvalDataset: [
+            EvalDataset(
+                id="golden-v1",
+                name="黄金评测集 (golden-v1)",
+                version="v1",
+                description="仓库内置黄金评测集（100 题，旧版）",
+                k=5,
+                question_count=100,
+                corpus_hash="stalehash000",
+                payload_json={"k": 5, "questions": []},
+                source="builtin",
+                created_by="system",
+            )
+        ]
+    }
+    async_db = AsyncRecordingSession(rows=rows)
+
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    synced = await console_eval.sync_builtin_golden_dataset(async_db)
+    assert synced is not None
+    assert len(to_thread_calls) >= 1
+    assert synced.question_count == expected_count
+    assert synced.description == f"仓库内置黄金评测集（{expected_count} 题，跨粒度区间重叠判据）"
+    assert synced.corpus_hash != "stalehash000"
+
 
 
 

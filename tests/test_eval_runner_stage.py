@@ -589,11 +589,11 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
     assert by_id["q4"]["query_optimization"]["action"] == "keep"
 
 
-def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
+def test_cli_run_stage_and_run_ladder_wire_eval_runtime_before_execution(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """离线评测 CLI 在执行 run-stage 与 run-ladder 前必须注入数据库模型角色解析器，离线命令不注入。"""
+    """离线评测 CLI 在执行 run-stage 与 run-ladder 前必须加载运行时配置并注入模型角色解析器，离线命令不执行。"""
     from contextlib import asynccontextmanager
 
     from app.db import session_factory as sf_mod
@@ -604,9 +604,15 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
     from app.eval.runner import StageRunResult
     from app.eval.scoring import ScoreSummary
     from app.providers import llm as llm_module
-    from app.services import model_config_service
+    from app.services import model_config_service, runtime_settings
 
     monkeypatch.setattr(llm_module, "_role_resolver", None)
+    override_calls: list[str] = []
+    monkeypatch.setattr(
+        runtime_settings,
+        "ensure_runtime_overrides",
+        lambda: override_calls.append("called"),
+    )
 
     q_path = tmp_path / "questions.json"
     c_dir = tmp_path / "corpus"
@@ -630,8 +636,9 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
         encoding="utf-8",
     )
 
-    # 离线 validate 命令不注入角色解析器
+    # 离线 validate 命令既不加载运行时配置也不注入角色解析器
     assert cli.main(["validate", "--questions", str(q_path), "--corpus", str(c_dir)]) == 0
+    assert override_calls == []
     assert llm_module._role_resolver is None
 
     @asynccontextmanager
@@ -640,8 +647,8 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
 
     monkeypatch.setattr(sf_mod, "async_session_factory", lambda: _fake_session)
 
-    observed_in_stage: list[Any] = []
-    observed_in_ladder: list[Any] = []
+    observed_in_stage: list[tuple[Any, int]] = []
+    observed_in_ladder: list[tuple[Any, int]] = []
 
     dummy_summary = ScoreSummary(
         count=1,
@@ -668,7 +675,7 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
     )
 
     async def _fake_run_stage(*_args: Any, **_kwargs: Any) -> StageRunResult:
-        observed_in_stage.append(llm_module._role_resolver)
+        observed_in_stage.append((llm_module._role_resolver, len(override_calls)))
         return StageRunResult(
             stage="stage5",
             stage_name="Stage 5",
@@ -688,7 +695,7 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
         )
 
     async def _fake_run_ladder(*_args: Any, **_kwargs: Any) -> LadderRunResult:
-        observed_in_ladder.append(llm_module._role_resolver)
+        observed_in_ladder.append((llm_module._role_resolver, len(override_calls)))
         return LadderRunResult(
             dataset_id="demo",
             corpus_hash="abcd12345678",
@@ -719,7 +726,7 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
         ]
     )
     assert rc_stage == 0
-    assert observed_in_stage == [model_config_service.role_endpoint]
+    assert observed_in_stage == [(model_config_service.role_endpoint, 1)]
 
     monkeypatch.setattr(llm_module, "_role_resolver", None)
 
@@ -740,6 +747,6 @@ def test_cli_run_stage_and_run_ladder_wire_model_role_resolver_before_execution(
         ]
     )
     assert rc_ladder == 0
-    assert observed_in_ladder == [model_config_service.role_endpoint]
+    assert observed_in_ladder == [(model_config_service.role_endpoint, 2)]
 
 

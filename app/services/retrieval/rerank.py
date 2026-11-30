@@ -186,10 +186,12 @@ async def rerank_stage(
 
 
 def _resolve_queries(*, query: str, queries: Sequence[str] | None) -> tuple[str, ...]:
-    """解析重排用句：传入非空 ``queries`` 时按原顺序去重使用，否则回退单句 ``(query,)``。"""
+    """解析重排用句：传入非空 ``queries`` 时先去首尾空白再按原顺序去重使用，否则回退单句 ``(query,)``。"""
 
     if queries:
-        cleaned = tuple(dict.fromkeys(item for item in queries if item and item.strip()))
+        cleaned = tuple(
+            dict.fromkeys(stripped for item in queries if item and (stripped := item.strip()))
+        )
         if cleaned:
             return cleaned
     return (query,)
@@ -216,7 +218,8 @@ async def _rerank_single(
             # 只记异常类型，不记原文：异常文案可能夹带提示词或切片内容。
             error=type(exc).__name__,
             provider=provider.provider_name,
-            calls=1,
+            calls=0,
+            attempted_calls=1,
         )
         return RerankOutcome(
             list(chunks)[:top_n],
@@ -227,7 +230,7 @@ async def _rerank_single(
             duration_ms,
             provider=provider.provider_name,
             model=provider.model_name,
-            calls=1,
+            calls=0,
         )
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -239,7 +242,8 @@ async def _rerank_single(
             candidates=len(chunks),
             duration_ms=duration_ms,
             provider=provider.provider_name,
-            calls=1,
+            calls=0,
+            attempted_calls=1,
         )
         return RerankOutcome(
             list(chunks)[:top_n],
@@ -250,7 +254,7 @@ async def _rerank_single(
             duration_ms,
             provider=provider.provider_name,
             model=provider.model_name,
-            calls=1,
+            calls=0,
         )
 
     logger.info(
@@ -290,7 +294,7 @@ async def _rerank_parallel(
     results: list[Any] = list(
         await asyncio.gather(
             *(
-                provider.rerank(query=q, chunks=list(chunks), top_n=pool_size)
+                provider.rerank(query=q, chunks=[dict(c) for c in chunks], top_n=pool_size)
                 for q in queries
             ),
             return_exceptions=True,
@@ -334,7 +338,8 @@ async def _rerank_parallel(
             candidates=pool_size,
             duration_ms=duration_ms,
             provider=provider.provider_name,
-            calls=call_count,
+            calls=0,
+            attempted_calls=call_count,
         )
         return RerankOutcome(
             list(chunks)[:top_n],
@@ -345,7 +350,7 @@ async def _rerank_parallel(
             duration_ms,
             provider=provider.provider_name,
             model=provider.model_name,
-            calls=call_count,
+            calls=0,
         )
 
     if len(succeeded) == 1:
@@ -354,6 +359,7 @@ async def _rerank_parallel(
     else:
         ranked_chunks = _fuse_rerank_branches(chunks, succeeded, top_n=top_n)
 
+    effective_calls = len(succeeded)
     logger.info(
         "rerank applied",
         candidates=pool_size,
@@ -361,8 +367,9 @@ async def _rerank_parallel(
         duration_ms=duration_ms,
         provider=provider.provider_name,
         model=provider.model_name,
-        calls=call_count,
-        branches_succeeded=len(succeeded),
+        calls=effective_calls,
+        attempted_calls=call_count,
+        branches_succeeded=effective_calls,
     )
     return RerankOutcome(
         ranked_chunks,
@@ -373,7 +380,7 @@ async def _rerank_parallel(
         duration_ms,
         provider=provider.provider_name,
         model=provider.model_name,
-        calls=call_count,
+        calls=effective_calls,
     )
 
 

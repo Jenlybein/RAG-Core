@@ -139,10 +139,11 @@ def current_meter_counts() -> tuple[int, int, int] | None:
 
 
 def metered_rerank_calls(rerank_meta: object) -> int:
-    """从 ``metadata.retrieval.rerank`` 解析应记入 ``rerank`` 账的真实调用次数（#241）。
+    """从 ``metadata.retrieval.rerank`` 解析应记入 ``rerank`` 账的实际生效调用次数（#241）。
 
     * ``applied`` 为假（跳过 / 关闭 / 额度用尽 / 全路失败）或单模式无重排段 → ``0``；
-    * ``applied`` 为真且带正整数 ``calls`` → 按实数记（单句快路径 ``1``，双路并行 ``2``）；
+    * ``applied`` 为真且带正整数 ``calls`` → 按实际生效次数记（单句快路径或双路单分支存活记 ``1``，
+      双路全部成功记 ``2``）；
     * 兼容未填 ``calls`` 的旧替身 → 回落 ``1``。
     """
 

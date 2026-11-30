@@ -155,11 +155,16 @@ class _SchemaAwareLLM(LLMProvider):
                 query=self._rewritten or "",
                 reason=self._reason,
             )
-        # 重排：返回一个空排序（够用即可——本文件不关心排出来的顺序）。
-        from app.providers.rerank.llm import RerankRanking
+        # 重排：返回有效排序结果，避免空列表被 LLMRerankProvider 判成重排失败而静默降级。
+        from app.providers.rerank.llm import RerankRanking, RerankScore
 
         self.rerank_prompts.append(user)
-        return RerankRanking(ranking=[])
+        return RerankRanking(
+            ranking=[
+                RerankScore(chunk_id="c1", score=0.9),
+                RerankScore(chunk_id="c2", score=0.5),
+            ]
+        )
 
     async def chat_json(self, *, system: str, user: str) -> dict:  # pragma: no cover
         raise AssertionError("改写与重排都只走结构化输出")
@@ -640,7 +645,7 @@ def test_dual_rerank_single_branch_failure_uses_surviving_branch_without_degradi
     assert meta["degraded"] is False
     assert meta["degraded_reason"] is None
     assert meta["rerank"]["applied"] is True
-    assert meta["rerank"]["calls"] == 2
+    assert meta["rerank"]["calls"] == 1
     assert meta["rerank"]["returned"] == 2
     log_dump = str(logs)
     assert raw_q not in log_dump and rewritten_q not in log_dump, "告警日志绝不泄露原句或改写句"
@@ -654,7 +659,7 @@ def test_dual_rerank_all_branches_fail_falls_back_to_fusion_order(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
 ) -> None:
-    """双路重排全部失败或空返回：回退融合顺序并标记 `rerank failed`，`calls == 2`。"""
+    """双路重排全部失败或空返回：回退融合顺序并标记 `rerank failed`，有效 `calls == 0`。"""
 
     monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
     monkeypatch.setattr(settings, "RERANK_ENABLED", True)
@@ -694,7 +699,7 @@ def test_dual_rerank_all_branches_fail_falls_back_to_fusion_order(
     assert meta["degraded_reason"] == "rerank failed"
     assert meta["rerank"]["applied"] is False
     assert meta["rerank"]["returned"] == 0
-    assert meta["rerank"]["calls"] == 2
+    assert meta["rerank"]["calls"] == 0
 
 
 def test_rewrite_skips_dual_rerank_when_rerank_quota_is_exhausted(
@@ -754,18 +759,20 @@ class _MemoryQuotaStore:
 
 
 @pytest.mark.parametrize(
-    ("path", "action", "rewritten", "rerank_on", "fail_all", "expected_rr"),
+    ("path", "action", "rewritten", "rerank_on", "fail_mode", "expected_rr"),
     [
-        (RETRIEVE_PATH, "keep", "退钱怎么弄", True, False, 1),
-        (REWRITE_PATH, "keep", "退钱怎么弄", True, False, 1),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", True, False, 2),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", False, False, 0),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", True, True, 0),
+        (RETRIEVE_PATH, "keep", "退钱怎么弄", True, "none", 1),
+        (REWRITE_PATH, "keep", "退钱怎么弄", True, "none", 1),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "none", 2),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "single", 1),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", False, "none", 0),
+        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "all", 0),
     ],
     ids=[
         "retrieve_single_rerank_1",
         "rewrite_keep_single_rerank_1",
         "rewrite_dual_rerank_2",
+        "rewrite_dual_rerank_single_branch_failed_1",
         "rewrite_rerank_disabled_0",
         "rewrite_dual_rerank_all_failed_0",
     ],
@@ -776,7 +783,7 @@ def test_rerank_quota_and_usage_event_meter_rr_match_actual_calls(
     action: str,
     rewritten: str,
     rerank_on: bool,
-    fail_all: bool,
+    fail_mode: str,
     expected_rr: int,
 ) -> None:
     """门禁层 `rerank` 计量账与归属索引 `usage_events.meter_rr` 必须按真实重排次数如实记账。"""
@@ -824,14 +831,18 @@ def test_rerank_quota_and_usage_event_meter_rr_match_actual_calls(
 
     raw_q = "退钱怎么弄"
     llm = _SchemaAwareLLM(action=action, rewritten=rewritten)
+    errors_by_query: dict[str, Exception] = {}
+    if fail_mode == "all":
+        errors_by_query = {raw_q: RuntimeError("502"), rewritten: RuntimeError("502")}
+    elif fail_mode == "single":
+        errors_by_query = {rewritten: RuntimeError("502")}
+
     rerank = _DualStubRerank(
         scores_by_query={
             raw_q: {"c1": 0.7, "c2": 0.4},
             rewritten: {"c2": 0.9, "c1": 0.3},
         },
-        errors_by_query=(
-            {raw_q: RuntimeError("502"), rewritten: RuntimeError("502")} if fail_all else {}
-        ),
+        errors_by_query=errors_by_query,
     )
 
     try:
