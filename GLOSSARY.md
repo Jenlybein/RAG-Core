@@ -376,17 +376,20 @@ _Avoid_: 空原因, 无结果原因（口语）
 **父块（parent section）**：
 上下文恢复里「拼回去」的那个目标块。切块先分成节（h1/h2/h3），再在节内按正文 / 表格 / 代码拆片；片是小块，节是父块。每个切片都带 `section_id`（自己所属的节，h3 级）与 `parent_section_id`（上一级节，h2 级），**两者都是溯源元数据**。
 节的身份证（#143，[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 决策五）是 `stable_hash(文档 id : 标题路径)`：**带文档 id**，所以两份文档的同名章节是两个 id（不带就会跨文档撞）；**不含版本**，所以重建后同一节仍是同一个 id（否则新旧构建无法逐节对比）。版本由引用方的数据范围表达，不进 id。父 id 用同一份算法、同一个文档 id 算「上一级路径」，于是父节自己有正文时它等于父节那一片的 `section_id`；父节只有标题、正文全在子节里时，父节不产切片，那个 id 在本版本里没有切片与之对应（切块器的既有行为，核对脚本按这一档单独统计）。
-折叠的归组键**不是** `parent_section_id`，而是 `unit_path_of(heading_path)` 取**章节路径前两段**：`parent_section_id` 是「上一级」，对 h2 级切片会指到 h1，按它归组会把整篇折成 1 条（实测踩过）。`section_id` 在响应里是单元身份，由这个前缀派生，不是库里存的那个 id。见 [ADR-0013](docs/adr/0013-collapse-to-sections.md) 决策 1。
+折叠的归组键**不是** `parent_section_id`，而是规范化后的**最深语义叶子节完整路径 + `section_part`**（`unit_path_of(heading_path)`，#236 修订）：不再截断到 `h2` 前两段，避免同一 `h2` 下多个 `h3` 互相覆盖或混入无关兄弟子节。`section_id` 在折叠响应里是该叶子节的单元身份（`unit_id_of(heading_path)`）。见 [ADR-0013](docs/adr/0013-collapse-to-sections.md)「后续修订（#236）」。
 _Avoid_: 大块, 母块, 上级切片
 
 **上下文恢复**：
-TopK 确定**之后**，把命中的小块拼回其所属章节的步骤，即 small-to-big：检索用小块求准，返回用大块求全。它不改排名。粒度分三档：同一单元只命中 1 片时给「该片 + 前后各一片」（`neighbors`），同一单元命中 ≥2 片时给整节（`parent`），跨 ≥2 个单元时各节都取整节。
+TopK 确定**之后**，把命中的小块拼回其所属交付单元的步骤，即 small-to-big：检索用小块求准，返回用大块求全。它不改排名。叶子节按 `(document_id, section_id, section_part)` 完整交付该节段（`parent`），命中 `h3` 子节时前置父 `h2` 独立引言（预算紧张时按「命中片 > 本节其余片 > 父引言」顺序收缩）；表格行级片折回整表（`table`）；无标题或 `size` 固定切块退回命中片 `±1` 滑动窗口（`neighbors`）。
 第 3 步增补起它不再只是「附加字段」：折叠把这一节直接变成一条结果（ADR-0013），所以阅读顺序是「算排名 → 折叠成单元 → 组装交付内容」。
 _Avoid_: 上下文扩展, 父块回溯
 
 **交付单元（delivery unit）**：
-一条检索结果所代表的东西。切块产物是切片（小），交付单元是折叠后的一节或一张表（大）——两者粒度不同，所以「命中了几片」与「返回了几条」不是一回事。
-折叠规则：行级表片归到它所属的整表（同一张表的多行只占一个名额）；其余按 `heading_path` **前两段**（文档 > 大节）归组，同一节的多个片只占一个名额。归组键不是 `parent_section_id`，理由见「父块」条与 [ADR-0013](docs/adr/0013-collapse-to-sections.md)。
+一条检索结果所代表的东西。切块产物是切片（小），交付单元是折叠后的一个**叶子节段**或一张表（大）——两者粒度不同，所以「命中了几片」与「返回了几条」不是一回事。
+折叠规则（[ADR-0013](docs/adr/0013-collapse-to-sections.md) 及其 #236 修订）：
+- 行级表片（`table_row`）归到其所属叶子节的整表 `(UNIT_TABLE, document_id, section_id, table_part)`，同一张表的多行只占一个名额；
+- 其余有标题切片按**最深语义叶子节与节段号** `(UNIT_SECTION, document_id, section_id, section_part)` 归组（`unit_path_of(heading_path)` 保留完整叶子路径，不按 `h2` 前两段合并兄弟 `h3`），命中 `h3` 时自动前置父 `h2` 引言正文（超 `max_unit_chars` 时按「命中片 > 本节其余片 > 父引言」优先级收缩），返回的 `heading_path` 与交付正文严格一致；
+- 无标题文档或 `size` 固定切块（`heading_path` 为空）各自成单元 `(UNIT_CHUNK, document_id, chunk_id)`，开启折叠时优雅退回命中片 `±1` 文档顺序滑动窗口（受 `max_unit_chars` 约束）。
 _Avoid_: 结果块, 返回片（会与「切片」混）
 
 **检索结果**：

@@ -153,16 +153,15 @@ def test_parent_heading_path_is_the_previous_level_only() -> None:
 
 
 def test_collapse_unit_identity_is_independent_of_section_id() -> None:
-    """折叠的归组键仍是标题路径前两段，与节的身份证是两套东西。
+    """折叠的归组键是规范化后的完整叶子路径（#236），与带文档 id 的节身份证仍是两套东西。
 
-    两份文档的同名单元会得到**同一个** ``unit_id_of``——折叠本来就是这样：区分它们的是
-    ``UnitKey`` 里的 ``document_id``，不是单元 id。这条用例存在的意义是拦住「顺手把折叠
-    改成用新 ``section_id``」：那样两份文档的同名单元会被拆成两条，交付口径当场变化。
+    两份文档的同名叶子节会得到**同一个** ``unit_id_of``——折叠本来就是这样：区分它们的是
+    ``UnitKey`` 里的 ``document_id``，不是单元 id。
     """
 
     path = "售后手册 > 退款 > 流程"
 
-    assert unit_path_of(path) == "售后手册 > 退款"
+    assert unit_path_of(path) == "售后手册 > 退款 > 流程"
     assert unit_id_of(path) == unit_id_of(path)
     # 同一段路径在两个文档里算出的单元 id 相同：单元 id 与文档无关，节 id 有关。
     assert section_id_of(document_id=DOC_A, heading_path=path) != section_id_of(

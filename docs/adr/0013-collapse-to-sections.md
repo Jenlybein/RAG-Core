@@ -1,6 +1,6 @@
 # 0013. 一条检索结果代表一节，而不是一个切片
 
-- 状态：已采纳；**两个折叠开关的归属已由第 7 步修订改为「密钥配置」，见文末「后续修订（第 7 步）」**；**响应里 `section_id` 的两种含义（单元 id / 节 id）与节 id 的新算法已由第 11 步（#143 / #156）登记，见文末「后续修订（第 11 步）」**
+- 状态：已采纳；**两个折叠开关的归属已由第 7 步修订改为「密钥配置」，见文末「后续修订（第 7 步）」**；**响应里 `section_id` 的两种含义（单元 id / 节 id）与节 id 的新算法已由第 11 步（#143 / #156）登记，见文末「后续修订（第 11 步）」**；**归组粒度已由 #236 修订为「最深语义叶子节 + `section_part`」，并引入父 `h2` 引言前置与无标题 `±1` 滑动窗口，见文末「后续修订（#236）」**
 - 日期：2026-11-09
 - 相关：ADR-0010「检索契约（含后续修订）」、ADR-0012「装饰字段（已取代）」、**ADR-0018「三层授权与配置自洽校验」**、`GLOSSARY.md`「交付单元」「父块」「结果形状组」、`app/services/result_collapse.py`
 
@@ -135,3 +135,23 @@ ADR-0012 的解法是给结果**附加** `parent` 与 `table_context` 字段（�
 - **节 id 的算法在第 11 步改过**（#143，见 [ADR-0025](0025-index-as-build-artifact.md) 决策五）：现在带**文档 id**，所以两份文档的同名章节是两个 id；不含版本，所以重建前后同一节仍是同一个 id。折叠态那个单元 id 不含文档 id 也不含版本——它只由路径算出，**跨文档不保证唯一**，要唯一定位一条结果请连 `document_id` 一起读。
 - 无标题文档真的没有章节路径时 `section_id` 是空串，响应层落成 `null`——**绝不把 `chunk_id` 填进 `section_id`**，那会让调用方以为拿到的是节。
 - 实现只有一处：`app/services/result_collapse.py` 的 `_unit_section_id`（`docstring` 里写着这三种情况），本文只登记口径，不改决策 1–6。
+
+## 后续修订（#236，2026-11-30）：叶子节 Small-to-Big 折叠、父 `h2` 引言前置与无标题 `±1` 滑动窗口
+
+原决策 1 按「章节路径前两段（`h2` 级）」归组并在仓储侧做 `LIKE` 前缀匹配，实测暴露两类问题：
+1. 同一 `h2` 下含多个 `h3` 子节时，折叠装配对同一 `h2` 键直接覆盖赋值，导致后一 `h3` 静默覆盖命中的前一 `h3`（Stage 4 评测 `hit@5` 下跌 11.0 pp）；
+2. 即便不覆盖，把同一 `h2` 下全部兄弟 `h3` 强行并成一条也会混入无关主题噪音，并使返回的 `heading_path` 与交付正文覆盖范围不一致。
+
+本修订调整折叠归组键、仓储查询与预算收缩策略（与 #235 的 `h1`–`h3` 硬边界、`h4`–`h6` 节内断点及 `section_part` 切段配套）：
+
+| 单元种类 | 归组键 | 交付内容与扩展粒度 |
+| --- | --- | --- |
+| 叶子节 | `(UNIT_SECTION, document_id, unit_id_of(full_heading_path), "", section_part)` | 精确取该 `(heading_path, section_part)` 全部非 `table_row` 切片按 `chunk_index` 升序累积拼接（`expansion=parent`）；命中 `h3` 及更深子节时，若父 `h2`（非 `h1` 文档标题）有独立引言正文则前置 |
+| 表格 | `(UNIT_TABLE, document_id, unit_id_of(full_heading_path), table_part)` | 整表全文（`expansion=table`），按叶子节隔离避免兄弟 `h3` 同号表格冲突 |
+| 无标题 / `size` 固定切块 | `(UNIT_CHUNK, document_id, chunk_id)` | 开启折叠时按文档 `chunk_index` 取 `±1` 相邻切片做滑动窗口扩展（`expansion=neighbors`），受 `max_unit_chars` 约束 |
+
+### 关键约束
+
+- **精确查询与累积装配**：`chunk_repository.fetch_unit_rows` 改用精确 `heading_path = path AND section_part = part`（移除 `LIKE` 前缀匹配，杜绝兄弟 `h3` 泄露）；`app/services/retrieval/collapse.py` 按 `(document_id, unit_id, section_part)` 累积去重并按 `chunk_index` 升序排序，绝不用 `=` 覆盖先到行。
+- **预算收缩优先级**：超出 `max_unit_chars` 时严格遵守 **「命中片 > 本节其余片 > 父 `h2` 引言」** —— 先保命中片覆盖区间，再从远端收缩本节其余片，最后裁剪或省略父 `h2` 引言；绝不让父引言挤占本节正文或命中片。
+- **元数据对齐**：返回的 `heading_path` 与 `section_id`（`unit_id_of(full_heading_path)`）严格对应交付单元的实际叶子节；无标题文档或过期切片（回查不到 `meta`）不发额外邻居查询，`section_id` 与 `heading_path` 落为 `null`。
