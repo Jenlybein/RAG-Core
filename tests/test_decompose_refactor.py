@@ -642,11 +642,25 @@ async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> Non
     assert session.savepoints_created == 2
     assert session.savepoints_committed == 1
 
-    # 非事务态下不开启 savepoint，保持对轻替身会话的兼容
+    # 即使外层尚未显式开启事务，支持 begin_nested() 的会话也会通过 savepoint 隔离错误，
+    # 防止首次 SQL 失败把隐式事务打成 aborted 而污染后续兄弟子查询
     no_tx = _SavepointSession(active_tx=False)
     locked_no_tx = _LockedAsyncSession(no_tx, asyncio.Lock())  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="syntax error"):
+        await locked_no_tx.execute("BAD SQL")
+    assert no_tx.aborted is False
+    assert no_tx.savepoints_rolled_back == 1
     assert await locked_no_tx.execute("SELECT 2") == "ok:SELECT 2"
-    assert no_tx.savepoints_created == 0
+    assert no_tx.savepoints_created == 2
+    assert no_tx.savepoints_committed == 1
+
+    # 无 begin_nested() 的轻替身会话保持直调兼容
+    class _PlainFakeSession:
+        async def execute(self, sql: str) -> str:
+            return f"plain:{sql}"
+
+    locked_plain = _LockedAsyncSession(_PlainFakeSession(), asyncio.Lock())  # type: ignore[arg-type]
+    assert await locked_plain.execute("SELECT 3") == "plain:SELECT 3"
 
 
 # ──────────────────────────────────────────────── 5. HTTP 与 MCP 返回一致 DecomposeData

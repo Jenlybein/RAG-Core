@@ -1055,3 +1055,38 @@ async def test_run_stage_6_default_decompose_passes_write_trace_false(
         isolation_backend=backend,
     )
     assert observed == [False]
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_planner_app_error_counts_zero_embedding_calls() -> None:
+    """Stage 6 规划抛出 AppError（20033/50003）时未触发下游检索，不虚记 embedding 与 rerank 调用。"""
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 要点一\n\n要点一正文说明。\n"
+    corpus = {"manual": doc_text}
+    dataset = EvalDataset(
+        k=5,
+        questions=(
+            EvalQuestion(
+                id="q1",
+                type="fact",
+                query="要点一是什么",
+                relevant=(AnswerUnit(document="manual", start=0, end=len(doc_text.rstrip())),),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+
+    async def _failing_decompose(**_kwargs: Any) -> dict[str, Any]:
+        raise AppError(ErrorCode.MODEL_CALL_FAILED, "decompose planner timeout")
+
+    result = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-err-calls",
+        isolation_backend=backend,
+        decompose_fn=_failing_decompose,
+    )
+    assert result.operational["error_count"] == 1
+    assert result.operational["model_calls"] == {"embedding": 0, "rerank": 0, "llm": 1}

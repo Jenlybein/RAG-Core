@@ -37,7 +37,13 @@ from app.eval.scoring import (
 )
 from app.models.knowledge_base import DEFAULT_CHUNK_SIZE, SPLIT_SIZE, SPLIT_STRUCTURE
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
-from app.services.retrieval_options import MODE_HYBRID, MODE_VECTOR, RetrievalOptions
+from app.services.retrieval_options import (
+    DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+    DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+    MODE_HYBRID,
+    MODE_VECTOR,
+    RetrievalOptions,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +497,45 @@ def render_delivered_comparison_section(
     ]
 
 
+def stage_result_to_detail_dict(result: StageRunResult) -> dict[str, Any]:
+    """将单阶段评测结果序列化为阶梯汇总 / EvalRun 持久化的统一条目结构。"""
+    entry: dict[str, Any] = {
+        "stage": result.stage,
+        "stage_name": result.stage_name,
+        "split_strategy": result.split_strategy,
+        "summary": result.summary.to_dict(),
+        "operational": result.operational,
+    }
+    if result.delivered_summary is not None:
+        entry["delivered_summary"] = result.delivered_summary.to_dict()
+    if result.delivered_metrics is not None:
+        entry["delivered_metrics"] = result.delivered_metrics
+    return entry
+
+
+def render_by_type_section(
+    by_type: Mapping[str, Mapping[str, Any]],
+    *,
+    k: int,
+    heading: str = "## 分题型明细",
+) -> list[str]:
+    """生成单阶段与阶梯报告共用的分题型明细 Markdown 表格。"""
+    lines = [
+        heading,
+        "",
+        f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for q_type, stats in by_type.items():
+        lines.append(
+            f"| `{q_type}` | {stats.get('count', 0)} | "
+            f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
+            f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
+            f"{format_metric(stats.get('recall_at_k'))} |"
+        )
+    return lines
+
+
 def render_stage_report(
     *,
     spec: StageSpec,
@@ -537,22 +582,8 @@ def render_stage_report(
         )
 
     if summary.by_type:
-        lines.extend(
-            [
-                "",
-                "## 分题型明细",
-                "",
-                f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for q_type, stats in summary.by_type.items():
-            lines.append(
-                f"| `{q_type}` | {stats.get('count', 0)} | "
-                f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
-                f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
-                f"{format_metric(stats.get('recall_at_k'))} |"
-            )
+        lines.append("")
+        lines.extend(render_by_type_section(summary.by_type, k=k))
 
     lines.extend(
         [
@@ -696,8 +727,8 @@ async def run_stage(
         expand_table_rows=spec.expand_table_rows,
         max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
         rerank=spec.rerank,
-        decompose_max_sub_queries=4,
-        decompose_per_sub_top_k=3,
+        decompose_max_sub_queries=DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+        decompose_per_sub_top_k=DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
     )
 
     heading_spans_cache: dict[str, dict[str, CharSpan]] = {}
@@ -755,26 +786,27 @@ async def run_stage(
             degraded_count += 1
 
         if spec.decompose:
-            decomp_meta = retrieval_meta.get("decomposition") or {}
-            sub_queries: Any = (
-                decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
-            )
-            sub_count = (
-                len(sub_queries)
-                if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes))
-                else 1
-            )
-            embedding_calls += max(1, sub_count)
+            if case_error is None:
+                decomp_meta = retrieval_meta.get("decomposition") or {}
+                sub_queries: Any = (
+                    decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
+                )
+                sub_count = (
+                    len(sub_queries)
+                    if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes))
+                    else 1
+                )
+                embedding_calls += max(1, sub_count)
 
-            rerank_meta = retrieval_meta.get("rerank")
-            if isinstance(rerank_meta, Mapping):
-                raw_calls = rerank_meta.get("calls")
-                if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
-                    rerank_calls += max(0, raw_calls)
+                rerank_meta = retrieval_meta.get("rerank")
+                if isinstance(rerank_meta, Mapping):
+                    raw_calls = rerank_meta.get("calls")
+                    if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
+                        rerank_calls += max(0, raw_calls)
+                    else:
+                        rerank_calls += question_rerank_calls
                 else:
                     rerank_calls += question_rerank_calls
-            else:
-                rerank_calls += question_rerank_calls
             llm_calls += 1
         else:
             q_opt = retrieval_meta.get("query_optimization")

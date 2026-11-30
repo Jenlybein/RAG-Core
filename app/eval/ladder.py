@@ -24,8 +24,10 @@ from app.eval.runner import (
     RetrieveCallable,
     StageRunResult,
     get_stage_spec,
+    render_by_type_section,
     render_delivered_comparison_section,
     run_stage,
+    stage_result_to_detail_dict,
 )
 
 ALL_STAGES: tuple[str, ...] = (
@@ -54,20 +56,6 @@ class LadderRunResult:
     output_dir: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        stages_detail: list[dict[str, Any]] = []
-        for r in self.stage_results:
-            entry: dict[str, Any] = {
-                "stage": r.stage,
-                "stage_name": r.stage_name,
-                "split_strategy": r.split_strategy,
-                "summary": r.summary.to_dict(),
-                "operational": r.operational,
-            }
-            if r.delivered_summary is not None:
-                entry["delivered_summary"] = r.delivered_summary.to_dict()
-            if r.delivered_metrics is not None:
-                entry["delivered_metrics"] = r.delivered_metrics
-            stages_detail.append(entry)
         return {
             "dataset_id": self.dataset_id,
             "corpus_hash": self.corpus_hash,
@@ -75,7 +63,7 @@ class LadderRunResult:
             "comparability": self.comparability,
             "small2big_delta": self.small2big_delta,
             "budget_estimate": self.budget_estimate.to_dict(),
-            "stages_detail": stages_detail,
+            "stages_detail": [stage_result_to_detail_dict(r) for r in self.stage_results],
         }
 
 
@@ -216,22 +204,14 @@ def render_ladder_report(
 
     if stage_results and stage_results[-1].summary.by_type:
         last_res = stage_results[-1]
+        lines.append("")
         lines.extend(
-            [
-                "",
-                f"## 分题型明细（`{last_res.stage}`）",
-                "",
-                f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
-                "| --- | --- | --- | --- | --- | --- | --- |",
-            ]
-        )
-        for q_type, stats in last_res.summary.by_type.items():
-            lines.append(
-                f"| `{q_type}` | {stats.get('count', 0)} | "
-                f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
-                f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
-                f"{format_metric(stats.get('recall_at_k'))} |"
+            render_by_type_section(
+                last_res.summary.by_type,
+                k=k,
+                heading=f"## 分题型明细（`{last_res.stage}`）",
             )
+        )
 
     if small2big_delta is not None:
         lines.extend(

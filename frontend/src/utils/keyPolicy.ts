@@ -1,7 +1,9 @@
 /** 配置编辑器里那几条「看着像界面、其实是规则」的判定，集中成纯函数。 */
 import {
+  DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
   DECOMPOSE_MAX_SUB_QUERIES_MAX,
   DECOMPOSE_MAX_SUB_QUERIES_MIN,
+  DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
   DECOMPOSE_PER_SUB_TOP_K_MAX,
   DECOMPOSE_PER_SUB_TOP_K_MIN,
   POLICY_CAPABILITY_FIELDS,
@@ -53,6 +55,15 @@ export function buildPolicyPatch(form: PolicyForm, original: KeyPolicyData): Key
   }
 
   for (const key of SCALAR_FIELDS) {
+    // 关闭 decompose 授权位时，两项分解参数在界面已折叠隐藏；若其值非法则不随 patch 提交，
+    // 避免前端放行保存却被后端 _validated 拒返 20015。
+    if (
+      !form.decompose_allowed &&
+      (key === 'decompose_max_sub_queries' || key === 'decompose_per_sub_top_k') &&
+      !decomposeParamsValid(form)
+    ) {
+      continue
+    }
     if (form[key] !== original[key]) {
       // 逐个键赋同一类型的值：各键类型不同，联合赋值需要在这里收窄一次。
       Object.assign(patch, { [key]: form[key] })
@@ -62,10 +73,18 @@ export function buildPolicyPatch(form: PolicyForm, original: KeyPolicyData): Key
   return patch
 }
 
-/** 签发时交给后端的**全量**值：白名单去重去空串，其余照抄。 */
+/** 签发时交给后端的**全量**值：白名单去重去空串；未开启分解且隐藏参数非法时回落默认值。 */
 export function toPolicyInput(form: PolicyForm): KeyPolicyInput {
+  const sanitizedDecompose =
+    !form.decompose_allowed && !decomposeParamsValid(form)
+      ? {
+          decompose_max_sub_queries: DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
+          decompose_per_sub_top_k: DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+        }
+      : {}
   return {
     ...form,
+    ...sanitizedDecompose,
     allowed_kb_ids: dedupeStrings(form.allowed_kb_ids),
   }
 }
