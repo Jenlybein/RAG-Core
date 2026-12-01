@@ -173,6 +173,8 @@ async def test_eval_isolation_separates_strategies_reuses_cache_and_protects_bus
     assert scope_struct.index_name == "rag_chunks_eval_v1-bench_structure"
     assert scope_size.kb_id != scope_struct.kb_id
     assert scope_size.tenant_id == "dev-eval-tenant"
+    assert scope_size.chunk_size == 512
+    assert scope_struct.chunk_size == 512
 
     # 首次准备 size 与 structure：分别建库建索引
     prep_size_1 = await prepare_eval_scope(backend, scope_size, corpus, rebuild=False)

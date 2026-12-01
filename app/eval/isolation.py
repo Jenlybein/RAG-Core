@@ -17,7 +17,6 @@ from app.eval.registry import (
 )
 from app.models.knowledge_base import (
     DEFAULT_CHUNK_SIZE,
-    SPLIT_SIZE,
     SPLIT_STRATEGIES,
     resolve_formats,
 )
@@ -37,9 +36,7 @@ def _sanitize_slug(raw: str, *, fallback: str = "default") -> str:
 def assert_eval_index(index_name: str) -> None:
     """防手滑守卫：只允许操作名称中包含 ``eval`` 的评测索引，绝不碰生产索引。"""
     if "eval" not in index_name:
-        raise ValueError(
-            f"拒绝操作非评测索引 {index_name!r}：评测隔离空间索引名必须包含 'eval'。"
-        )
+        raise ValueError(f"拒绝操作非评测索引 {index_name!r}：评测隔离空间索引名必须包含 'eval'。")
 
 
 def eval_index_name(dataset_id: str, split_strategy: str, *, base_index: str = "rag_chunks") -> str:
@@ -109,11 +106,7 @@ def build_eval_scope(
     if split_strategy not in SPLIT_STRATEGIES:
         raise ValueError(f"不支持的切块策略: {split_strategy!r}")
     resolved_tenant = tenant_id if tenant_id is not None else settings.DEV_TENANT_ID
-    resolved_chunk_size = (
-        chunk_size
-        if chunk_size is not None
-        else (800 if split_strategy == SPLIT_SIZE else DEFAULT_CHUNK_SIZE)
-    )
+    resolved_chunk_size = chunk_size if chunk_size is not None else DEFAULT_CHUNK_SIZE
     index_name = eval_index_name(dataset_id, split_strategy, base_index=base_index)
     assert_eval_index(index_name)
     return EvalIsolationScope(
@@ -292,14 +285,18 @@ class PostgresElasticsearchIsolationBackend:
         from app.models.document import Document, DocumentStatus
 
         rows = (
-            await self._db.execute(
-                select(Document.id).where(
-                    Document.tenant_id == tenant_id,
-                    Document.kb_id == kb_id,
-                    Document.status == DocumentStatus.SUCCESS,
+            (
+                await self._db.execute(
+                    select(Document.id).where(
+                        Document.tenant_id == tenant_id,
+                        Document.kb_id == kb_id,
+                        Document.status == DocumentStatus.SUCCESS,
+                    )
                 )
             )
-        ).scalars().all()
+            .scalars()
+            .all()
+        )
         return {str(r) for r in rows}
 
     async def upsert_queued_document(
@@ -374,9 +371,7 @@ class PostgresElasticsearchIsolationBackend:
                 return f"deleted({index_name})"
             if resp.status_code == 404:
                 return "absent"
-            raise RuntimeError(
-                f"删除评测索引 {index_name} 失败: {resp.status_code} {resp.text}"
-            )
+            raise RuntimeError(f"删除评测索引 {index_name} 失败: {resp.status_code} {resp.text}")
 
 
 async def prepare_eval_scope(
@@ -405,7 +400,9 @@ async def prepare_eval_scope(
             and (existing_kb.get("settings") or {}).get("chunk_size") == scope.chunk_size
         ):
             ready_ids = await backend.list_ready_doc_ids(scope.tenant_id, scope.kb_id)
-            if expected_doc_ids.issubset(ready_ids) and await backend.index_exists(scope.index_name):
+            if expected_doc_ids.issubset(ready_ids) and await backend.index_exists(
+                scope.index_name
+            ):
                 if (
                     existing_kb.get("name") != kb_name
                     or existing_kb.get("description") != kb_description
