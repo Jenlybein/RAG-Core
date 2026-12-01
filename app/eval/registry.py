@@ -64,12 +64,15 @@ _BUILTIN_DATASET_SPECS: dict[str, BuiltinDatasetSpec] = {
     "hard-distractor-v1": BuiltinDatasetSpec(
         dataset_id="hard-distractor-v1",
         name="高干扰多格式评测集 (hard-distractor-v1)",
-        version="v1",
+        version="v2",
         corpus_dir=REPO_ROOT / "eval" / "corpus_hard",
         questions_path=REPO_ROOT / "eval" / "questions_hard.json",
         kb_name=HARD_DISTRACTOR_KB_NAME,
         kb_description=HARD_DISTRACTOR_KB_DESCRIPTION,
-        description_template="仓库内置高干扰多格式评测集（{question_count} 题，跨粒度区间重叠与对抗拦截判据）",
+        description_template=(
+            "仓库内置高干扰多格式强化压测评测集 v2"
+            "（114 篇多格式与同域干扰语料，{question_count} 题，跨粒度区间重叠、多跳推理与对抗拦截判据）"
+        ),
         suite_r_cases_path=REPO_ROOT / "eval" / "suite_r_hard.json",
     ),
 }
