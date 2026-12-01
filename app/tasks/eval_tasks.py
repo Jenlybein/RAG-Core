@@ -22,6 +22,7 @@ from app.eval.ladder import compute_small2big_delta, render_ladder_report
 from app.eval.registry import get_builtin_dataset, resolve_corpus_dir
 from app.eval.runner import (
     DecomposeCallable,
+    ResearchCallable,
     RetrieveCallable,
     StageRunResult,
     get_stage_spec,
@@ -107,9 +108,7 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         cp_denominator_note=str(
             set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
         ),
-        cr_denominator_note=str(
-            set_gate.get("cr_denominator_note") or "golden_answer_units_count"
-        ),
+        cr_denominator_note=str(set_gate.get("cr_denominator_note") or "golden_answer_units_count"),
         avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
         avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
         full_hit_per_1k_tokens=(
@@ -146,6 +145,9 @@ def _load_completed_stage_result(
             if isinstance(payload.get("delivered_metrics"), Mapping)
             else None
         )
+        operational = dict(payload.get("operational") or {})
+        raw_rm = payload.get("research_metrics") or operational.get("research_metrics")
+        research_metrics = dict(raw_rm) if isinstance(raw_rm, Mapping) else None
         env_path = stage_dir / "environment.json"
         env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
         return StageRunResult(
@@ -156,14 +158,17 @@ def _load_completed_stage_result(
             prepared_scope=None,
             summary=summary,
             case_scores=(),
-            operational=dict(payload.get("operational") or {}),
+            operational=operational,
             environment=env_data,
             output_dir=stage_dir,
             delivered_summary=delivered_summary,
             delivered_metrics=delivered_metrics,
+            research_metrics=research_metrics,
         )
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
+        logger.warning(
+            "failed to load cached stage result for resume", stage=stage_key, error=str(exc)
+        )
         return None
 
 
@@ -181,6 +186,7 @@ async def execute_eval_run(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    research_fn: ResearchCallable | None = None,
     judge_fn: JudgeCallable | None = None,
     corpus: Mapping[str, str] | None = None,
     output_root: Path | None = None,
@@ -364,6 +370,7 @@ async def execute_eval_run(
                     isolation_backend=isolation_backend,
                     retrieve_fn=retrieve_fn,
                     decompose_fn=decompose_fn,
+                    research_fn=research_fn,
                     on_progress=_on_progress,
                 )
                 stage_results.append(res)

@@ -15,6 +15,7 @@ from app.eval._helpers import format_metric
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import compute_corpus_hash, derive_heading_spans, load_corpus
 from app.eval.runner import _archive_run_artifacts
+from app.services.citation_blocks import REJECTED_GAP_NOT_DECLARED, STATUS_INSUFFICIENT
 
 SUPPORTED = "supported"
 NONE = "none"
@@ -354,12 +355,11 @@ def score_suite_r_verdicts(
             gate_total += 1
             if v.gaps:
                 gap_cases += 1
-                if v.answer_rejected_reason == "gap_not_declared":
+                if v.answer_rejected_reason in ("gap_not_declared", REJECTED_GAP_NOT_DECLARED):
                     intercepted_cases += 1
 
     by_condition = {
-        cond: _summarize_condition(cond, pairs)
-        for cond, pairs in sorted(grouped.items())
+        cond: _summarize_condition(cond, pairs) for cond, pairs in sorted(grouped.items())
     }
 
     total_expected_sup = sum(c.expected_supported for c in by_condition.values())
@@ -523,9 +523,7 @@ def _select_distractors(
     if not non_expected:
         return []
 
-    prefixes = tuple(
-        sorted({f"{doc.split('_', 1)[0]}_" for doc in expected_docs if "_" in doc})
-    )
+    prefixes = tuple(sorted({f"{doc.split('_', 1)[0]}_" for doc in expected_docs if "_" in doc}))
     by_doc: dict[str, list[dict[str, Any]]] = {}
     for sec in non_expected:
         by_doc.setdefault(str(sec["document"]), []).append(sec)
@@ -765,11 +763,16 @@ async def _default_dry_judge(case: SuiteRCase) -> SuiteRVerdict:
     )
 
 
-async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
-    """生产路径覆盖判定器：调用 app.services.research._Run._judge。"""
+async def _default_live_judge(
+    case: SuiteRCase,
+    *,
+    llm_factory: Callable[[], Awaitable[Any]] | None = None,
+) -> SuiteRVerdict:
+    """生产路径覆盖判定器：复用受控 Research v2 的 ``_Run._judge`` 与 ``_Run._finalize``（零重复判定逻辑）。"""
     from app.core.config import settings
     from app.core.exceptions import AppError
     from app.services import research
+    from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
 
     async def _noop_search(_query: str) -> list[dict[str, Any]]:
         return []
@@ -779,9 +782,10 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
         query=case.query,
         tenant_id=settings.DEV_TENANT_ID,
         search=_noop_search,
-        llm_factory=None,
+        llm_factory=llm_factory,
         sub_search_degraded=(),
         clock=time.monotonic,
+        limits=DEFAULT_RESEARCH_LIMITS,
     )
     run_obj.points = [
         research.PlanPoint(point_id=f"A{idx}", text=exp.text)
@@ -801,12 +805,43 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
             latency_ms=elapsed_ms,
         )
 
+    gaps = research._gap_point_ids(verdicts)
+    answer: str | None = None
+    answer_rejected_reason: str | None = None
+    insufficient_blocks = 0
+    if case.case_type == "gap_gate" or case.condition == "gate":
+        run_obj.coverage = list(verdicts)
+        run_obj._judged = True
+        try:
+            await run_obj._finalize()
+        except AppError as exc:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return SuiteRVerdict(
+                case_id=case.case_id,
+                condition=case.condition,
+                statuses=tuple(str(v.status or UNKNOWN) for v in verdicts),
+                gaps=gaps,
+                invalid_reason=f"{exc.code}: {exc.msg}",
+                model_calls=max(1, run_obj.model_calls),
+                latency_ms=elapsed_ms,
+            )
+        answer = run_obj.answer
+        answer_rejected_reason = run_obj.answer_rejected_reason
+        insufficient_blocks = sum(
+            1 for c in run_obj.citations if c.get("status") == STATUS_INSUFFICIENT
+        )
+
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     statuses = tuple(str(v.status or UNKNOWN) for v in verdicts)
     cited_indices: list[int] = []
     seen_indices: set[int] = set()
-    for v in verdicts:
-        for ev_id in getattr(v, "evidence_ids", ()) or ():
+    evidence_sources: list[Sequence[str]] = (
+        [c.get("evidence_ids") or () for c in run_obj.citations]
+        if run_obj.citations
+        else [getattr(v, "evidence_ids", ()) or () for v in verdicts]
+    )
+    for ev_list in evidence_sources:
+        for ev_id in ev_list:
             raw_num = str(ev_id).strip().lstrip("Ee")
             if raw_num.isdigit():
                 idx = int(raw_num)
@@ -830,6 +865,10 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
         condition=case.condition,
         statuses=statuses,
         citations=citations,
+        gaps=gaps,
+        answer=answer,
+        answer_rejected_reason=answer_rejected_reason,
+        insufficient_blocks=insufficient_blocks,
         model_calls=max(1, run_obj.model_calls),
         latency_ms=elapsed_ms,
     )

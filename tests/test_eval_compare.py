@@ -277,6 +277,47 @@ def test_render_run_report_reuses_delivered_comparison_section_for_stage6() -> N
         assert token in md
 
 
+def test_render_run_report_renders_stage7_delivered_and_research_metrics() -> None:
+    """含 delivered_metrics 与 research_metrics 的 Stage 7 报告正确渲染 Stage 7 对照表与 Research 质量指标。"""
+    run = _make_run("run-stage7", stage="stage7")
+    detail = run["summary_metrics"]["stages_detail"][0]
+    detail["delivered_metrics"] = {
+        "hit_at_delivered": 0.98,
+        "full_hit_at_delivered": 0.92,
+        "recall_at_delivered": 0.95,
+        "avg_top_k_chunks": 4.5,
+        "avg_delivered_chunks": 7.2,
+        "avg_delivered_chars": 2100.0,
+        "avg_delivered_tokens": 520.0,
+    }
+    detail["research_metrics"] = {
+        "citation_traceability_rate": 1.0,
+        "total_citations": 12,
+        "traceable_citations": 12,
+        "answer_accepted_rate": 0.9,
+        "answer_accepted_count": 9,
+        "answerable_count": 10,
+        "absent_gap_honesty_rate": 1.0,
+        "absent_gap_honest_count": 4,
+        "absent_gap_total": 4,
+        "stop_reason_counts": {"evidence_complete": 11, "no_new_evidence": 3},
+        "avg_searches": 2.4,
+        "avg_followup_rounds": 0.6,
+        "avg_model_calls": 3.1,
+    }
+
+    md = render_run_report(run)
+    for token in (
+        "Stage 7 `@k=5` vs `@delivered` 对照表",
+        "Stage 7 受控 Research 质量与诚实度指标",
+        "citation_traceability_rate",
+        "answer_accepted_rate",
+        "absent_gap_honesty_rate",
+        "evidence_complete",
+    ):
+        assert token in md
+
+
 def test_exact_mcnemar_pvalue_and_paired_bootstrap_ci_determinism() -> None:
     """精确 McNemar 检验与固定种子 Paired Bootstrap 95% CI 确定且符合理论真值。"""
     import pytest

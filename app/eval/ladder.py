@@ -1,4 +1,4 @@
-"""渐进式阶段阶梯（Stage 0 ~ Stage 6）编排与 Markdown 证据报告生成（ADR-0037 / ADR-0038）。"""
+"""渐进式阶段阶梯（Stage 0 ~ Stage 7）编排与 Markdown 证据报告生成（ADR-0037 / ADR-0038）。"""
 
 from __future__ import annotations
 
@@ -21,12 +21,14 @@ from app.eval.dataset import EvalDataset, compute_corpus_hash
 from app.eval.isolation import EvalIsolationBackend
 from app.eval.runner import (
     DecomposeCallable,
+    ResearchCallable,
     RetrieveCallable,
     StageRunResult,
     get_stage_spec,
     render_by_type_section,
     render_delivered_comparison_section,
     render_intent_gate_section,
+    render_research_metrics_section,
     render_slice_matrix_section,
     render_trap_report_section,
     run_stage,
@@ -41,6 +43,7 @@ ALL_STAGES: tuple[str, ...] = (
     "stage4",
     "stage5",
     "stage6",
+    "stage7",
 )
 
 
@@ -201,7 +204,9 @@ def render_ladder_report(
         lines.append("")
         lines.extend(render_slice_matrix_section(stage_slice_pairs, k=k))
 
-    trap_lines = render_trap_report_section([(r.stage, r.summary.trap_report) for r in stage_results])
+    trap_lines = render_trap_report_section(
+        [(r.stage, r.summary.trap_report) for r in stage_results]
+    )
     if trap_lines:
         lines.append("")
         lines.extend(trap_lines)
@@ -224,8 +229,13 @@ def render_ladder_report(
                     summary=r.summary,
                     delivered_summary=r.delivered_summary,
                     delivered_metrics=r.delivered_metrics,
+                    stage_label="Stage 7" if r.stage == "stage7" else "Stage 6",
                 )
             )
+        rm = r.research_metrics or r.operational.get("research_metrics")
+        if rm:
+            lines.append("")
+            lines.extend(render_research_metrics_section(rm))
 
     if stage_results and stage_results[-1].summary.by_type:
         last_res = stage_results[-1]
@@ -300,8 +310,9 @@ async def run_ladder(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    research_fn: ResearchCallable | None = None,
 ) -> LadderRunResult:
-    """按单变量递进顺序执行 Stage 0 ~ Stage 6 阶梯（支持 ``--select`` 子集与预算熔断）。"""
+    """按单变量递进顺序执行 Stage 0 ~ Stage 7 阶梯（支持 ``--select`` 子集与预算熔断）。"""
     stages = parse_stage_selection(select)
     budget = estimate_ladder_budget(
         stages,
@@ -332,6 +343,7 @@ async def run_ladder(
             isolation_backend=isolation_backend,
             retrieve_fn=retrieve_fn,
             decompose_fn=decompose_fn,
+            research_fn=research_fn,
         )
         results.append(res)
 

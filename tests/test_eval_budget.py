@@ -92,3 +92,37 @@ def test_budget_guardrail_blocks_when_exceeded_without_confirmation() -> None:
 
     # 显式确认后放行
     enforce_budget_guardrail(est, confirmed=True)
+
+
+def test_estimate_ladder_budget_supports_stage7_based_on_default_research_limits() -> None:
+    """stage7 预算估算基于 DEFAULT_RESEARCH_LIMITS 上界（最大子检索数与最大模型调用数）。"""
+    from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+    rates = CostRates(
+        embedding_per_call=0.0001,
+        rerank_per_call=0.001,
+        llm_per_call=0.01,
+    )
+    est = estimate_ladder_budget(
+        ["stage7"],
+        question_count=10,
+        rates=rates,
+        thresholds=BudgetThresholds(
+            max_total_calls=10_000,
+            max_llm_calls=1_000,
+            max_estimated_cost_usd=100.0,
+        ),
+    )
+
+    assert len(est.stages) == 1
+    s7 = est.stages[0]
+    assert s7.stage == "stage7"
+    # DEFAULT_RESEARCH_LIMITS: max_first_round_queries(4) + max_followup_rounds(2)*max_followup_queries(2) = 8 searches, max_model_calls = 5
+    assert s7.embedding_calls == 10 * DEFAULT_RESEARCH_LIMITS.max_total_searches
+    assert s7.rerank_calls == 10 * DEFAULT_RESEARCH_LIMITS.max_total_searches
+    assert s7.llm_calls == 10 * DEFAULT_RESEARCH_LIMITS.max_model_calls
+    assert s7.total_calls == s7.embedding_calls + s7.rerank_calls + s7.llm_calls
+    expected_cost = estimate_cost_from_calls(
+        s7.embedding_calls, s7.rerank_calls, s7.llm_calls, rates=rates
+    )
+    assert est.estimated_cost_usd == pytest.approx(expected_cost)

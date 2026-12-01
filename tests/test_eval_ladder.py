@@ -16,7 +16,7 @@ from tests.test_eval_isolation import _FakeIsolationBackend
 
 
 def test_parse_stage_selection_handles_all_lists_and_ranges() -> None:
-    """支持 all、逗号列表、数字简写与区间写法，并按阶梯顺序去重输出。"""
+    """支持 all、逗号列表、数字简写与区间写法（0-7），并按阶梯顺序去重输出。"""
     assert parse_stage_selection(None) == (
         "stage0",
         "stage1",
@@ -25,6 +25,7 @@ def test_parse_stage_selection_handles_all_lists_and_ranges() -> None:
         "stage4",
         "stage5",
         "stage6",
+        "stage7",
     )
     assert parse_stage_selection("all") == (
         "stage0",
@@ -34,8 +35,24 @@ def test_parse_stage_selection_handles_all_lists_and_ranges() -> None:
         "stage4",
         "stage5",
         "stage6",
+        "stage7",
     )
-    assert parse_stage_selection("stage4, stage2, 0") == ("stage0", "stage2", "stage4")
+    assert parse_stage_selection("0-7") == (
+        "stage0",
+        "stage1",
+        "stage2",
+        "stage3",
+        "stage4",
+        "stage5",
+        "stage6",
+        "stage7",
+    )
+    assert parse_stage_selection("stage4, stage2, 0, 7") == (
+        "stage0",
+        "stage2",
+        "stage4",
+        "stage7",
+    )
     assert parse_stage_selection("stage2..stage5") == ("stage2", "stage3", "stage4", "stage5")
     assert parse_stage_selection("0-2,4") == ("stage0", "stage1", "stage2", "stage4")
 
@@ -44,8 +61,10 @@ def test_parse_stage_selection_handles_all_lists_and_ranges() -> None:
 
 
 @pytest.mark.asyncio
-async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_path: Path) -> None:
-    """跑通 Stage 0~6 完整阶梯，产出 Stage 3 vs Stage 4 small2big 体积对比与可复现报告。"""
+async def test_run_ladder_full_0_to_7_captures_small2big_delta_and_stage7_report(
+    tmp_path: Path,
+) -> None:
+    """跑通 Stage 0~7 完整阶梯，产出 small2big 体积对比、Stage 6/7 @delivered 对照与 Stage 7 Research 汇总报告。"""
     doc_text = (
         "# 知识库指南\n\n"
         "## 召回策略\n\n"
@@ -144,6 +163,53 @@ async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_pa
             },
         }
 
+    async def fake_research(**kwargs: Any) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
+        on_rerank = kwargs.get("on_rerank")
+        if on_rerank is not None:
+            on_rerank()
+            on_rerank()
+        return {
+            "query": kwargs["query"],
+            "kb_ids": kwargs["kb_ids"],
+            "answer": "父节折叠会把同节上下文一起交付给模型（E1）",
+            "citations": [
+                {
+                    "text": "父节折叠会把同节上下文一起交付给模型",
+                    "evidence_ids": ["E1"],
+                    "status": "supported",
+                }
+            ],
+            "materials": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": (
+                        "向量召回负责语义匹配。\n"
+                        "关键词召回负责精确术语。\n"
+                        "父节折叠会把同节上下文一起交付给模型，带来更高召回但也增加交付字符数。"
+                    ),
+                    "heading_path": "知识库指南 > 召回策略",
+                    "chunk_type": "text",
+                }
+            ],
+            "plan": {"points": [{"point_id": "A1", "text": "父节折叠代价"}], "queries": []},
+            "rounds": {"searches": 2, "followup": 1},
+            "coverage": {
+                "points": [{"point_id": "A1", "status": "supported", "evidence_ids": ["E1"]}],
+                "gaps": [],
+            },
+            "metadata": {
+                "plan_name": "research_fixed",
+                "duration_ms": 300,
+                "model_calls": 3,
+                "stop_reason": "evidence_complete",
+                "trace_id": "t-ladder-s7",
+                "evidence_state": "complete",
+                "sub_search_degraded_reasons": [],
+            },
+        }
+
     out_dir = tmp_path / "ladder"
     res = await run_ladder(
         dataset,
@@ -154,10 +220,20 @@ async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_pa
         isolation_backend=backend,
         retrieve_fn=fake_retrieve,
         decompose_fn=fake_decompose,
+        research_fn=fake_research,
     )
 
-    assert res.stages == ("stage0", "stage1", "stage2", "stage3", "stage4", "stage5", "stage6")
-    assert len(res.stage_results) == 7
+    assert res.stages == (
+        "stage0",
+        "stage1",
+        "stage2",
+        "stage3",
+        "stage4",
+        "stage5",
+        "stage6",
+        "stage7",
+    )
+    assert len(res.stage_results) == 8
     assert res.comparability["corpus_hash"] == c_hash
     assert res.comparability["dataset_id"] == "ladder-demo"
 
@@ -181,14 +257,23 @@ async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_pa
     assert "@delivered" in report
     assert "R@delivered" in report
     assert "full_hit@delivered" in report
-    assert "run-ladder --select stage0,stage1,stage2,stage3,stage4,stage5,stage6" in report
+    assert "Stage 7 `@k=5` vs `@delivered` 对照表" in report
+    assert "Stage 7 受控 Research 质量与诚实度指标" in report
+    assert "citation_traceability_rate" in report
+    assert "run-ladder --select stage0,stage1,stage2,stage3,stage4,stage5,stage6,stage7" in report
     assert "run-stage --stage stage4 --dataset-id ladder-demo" in report
-    assert len(summary_json["stages"]) == 7
+    assert "run-stage --stage stage7 --dataset-id ladder-demo" in report
+    assert len(summary_json["stages"]) == 8
     s6_detail = next(d for d in summary_json["stages_detail"] if d["stage"] == "stage6")
     assert "delivered_summary" in s6_detail
     assert "delivered_metrics" in s6_detail
+    s7_detail = next(d for d in summary_json["stages_detail"] if d["stage"] == "stage7")
+    assert "delivered_summary" in s7_detail
+    assert "delivered_metrics" in s7_detail
+    assert s7_detail["research_metrics"]["citation_traceability_rate"] == pytest.approx(1.0)
     assert (out_dir / "stage0" / "report.md").is_file()
     assert (out_dir / "stage6" / "report.md").is_file()
+    assert (out_dir / "stage7" / "report.md").is_file()
 
 
 @pytest.mark.asyncio

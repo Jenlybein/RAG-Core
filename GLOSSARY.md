@@ -565,11 +565,11 @@ _Avoid_: 引用准确率, 引用命中率, citation accuracy（会与「引用�
 _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
 
 **渐进式阶段阶梯（stage ladder）**：
-在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）；另有独立题集的 Suite R（受控 Research 缺口检出）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）→ Stage 7（+ 受控 Research 多跳补证，同步输出 `@k=5` / `@delivered` 双口径、引用回溯率、答案通过率与缺口诚实度）；另有受控静态池回归套件 Suite R（覆盖判定与缺口闸单元测试，复用同一套覆盖控制器与引用块校验逻辑）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
 _Avoid_: 跑批列表, 消融脚本集合
 
 **直观排序指标（ranking metrics）**：
-按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 与 Stage 7 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
 _Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
 
 **能力分层（Capability Slice）**：

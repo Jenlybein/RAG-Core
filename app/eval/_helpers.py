@@ -10,18 +10,17 @@ VALID_STAGE_KEYS: tuple[str, ...] = (
     "stage4",
     "stage5",
     "stage6",
+    "stage7",
 )
 
 
 def normalize_stage_key(stage: str) -> str:
-    """将阶段标识（如 ``'0'`` / ``'Stage-1'`` / ``'stage_2'``）归一化为 ``stage0`` ~ ``stage6``。"""
+    """将阶段标识（如 ``'0'`` / ``'Stage-1'`` / ``'stage_7'``）归一化为 ``stage0`` ~ ``stage7``。"""
     key = stage.strip().lower().replace("-", "").replace("_", "")
     if key.isdigit():
         key = f"stage{key}"
     if key not in VALID_STAGE_KEYS:
-        raise ValueError(
-            f"不支持的评测阶段 {stage!r}，当前支持: {', '.join(VALID_STAGE_KEYS)}"
-        )
+        raise ValueError(f"不支持的评测阶段 {stage!r}，当前支持: {', '.join(VALID_STAGE_KEYS)}")
     return key
 
 
