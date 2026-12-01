@@ -30,11 +30,30 @@ import {
   MAX_UNIT_CHARS_MIN,
   PARAM_PRESETS,
   POLICY_CAPABILITY_FIELDS,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+  RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+  RESEARCH_MAX_MODEL_CALLS_MAX,
+  RESEARCH_MAX_MODEL_CALLS_MIN,
+  RESEARCH_MAX_POINTS_DEFAULT,
+  RESEARCH_MAX_POINTS_MAX,
+  RESEARCH_MAX_POINTS_MIN,
+  RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+  RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+  RESEARCH_STAGE_BUDGET_SECONDS_MIN,
   RETRIEVAL_MODES,
   TOP_K_MAX,
   TOP_K_MIN,
   type KbOption,
   type PolicyForm,
+  type ResearchParamField,
 } from '../types/key'
 import {
   applyParamPreset,
@@ -42,6 +61,7 @@ import {
   fundLlmQuota,
   llmCapabilitiesOpen,
   llmQuotaUnfunded,
+  researchParamsValid,
 } from '../utils/keyPolicy'
 
 /** 父级持有的表单对象：子组件直接改它，保存时读的是同一份状态。 */
@@ -145,6 +165,93 @@ const decomposeHint = computed<string>(() => {
     return `${base}；当前套餐单路封顶 ${planCap} 条，运行时会自动裁剪。`
   }
   return `${base}。`
+})
+
+/** 受控 Research 六项预算参数输入框配置（与后端全局硬上下界同源，#267）。 */
+const RESEARCH_INPUTS: readonly {
+  key: ResearchParamField
+  testId: string
+  label: string
+  min: number
+  max: number
+  defaultValue: number
+  step: number
+  unit: string
+}[] = [
+  {
+    key: 'research_max_points',
+    testId: 'research-max-points-input',
+    label: '最大要点数',
+    min: RESEARCH_MAX_POINTS_MIN,
+    max: RESEARCH_MAX_POINTS_MAX,
+    defaultValue: RESEARCH_MAX_POINTS_DEFAULT,
+    step: 1,
+    unit: '个',
+  },
+  {
+    key: 'research_max_first_round_queries',
+    testId: 'research-max-first-round-queries-input',
+    label: '首轮并行查询数',
+    min: RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+    max: RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+    defaultValue: RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+    step: 1,
+    unit: '条',
+  },
+  {
+    key: 'research_max_followup_rounds',
+    testId: 'research-max-followup-rounds-input',
+    label: '最大补证轮数',
+    min: RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+    max: RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+    defaultValue: RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+    step: 1,
+    unit: '轮',
+  },
+  {
+    key: 'research_max_followup_queries',
+    testId: 'research-max-followup-queries-input',
+    label: '每轮补证查询数',
+    min: RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+    max: RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+    defaultValue: RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+    step: 1,
+    unit: '条',
+  },
+  {
+    key: 'research_max_model_calls',
+    testId: 'research-max-model-calls-input',
+    label: '最大模型调用数',
+    min: RESEARCH_MAX_MODEL_CALLS_MIN,
+    max: RESEARCH_MAX_MODEL_CALLS_MAX,
+    defaultValue: RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+    step: 1,
+    unit: '次',
+  },
+  {
+    key: 'research_stage_budget_seconds',
+    testId: 'research-stage-budget-seconds-input',
+    label: '阶段预算秒数',
+    min: RESEARCH_STAGE_BUDGET_SECONDS_MIN,
+    max: RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+    defaultValue: RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+    step: 5,
+    unit: '秒',
+  },
+]
+
+const researchInvalid = computed<boolean>(() => !researchParamsValid(form.value))
+
+const researchMinModelCalls = computed<number>(
+  () => Math.max(RESEARCH_MAX_MODEL_CALLS_MIN, (form.value.research_max_followup_rounds || 0) + 2),
+)
+
+const researchHint = computed<string>(() => {
+  const first = form.value.research_max_first_round_queries
+  const rounds = form.value.research_max_followup_rounds
+  const perFollowup = form.value.research_max_followup_queries
+  const totalSearches = first + rounds * perFollowup
+  return `单次受控 Research 最多拆出 ${form.value.research_max_points} 个要点、执行 ${totalSearches} 次子检索（首轮 ${first} + ${rounds} 轮 × ${perFollowup}）、最多 ${form.value.research_max_model_calls} 次模型调用、阶段时间预算 ${form.value.research_stage_budget_seconds} 秒。`
 })
 
 /**
@@ -364,6 +471,45 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           的整数。
         </p>
         <p v-else class="mt-2 text-xs text-muted">{{ decomposeHint }}</p>
+      </div>
+
+      <!--
+        受控 Research 独立预算参数（#267）：仅在勾选 research_allowed 时展开，未勾选时保持界面简洁。
+        六项参数均受全局硬上下界约束，且最大模型调用数需 ≥ 最大补证轮数 + 2（与后端 20015 自洽校验对齐）。
+      -->
+      <div
+        v-if="form.research_allowed"
+        data-testid="research-params-section"
+        class="mt-3 rounded-control border border-line bg-slate-50/70 p-3"
+      >
+        <h4 class="mb-2 text-[12px] font-semibold text-slate-700">受控 Research 预算参数</h4>
+        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <div v-for="input in RESEARCH_INPUTS" :key="input.key">
+            <label class="mb-1 block text-xs text-muted">
+              {{ input.label }}（{{ input.min }}–{{ input.max }}{{ input.unit }}，默认
+              {{ input.defaultValue }}）
+            </label>
+            <el-input-number
+              v-model="form[input.key]"
+              :data-testid="input.testId"
+              :min="input.min"
+              :max="input.max"
+              :step="input.step"
+              step-strictly
+              controls-position="right"
+              class="!w-full"
+            />
+          </div>
+        </div>
+        <p
+          v-if="researchInvalid"
+          data-testid="research-params-error"
+          class="mt-2 rounded bg-red-50 px-2 py-1 text-xs text-red-700"
+        >
+          六项预算参数须为合法区间内的整数，且最大模型调用数不得低于当前补证轮数所需的最低次数（≥
+          {{ researchMinModelCalls }} 次）。
+        </p>
+        <p v-else class="mt-2 text-xs text-muted">{{ researchHint }}</p>
       </div>
     </section>
 

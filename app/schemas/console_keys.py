@@ -28,6 +28,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.key_policy import KeyPolicy
 from app.models.api_key import ApiKey
+from app.services.research_limits import (
+    RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+    RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+    RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+    RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+    RESEARCH_MAX_POINTS_DEFAULT,
+    RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+)
 from app.services.retrieval_options import (
     DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
     DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
@@ -55,12 +63,18 @@ class KeyPolicyData(BaseModel):
     rerank_daily: int
     llm_qps: int
     llm_daily: int
-    # ── 第四组：三项直参数 + 查询分解独立参数（#244）──
+    # ── 第四组：三项直参数 + 查询分解独立参数（#244）+ 受控 Research 预算参数（#267）──
     retrieval_mode: str
     retrieval_top_k: int
     retrieval_rerank: bool
     decompose_max_sub_queries: int
     decompose_per_sub_top_k: int
+    research_max_points: int
+    research_max_first_round_queries: int
+    research_max_followup_rounds: int
+    research_max_followup_queries: int
+    research_max_model_calls: int
+    research_stage_budget_seconds: int
     # ── 第五组：结果形状 ──
     include_parent: bool
     expand_table_rows: bool
@@ -149,6 +163,13 @@ class KeyPolicyInput(BaseModel):
     #: 严格整型与区间校验并返回 20015。
     decompose_max_sub_queries: Any = DECOMPOSE_MAX_SUB_QUERIES_DEFAULT
     decompose_per_sub_top_k: Any = DECOMPOSE_PER_SUB_TOP_K_DEFAULT
+    #: 受控 Research 独立预算参数（#267）：同样交由服务层严格校验并返回 20015。
+    research_max_points: Any = RESEARCH_MAX_POINTS_DEFAULT
+    research_max_first_round_queries: Any = RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT
+    research_max_followup_rounds: Any = RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT
+    research_max_followup_queries: Any = RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT
+    research_max_model_calls: Any = RESEARCH_MAX_MODEL_CALLS_DEFAULT
+    research_stage_budget_seconds: Any = RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT
     include_parent: bool = True
     expand_table_rows: bool = True
     max_unit_chars: int = 2000
@@ -198,6 +219,12 @@ class KeyPolicyPatchRequest(BaseModel):
     retrieval_rerank: bool | None = None
     decompose_max_sub_queries: Any = None
     decompose_per_sub_top_k: Any = None
+    research_max_points: Any = None
+    research_max_first_round_queries: Any = None
+    research_max_followup_rounds: Any = None
+    research_max_followup_queries: Any = None
+    research_max_model_calls: Any = None
+    research_stage_budget_seconds: Any = None
     include_parent: bool | None = None
     expand_table_rows: bool | None = None
     max_unit_chars: int | None = None
@@ -250,6 +277,12 @@ def policy_data_of(policy: KeyPolicy) -> KeyPolicyData:
         retrieval_rerank=policy.retrieval_rerank,
         decompose_max_sub_queries=policy.decompose_max_sub_queries,
         decompose_per_sub_top_k=policy.decompose_per_sub_top_k,
+        research_max_points=policy.research_max_points,
+        research_max_first_round_queries=policy.research_max_first_round_queries,
+        research_max_followup_rounds=policy.research_max_followup_rounds,
+        research_max_followup_queries=policy.research_max_followup_queries,
+        research_max_model_calls=policy.research_max_model_calls,
+        research_stage_budget_seconds=policy.research_stage_budget_seconds,
         include_parent=policy.include_parent,
         expand_table_rows=policy.expand_table_rows,
         max_unit_chars=policy.max_unit_chars,
@@ -280,9 +313,7 @@ def key_data_of(api_key: ApiKey, policy: KeyPolicy | None) -> KeyData:
         status=api_key.status,
         policy=policy_data_of(policy) if policy is not None else None,
         prev_key_masked=(
-            key_masked_of(api_key.prev_key_tail)
-            if api_key.prev_key_tail is not None
-            else None
+            key_masked_of(api_key.prev_key_tail) if api_key.prev_key_tail is not None else None
         ),
         prev_key_expires_at=_isoformat(api_key.prev_key_expires_at),
         rotated_at=_isoformat(api_key.rotated_at),

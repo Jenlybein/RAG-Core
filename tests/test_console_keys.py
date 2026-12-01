@@ -942,3 +942,155 @@ def test_patching_invalid_decompose_parameters_returns_20015_without_mutating(
 
     row = console.policy_row(POLICY_ALPHA)
     assert (row.decompose_max_sub_queries, row.decompose_per_sub_top_k) == (4, 3)
+
+
+# ────────────────────────────────────── 受控 Research 独立预算参数（#267）
+
+
+def test_listing_and_issuing_keys_carry_research_limit_defaults(console: _Harness) -> None:
+    """既有配置与省略传参的新签发 Key 默认携带受控 Research 六项默认预算。"""
+
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    expected = {
+        "research_max_points": 5,
+        "research_max_first_round_queries": 4,
+        "research_max_followup_rounds": 2,
+        "research_max_followup_queries": 2,
+        "research_max_model_calls": 5,
+        "research_stage_budget_seconds": 90,
+    }
+    listed = console.data(console.client.get("/console/keys"))["keys"]
+    alpha_policy = next(item["policy"] for item in listed if item["key_id"] == KEY_ALPHA)
+    for field, value in expected.items():
+        assert alpha_policy[field] == value
+
+    created = console.data(_issue(console, label="alpha-research-default"))
+    for field, value in expected.items():
+        assert created["policy"][field] == value
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {
+            "research_max_points": 1,
+            "research_max_first_round_queries": 1,
+            "research_max_followup_rounds": 0,
+            "research_max_followup_queries": 1,
+            "research_max_model_calls": 2,
+            "research_stage_budget_seconds": 15,
+        },
+        {
+            "research_max_points": 6,
+            "research_max_first_round_queries": 5,
+            "research_max_followup_rounds": 3,
+            "research_max_followup_queries": 4,
+            "research_max_model_calls": 7,
+            "research_stage_budget_seconds": 180,
+        },
+    ],
+)
+def test_issuing_a_key_accepts_research_limits_at_valid_bounds(
+    console: _Harness, params: dict[str, int]
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    created = console.data(_issue(console, label="research-bounds", **params))
+    row = console.policy_row(created["policy"]["policy_id"])
+    for field, value in params.items():
+        assert created["policy"][field] == value
+        assert getattr(row, field) == value
+
+
+_INVALID_RESEARCH_INPUTS: tuple[dict[str, Any], ...] = (
+    {"research_max_points": 0},
+    {"research_max_points": 7},
+    {"research_max_points": True},
+    {"research_max_points": 3.5},
+    {"research_max_points": "5"},
+    {"research_max_first_round_queries": 0},
+    {"research_max_first_round_queries": 6},
+    {"research_max_followup_rounds": -1},
+    {"research_max_followup_rounds": 4},
+    {"research_max_followup_queries": 0},
+    {"research_max_followup_queries": 5},
+    {"research_max_model_calls": 1},
+    {"research_max_model_calls": 8},
+    {"research_stage_budget_seconds": 14},
+    {"research_stage_budget_seconds": 181},
+    # 跨字段矛盾：默认 research_max_followup_rounds=2 时 calls=3 不够支撑 2 轮补证
+    {"research_max_model_calls": 3},
+    {"research_max_followup_rounds": 3, "research_max_model_calls": 4},
+)
+
+
+def test_issuing_a_key_rejects_invalid_research_limits_with_20015(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+    before_count = len(console.rows(KeyPolicy))
+
+    for bad_fields in _INVALID_RESEARCH_INPUTS:
+        response = _issue(console, **bad_fields)
+        assert console.code(response) == int(ErrorCode.PARAM_ERROR), bad_fields
+
+    assert len(console.rows(KeyPolicy)) == before_count
+
+
+def test_patching_research_limits_individually_persists_and_records_changed(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    first = console.data(
+        _patch_policy(
+            console,
+            POLICY_ALPHA,
+            {"research_max_points": 6, "research_stage_budget_seconds": 120},
+        )
+    )
+    assert first["after"]["research_max_points"] == 6
+    assert first["after"]["research_stage_budget_seconds"] == 120
+    assert first["changed"] == ["research_max_points", "research_stage_budget_seconds"]
+
+    second = console.data(
+        _patch_policy(
+            console,
+            POLICY_ALPHA,
+            {"research_max_followup_rounds": 0, "research_max_model_calls": 2},
+        )
+    )
+    assert second["after"]["research_max_followup_rounds"] == 0
+    assert second["after"]["research_max_model_calls"] == 2
+    assert second["changed"] == ["research_max_followup_rounds", "research_max_model_calls"]
+
+    row = console.policy_row(POLICY_ALPHA)
+    assert (
+        row.research_max_points,
+        row.research_max_first_round_queries,
+        row.research_max_followup_rounds,
+        row.research_max_followup_queries,
+        row.research_max_model_calls,
+        row.research_stage_budget_seconds,
+    ) == (6, 4, 0, 2, 2, 120)
+
+
+def test_patching_invalid_research_limits_returns_20015_without_mutating(
+    console: _Harness,
+) -> None:
+    assert console.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    for bad_patch in _INVALID_RESEARCH_INPUTS:
+        response = _patch_policy(console, POLICY_ALPHA, bad_patch)
+        assert console.code(response) == int(ErrorCode.PARAM_ERROR), bad_patch
+
+    row = console.policy_row(POLICY_ALPHA)
+    assert (
+        row.research_max_points,
+        row.research_max_first_round_queries,
+        row.research_max_followup_rounds,
+        row.research_max_followup_queries,
+        row.research_max_model_calls,
+        row.research_stage_budget_seconds,
+    ) == (5, 4, 2, 2, 5, 90)

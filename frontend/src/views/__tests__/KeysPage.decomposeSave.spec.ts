@@ -82,6 +82,12 @@ describe('KeysPage canSave 与 decompose_allowed 联动', () => {
       retrieval_rerank: false,
       decompose_max_sub_queries: 0, // 非法值（合法区间 2~6）
       decompose_per_sub_top_k: 3,
+      research_max_points: 5,
+      research_max_first_round_queries: 4,
+      research_max_followup_rounds: 2,
+      research_max_followup_queries: 2,
+      research_max_model_calls: 5,
+      research_stage_budget_seconds: 90,
       include_parent: true,
       expand_table_rows: true,
       max_unit_chars: 2000,
@@ -99,6 +105,27 @@ describe('KeysPage canSave 与 decompose_allowed 联动', () => {
 
     // 2) 取消勾选 decompose_allowed，即使隐藏的 decompose_max_sub_queries 仍为 0 → 提交按钮可用
     editor.vm.$emit('update:modelValue', { ...baseForm, decompose_allowed: false })
+    await nextTick()
+    expect(findSubmitButton().attributes('disabled')).toBeUndefined()
+
+    // 3) 勾选 research_allowed 且 Research 预算参数矛盾 → 提交按钮禁用；取消勾选后恢复可用
+    editor.vm.$emit('update:modelValue', {
+      ...baseForm,
+      decompose_allowed: false,
+      research_allowed: true,
+      research_max_followup_rounds: 3,
+      research_max_model_calls: 3,
+    })
+    await nextTick()
+    expect(findSubmitButton().attributes('disabled')).toBeDefined()
+
+    editor.vm.$emit('update:modelValue', {
+      ...baseForm,
+      decompose_allowed: false,
+      research_allowed: false,
+      research_max_followup_rounds: 3,
+      research_max_model_calls: 3,
+    })
     await nextTick()
     expect(findSubmitButton().attributes('disabled')).toBeUndefined()
   })

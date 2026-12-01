@@ -44,6 +44,12 @@ import {
   DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
   DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
   MAX_UNIT_CHARS_DEFAULT,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+  RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+  RESEARCH_MAX_POINTS_DEFAULT,
+  RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
   TOP_K_DEFAULT,
   type IssuedKeyData,
   type KbOption,
@@ -55,6 +61,7 @@ import {
   buildPolicyPatch,
   decomposeParamsValid,
   policyFormFrom,
+  researchParamsValid,
   toPolicyInput,
 } from '../utils/keyPolicy'
 import { isTransitionActive, prevKeyTooltip } from '../utils/keyRotation'
@@ -214,6 +221,12 @@ function newPolicyForm(): PolicyForm {
     retrieval_rerank: false,
     decompose_max_sub_queries: DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
     decompose_per_sub_top_k: DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+    research_max_points: RESEARCH_MAX_POINTS_DEFAULT,
+    research_max_first_round_queries: RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+    research_max_followup_rounds: RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+    research_max_followup_queries: RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+    research_max_model_calls: RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+    research_stage_budget_seconds: RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: MAX_UNIT_CHARS_DEFAULT,
@@ -255,6 +268,7 @@ const canSave = computed(() => {
   if (form.value.retrieve_qps < 1 || form.value.retrieve_daily < 1) return false
   if (form.value.retrieval_top_k < 1) return false
   if (form.value.decompose_allowed && !decomposeParamsValid(form.value)) return false
+  if (form.value.research_allowed && !researchParamsValid(form.value)) return false
   return true
 })
 
