@@ -107,4 +107,14 @@
 2. **`direct` 分支零额外 LLM 调用融合单句去噪**：`DecomposePlan` / `DecomposeOutcome` 新增可选 `rewritten_query: str | None = None`。仅当 `action="direct"` 且原句含口语、黑话/缩写或长噪音时输出一条 10~25 字书面 `rewritten_query`（清晰精确句为 `null`；`action="decompose"` 强制忽略并置 `None`；折叠单条去噪子查询回 `direct` 时保留该去噪句为 `rewritten_query`）。当 `direct` 携带非空 `rewritten_query` 时，单次内核调用对称透传 `recall_queries=(query, rewritten_query)` 与 `rerank_queries=(query, rewritten_query)`，直接复用 #238/#241 的单通道池内 RRF 与双路并行重排 `max(score_raw, score_rewritten)` 取优及单路存活兜底；`metadata.retrieval.decomposition` 在非空时透明记录 `rewritten_query`，三本账按实际内核次数（`1`）与实际生效重排次数（`0 / 1 / 2`，与 `metadata.retrieval.rerank.calls` 严格一致）如实记账。
 3. **二元对比/区别类通用防拆碎原则**：在分解系统提示词中增补零语料泄露的通用规则——单纯询问两概念/规则的区别、差异、对比或兼容/共用关系时优先走 `direct`（必要时附精炼对比 `rewritten_query`），伴随其他独立子问题需拆解时保留一条联合对比子查询，避免拆碎为孤立单概念句而漏召综合对比节。
 
+## 后续修订（2026-12-01）：`/rag/decompose` 欠发回补与通用拆解纪律精修
+
+基于 `hard-distractor-v1`（84 篇多格式语料、120 题）逐题归因结果，在不增加额外模型调用、不改变 `sub_results` 每组上限与外部契约的前提下，对 `/rag/decompose` 落地四项通用精修：
+
+1. **零成本欠发回补**：`decompose_gate.py` 子查询内部按 `max(decompose_per_sub_top_k, options.top_k)` 拉取候选，`sub_results[i].chunks` 仍严格按 `decompose_per_sub_top_k` 截取；`merge_sub_query_results` 新增可选 `backfill_results` 与 `min_fill_k = min(options.top_k, N * decompose_per_sub_top_k)`，仅当主池去重后条数不足 `min_fill_k`（重叠子查询导致欠发）时从尾部已重排候选按轮次补齐，主池已满足时零稀释。
+2. **多实体对比实体轴拆分**：通用提示词明确横向对比 3+ 独立实体/版本时必须按实体/版本拆分，严禁按属性维度把多实体打包塞入同一子查询而互相挤占名额。
+3. **收紧同主题单文档直查门禁**：同一主题/政策/故障下的紧邻追问（如时限+费用、根因+处置）优先走 `action="direct"` + 可选 `rewritten_query`，将单文档误拆率由 64% 压降至 12%–20%。
+4. **前后关联题保住前置锚点并避免同域碎拆**：前后关联/条件触发型提问保留 1 条定位前置事件/前提条款的子查询，并将同一目标规范内的多条追问合并为 1 条高信噪比子查询。
+
+
 

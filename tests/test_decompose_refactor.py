@@ -1252,5 +1252,84 @@ async def test_direct_with_rewritten_query_never_overlaps_db_execute_on_shared_s
     }
 
 
+@pytest.mark.asyncio
+async def test_decompose_backfills_merged_chunks_to_top_k_while_keeping_sub_results_at_per_sub_top_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """重叠子查询在 ``per_sub_top_k=3`` 下去重不足 ``top_k=5`` 时，``retrieved_chunks`` 零额外调用回补至 5 条，
+    同时 ``sub_results`` 每组仍严格恪守 ``per_sub_top_k=3``。
+    """
+
+    sub_q1 = "现行政策退货期限天数"
+    sub_q2 = "现行政策拆封折旧费标准"
+    llm = _StubDecomposeLLM(
+        DecomposePlan(intent="search", action="decompose", sub_queries=[sub_q1, sub_q2])
+    )
+    shared_top3 = [
+        _chunk_row("dup1", score=0.95, section_id="sec-dup1"),
+        _chunk_row("dup2", score=0.90, section_id="sec-dup2"),
+        _chunk_row("dup3", score=0.85, section_id="sec-dup3"),
+    ]
+    rows_by_query = {
+        sub_q1: [
+            *shared_top3,
+            _chunk_row("gold_a", score=0.78, section_id="sec-gold-a"),
+            _chunk_row("extra_a", score=0.70, section_id="sec-extra-a"),
+        ],
+        sub_q2: [
+            *shared_top3,
+            _chunk_row("gold_b", score=0.80, section_id="sec-gold-b"),
+            _chunk_row("extra_b", score=0.68, section_id="sec-extra-b"),
+        ],
+    }
+
+    embedding = _IndexedEmbedding([sub_q1, sub_q2])
+    vector = _PerQueryVectorStore(rows_by_query)
+    keyword = _PerQueryKeyword(rows_by_query)
+    reranker = _FakeRerankProvider()
+    _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
+    rerank_mod = importlib.import_module("app.services.retrieval.rerank")
+    monkeypatch.setattr(rerank_mod, "_default_rerank_provider", lambda: _async_val(reranker))
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    async def _fake_ensure_visible(_db: Any, *, tenant_id: str, kb_id: str) -> Any:
+        return type("_KB", (), {"id": kb_id, "name": "测试库", "description": "规则库"})()
+
+    gate_mod = importlib.import_module("app.services.decompose_gate")
+    monkeypatch.setattr(gate_mod, "ensure_visible", _fake_ensure_visible)
+
+    options = RetrievalOptions(
+        mode="hybrid",
+        top_k=5,
+        fold_to_sections=False,
+        expand_table_rows=False,
+        max_unit_chars=1600,
+        rerank=True,
+        decompose_max_sub_queries=4,
+        decompose_per_sub_top_k=3,
+    )
+
+    payload = await decompose_retrieve(
+        AsyncSessionAdapter(EmptySession()),  # type: ignore[arg-type]
+        tenant_id="tenant_demo",
+        kb_ids=[u.KB_A],
+        query="现行政策退货期限及拆封折旧费",
+        options=options,
+        llm_factory=lambda: _async_val(llm),
+        write_trace=False,
+    )
+
+    assert payload["action"] == "decompose"
+    assert [len(sr["chunks"]) for sr in payload["sub_results"]] == [3, 3]
+    merged_ids = [c["chunk_id"] for c in payload["retrieved_chunks"]]
+    assert len(merged_ids) == 5
+    assert merged_ids[:3] == ["dup1", "dup2", "dup3"]
+    assert set(merged_ids[3:]) == {"gold_a", "gold_b"}
+    assert len(embedding.queries) == 2
+    assert len(reranker.calls) == 2
+
+
 async def _async_val(value: Any) -> Any:
     return value

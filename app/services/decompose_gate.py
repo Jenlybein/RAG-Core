@@ -194,7 +194,12 @@ async def decompose_retrieve(
         merged: list[dict[str, Any]] = [dict(row) for row in chunks]
     else:
         executed_queries = list(planned.sub_queries)
-        sub_options = replace(options, top_k=options.decompose_per_sub_top_k)
+        per_sub_display_k = options.decompose_per_sub_top_k
+        # 内部按 max(per_sub_top_k, options.top_k) 拉取候选（零额外 Embedding/ES/Rerank 调用），
+        # sub_results 仍严格按 per_sub_top_k 截取；仅当主池去重后仍不足 options.top_k（重叠欠发）时，
+        # 用尾部已重排候选按轮次补齐至 min(options.top_k, N * per_sub_top_k)。
+        internal_sub_top_k = max(per_sub_display_k, options.top_k)
+        sub_options = replace(options, top_k=internal_sub_top_k)
         # 共享异步会话加锁：仅串行化 PG 读查询，Embedding / ES / Rerank 全程并发。
         locked_db = cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
 
@@ -217,18 +222,28 @@ async def decompose_retrieve(
         )
 
         rows_for_merge: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
+        backfill_for_merge: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
         for sub_query, sub_rows, sub_reason in sub_outcomes:
+            primary_rows = sub_rows[:per_sub_display_k]
+            overflow_rows = sub_rows[per_sub_display_k:]
             sub_results.append(
                 {
                     "sub_query": sub_query,
-                    "chunks": sub_rows,
+                    "chunks": primary_rows,
                     "degraded_reason": sub_reason,
                 }
             )
-            rows_for_merge.append((sub_query, sub_rows))
+            rows_for_merge.append((sub_query, primary_rows))
+            backfill_for_merge.append((sub_query, overflow_rows))
 
-        max_total_chunks = len(executed_queries) * options.decompose_per_sub_top_k
-        merged = merge_sub_query_results(rows_for_merge, top_k=max_total_chunks)
+        max_total_chunks = len(executed_queries) * per_sub_display_k
+        min_fill_k = min(options.top_k, max_total_chunks)
+        merged = merge_sub_query_results(
+            rows_for_merge,
+            top_k=max_total_chunks,
+            backfill_results=backfill_for_merge,
+            min_fill_k=min_fill_k,
+        )
 
     # 顶层降级原因按子查询顺序取首个非空项（确定性，不随并发完成顺序抖动）。
     degraded_reason = next(

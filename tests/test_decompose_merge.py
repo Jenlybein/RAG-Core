@@ -307,3 +307,75 @@ def test_same_round_duplicate_preserves_stream_order_for_matched_queries() -> No
     assert [row["chunk_id"] for row in merged] == ["chunk-shared"]
     assert merged[0]["matched_queries"] == ["查询A", "查询B"]
     assert merged[0]["rerank_score"] == 0.95
+
+
+def test_backfill_fills_under_delivered_slots_up_to_min_fill_k() -> None:
+    """主池高度重叠导致去重后不足 ``min_fill_k`` 时，从 ``backfill_results`` 轮转补齐到 ``min_fill_k``。"""
+
+    shared1 = {**_row("s1", score=0.95), "rerank_score": 0.95}
+    shared2 = {**_row("s2", score=0.90), "rerank_score": 0.90}
+    shared3 = {**_row("s3", score=0.85), "rerank_score": 0.85}
+
+    primary = [
+        ("查询A", [dict(shared1), dict(shared2), dict(shared3)]),
+        ("查询B", [dict(shared1), dict(shared2), dict(shared3)]),
+    ]
+    backfill = [
+        (
+            "查询A",
+            [
+                dict(shared1),  # 已交付，跳过并保持去重
+                {**_row("a4", score=0.72), "rerank_score": 0.72},
+                {**_row("a5", score=0.60), "rerank_score": 0.60},
+            ],
+        ),
+        (
+            "查询B",
+            [
+                {**_row("b4", score=0.80), "rerank_score": 0.80},
+                {**_row("b5", score=0.65), "rerank_score": 0.65},
+            ],
+        ),
+    ]
+
+    merged = merge_sub_query_results(
+        primary,
+        top_k=6,
+        backfill_results=backfill,
+        min_fill_k=5,
+    )
+
+    assert [row["chunk_id"] for row in merged] == [
+        "chunk-s1",
+        "chunk-s2",
+        "chunk-s3",
+        "chunk-b4",
+        "chunk-a4",
+    ]
+    assert merged[0]["matched_queries"] == ["查询A", "查询B"]
+    assert merged[3]["matched_queries"] == ["查询B"]
+    assert merged[4]["matched_queries"] == ["查询A"]
+
+
+def test_backfill_does_not_trigger_when_primary_already_meets_min_fill_k() -> None:
+    """主池去重后已满足 ``min_fill_k`` 时，不得引入回补池里的尾部噪声切片。"""
+
+    primary = [
+        ("查询A", [_row("a0", score=0.95), _row("a1", score=0.85), _row("a2", score=0.75)]),
+        ("查询B", [_row("b0", score=0.92), _row("b1", score=0.82)]),
+    ]
+    backfill = [
+        ("查询A", [_row("tail_a", score=0.99)]),
+        ("查询B", [_row("tail_b", score=0.99)]),
+    ]
+
+    merged = merge_sub_query_results(
+        primary,
+        top_k=6,
+        backfill_results=backfill,
+        min_fill_k=5,
+    )
+
+    assert len(merged) == 5
+    assert "chunk-tail_a" not in [row["chunk_id"] for row in merged]
+    assert "chunk-tail_b" not in [row["chunk_id"] for row in merged]

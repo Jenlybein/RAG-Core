@@ -91,32 +91,44 @@ def merge_sub_query_results(
     results: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
     *,
     top_k: int,
+    backfill_results: Sequence[tuple[str, Sequence[Mapping[str, Any]]]] | None = None,
+    min_fill_k: int | None = None,
 ) -> list[dict[str, Any]]:
     """把 ``[(子查询原句, 该子查询的交付单元列表), ...]`` 合成一份列表。
 
     纯函数：不碰数据库、不读配置、不调模型。``top_k <= 0`` 或没有任何有身份的行时
     返回空列表。结果条数**通常**不超过 ``top_k``，唯一例外是保底轮：子问题条数多于
     ``top_k`` 时保底优先（理由见模块文档），此时条数 = 各子问题首条去重后的条数。
+
+    当提供 ``backfill_results`` 与 ``min_fill_k`` 时，仅在主池去重后条数仍低于
+    ``min(top_k, min_fill_k)``（重叠子查询导致欠发）的情况下，继续从回补池按轮次
+    以「共识度 + 分桶置信分」补足至 ``min(top_k, min_fill_k)``；主池已满足时完全不触碰回补池。
     """
 
     if top_k <= 0:
         return []
 
+    def _build_streams(
+        raw_results: Sequence[tuple[str, Sequence[Mapping[str, Any]]]],
+    ) -> tuple[list[tuple[str, list[tuple[str, Mapping[str, Any]]]]], dict[str, int]]:
+        built_streams: list[tuple[str, list[tuple[str, Mapping[str, Any]]]]] = []
+        counts: dict[str, int] = {}
+        for query, rows in raw_results:
+            stream_rows: list[tuple[str, Mapping[str, Any]]] = []
+            seen_in_stream: set[str] = set()
+            for row in rows:
+                identity = _identity_of(row)
+                if identity is None:
+                    continue
+                stream_rows.append((identity, row))
+                if identity not in seen_in_stream:
+                    seen_in_stream.add(identity)
+                    counts[identity] = counts.get(identity, 0) + 1
+            built_streams.append((query, stream_rows))
+        return built_streams, counts
+
     # 每条子查询先按自己的顺序留一个有身份的序列；空身份的行一律丢弃。
-    streams: list[tuple[str, list[tuple[str, Mapping[str, Any]]]]] = []
-    consensus_count: dict[str, int] = {}
-    for query, rows in results:
-        stream_rows: list[tuple[str, Mapping[str, Any]]] = []
-        seen_in_stream: set[str] = set()
-        for row in rows:
-            identity = _identity_of(row)
-            if identity is None:
-                continue
-            stream_rows.append((identity, row))
-            if identity not in seen_in_stream:
-                seen_in_stream.add(identity)
-                consensus_count[identity] = consensus_count.get(identity, 0) + 1
-        streams.append((query, stream_rows))
+    streams, consensus_count = _build_streams(results)
 
     delivered: dict[str, dict[str, Any]] = {}
     matched: dict[str, list[str]] = {}
@@ -125,6 +137,7 @@ def merge_sub_query_results(
         batch: Sequence[tuple[int, str, str, Mapping[str, Any]]],
         *,
         cap: int | None,
+        counts: Mapping[str, int],
     ) -> None:
         """提交一轮收集的候选：已交付只补 ``matched_queries``，新候选按共识+置信排序写入。"""
 
@@ -154,7 +167,7 @@ def merge_sub_query_results(
         ranked = sorted(
             round_map.values(),
             key=lambda cand: (
-                -consensus_count.get(cand.identity, 1),
+                -counts.get(cand.identity, 1),
                 -cand.confidence[0],
                 -cand.confidence[1],
                 cand.stream_index,
@@ -165,6 +178,31 @@ def merge_sub_query_results(
                 break
             delivered[cand.identity] = dict(cand.row)
             matched[cand.identity] = list(cand.queries)
+
+    def _run_round_robin(
+        target_streams: Sequence[tuple[str, list[tuple[str, Mapping[str, Any]]]]],
+        cursors: list[int],
+        *,
+        cap: int,
+        counts: Mapping[str, int],
+    ) -> None:
+        while len(delivered) < cap:
+            round_batch: list[tuple[int, str, str, Mapping[str, Any]]] = []
+            for index, (query, entries) in enumerate(target_streams):
+                cursor = cursors[index]
+                while cursor < len(entries):
+                    identity, entry_row = entries[cursor]
+                    cursor += 1
+                    if identity in delivered:
+                        if query not in matched[identity]:
+                            matched[identity].append(query)
+                        continue
+                    round_batch.append((index, query, identity, entry_row))
+                    break
+                cursors[index] = cursor
+            if not round_batch:
+                break
+            _commit_round(round_batch, cap=cap, counts=counts)
 
     # 每条子查询一个独立指针：轮转时反复从各流的「下一条未消费行」取。
     # 指针不能共用一个全局 cursor——撞到重复行时那条流只推进自己的指针、不占全局名额，
@@ -179,27 +217,19 @@ def merge_sub_query_results(
             identity, entry_row = entries[0]
             round1_batch.append((index, query, identity, entry_row))
             cursors[index] = 1
-    _commit_round(round1_batch, cap=None)
+    _commit_round(round1_batch, cap=None, counts=consensus_count)
 
     # 之后各轮：每条流跳过已交付项（同时补齐 matched_queries）直到找到本流下一条未交付候选，
     # 轮内按共识+分桶置信排序填满 top_k。
-    while len(delivered) < top_k:
-        round_batch: list[tuple[int, str, str, Mapping[str, Any]]] = []
-        for index, (query, entries) in enumerate(streams):
-            cursor = cursors[index]
-            while cursor < len(entries):
-                identity, entry_row = entries[cursor]
-                cursor += 1
-                if identity in delivered:
-                    if query not in matched[identity]:
-                        matched[identity].append(query)
-                    continue
-                round_batch.append((index, query, identity, entry_row))
-                break
-            cursors[index] = cursor
-        if not round_batch:
-            break
-        _commit_round(round_batch, cap=top_k)
+    _run_round_robin(streams, cursors, cap=top_k, counts=consensus_count)
+
+    # 欠发回补：仅当主池去重后仍不足 min_fill_k 时，从回补池继续轮转补足至 min(top_k, min_fill_k)。
+    if backfill_results and min_fill_k is not None:
+        fill_target = min(top_k, min_fill_k)
+        if len(delivered) < fill_target:
+            bf_streams, bf_consensus = _build_streams(backfill_results)
+            bf_cursors = [0 for _ in bf_streams]
+            _run_round_robin(bf_streams, bf_cursors, cap=fill_target, counts=bf_consensus)
 
     result: list[dict[str, Any]] = []
     for identity, row in delivered.items():

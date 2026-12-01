@@ -251,18 +251,18 @@ async def test_plan_decompose_provider_failure_or_malformed_output_raises_50003(
 
 
 def test_system_prompt_is_universal_and_mentions_core_rules() -> None:
-    """系统提示词必须包含通用拆解、direct 可选改写与二元对比防拆碎规则，且不夹带任何特定语料词汇。"""
+    """系统提示词必须包含通用拆解、direct 可选改写、实体轴对比、前置锚点保留与防语料泄露规则。"""
 
     assert "no_content" in _SYSTEM_PROMPT
     assert "direct" in _SYSTEM_PROMPT
     assert "decompose" in _SYSTEM_PROMPT
     assert "rewritten_query" in _SYSTEM_PROMPT
     assert "10~25" in _SYSTEM_PROMPT
-    for keyword in ("区别", "对比", "兼容"):
+    for keyword in ("区别", "对比", "兼容", "按实体", "属性维度", "前置"):
         assert keyword in _SYSTEM_PROMPT
     for pronoun in ("它", "前者", "两者"):
         assert pronoun in _SYSTEM_PROMPT
-    for forbidden in ("星云", "XR-", "E1025", "Nebula", "Aero"):
+    for forbidden in ("星云", "星穹", "XR-", "NG-", "E1025", "ALM-", "CAB-", "Nebula", "Aero"):
         assert forbidden not in _SYSTEM_PROMPT
 
 
