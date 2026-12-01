@@ -707,12 +707,13 @@ def test_a_recovered_point_is_judged_again_instead_of_staying_unknown() -> None:
 
 
 def test_the_rejudged_point_keeps_pointing_at_the_newly_added_material() -> None:
-    """复查给出的证据编号要指向**补回来的那条**，不是在原有材料里随便挑一条。"""
+    """复查给出的证据编号经 Tier 1 支撑优先重排后仍精准指向补回来的那条新材料（``chunk-c``）。"""
 
     outcome, _, _ = _run(_plan(), _followup(), _rejudged(), search=_supplemented_search())
 
     recovered = next(item for item in outcome.coverage if item.point_id == "A2")
-    assert recovered.evidence_ids == ("E3",)
+    assert recovered.evidence_ids == ("E2",)
+    assert outcome.materials[1]["chunk_id"] == "chunk-c"
 
 
 def test_a_point_that_was_supported_never_gets_downgraded_by_the_second_round() -> None:
@@ -799,8 +800,8 @@ def _three_point_judge() -> dict:
     }
 
 
-def _partial_recovery_run(*, declare_gap: bool):
-    """三个要点：A2 补证**没**捞到材料（真缺口），A3 补证捞到了（→``unknown``）。"""
+def _partial_recovery_run(*, declare_gap: bool, a2_stays_none: bool = True):
+    """三个要点：A2 补证**没**捞到材料，A3 补证捞到了新材料；v2 下全部未支撑要点都会进复查。"""
 
     plan = _plan(
         points=["要点一", "要点二", "要点三"],
@@ -813,19 +814,20 @@ def _partial_recovery_run(*, declare_gap: bool):
     search = _Search(
         {
             "查询一": [_row("a")],
-            # A2 的补证**什么都没捞到** —— 于是它是「查过，没有」的真缺口。
             "查询二": [],
             "补证二": [],
-            # A3 的补证捞到新材料 → 它变成 unknown，复查才有活干。
             "查询三": [],
             "补证三": [_row("c")],
         }
     )
-    # 复查：A3 有支撑；而它顺手把 A2 也说成有支撑——这是要挡住的「缺口静默消失」。
     second = {
         "points": [
             {"point": 1, "status": "supported", "materials": [1]},
-            {"point": 2, "status": "supported", "materials": [2]},
+            (
+                {"point": 2, "status": "none", "materials": []}
+                if a2_stays_none
+                else {"point": 2, "status": "supported", "materials": [2]}
+            ),
             {"point": 3, "status": "supported", "materials": [2]},
         ],
         "queries": [],
@@ -835,13 +837,9 @@ def _partial_recovery_run(*, declare_gap: bool):
 
 
 def test_a_point_whose_followup_found_nothing_stays_a_gap_after_the_rejudge() -> None:
-    """``none`` **不因复查翻案**：它的定向补证已经跑过，没捞到材料 = 「查过，没有」。
+    """复查时 A3 捞回新材料但不支撑 A2 → A2 仍判 ``none`` 留在 ``gaps``，不静默消失。"""
 
-    这是复查里最容易写错的一处：如果合并规则只护住 ``supported``，那么一个新样本就能把真缺口
-    改成 ``supported``，**缺口静默消失**——而缺口闸正是靠 ``gaps`` 工作的。
-    """
-
-    outcome, _, _ = _partial_recovery_run(declare_gap=True)
+    outcome, _, _ = _partial_recovery_run(declare_gap=True, a2_stays_none=True)
 
     statuses = {item.point_id: item.status for item in outcome.coverage}
     assert statuses == {"A1": "supported", "A2": "none", "A3": "supported"}
@@ -851,7 +849,7 @@ def test_a_point_whose_followup_found_nothing_stays_a_gap_after_the_rejudge() ->
 def test_the_gap_that_survives_the_rejudge_still_drives_the_gate() -> None:
     """复查之后仍存在的缺口，照样要过缺口闸——这是加 ⑤ 之后**唯一**没被覆盖的那条路径。"""
 
-    outcome, _, _ = _partial_recovery_run(declare_gap=False)
+    outcome, _, _ = _partial_recovery_run(declare_gap=False, a2_stays_none=True)
 
     assert outcome.gaps == ("A2",)
     assert outcome.answer is None

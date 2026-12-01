@@ -485,7 +485,7 @@ _Avoid_: 轻量图谱（那是已撤销的节级关系边）, 结构图, 章节�
 _Avoid_: 证据编排, Evidence Pack, evidence_pack（对外文案里）
 
 **受控 Research**：
-叠加在检索内核之上的延伸能力：把一次查询拆成多跳、逐步补证，有三个角色（Planner / Decider / Finalizer）。它是能力叠加，不是与索引链路、检索链路并列的第三条主链路。它跑的是**检索内核**（召回 → 融合 → 重排 → TopK → 折叠；改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)），生成边界见「引用块」。
+叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)、[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md)），生成边界见「引用块」。
 _Avoid_: Agentic RAG, 多跳检索, 深度研究
 
 **引用指针（reference pointer，历史片型）**：
@@ -497,7 +497,7 @@ _Avoid_: Agentic RAG, 多跳检索, 深度研究
 _Avoid_: 路标片, 指针片（口语）
 
 **引用块（citation block）**：
-受控 Research 生成的**唯一**产物：一段文本 + 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源）任一不过就 `answer = null`，材料照给（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。编号按要点顺序分配、同一次调用内稳定，调用方可以直接在自己的答复里引用「E3」。
+受控 Research 生成的**唯一**产物：一段文本（单块 ≤200 字，支持多条件汇总与基于材料原文的数值推导）+ 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源且不单边裁决）与缺口闸任一不过或结构拒答时均干净落回 `answer = null`，材料照给（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。编号按支撑优先重排后的最终材料顺序分配、同一次调用内与 `coverage` 严格一致，调用方可以直接在自己的答复里引用「E3」。
 _Avoid_: 证据块, 答案片段, 引用片段, Evidence Pack
 
 **停止原因（stop_reason）**：
@@ -510,7 +510,7 @@ Research 响应 `metadata.evidence_state` 里的三态完整度：`complete`（�
 _Avoid_: completeness（旧编排块的字段名，已随撤销消失）, 覆盖度（那是 `coverage` 的事，与这里的三态完整度不是同一个词）, 置信度, 自评得分
 
 **覆盖判定（coverage）**：
-Research 响应 `coverage` 里的**逐要点**结论（票 #164，落地 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策三）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到了材料但状态机不回头复判，所以「它支不支持」没有人回答过）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（分解那次调用的输入里只有问题），所以「材料里没有的东西」在这里有位置；`evidence_state` 的基准是材料侧的核心片。两者答的不是同一个问题：一个说「材料里到底有没有」，一个说「这次答得够不够」。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
+Research 响应 `coverage` 里的**逐要点**结论（票 #164 / #269，落地 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策三及其 v2 修订）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号，内部另提炼精简 `extracted_fact` 供下游多跳桥接）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到新材料后尚未完成复查）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（规划输入只含问题与可选中性知识库语境，不含任何检索材料），补证捞回新材料后会重评全部未支撑要点（对已 `supported` 保持单调）；`evidence_state` 的基准是材料侧的核心片。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
 _Avoid_: 完整度自评, 覆盖率（评测侧的口径）, confidence
 
 **sub_search_degraded_reasons**：

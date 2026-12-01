@@ -82,12 +82,33 @@ GAP_DECLARATION: Final[str] = "材料不足"
 
 #: 最终材料进提示词的字符预算。它**不是**六条硬上限之一：材料可以截断（成本），交回给
 #: 调用方的材料不许截断（``materials`` 里逐字完整）。
-MAX_FINALIZER_MATERIAL_CHARS: Final[int] = 12000
+MAX_FINALIZER_MATERIAL_CHARS: Final[int] = 22000
+MAX_FINALIZER_ITEM_CHARS: Final[int] = 2000
 MAX_FINALIZER_QUERY_CHARS: Final[int] = 500
 
-#: 裁决词表：出现它们意味着这块在替用户决定「哪一份更权威」。只在**多来源**块上判——
-#: 单来源材料里「以银行实际到账时间为准」是原文措辞，不是裁决。
-_ADJUDICATION_MARKERS: Final[tuple[str, ...]] = ("更权威", "更为权威", "为准", "采信")
+#: 裁决短语与正则（#269 校准）：只在**多来源**块上判，精确拦截对文档/来源/版本的单边裁决
+#: （如「以《退款政策》为准」「应以新版文档为准」「更权威」「建议采信」），不误杀业务原文里的
+#: 正常表述（如「以银行实际到账时间为准」「以实际签收时间为准」）。
+_ADJUDICATION_PHRASES: Final[tuple[str, ...]] = (
+    "更权威",
+    "更为权威",
+    "建议采信",
+    "优先采信",
+    "应当采信",
+    "应采信",
+    "采信前者",
+    "采信后者",
+)
+_ADJUDICATION_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
+    re.compile(r"(?:应|应当|建议|优先)?以《[^》]{1,40}》为准"),
+    re.compile(r"(?:应|应当|建议|优先)以[^\n。；，]{1,24}为准"),
+    re.compile(
+        r"以[^\n。；，]{0,16}(?:文档|政策|手册|规范|指南|公告|版本|前者|后者|该来源|此来源|来源\s*[一二两12]|E\d+)[^\n。；，]{0,8}为准"
+    ),
+    re.compile(
+        r"采信(?:《[^》]{1,40}》|[^\n。；，]{1,16}(?:文档|政策|手册|规范|指南|公告|版本|说法|来源))"
+    ),
+)
 
 #: 内部标识的通用形状（切片 / 节 / 文档 id）：模型自己编一个也得被拦住，所以除了逐条比对
 #: 材料池里的 id，还要认这个前缀形状。
@@ -218,25 +239,48 @@ def evidence_state_of(
 
 
 def build_finalizer_prompt(
-    *, query: str, materials: Sequence[Mapping[str, Any]], uncovered: Sequence[str] = ()
+    *,
+    query: str,
+    materials: Sequence[Mapping[str, Any]],
+    uncovered: Sequence[str] = (),
+    priority_count: int = 0,
 ) -> str:
     """Finalizer 的用户消息：问题 + 最终材料池（序号即引用下标）+ 缺口要点（若有）。
 
     材料**带序号、不带任何 id**：模型唯一的指针是「第几条」。正文按预算截断，但截断只
     影响这一次提示词，交回给调用方的材料逐字完整（「成本可以截断，材料不许截断」）。
 
+    当总字数超出 :data:`MAX_FINALIZER_MATERIAL_CHARS` 时，优先完整保住前 ``priority_count`` 条
+    （已确认支撑的核心证据 Tier 1），其余候选按 :data:`MAX_FINALIZER_ITEM_CHARS` 弹性截断，
+    避免长材料将核心证据尾截断（#269）。
+
     ``uncovered`` 是**判定为缺口**的那些要点的正文（上游的覆盖判定给的）。把它们点名写进
     提示词，是为了让「有 gap 就必须声明不足」这条闸门有对应的指令——只有校验没有指令，
     等于让人猜一条不写在纸上的规矩。
     """
 
-    lines: list[str] = []
+    total_chars = sum(len(str(row.get("content") or "")) for row in materials)
+    clamped_priority = max(0, min(priority_count, len(materials)))
+    tier1_chars = sum(len(str(row.get("content") or "")) for row in materials[:clamped_priority])
     budget = MAX_FINALIZER_MATERIAL_CHARS
+
+    lines: list[str] = []
     for index, row in enumerate(materials, start=1):
         if budget <= 0:
             break
         content = str(row.get("content") or "")
-        excerpt = content[:budget]
+        if total_chars <= MAX_FINALIZER_MATERIAL_CHARS:
+            item_limit = budget
+        elif index <= clamped_priority:
+            if tier1_chars <= MAX_FINALIZER_MATERIAL_CHARS:
+                item_limit = budget
+            else:
+                item_limit = min(
+                    budget, max(1000, MAX_FINALIZER_MATERIAL_CHARS // max(1, clamped_priority))
+                )
+        else:
+            item_limit = min(budget, MAX_FINALIZER_ITEM_CHARS)
+        excerpt = content[:item_limit]
         budget -= len(excerpt)
         title = str(row.get("title") or "")
         heading = str(row.get("heading_path") or "")
@@ -257,8 +301,8 @@ def build_finalizer_prompt(
 
 FINALIZER_SYSTEM: Final[str] = (
     "你在为一次知识库检索写引用块。给定用户的问题与最终材料（每条带序号），"
-    "针对问题需要的每个要点写一块：文本一句不超过 60 字的中文，只陈述材料里写明的事实；"
-    "再给出状态与材料序号。"
+    "针对问题需要的每个要点写一块：文本不超过 200 字的中文（支持多条件对比、步骤汇总或基于材料原文的数值推导），"
+    "只陈述材料里写明的事实；再给出状态与材料序号。"
     "状态 supported = 材料直接回答了这一点，此时**必须**至少给一条核心片 primary；"
     "状态 insufficient = 材料不足（没有材料能回答这一点），此时 primary 与 supporting 都留空，"
     "文本要明说「未找到」或「材料不足」。"
@@ -269,7 +313,7 @@ FINALIZER_SYSTEM: Final[str] = (
     "文本里写明「材料不足」——**不许**用你自己的知识把这些缺口补成 supported。"
     "两份文档对同一事实说法不一致时：拆成两块，各自只引用自己那份来源；如果你无法拆分，"
     "就把该块的 conflict 标为 true（后端会因此不生成答案、把材料交回调用方）。"
-    "**绝不**自己裁决哪一份更权威——不要写「以…为准」「更权威」「建议采信」这类判断。"
+    "**绝不**自己裁决哪一份更权威——不要写「以《某文档》为准」「应以…为准」「更权威」「建议采信」这类判断。"
 )
 
 
@@ -387,7 +431,9 @@ def _document_of(row: Mapping[str, Any]) -> str:
 def _adjudicates(text: str) -> bool:
     """这块文本有没有替用户裁决「哪一份更权威」。"""
 
-    return any(marker in text for marker in _ADJUDICATION_MARKERS)
+    if any(phrase in text for phrase in _ADJUDICATION_PHRASES):
+        return True
+    return any(pattern.search(text) is not None for pattern in _ADJUDICATION_PATTERNS)
 
 
 def _scan_answer(

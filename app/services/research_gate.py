@@ -77,9 +77,10 @@ ADR-0026「影响范围」把这条钉死：一次 Research = 一个 ``log_id`` 
 
 from __future__ import annotations
 
+import asyncio
 import time
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -97,11 +98,12 @@ from app.services import result_collapse
 from app.services.data_scope import ensure_kb_scope
 from app.services.knowledge_base_access import ensure_visible
 from app.services.profile_policy import resolve_retrieval_options
+from app.services.query.context import format_kb_context
 from app.services.query_content import ensure_query_has_content
 from app.services.quota_gate import llm_quota, rerank_quota
 from app.services.rerank_gate import degrade_rerank_if_exhausted
 from app.services.research import Clock, LLMFactory, SearchCallable, run_research
-from app.services.research_limits import PLAN_NAME
+from app.services.research_limits import DEFAULT_RESEARCH_LIMITS, PLAN_NAME, ResearchLimits
 from app.services.retrieval.kernel import retrieve_kernel
 from app.services.retrieval_options import (
     RetrievalOptions,
@@ -126,6 +128,55 @@ from app.services.trace_identity import (
     trace_id_for,
 )
 from app.utils.id_generator import new_retrieval_log_id
+
+
+class _LockedAsyncSession:
+    """串行化共享 ``AsyncSession`` 的并发读调用，避免 ``asyncio.gather`` 触发连接竞争。
+
+    仅锁住 ``execute`` / ``scalar`` / ``scalars`` / ``get`` 四个异步数据库读方法，
+    让 Embedding、Elasticsearch 与 Rerank 网络 I/O 完全在锁外并行执行，同时保留调用方
+    原有事务与测试替身会话的兼容性。
+
+    当底层会话处于真实事务且支持 ``begin_nested()``（PostgreSQL SAVEPOINT）时，每次受保护的
+    数据库调用包裹在独立 savepoint 内，防止单条子查询的 SQL 错误将共享事务置入中止态
+    （``InFailedSQLTransactionError``）而污染同批兄弟子查询。
+    """
+
+    def __init__(self, session: AsyncSession, lock: asyncio.Lock) -> None:
+        self._session = session
+        self._lock = lock
+
+    def _supports_savepoint(self) -> bool:
+        return callable(getattr(self._session, "begin_nested", None))
+
+    async def _run_guarded(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        async with self._lock:
+            method = getattr(self._session, method_name)
+            if self._supports_savepoint():
+                async with self._session.begin_nested():
+                    return await method(*args, **kwargs)
+            return await method(*args, **kwargs)
+
+    async def execute(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_guarded("execute", *args, **kwargs)
+
+    async def scalar(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_guarded("scalar", *args, **kwargs)
+
+    async def scalars(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_guarded("scalars", *args, **kwargs)
+
+    async def get(self, *args: Any, **kwargs: Any) -> Any:
+        return await self._run_guarded("get", *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
+def _wrap_locked_session(db: AsyncSession) -> AsyncSession:
+    if isinstance(db, _LockedAsyncSession):
+        return db
+    return cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
 
 
 def ensure_research_allowed(*, policy: KeyPolicySnapshot, plan: PlanSpec) -> None:
@@ -239,6 +290,112 @@ def build_kernel_search(
     return search
 
 
+async def research_retrieve(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    kb_ids: list[str],
+    query: str,
+    options: RetrievalOptions,
+    limits: ResearchLimits | None = None,
+    search: SearchCallable | None = None,
+    llm_factory: LLMFactory | None = None,
+    clock: Clock | None = None,
+    on_rerank: Callable[[], None] | None = None,
+    write_trace: bool = False,
+    kb_context: str | None = None,
+    tenant_policy: Mapping[str, Any] | None = None,
+) -> ResearchData:
+    """无 KeyContext 的受控 Research v2 组合根（供评测 runner 与 ``gated_research`` 共用）。
+
+    * 校验知识库可见性并提取中性 ``kb_context``（名称 + 描述），绝不向规划器透传材料正文；
+    * 用共享异步读锁 :class:`_LockedAsyncSession` 包裹并发子查询使用的 ``AsyncSession``，
+      确保 Embedding / ES / Rerank 全程并发而 PG 回表零连接竞态；
+    * ``write_trace=False``（默认）：跳过归属索引写入，适用于离线/在线评测热路径（#270）；
+    * ``write_trace=True``：在状态机结束后写唯一一行归属索引（一次 Research 一行）。
+    """
+
+    visible_kbs = [await ensure_visible(db, tenant_id=tenant_id, kb_id=kb_id) for kb_id in kb_ids]
+    resolved_kb_context = (
+        kb_context.strip() or None if kb_context is not None else format_kb_context(visible_kbs)
+    )
+    effective_limits = limits if limits is not None else DEFAULT_RESEARCH_LIMITS
+
+    # 身份先于旁路：``log_id`` / ``trace_id`` 在任何一次写库尝试之前就有值。
+    log_id = new_retrieval_log_id()
+    trace_id = trace_id_for(log_id)
+
+    sub_search_degraded: list[str] = []
+    rerank_count = 0
+
+    def _count_rerank() -> None:
+        nonlocal rerank_count
+        rerank_count += 1
+        if on_rerank is not None:
+            on_rerank()
+
+    locked_db = _wrap_locked_session(db)
+    outcome = await run_research(
+        query=query,
+        tenant_id=tenant_id,
+        search=search
+        or build_kernel_search(
+            locked_db,
+            tenant_id=tenant_id,
+            kb_ids=list(kb_ids),
+            options=options,
+            on_degraded=sub_search_degraded.append,
+            on_rerank=_count_rerank,
+        ),
+        llm_factory=llm_factory,
+        sub_search_degraded=sub_search_degraded,
+        clock=clock,
+        limits=effective_limits,
+        kb_context=resolved_kb_context,
+    )
+
+    if write_trace:
+        generations = await delivered_generations(db, outcome.materials, tenant_id=tenant_id)
+        missing_generation_documents = await missing_generation_count(
+            db,
+            tenant_id=tenant_id,
+            kb_ids=kb_ids,
+            delivered_count=len(outcome.materials),
+            top_k=options.top_k,
+            empty_reason=None,
+        )
+        await record_retrieval_trace(
+            log_id=log_id,
+            trace_id=trace_id,
+            tenant_id=tenant_id,
+            key_id=current_key_id(),
+            endpoint=ENDPOINT_RESEARCH,
+            code=0,
+            meter_rr=rerank_count,
+            meter_llm=outcome.model_calls,
+            kb_ids=list(kb_ids),
+            index_generations=generations,
+            doc_versions=delivered_doc_versions(outcome.materials),
+            chunk_ids=delivered_chunk_ids(outcome.materials),
+            missing_generation_documents=missing_generation_documents,
+            top_k=options.top_k,
+            latency_ms=outcome.duration_ms,
+            degraded_reason=_degraded_reason_of(outcome),
+            empty_reason=None,
+        )
+
+    return ResearchData.model_validate(
+        payload_of(
+            query=query,
+            kb_ids=kb_ids,
+            outcome=outcome,
+            plan_name=PLAN_NAME,
+            trace_id=trace_id,
+            tenant_policy=tenant_policy,
+        )
+    )
+
+
 async def gated_research(
     db: AsyncSession,
     *,
@@ -342,113 +499,47 @@ async def _gated_research(
     # 第 5.5 步：重排额度用尽 → 子检索跳过重排 + 记原因，整单照跑（ADR-0032）。
     # 「一次可选优化没额度」不该让一次 30 秒的 Research 白等之后失败。
     options = await degrade_rerank_if_exhausted(options, key)
-    for kb_id in kb_ids:
-        # 可见性守卫（缺失 / 跨租户 / 不在 Key 的数据范围 → 20008）；返回值不承载版本信息，
-        # 库级版本层删除后也没有别的值要读。
-        await ensure_visible(db, tenant_id=key.tenant_id, kb_id=kb_id)
-    # 第 7 步：身份先于旁路。``log_id`` / ``trace_id`` 在任何一次写库尝试之前就有值：
-    # 那一次写入是旁路（失败只留 warning），而响应里的 ``trace_id`` 是契约的一部分。
-    log_id = new_retrieval_log_id()
-    trace_id = trace_id_for(log_id)
 
-    # 第 8 步：状态机。检索内核按「一次子查询一次」注入，两个模型角色同理；子检索的降级
-    # 原因经由同一个列表回到这里（它既要进响应，也要进那唯一一行归属索引）。
     limits = research_limits_of(key.policy)
-    sub_search_degraded: list[str] = []
-    rerank_count = 0
-
-    def _count_rerank() -> None:
-        nonlocal rerank_count
-        rerank_count += 1
-
-    outcome = await run_research(
-        query=query,
-        tenant_id=key.tenant_id,
-        search=search
-        or build_kernel_search(
-            db,
-            tenant_id=key.tenant_id,
-            kb_ids=list(kb_ids),
-            options=options,
-            on_degraded=sub_search_degraded.append,
-            on_rerank=_count_rerank,
-        ),
-        llm_factory=llm_factory,
-        sub_search_degraded=sub_search_degraded,
-        clock=clock,
-        limits=limits,
-    )
-
-    # 第 9 步：归属索引——**一次 Research 一行**。放在这里而不是更早，是因为它要记「这一
-    # 次的结局」；而 ``trace_id`` 早在第 7 步就派生好了，所以这次写入失败不影响响应。
-    # 耗时用状态机自己那份（``duration_ms``）：库里那一行与回给调用方的那个数字必须同一个。
-    #
-    # 映射取自**最终证据**那一批交付单元（三列严格同源）：代从 ``documents`` 的当前代指针
-    # 读（关键词路没有代这一维，两路形状必须一致）；子检索各自命中的代不在这里记——
-    # 它们不单独成行。Research 不产出 ``empty_reason``，所以「结果不足」只看材料条数。
-    generations = await delivered_generations(db, outcome.materials, tenant_id=key.tenant_id)
-    missing_generation_documents = await missing_generation_count(
-        db,
-        tenant_id=key.tenant_id,
-        kb_ids=kb_ids,
-        delivered_count=len(outcome.materials),
-        top_k=options.top_k,
-        empty_reason=None,
-    )
-    await record_retrieval_trace(
-        log_id=log_id,
-        trace_id=trace_id,
-        tenant_id=key.tenant_id,
-        # 第 14 步（#200）：这一行同时是账——端点是 research，码是成功，
-        # 三本账按**实际发生**记：重排每真跑一次算一次，大模型调用就是状态机报的
-        # ``model_calls``；r 账不记（Research 不走 retrieve 那本账，见 ADR-0032）。
-        key_id=current_key_id(),
-        endpoint=ENDPOINT_RESEARCH,
-        code=0,
-        meter_rr=rerank_count,
-        meter_llm=outcome.model_calls,
-        kb_ids=list(kb_ids),
-        index_generations=generations,
-        # 一次 Research = 一行归属索引（ADR-0028）：稿号同样取**最终证据**那些单元上的
-        # 真实列（#179）。
-        doc_versions=delivered_doc_versions(outcome.materials),
-        chunk_ids=delivered_chunk_ids(outcome.materials),
-        missing_generation_documents=missing_generation_documents,
-        top_k=options.top_k,
-        latency_ms=outcome.duration_ms,
-        degraded_reason=_degraded_reason_of(outcome),
-        empty_reason=None,
-    )
-
-    # 第 10 步：响应成形。材料按交付单元的契约校验（形状与 ``/rag/retrieve`` 同一个值对象），
-    # 校验不过就不是一次成功调用——与检索侧「响应不成立就不算成功」同一条。
     base_tenant_policy = tenant_policy_echo(options, kb_count=len(kb_ids))
     research_tenant_policy = (
         {**base_tenant_policy, "research_limits": limits.as_dict()}
         if base_tenant_policy is not None
         else {"research_limits": limits.as_dict()}
     )
-    data = ResearchData.model_validate(
-        payload_of(
-            query=query,
-            kb_ids=kb_ids,
-            outcome=outcome,
-            plan_name=PLAN_NAME,
-            trace_id=trace_id,
-            tenant_policy=research_tenant_policy,
-        )
+
+    rerank_count = 0
+
+    def _count_rerank() -> None:
+        nonlocal rerank_count
+        rerank_count += 1
+
+    # 第 6~10 步：可见性校验 + 中性语境 + 共享会话读锁 + 状态机 + 单行归属索引 + 响应成形。
+    data = await research_retrieve(
+        db,
+        tenant_id=key.tenant_id,
+        kb_ids=list(kb_ids),
+        query=query,
+        options=options,
+        limits=limits,
+        search=search,
+        llm_factory=llm_factory,
+        clock=clock,
+        on_rerank=_count_rerank,
+        write_trace=True,
+        tenant_policy=research_tenant_policy,
     )
+
     # 第 11 步：成功之后才记账，两级各一次。这是整次调用**唯一**的记账点：第 8 步那条
-    # 内核被调了 1~5 次，但它碰不到这本账；被拒绝、失败或响应校验不过的调用都走不到这里。
-    # llm 账按**实际发生**记 N（``model_calls``），不再额外 +1——「实际发生几次就记几次」
-    # 是契约本身（ADR-0032），多记一次就把 Research 的成本凭空抬高了一截。
+    # 内核被调了多次，但它碰不到这本账；被拒绝、失败或响应校验不过的调用都走不到这里。
+    # llm 账按**实际发生**记 N（``model_calls``），不再额外 +1（ADR-0032）。
     llm = llm_quota(
         policy=key.policy,
         plan=key.plan,
         tenant_id=key.tenant_id,
         key_id=key.key_id,
     )
-    await llm.record_n(outcome.model_calls)
+    await llm.record_n(data.metadata.model_calls)
     # 重排账同样按实际发生记：子检索每真跑一次重排，观察点就 +1（全 0 时账本 no-op）。
     await rerank_quota(
         policy=key.policy,
@@ -471,4 +562,10 @@ def _degraded_reason_of(outcome: Any) -> str | None:
     return None
 
 
-__all__ = ["build_kernel_search", "ensure_research_allowed", "gated_research"]
+__all__ = [
+    "_LockedAsyncSession",
+    "build_kernel_search",
+    "ensure_research_allowed",
+    "gated_research",
+    "research_retrieve",
+]
