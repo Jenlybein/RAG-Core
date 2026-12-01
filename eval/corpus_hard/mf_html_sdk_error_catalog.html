@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>NebulaCloud SDK 错误码目录与重试退避指引</title>
+  <style>body { font-family: sans-serif; }</style>
+</head>
+<body>
+  <h1>NebulaCloud SDK 错误码目录与重试退避指引</h1>
+  <p>本规范适用于星穹云控平台（NebulaCloud v4.0–v4.3）官方 Python、Go 与 Java SDK，覆盖 OpenAPI 网关（nebula-apigw）与边缘控制面（nebula-ctrl）返回的 5 位数字业务错误码、是否允许自动重试、幂等键约束以及全抖动指数退避实现细则。</p>
+
+  <h2>一、错误码分段编码规范</h2>
+  <p>所有同步接口在异常时均返回统一 JSON 信封，包含 <code>code</code>、<code>message</code>、<code>request_id</code> 与 <code>retryable</code> 字段，按首位与次位划分为四个错误域：</p>
+  <ul>
+    <li><strong>40xxx 客户端鉴权与参数域</strong>：请求签名错误、Token 过期、租户冻结或资源不存在，除 <code>40102</code>（刷新凭证后重放）与 <code>40904</code>（重新拉取版本号合并）外严禁盲目重试。</li>
+    <li><strong>42xxx 频控与配额保护域</strong>：触发租户令牌桶突发上限或日调用配额耗尽，必须读取响应头 <code>Retry-After</code> 并执行退避降速。</li>
+    <li><strong>50xxx 云控服务端瞬态域</strong>：控制面过载、索引重建切换或下游 RPC 超时，属于可安全重试错误，写接口须携带 <code>X-Idempotency-Key</code>。</li>
+    <li><strong>53xxx 边缘网关通道域</strong>：指向具体工业网关（NG-410 至 NG-520）的离线、隧道断开或固件校验失败异常。</li>
+  </ul>
+
+  <h2>二、全量 SDK 核心错误码与重试策略表</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>错误码</th>
+        <th>错误标识</th>
+        <th>HTTP状态</th>
+        <th>所属模块</th>
+        <th>允许自动重试</th>
+        <th>推荐处理与排障动作</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>40001</td><td>InvalidSignature</td><td>401</td><td>nebula-apigw</td><td>否</td><td>核对HMAC-SHA256签名串与客户端NTP时钟偏差(须&lt;300s)</td></tr>
+      <tr><td>40102</td><td>TokenExpired</td><td>401</td><td>nebula-iam</td><td>刷新后1次</td><td>调用/v4/auth/refresh换取新JWT后重放原请求</td></tr>
+      <tr><td>40305</td><td>TenantFrozen</td><td>403</td><td>nebula-iam</td><td>否</td><td>租户因逾期超30天或合规风控被冻结，联系商务与SRE核查</td></tr>
+      <tr><td>40410</td><td>DeviceNotFound</td><td>404</td><td>nebula-ctrl</td><td>否</td><td>核验网关SN与当前Tenant-ID归属关系，确认未解绑或迁区</td></tr>
+      <tr><td>40904</td><td>ConfigVersionConflict</td><td>409</td><td>nebula-ctrl</td><td>合并后重试</td><td>乐观锁版本号冲突，重新GET最新revision再执行PATCH</td></tr>
+      <tr><td>42901</td><td>QpsBurstExceeded</td><td>429</td><td>nebula-apigw</td><td>是(按退避)</td><td>严格遵循Retry-After响应头并开启SDK令牌桶限速</td></tr>
+      <tr><td>42902</td><td>DailyQuotaExhausted</td><td>429</td><td>nebula-apigw</td><td>否(次日重置)</td><td>当日配额耗尽，仅允许降级批处理或申请临时配额扩容</td></tr>
+      <tr><td>50011</td><td>ControlPlaneOverload</td><td>503</td><td>nebula-ctrl</td><td>是(最多5次)</td><td>控制面触发自适应过载保护，按Full Jitter指数退避</td></tr>
+      <tr><td>50302</td><td>SearchIndexRebuilding</td><td>503</td><td>nebula-search</td><td>是(最多3次)</td><td>索引蓝绿代际切换中，间隔1s-3s后重试检索请求</td></tr>
+      <tr><td>50408</td><td>EdgeRpcTimeout</td><td>504</td><td>nebula-ctrl</td><td>是(带幂等键)</td><td>边缘指令15s未回执，携带原X-Idempotency-Key安全重发</td></tr>
+      <tr><td>53001</td><td>GatewayOffline</td><td>502</td><td>nebula-ingest</td><td>否(改异步)</td><td>目标NG系列网关离线，改投离线指令队列(最长缓存72h)</td></tr>
+      <tr><td>53014</td><td>FirmwareHashMismatch</td><td>422</td><td>nebula-ota</td><td>否</td><td>固件SHA-256摘要或SM2签名不匹配，禁止重试并核查镜像源</td></tr>
+    </tbody>
+  </table>
+
+  <h2>三、指数退避、全抖动与幂等键实现规范</h2>
+  <h3>3.1 Full Jitter 退避参数基线</h3>
+  <p>为避免大规模网关重连或控制面抖动引发「惊群重试风暴」，所有官方与自研客户端必须采用带全抖动（Full Jitter）的截断指数退避策略，严禁使用固定间隔死循环重试：</p>
+  <ol>
+    <li>基础参数基线：<code>base_ms = 200</code>、<code>cap_ms = 15000</code>、<code>max_attempts = 5</code>。</li>
+    <li>若响应头包含 <code>Retry-After</code>，以 <code>max(retry_after_ms, jitter_delay_ms)</code> 作为实际等待时长。</li>
+    <li>写操作幂等保障：
+      <ul>
+        <li>所有 <code>POST</code>/<code>PUT</code>/<code>PATCH</code> 控制指令须注入 UUIDv4 格式的 <code>X-Idempotency-Key</code>。</li>
+        <li>服务端幂等缓存 TTL 为 24 小时；相同键携带不同请求体将直接返回 <code>40904</code> 拒绝。</li>
+      </ul>
+    </li>
+  </ol>
+
+  <h3>3.2 参考退避实现片段</h3>
+  <pre><code class="language-python">import random
+
+def compute_backoff_ms(attempt: int, base_ms: int = 200, cap_ms: int = 15000) -> int:
+    # Full Jitter: 在 [0, min(cap, base * 2^attempt)] 内均匀随机取样
+    ceiling = min(cap_ms, base_ms * (2 ** max(0, attempt)))
+    return random.randint(0, ceiling)
+</code></pre>
+</body>
+</html>

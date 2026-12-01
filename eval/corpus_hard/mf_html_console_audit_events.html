@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>管理台审计事件类型字典与 SIEM 投递格式</title>
+</head>
+<body>
+  <h1>管理台审计事件类型字典与 SIEM 投递格式</h1>
+  <p>星穹云控平台（NebulaCloud v4.0–v4.3）审计子系统全量记录租户控制台操作、OpenAPI 写调用、RBAC 权限变更、密钥轮换、网关远程维护会话及容灾切换动作，满足等保三级（MLPS 2.0）与金融行业不可篡改留痕合规要求。</p>
+
+  <h2>一、审计采集范围与不可篡改留存策略</h2>
+  <ul>
+    <li><strong>标准企业版</strong>：审计事件热存 180 天（支持管理台毫秒级检索），冷归档至对象存储留存 3 年。</li>
+    <li><strong>金融政企版与等保三级合规包</strong>：强制开启对象存储 WORM（Write-Once-Read-Many）不可篡改锁定 180 天，冷归档留存延长至 <strong>5 年</strong>，并按小时生成 SHA-256 哈希链摘要供第三方司法与合规验真。</li>
+    <li><strong>脱敏与隐私红线</strong>：审计载荷自动掩码所有 Bearer Token、API Secret、数据库口令及 Webhook 签名密钥，仅记录密钥指纹前 8 位（<code>key_fingerprint</code>）。</li>
+  </ul>
+
+  <h2>二、核心审计事件类型字典表</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>事件类型(event_type)</th>
+        <th>归属模块</th>
+        <th>风险等级</th>
+        <th>必选核心字段</th>
+        <th>实时安全告警</th>
+        <th>等保合规映射</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>iam.user.login_failed</td><td>nebula-iam</td><td>中危</td><td>actor_id, src_ip, reason</td><td>5分钟超5次触发</td><td>身份鉴别-防暴力破解</td></tr>
+      <tr><td>iam.role.policy_updated</td><td>nebula-iam</td><td>高危</td><td>role_id, diff_before, diff_after</td><td>立即告警</td><td>访问控制-权限变更留痕</td></tr>
+      <tr><td>iam.apikey.rotated</td><td>nebula-iam</td><td>高危</td><td>key_id, old_fp, new_fp, grace_h</td><td>通知安全管理员</td><td>密钥生命周期管理</td></tr>
+      <tr><td>iam.mfa.disabled</td><td>nebula-iam</td><td>危急</td><td>target_user, approver_id</td><td>立即电话告警</td><td>强双因素认证保护</td></tr>
+      <tr><td>device.firmware.rollback</td><td>nebula-ota</td><td>高危</td><td>batch_id, from_ver, to_ver, count</td><td>立即告警</td><td>边缘变更可追溯</td></tr>
+      <tr><td>device.ssh.session_opened</td><td>nebula-ctrl</td><td>危急</td><td>device_sn, operator, ticket_id</td><td>立即告警+录屏</td><td>特权运维审计</td></tr>
+      <tr><td>device.config.pushed</td><td>nebula-ctrl</td><td>中危</td><td>device_sn, revision, checksum</td><td>高危参数触发</td><td>配置基线一致性</td></tr>
+      <tr><td>tenant.quota.override</td><td>nebula-apigw</td><td>中危</td><td>tenant_id, route, ttl_hours</td><td>通知SRE队列</td><td>资源配额治理</td></tr>
+      <tr><td>webhook.secret.rotated</td><td>nebula-alert</td><td>高危</td><td>endpoint_id, grace_window_h</td><td>立即告警</td><td>外部集成凭据轮换</td></tr>
+      <tr><td>audit.export.downloaded</td><td>nebula-iam</td><td>高危</td><td>export_range, row_count, sha256</td><td>立即告警</td><td>敏感日志外发监控</td></tr>
+      <tr><td>dr.failover.triggered</td><td>nebula-ctrl</td><td>危急</td><td>from_az, to_az, ic_user, rto_s</td><td>全员作战通告</td><td>灾难恢复演练留痕</td></tr>
+      <tr><td>billing.adjustment.approved</td><td>nebula-billing</td><td>高危</td><td>ticket_id, amount_cny, approver</td><td>通知财务审计</td><td>账务调账双人复核</td></tr>
+    </tbody>
+  </table>
+
+  <h2>三、SIEM 外部投递协议与标准 JSON 信封格式</h2>
+  <h3>3.1 支持的 SIEM 集成通道</h3>
+  <ol>
+    <li><strong>Syslog over TLS（RFC 5424）</strong>：支持 CEF 扩展格式，强制双向 mTLS 证书校验，端到端延迟小于 3 秒。</li>
+    <li><strong>Splunk HEC / OpenSearch Sink</strong>：支持批量压缩 JSON 推送（单批 200 条或 5 秒刷新），失败自动退避并本地缓存 24 小时。</li>
+    <li><strong>Kafka SASL_SSL / S3 Parquet 归档</strong>：面向日均审计量超 500 万条的大型政企租户，按 <code>dt=YYYY-MM-DD/hr=HH</code> 分区落地。</li>
+  </ol>
+
+  <h3>3.2 标准审计事件 JSON 信封样例</h3>
+  <pre><code class="language-json">{
+  "schema_version": "audit.v2",
+  "event_id": "aud_01J9Z4P8R2",
+  "event_type": "device.ssh.session_opened",
+  "occurred_at": "2026-08-18T06:14:22Z",
+  "tenant_id": "ent-energy-0019",
+  "severity": "CRITICAL",
+  "actor": {
+    "user_id": "u_sre_108",
+    "auth_method": "oidc+webauthn",
+    "src_ip": "10.240.18.66"
+  },
+  "target": {
+    "resource_type": "gateway",
+    "device_sn": "NG520-202604-08812",
+    "firmware_version": "v4.3.1"
+  },
+  "context": {
+    "ticket_id": "CHG-20260818-041",
+    "session_recording_uri": "s3://nebula-audit-worm/rec/aud_01J9Z4P8R2.cast.enc",
+    "hash_chain_prev": "7f3c9b12a0e4"
+  }
+}
+</code></pre>
+</body>
+</html>

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Webhook 事件推送签名验签与死信重试规范</title>
+</head>
+<body>
+  <h1>Webhook 事件推送签名验签与死信重试规范</h1>
+  <p>星穹云控平台（NebulaCloud v4.0–v4.3）通过 Webhook 向企业外部工单系统、自建运维中台与 SIEM 安全中心实时推送设备上下线、告警触发、OTA 批次完成及审计高危事件。本规范定义请求头格式、HMAC-SHA256 验签算法、双密钥平滑轮换、重试阶梯以及死信队列（DLQ）重放规则。</p>
+
+  <h2>一、推送请求头与防重放时间窗</h2>
+  <p>每一次 Webhook HTTPS POST 推送均强制使用 TLS 1.2 及以上协议，并在 HTTP Header 中附带以下元数据：</p>
+  <ul>
+    <li><code>X-Nebula-Event-Id</code>：全局唯一事件 ID（如 <code>evt_01J9X7K2M8</code>），消费端须基于该字段实现去重幂等。</li>
+    <li><code>X-Nebula-Timestamp</code>：推送发起时的 Unix 秒级时间戳；消费端必须校验与本机 UTC 时间偏差在 <strong>±300 秒</strong>以内，超窗直接拒绝以抵御重放攻击。</li>
+    <li><code>X-Nebula-Signature</code>：签名列表，格式为 <code>v1=&lt;hex_hmac&gt;</code>；双密钥轮换宽限期内同时输出主备两段签名（以逗号分隔）。</li>
+    <li><code>X-Nebula-Delivery-Attempt</code>：当前投递序号，从 <code>1</code> 开始递增至最大 <code>8</code>。</li>
+  </ul>
+
+  <h2>二、HMAC-SHA256 验签规范与双密钥平滑轮换</h2>
+  <h3>2.1 签名原文拼接规则</h3>
+  <p>签名原文由时间戳、事件 ID 与原始 UTF-8 HTTP 请求体（未经 JSON 反序列化重排）以英文句点连接而成，即 <code>{timestamp}.{event_id}.{raw_body}</code>。消费端严禁使用普通字符串 <code>==</code> 比较摘要，必须使用常数时间比较函数（如 Python <code>hmac.compare_digest</code>）以防止计时侧信道攻击。</p>
+  <pre><code class="language-python">import hashlib, hmac
+
+def verify_nebula_webhook(secret: str, ts: str, event_id: str, raw_body: bytes, sig_header: str) -> bool:
+    payload = f"{ts}.{event_id}.".encode("utf-8") + raw_body
+    expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    candidates = [item.split("=", 1)[1].strip() for item in sig_header.split(",") if item.strip().startswith("v1=")]
+    return any(hmac.compare_digest(expected, cand) for cand in candidates)
+</code></pre>
+
+  <h3>2.2 双密钥 48 小时零停机轮换</h3>
+  <p>在管理台触发 Webhook Signing Secret 轮换后，旧密钥自动进入 <strong>48 小时双签宽限期</strong>：云控推送器同时使用新旧两个密钥计算 <code>v1=</code> 摘要并写入 <code>X-Nebula-Signature</code>，待客户消费端完成配置更新并确认全部使用新密钥验签通过后，旧密钥于第 48 小时自动失效销毁。</p>
+
+  <h2>三、重试退避阶梯与死信队列（DLQ）策略</h2>
+  <p>消费端必须在 <strong>5 秒</strong>内返回 HTTP <code>200</code>–<code>299</code> 状态码（推荐先入本地队列再异步处理）；任意超时、网络重置或非 2xx 响应均触发指数阶梯重试，总计 8 次投递跨越约 10 小时 21 分钟。</p>
+  <table>
+    <thead>
+      <tr>
+        <th>投递序号</th>
+        <th>距上次失败间隔</th>
+        <th>累计耗时</th>
+        <th>超时阈值</th>
+        <th>失败后流转动作</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>第1次</td><td>0秒(实时触发)</td><td>0秒</td><td>5秒</td><td>记录错误码，排入第2次重试</td></tr>
+      <tr><td>第2次</td><td>15秒</td><td>15秒</td><td>5秒</td><td>排入第3次重试</td></tr>
+      <tr><td>第3次</td><td>60秒</td><td>1分15秒</td><td>5秒</td><td>排入第4次重试</td></tr>
+      <tr><td>第4次</td><td>5分钟</td><td>6分15秒</td><td>5秒</td><td>排入第5次重试</td></tr>
+      <tr><td>第5次</td><td>15分钟</td><td>21分15秒</td><td>5秒</td><td>发送通道异常预警邮件</td></tr>
+      <tr><td>第6次</td><td>1小时</td><td>1时21分</td><td>5秒</td><td>排入第7次重试</td></tr>
+      <tr><td>第7次</td><td>3小时</td><td>4时21分</td><td>5秒</td><td>排入第8次终审重试</td></tr>
+      <tr><td>第8次</td><td>6小时</td><td>10时21分</td><td>5秒</td><td>转入死信队列(DLQ)保留14天</td></tr>
+      <tr><td>熔断保护</td><td>连续50次失败</td><td>动态触发</td><td>暂停15分钟</td><td>触发webhook.endpoint.circuit_open告警</td></tr>
+    </tbody>
+  </table>
+
+  <h2>四、消费端常见排障与安全约束</h2>
+  <ul>
+    <li><strong>禁止跟随重定向</strong>：推送器显式禁用 HTTP <code>301</code>/<code>302</code>/<code>307</code> 自动重定向，避免签名与敏感业务负载泄露至非预期目标。</li>
+    <li><strong>响应体截断上限</strong>：消费端返回的确认响应体不得超过 64 KB，超出部分将被截断丢弃。</li>
+    <li><strong>死信队列批量重放</strong>：
+      <ol>
+        <li>DLQ 中的失败事件默认保留 <strong>14 个自然日</strong>，支持在管理台按事件类型或时间窗口勾选重放。</li>
+        <li>重放事件沿用原始 <code>X-Nebula-Event-Id</code> 但刷新 <code>X-Nebula-Timestamp</code> 与签名，消费端须依赖事件 ID 幂等去重。</li>
+      </ol>
+    </li>
+  </ul>
+</body>
+</html>
