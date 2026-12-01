@@ -1,19 +1,10 @@
 <script setup lang="ts">
 /**
- * 检索记录页：本租户最近若干次检索的列表 + 单条的六段瀑布。
+ * 检索记录页：本租户最近若干次检索的列表 + 右侧抽屉六段耗时瀑布。
  *
- * **这一页补的是「你得先知道一个 id」这个缺口。** 在此之前，瀑布、评分、旁证三条路都要
- * 先拿到 `log_id` 或 `trace_id`——使用者只能回调用方系统里翻出来再抄过来。列表页把这件事
- * 变成「点一行」。
- *
- * 三条设计取舍：
- *
- * 1. **不显示原文。** 归属索引本来就不存问句与切片正文（ADR-0021 决策 1），所以这一页
- *    不需要脱敏，也就不存在「一小心把原文画上屏幕」这种可能。
- * 2. **「未评分」画成空档，不画 0 星。** 1~5 的取值域里没有 0（越界会被 `20022` 拒），
- *    把 `null` 渲染成 0 等于说「用户给了最差评」，那是另一种意思。
- * 3. **观测栈外链由服务端决定给不给。** 去向是 `jsonl` / `none` 时栈里根本没有这条 trace，
- *    前端自己拼链接只会点出 404。
+ * 瀑布请求走 TanStack Query（`enabled: openLogId !== null` + 透传 `AbortSignal`），
+ * 避免快速切换行产生 `canceled + 200` 竞态；抽屉内无条件渲染 `StageWaterfall` 以保留
+ * `sink_disabled` / `no_record` 排障引导。
  */
 import { useQuery } from '@tanstack/vue-query'
 import { computed, ref } from 'vue'
@@ -22,18 +13,19 @@ import PageHeader from '../components/PageHeader.vue'
 import StageWaterfall from '../components/StageWaterfall.vue'
 import { fetchWaterfall } from '../services/consoleTraces'
 import {
-  fetchRuntimeInfo,
   fetchRecentTraces,
-  runtimeInfoQueryKey,
+  fetchRuntimeInfo,
   recentTracesQueryKey,
+  runtimeInfoQueryKey,
   type RecentTrace,
 } from '../services/traceService'
-import type { RetrievalWaterfall } from '../types/traceWaterfall'
 import { formatDateTime } from '../utils/datetime'
 import { errorText } from '../utils/errorText'
-import { describeSource } from '../utils/waterfall'
+
+type QuickFilter = 'all' | 'abnormal' | 'rated'
 
 const limit = ref(20)
+const quickFilter = ref<QuickFilter>('all')
 
 const tracesQuery = useQuery({
   queryKey: computed(() => recentTracesQueryKey(limit.value)),
@@ -53,39 +45,52 @@ const loadError = computed(() =>
 
 const langfuseHost = computed(() => runtimeQuery.data.value?.langfuse_host ?? null)
 
-// —— 单条瀑布 ——
+function isAbnormal(row: RecentTrace): boolean {
+  return Boolean(row.degraded_reason || row.empty_reason)
+}
+
+const abnormalCount = computed(() => rows.value.filter(isAbnormal).length)
+const ratedCount = computed(() => rows.value.filter((row) => row.score !== null).length)
+const avgLatencyMs = computed<number | null>(() => {
+  const valid = rows.value
+    .map((row) => row.latency_ms)
+    .filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms))
+  if (valid.length === 0) return null
+  return Math.round(valid.reduce((sum, ms) => sum + ms, 0) / valid.length)
+})
+
+const filteredRows = computed(() => {
+  if (quickFilter.value === 'abnormal') return rows.value.filter(isAbnormal)
+  if (quickFilter.value === 'rated') return rows.value.filter((row) => row.score !== null)
+  return rows.value
+})
+
+// —— 单条瀑布（声明式 useQuery，自带请求取消与缓存） ——
 const openLogId = ref<string | null>(null)
-const waterfall = ref<RetrievalWaterfall | null>(null)
-const waterfallLoading = ref(false)
-const waterfallError = ref<string | null>(null)
+const drawerOpen = computed({
+  get: () => openLogId.value !== null,
+  set: (value: boolean) => {
+    if (!value) openLogId.value = null
+  },
+})
 
-async function openWaterfall(row: RecentTrace): Promise<void> {
+const waterfallQuery = useQuery({
+  queryKey: computed(() => ['console', 'waterfall', openLogId.value]),
+  queryFn: ({ signal }) => fetchWaterfall(openLogId.value!, signal),
+  enabled: computed(() => openLogId.value !== null),
+  retry: false,
+})
+
+const waterfall = computed(() => waterfallQuery.data.value ?? null)
+const waterfallLoading = computed(() => waterfallQuery.isFetching.value)
+const waterfallError = computed(() =>
+  waterfallQuery.isError.value ? errorText(waterfallQuery.error.value) : null,
+)
+
+function openRowWaterfall(row: RecentTrace): void {
   openLogId.value = row.log_id
-  waterfall.value = null
-  waterfallError.value = null
-  waterfallLoading.value = true
-  try {
-    waterfall.value = await fetchWaterfall(row.log_id)
-  } catch (error) {
-    waterfallError.value = errorText(error)
-  } finally {
-    waterfallLoading.value = false
-  }
 }
 
-function closeWaterfall(): void {
-  openLogId.value = null
-  waterfall.value = null
-  waterfallError.value = null
-}
-
-/**
- * 观测栈里那条 trace 的地址。
- *
- * Langfuse v4 的路径形状是 `/project/<projectId>/traces/<traceId>`；`projectId` 我们拿不到
- * （它是栈里的项目 id，不是我们的租户），所以用 `/traces/<traceId>` 这条能落到「按 id 打开」
- * 的路径——v4 会把找不到项目的地址重定向到默认项目。
- */
 function traceUrl(traceId: string): string | null {
   const host = langfuseHost.value
   if (host === null || host === '') return null
@@ -96,35 +101,30 @@ function shortId(value: string): string {
   return value.length > 10 ? `${value.slice(0, 8)}…` : value
 }
 
-/** 结局一列：降级与空结果是两件事，各有各的说法；都没有才算正常。 */
 function outcomeOf(row: RecentTrace): string {
   if (row.degraded_reason) return `降级：${row.degraded_reason}`
   if (row.empty_reason) return `空结果：${row.empty_reason}`
   return '正常'
 }
 
-function isAbnormal(row: RecentTrace): boolean {
-  return Boolean(row.degraded_reason || row.empty_reason)
-}
-
 function scoreLabel(row: RecentTrace): string {
-  // 未评分是「还没人评」，与「0 分」不是一回事（1~5 的域里没有 0）。
   return row.score === null ? '—' : `${row.score} 分`
 }
 
-/**
- * `el-table` 的行插槽把 `row` 声明成它自己的 `DefaultRow`（结构上是 `Record<string, any>`），
- * 所以直接把它传给上面那几个收 `RecentTrace` 的函数会被 TS 拦。这里显式收窄一次：
- * 数据的真实形状由 `fetchRecentTraces` 的返回类型保证，插槽只是丢了类型信息。
- */
 function asTrace(row: unknown): RecentTrace {
   return row as RecentTrace
 }
+
+const FILTER_OPTIONS: readonly { key: QuickFilter; label: string }[] = [
+  { key: 'all', label: '全部' },
+  { key: 'abnormal', label: '仅异常' },
+  { key: 'rated', label: '已评分' },
+]
 </script>
 
 <template>
-  <section class="space-y-6">
-    <PageHeader title="检索记录">
+  <section class="space-y-5">
+    <PageHeader title="检索记录" subtitle="查看最近检索链路耗时、异常结局与人工评分；点击行查看六段耗时瀑布">
       <template #actions>
         <el-select v-model="limit" size="small" class="w-24">
           <el-option :value="10" label="10 条" />
@@ -132,116 +132,168 @@ function asTrace(row: unknown): RecentTrace {
           <el-option :value="50" label="50 条" />
           <el-option :value="100" label="100 条" />
         </el-select>
-        <el-button size="small" :loading="loading" @click="tracesQuery.refetch()">
+        <el-button
+          size="small"
+          :loading="tracesQuery.isFetching.value"
+          @click="tracesQuery.refetch()"
+        >
           刷新
         </el-button>
       </template>
     </PageHeader>
 
-    <p
-      v-if="loadError !== ''"
-      class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700"
-    >
+    <div v-if="loadError !== ''" role="alert" class="callout callout--fail text-xs">
       {{ loadError }}
-    </p>
+    </div>
 
-    <el-card shadow="never" class="rounded-card border border-line">
+    <el-card shadow="never">
+      <template #header>
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <!-- 窗口统计芯片 -->
+          <div class="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+            <span class="chip">窗口 {{ rows.length }} 条</span>
+            <span
+              class="chip"
+              :class="abnormalCount > 0 ? '!border-indexing-border !bg-indexing-bg !text-indexing' : ''"
+            >
+              异常 {{ abnormalCount }}
+            </span>
+            <span class="chip">已评分 {{ ratedCount }}</span>
+            <span v-if="avgLatencyMs !== null" class="chip">均值 {{ avgLatencyMs }} ms</span>
+          </div>
+
+          <!-- 快筛胶囊 -->
+          <div
+            role="group"
+            aria-label="记录筛选"
+            class="inline-flex items-center gap-0.5 rounded-small border border-line bg-surface-sunken p-0.5 text-xs"
+          >
+            <button
+              v-for="opt in FILTER_OPTIONS"
+              :key="opt.key"
+              type="button"
+              class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
+              :class="
+                quickFilter === opt.key
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="quickFilter = opt.key"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+      </template>
+
       <el-table
         v-loading="loading"
-        :data="rows"
+        :data="filteredRows"
         size="small"
-        empty-text="还没有检索记录。"
-        @row-click="(row: unknown) => openWaterfall(asTrace(row))"
+        row-class-name="cursor-pointer"
+        empty-text="当前筛选下没有检索记录。"
+        @row-click="(row: unknown) => openRowWaterfall(asTrace(row))"
       >
         <el-table-column label="时间" min-width="150">
           <template #default="{ row }">
-            <span class="text-[12px] text-slate-600">{{ formatDateTime(row.created_at) }}</span>
+            <span class="text-xs tabular-nums text-muted">{{ formatDateTime(row.created_at) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="trace_id" min-width="130">
+
+        <el-table-column label="trace_id" min-width="120">
           <template #default="{ row }">
-            <span class="font-mono text-xs text-slate-500" :title="row.trace_id">
+            <span class="font-mono text-xs text-muted" :title="row.trace_id">
               {{ shortId(row.trace_id) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="耗时" width="90">
+
+        <el-table-column label="耗时" width="96" align="right" class-name="num-end">
           <template #default="{ row }">
-            <span class="text-[12px] text-slate-600">
+            <span class="font-mono text-xs tabular-nums text-ink">
               {{ row.latency_ms === null ? '—' : `${row.latency_ms} ms` }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="库数" width="70">
+
+        <el-table-column label="库数" width="76" align="right" class-name="num-end">
           <template #default="{ row }">
-            <span class="text-[12px] text-slate-600">{{ row.kb_count }}</span>
+            <span class="text-xs tabular-nums text-ink">{{ row.kb_count }}</span>
           </template>
         </el-table-column>
+
         <el-table-column label="结局" min-width="170">
           <template #default="{ row }">
             <span
-              class="text-[12px]"
-              :class="isAbnormal(asTrace(row)) ? 'text-[#B45309]' : 'text-slate-600'"
+              class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11.5px] font-medium"
+              :class="
+                isAbnormal(asTrace(row))
+                  ? 'border-indexing-border bg-indexing-bg text-indexing'
+                  : 'border-ok-border bg-ok-bg text-ok'
+              "
             >
               {{ outcomeOf(asTrace(row)) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="评分" width="80">
+
+        <el-table-column label="评分" width="84" align="right" class-name="num-end">
           <template #default="{ row }">
-            <span class="text-[12px]" :class="row.score === null ? 'text-slate-400' : 'text-slate-700'">
+            <span
+              class="text-xs tabular-nums"
+              :class="row.score === null ? 'text-faint' : 'font-medium text-ink'"
+            >
               {{ scoreLabel(asTrace(row)) }}
             </span>
           </template>
         </el-table-column>
-        <el-table-column label="" width="110">
+
+        <el-table-column label="操作" width="160" align="right">
           <template #default="{ row }">
-            <a
-              v-if="traceUrl(row.trace_id) !== null"
-              :href="traceUrl(row.trace_id)!"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="text-xs text-brand underline"
-              @click.stop
-            >
-              在观测栈里打开
-            </a>
-            <span v-else class="text-xs text-slate-400" title="当前观测去向不是 langfuse">
-              —
-            </span>
+            <div class="inline-flex items-center justify-end gap-2">
+              <el-button
+                link
+                type="primary"
+                size="small"
+                @click.stop="openRowWaterfall(asTrace(row))"
+              >
+                耗时瀑布
+              </el-button>
+              <a
+                v-if="traceUrl(row.trace_id) !== null"
+                :href="traceUrl(row.trace_id)!"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="pressable text-xs font-medium text-accent transition-colors duration-150 hover:underline"
+                @click.stop
+              >
+                Langfuse ↗
+              </a>
+            </div>
           </template>
         </el-table-column>
       </el-table>
     </el-card>
 
-    <!--
-      瀑布弹窗：与检索页那块是同一个组件、同一个端点（先本地记录、后观测服务）。
-      这里不复制一套读数逻辑——两份迟早对不上。
-    -->
-    <el-dialog
-      :model-value="openLogId !== null"
+    <!-- 六段耗时抽屉：无条件渲染 StageWaterfall，保留 sink_disabled / no_record 排障引导 -->
+    <el-drawer
+      v-model="drawerOpen"
       append-to-body
       title="六段耗时"
-      width="880px"
-      @update:model-value="closeWaterfall"
+      size="min(580px, 94vw)"
     >
-      <p v-if="openLogId !== null" class="mb-2 font-mono text-xs text-slate-500">
-        log_id {{ openLogId }}
-      </p>
-      <p v-if="waterfallError !== null" class="text-xs text-red-700">
-        {{ waterfallError }}
-      </p>
-      <div v-else-if="waterfallLoading" class="text-xs text-muted">读取中…</div>
-      <template v-else-if="waterfall !== null">
-        <p class="hint">
-          来源：{{ describeSource(waterfall.source) }}
-          <span v-if="waterfall.note">· {{ waterfall.note }}</span>
+      <div class="space-y-3">
+        <p v-if="openLogId !== null" class="text-xs text-muted">
+          log_id <code class="mono-tag ml-1">{{ openLogId }}</code>
         </p>
-        <StageWaterfall v-if="waterfall.stages.length > 0" class="mt-3" :data="waterfall" />
-        <p v-else class="mt-2 text-xs text-muted">
-          这条记录没有六段耗时。
-        </p>
-      </template>
-    </el-dialog>
+        <div v-if="waterfallError !== null" role="alert" class="callout callout--fail text-xs">
+          {{ waterfallError }}
+        </div>
+        <div v-else-if="waterfallLoading" class="py-8 text-center text-xs text-muted">
+          正在读取六段耗时…
+        </div>
+        <StageWaterfall v-else-if="waterfall !== null" :data="waterfall" />
+      </div>
+    </el-drawer>
   </section>
 </template>

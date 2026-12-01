@@ -2,16 +2,10 @@
 /**
  * 用量图（第 14 步 #203）：两种形态，一个组件。
  *
- * - `stacked`：**四本账**（检索 / 重排 / 大模型 三条堆叠柱 = 次数，加切块一条线 = token）；
- * - `quality`：成功率（左轴 %）+ P95（右轴 ms）——「好不好」。
+ * - `stacked`：四本账（检索 / 重排 / 大模型 三条堆叠柱 = 次数，加切块一条线 = token，右轴）；
+ * - `quality`：成功率（左轴 %）+ P95（右轴 ms）。
  *
- * 三件刻意为之的事：
- *
- * 1. **空窗口不画 0**：一个桶里 `requests = 0` 时成功率不给点（`null`），折线在那里断开。
- *    补成 0% 会被读成「全挂了」。
- * 2. **配色跟着主题走**：颜色从 `tokens.css` 的变量里读（`lib/charts.ts`），主题一变重画，
- *    否则深色页面上会出现一块浅色的图。
- * 3. **容器固定高度**：图表初始化前后高度一致，卡片不会「加载时忽然长高」。
+ * 遥测图表默认关闭入场动画（`animation: false`），并采用 `ResizeObserver` 响应侧边栏折叠与容器尺寸变化。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
@@ -22,7 +16,6 @@ const props = withDefaults(
   defineProps<{
     buckets: UsageBucket[]
     kind?: 'stacked' | 'quality'
-    /** 图形高度（px）。三档够用了：小卡片 160、常规 220、主角 280。 */
     height?: number
   }>(),
   { kind: 'stacked', height: 220 },
@@ -31,11 +24,28 @@ const props = withDefaults(
 const host = ref<HTMLDivElement | null>(null)
 let chart: echarts.ECharts | null = null
 let disposeThemeWatch: (() => void) | null = null
+let resizeObserver: ResizeObserver | null = null
 
 function percentOf(bucket: UsageBucket): number | null {
-  // 分母只算结局已知的请求：没走完的桶里，`failed` 也还没算上。
   const known = bucket.ok + bucket.failed
   return known === 0 ? null : (bucket.ok / known) * 100
+}
+
+function formatWan(value: number): string {
+  if (value >= 10000) {
+    return `${(value / 10000).toFixed(1).replace(/\.0$/, '')}万`
+  }
+  return String(value)
+}
+
+/** 仅给每个时间桶中最顶部的非零堆叠柱加顶部圆角，避免平头或中间圆角裂缝。 */
+function barItem(value: number, isTopVisible: boolean) {
+  return {
+    value,
+    itemStyle: {
+      borderRadius: isTopVisible && value > 0 ? [3, 3, 0, 0] : [0, 0, 0, 0],
+    },
+  }
 }
 
 function option() {
@@ -48,12 +58,13 @@ function option() {
     splitLine: { lineStyle: { color: palette.line, type: 'dashed' as const } },
   }
   const base = {
+    animation: false,
     backgroundColor: 'transparent',
     textStyle: { fontFamily: palette.font },
     grid: { left: 4, right: 8, top: 28, bottom: 4, containLabel: true },
     tooltip: {
       trigger: 'axis' as const,
-      axisPointer: { type: 'shadow' as const },
+      axisPointer: { type: props.kind === 'quality' ? ('line' as const) : ('shadow' as const) },
       backgroundColor: palette.surface,
       borderColor: palette.line,
       textStyle: { color: palette.ink, fontSize: 12, fontFamily: palette.font },
@@ -73,14 +84,12 @@ function option() {
   if (props.kind === 'quality') {
     return {
       ...base,
-      // 图例放上面、右轴刻度留给自己：两者挤在一起会叠字。
       legend: { ...base.legend, show: true },
       yAxis: [
         {
           type: 'value' as const,
           min: 0,
           max: 100,
-          // 顺序要紧：展开 `axisCommon` 之后再覆盖 axisLabel，否则右边那个会被覆盖掉。
           ...axisCommon,
           axisLabel: { ...axisCommon.axisLabel, formatter: '{value}%' },
         },
@@ -100,7 +109,9 @@ function option() {
           name: '成功率',
           type: 'line' as const,
           smooth: true,
-          symbol: 'none',
+          symbol: 'circle',
+          symbolSize: 4,
+          showSymbol: props.buckets.length <= 2,
           yAxisIndex: 0,
           connectNulls: false,
           lineStyle: { width: 2, color: palette.accent },
@@ -111,7 +122,9 @@ function option() {
           name: 'P95',
           type: 'line' as const,
           smooth: true,
-          symbol: 'none',
+          symbol: 'circle',
+          symbolSize: 4,
+          showSymbol: props.buckets.length <= 2,
           yAxisIndex: 1,
           connectNulls: false,
           lineStyle: { width: 2, type: 'dotted' as const, color: palette.violet },
@@ -124,22 +137,16 @@ function option() {
 
   return {
     ...base,
-    // **两个 Y 轴**：左轴是「调用了几次」（前三本），右轴是「烧了多少 token」（第四本）。
-    // 这不是排版选择而是量纲约束——把 token 堆进那三根柱子里，柱高就是「次数 + token」，
-    // 一个没有意义的和。所以第四本单独一条线，图例里标明单位。
     yAxis: [
       { type: 'value' as const, minInterval: 1, ...axisCommon },
       {
         type: 'value' as const,
         minInterval: 1,
         ...axisCommon,
-        // 右轴不画横向网格线：两条轴的刻度线叠在一起会让读数分辨率糊掉。
         splitLine: { show: false },
-        // 右轴是 token：整库重建一次就是几十万，不折行显示会撑爆轴线宽度。
         axisLabel: {
           ...axisCommon.axisLabel,
-          formatter: (value: number) =>
-            value >= 10000 ? `${(value / 10000).toFixed(0)}万` : String(value),
+          formatter: formatWan,
         },
         name: 'token',
         nameTextStyle: { color: palette.muted, fontSize: 11, fontFamily: palette.font },
@@ -151,8 +158,10 @@ function option() {
         type: 'bar' as const,
         stack: 'meters',
         barMaxWidth: 22,
-        itemStyle: { color: palette.accent, borderRadius: [0, 0, 0, 0] },
-        data: props.buckets.map((item) => item.meterR),
+        itemStyle: { color: palette.accent },
+        data: props.buckets.map((item) =>
+          barItem(item.meterR, item.meterRr === 0 && item.meterLlm === 0),
+        ),
       },
       {
         name: '重排',
@@ -160,19 +169,18 @@ function option() {
         stack: 'meters',
         barMaxWidth: 22,
         itemStyle: { color: palette.warm },
-        data: props.buckets.map((item) => item.meterRr),
+        data: props.buckets.map((item) => barItem(item.meterRr, item.meterLlm === 0)),
       },
       {
         name: '大模型',
         type: 'bar' as const,
         stack: 'meters',
         barMaxWidth: 22,
-        itemStyle: { color: palette.violet, borderRadius: [3, 3, 0, 0] },
-        data: props.buckets.map((item) => item.meterLlm),
+        itemStyle: { color: palette.violet },
+        data: props.buckets.map((item) => barItem(item.meterLlm, true)),
       },
       {
-        // 第四本账：切块（**token**，右轴）。用折线而不是第四根柱——它不是同一根柱子上的
-        // 一段，而是另一把尺子；画成柱会被人下意识地和旁边那根堆叠柱比高低。
+        // 第四本账：切块（token，右轴，不堆进 stack: 'meters'）。
         name: '切块（token）',
         type: 'line' as const,
         smooth: false,
@@ -202,11 +210,21 @@ onMounted(() => {
   chart = echarts.init(host.value)
   render()
   disposeThemeWatch = onThemeChange(render)
-  window.addEventListener('resize', resize)
+  if (typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver(resize)
+    resizeObserver.observe(host.value)
+  } else {
+    window.addEventListener('resize', resize)
+  }
 })
 
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', resize)
+  if (resizeObserver !== null) {
+    resizeObserver.disconnect()
+    resizeObserver = null
+  } else {
+    window.removeEventListener('resize', resize)
+  }
   disposeThemeWatch?.()
   chart?.dispose()
   chart = null

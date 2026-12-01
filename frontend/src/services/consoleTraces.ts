@@ -16,8 +16,11 @@ export function waterfallPath(logId: string): string {
 }
 
 /** 按 `log_id` 取瀑布；「未启用 / 无记录」也是成功响应（`code=0`），不是异常。 */
-export function fetchWaterfall(logId: string): Promise<RetrievalWaterfall> {
-  return consoleHttp.get<RetrievalWaterfall>(waterfallPath(logId))
+export function fetchWaterfall(
+  logId: string,
+  signal?: AbortSignal,
+): Promise<RetrievalWaterfall> {
+  return consoleHttp.get<RetrievalWaterfall>(waterfallPath(logId), { signal })
 }
 
 /**

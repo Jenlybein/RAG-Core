@@ -188,4 +188,12 @@ describe('契约字段', () => {
     const canSave = slice(PAGE, 'const canSave = computed', 'async function save')
     expect(canSave).toContain('form.value.decompose_allowed && !decomposeParamsValid(form.value)')
   })
+
+  it('OneTimeKeyDialog 的 copyPlaintext 先清旧计时器再置 copied=true，避免「已复制」瞬时被清空', () => {
+    const fn = slice(DIALOG, 'async function copyPlaintext', 'function selectAll')
+    const resetIdx = fn.indexOf('resetCopyFeedback()')
+    const setTrueIdx = fn.indexOf('copied.value = true')
+    expect(resetIdx).toBeGreaterThan(-1)
+    expect(setTrueIdx).toBeGreaterThan(resetIdx)
+  })
 })

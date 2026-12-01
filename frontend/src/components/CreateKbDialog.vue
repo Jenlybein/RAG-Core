@@ -7,10 +7,9 @@
  * 弹窗只负责「填与提交」，成功与否由父组件通过 `created` 事件接管（刷新列表等）。
  *
  * 建库成功不直接关窗：就地切成「下一步」面板，让用户能一键继续上传到这个新库。
- * 否则他得记住（或去别处复制）那个 UUID 才能传文档——这是这套界面刻意要消灭的动作。
  */
 import { ElMessage } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { z } from 'zod'
 
 import { ApiError } from '../lib/envelope'
@@ -63,14 +62,11 @@ const form = reactive({
 // structure 与 size 均默认全开五种格式（#234），用户可按需收窄。
 const allowedFormats = ref<KbFormat[]>([...KB_FORMATS])
 const advancedPanels = ref<string[]>([])
+const advancedAnchor = ref<HTMLElement | null>(null)
 const formErrors = ref<string[]>([])
 const creating = ref(false)
 const created = ref<CreatedKnowledgeBase | null>(null)
 
-/**
- * 表单校验用 zod，而不是散在模板里的 required 标记：名称、格式清单与切块大小
- * 集中一个 schema 才能一次说清所有错误。
- */
 const createFormSchema = z.object({
   name: z.string().trim().min(1, '知识库名称必填').max(255, '名称最多 255 个字符'),
   description: z.string().trim(),
@@ -90,7 +86,6 @@ const createFormSchema = z.object({
 
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
-    // code=-1 是协议/连通性问题，没有业务码可报；其余把码带上，方便对照文档。
     return error.code === -1 ? error.message : `${error.message}（业务码 ${error.code}）`
   }
   return error instanceof Error ? error.message : String(error)
@@ -108,10 +103,17 @@ function reset(): void {
   created.value = null
 }
 
-/** 每次打开都从干净状态开始：上一次的报错与回执带进新的一次创建只会误导。 */
 watch(open, (value) => {
   if (value) reset()
 })
+
+function onAdvancedChange(active: unknown): void {
+  const expanded = Array.isArray(active) ? active.includes('advanced') : active === 'advanced'
+  if (!expanded) return
+  void nextTick(() => {
+    advancedAnchor.value?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+  })
+}
 
 async function submit(): Promise<void> {
   const parsed = createFormSchema.safeParse({
@@ -136,7 +138,6 @@ async function submit(): Promise<void> {
       chunk_size: parsed.data.chunk_size,
       section_part_max_chars: parsed.data.section_part_max_chars,
     }
-    // 后端 description 可选；空串按「没填」发，别把一个无意义的空字段塞进 extra=forbid 的请求。
     if (parsed.data.description !== '') payload.description = parsed.data.description
 
     created.value = await createKbConsole(payload)
@@ -162,105 +163,142 @@ function continueUpload(): void {
     v-model="open"
     append-to-body
     title="新建知识库"
-    width="640px"
+    width="680px"
     :close-on-click-modal="false"
   >
     <!-- 成功后的下一步：不要求用户去别处复制那个 ID -->
-    <div v-if="created !== null" class="py-2">
-      <p class="text-[15px] font-semibold text-ink">已创建：{{ created.name }}</p>
-      <p class="mt-2 break-words text-sm leading-relaxed text-muted">
-        这个库接收：{{ created.allowed_formats.join('、') || '（无）' }}。下一步可以直接把文档传进去。
+    <div v-if="created !== null" class="callout callout--ok space-y-1.5">
+      <p class="text-[15px] font-semibold">已创建：{{ created.name }}</p>
+      <p class="break-words text-sm leading-relaxed text-ink">
+        接收格式：{{ created.allowed_formats.join('、') || '（无）' }}。下一步可以直接上传文档。
       </p>
     </div>
 
-    <el-form v-else label-position="top" @submit.prevent="submit">
-      <el-form-item label="名称（必填）">
-        <el-input v-model="form.name" maxlength="255" show-word-limit placeholder="例如：产品手册" />
-      </el-form-item>
+    <el-form v-else label-position="top" class="space-y-1" @submit.prevent="submit">
+      <div class="grid gap-4 sm:grid-cols-2">
+        <el-form-item label="名称（必填）" class="!mb-2">
+          <el-input
+            v-model="form.name"
+            maxlength="255"
+            show-word-limit
+            placeholder="例如：产品手册"
+          />
+        </el-form-item>
 
-      <el-form-item label="描述（可选）">
-        <el-input
-          v-model="form.description"
-          type="textarea"
-          :rows="2"
-          placeholder="这个库存什么语料"
-        />
-      </el-form-item>
+        <el-form-item label="描述（可选）" class="!mb-2">
+          <el-input
+            v-model="form.description"
+            maxlength="500"
+            placeholder="简述这个库存什么语料"
+          />
+        </el-form-item>
+      </div>
 
-      <el-form-item label="切块策略（必选，二选一）">
-        <el-radio-group v-model="form.splitStrategy">
-          <el-radio value="structure">structure：按标题结构切</el-radio>
-          <el-radio value="size">size：按窗口大小切</el-radio>
+      <el-form-item label="切块策略（必选）" class="!mb-2">
+        <el-radio-group v-model="form.splitStrategy" class="grid w-full gap-2.5 sm:grid-cols-2">
+          <label
+            class="pressable flex cursor-pointer items-start gap-2.5 rounded-control border px-3 py-2.5 transition-colors duration-150"
+            :class="
+              form.splitStrategy === 'structure'
+                ? 'border-accent bg-accent-soft/60'
+                : 'border-line bg-surface-muted'
+            "
+          >
+            <el-radio value="structure" class="!mr-0 !h-auto">
+              <div class="whitespace-normal leading-snug">
+                <p class="text-[13px] font-semibold text-ink">structure · 按标题结构切</p>
+                <p class="mt-0.5 text-[11.5px] font-normal text-muted">
+                  保留标题层级与段落边界，适合文档与手册
+                </p>
+              </div>
+            </el-radio>
+          </label>
+          <label
+            class="pressable flex cursor-pointer items-start gap-2.5 rounded-control border px-3 py-2.5 transition-colors duration-150"
+            :class="
+              form.splitStrategy === 'size'
+                ? 'border-accent bg-accent-soft/60'
+                : 'border-line bg-surface-muted'
+            "
+          >
+            <el-radio value="size" class="!mr-0 !h-auto">
+              <div class="whitespace-normal leading-snug">
+                <p class="text-[13px] font-semibold text-ink">size · 按窗口大小切</p>
+                <p class="mt-0.5 text-[11.5px] font-normal text-muted">
+                  固定 token 窗口切分，适合日志或无标题文本
+                </p>
+              </div>
+            </el-radio>
+          </label>
         </el-radio-group>
-        <p class="mt-1 text-xs text-muted">
-          所有已支持格式均会在解析期规范化为 Markdown；structure 按标题层级与块结构切分，size 按固定窗口切分。
-        </p>
       </el-form-item>
 
-      <el-form-item label="语料格式">
-        <div>
-          <el-checkbox-group v-model="allowedFormats">
-            <el-checkbox v-for="fmt in KB_FORMATS" :key="fmt" :value="fmt">
-              {{ FORMAT_LABELS[fmt] }}
-            </el-checkbox>
-          </el-checkbox-group>
-          <p class="mt-1 text-xs text-muted">默认五种全开；可以按这个库的语料收窄，至少保留一种。</p>
-        </div>
+      <el-form-item label="语料格式（默认全开，至少保留一种）" class="!mb-2">
+        <el-checkbox-group
+          v-model="allowedFormats"
+          class="flex flex-wrap gap-x-4 gap-y-1.5 rounded-control border border-line bg-surface-muted px-3 py-2"
+        >
+          <el-checkbox v-for="fmt in KB_FORMATS" :key="fmt" :value="fmt" class="!mr-0">
+            {{ FORMAT_LABELS[fmt] }}
+          </el-checkbox>
+        </el-checkbox-group>
       </el-form-item>
 
-      <el-collapse v-model="advancedPanels">
-        <el-collapse-item title="高级" name="advanced">
-          <el-form-item label="切块大小（token）">
-            <el-input-number
-              v-model="form.chunkSize"
-              :min="KB_CHUNK_SIZE_MIN"
-              :max="KB_CHUNK_SIZE_MAX"
-              :step="64"
-            />
-            <p class="mt-1 text-xs text-muted">
-              默认 {{ KB_CHUNK_SIZE_DEFAULT }} token ≈ 768–983 个汉字，范围
-              {{ KB_CHUNK_SIZE_MIN }}–{{ KB_CHUNK_SIZE_MAX }}。
-            </p>
-          </el-form-item>
+      <div ref="advancedAnchor">
+        <el-collapse v-model="advancedPanels" @change="onAdvancedChange">
+          <el-collapse-item title="高级切块参数（可选）" name="advanced">
+            <div class="grid gap-4 sm:grid-cols-2">
+              <el-form-item label="切块大小（token）" class="!mb-0">
+                <el-input-number
+                  v-model="form.chunkSize"
+                  class="!w-full"
+                  controls-position="right"
+                  :min="KB_CHUNK_SIZE_MIN"
+                  :max="KB_CHUNK_SIZE_MAX"
+                  :step="64"
+                />
+                <p class="mt-1 text-xs text-muted">
+                  默认 {{ KB_CHUNK_SIZE_DEFAULT }}（≈ 768–983 汉字），范围
+                  {{ KB_CHUNK_SIZE_MIN }}–{{ KB_CHUNK_SIZE_MAX }}。
+                </p>
+              </el-form-item>
 
-          <!--
-            节段上限（第 16 步 #207）：单个章节（h1～h3）超过这个字数时，在块边界拆成多段（section_part）。
-            它是「一条结果不会上万字」的根；建库之后可以在库卡片上的「设置」里改（改完会重建）。
-          -->
-          <el-form-item label="节段上限（字）">
-            <el-input-number
-              v-model="form.sectionPartMaxChars"
-              :min="KB_SECTION_PART_MIN"
-              :max="KB_SECTION_PART_MAX"
-              :step="500"
-            />
-            <p class="mt-1 text-xs text-muted">
-              默认 {{ KB_SECTION_PART_DEFAULT }} 字，范围 {{ KB_SECTION_PART_MIN }}–{{
-                KB_SECTION_PART_MAX
-              }}。超过就在片边界把一节切成几段，永不切句。
-            </p>
-          </el-form-item>
-        </el-collapse-item>
-      </el-collapse>
+              <el-form-item label="节段上限（字）" class="!mb-0">
+                <el-input-number
+                  v-model="form.sectionPartMaxChars"
+                  class="!w-full"
+                  controls-position="right"
+                  :min="KB_SECTION_PART_MIN"
+                  :max="KB_SECTION_PART_MAX"
+                  :step="500"
+                />
+                <p class="mt-1 text-xs text-muted">
+                  默认 {{ KB_SECTION_PART_DEFAULT }} 字，范围 {{ KB_SECTION_PART_MIN }}–{{
+                    KB_SECTION_PART_MAX
+                  }}，超限按块边界拆段。
+                </p>
+              </el-form-item>
+            </div>
+          </el-collapse-item>
+        </el-collapse>
+      </div>
 
-      <!-- 错误就近显示在表单里，不出现在弹窗外的页面顶部 -->
-      <div
-        v-if="formErrors.length > 0"
-        class="mt-4 rounded-control border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
-      >
-        <p v-for="message in formErrors" :key="message">{{ message }}</p>
+      <div v-if="formErrors.length > 0" role="alert" class="callout callout--fail mt-3">
+        <p v-for="message in formErrors" :key="message" class="m-0">{{ message }}</p>
       </div>
     </el-form>
 
     <template #footer>
-      <template v-if="created !== null">
-        <el-button @click="open = false">完成</el-button>
-        <el-button type="primary" @click="continueUpload">继续上传文档</el-button>
-      </template>
-      <template v-else>
-        <el-button @click="open = false">取消</el-button>
-        <el-button type="primary" :loading="creating" @click="submit">创建</el-button>
-      </template>
+      <div class="flex justify-end gap-2">
+        <template v-if="created !== null">
+          <el-button @click="open = false">完成</el-button>
+          <el-button type="primary" @click="continueUpload">继续上传文档</el-button>
+        </template>
+        <template v-else>
+          <el-button @click="open = false">取消</el-button>
+          <el-button type="primary" :loading="creating" @click="submit">创建</el-button>
+        </template>
+      </div>
     </template>
   </el-dialog>
 </template>

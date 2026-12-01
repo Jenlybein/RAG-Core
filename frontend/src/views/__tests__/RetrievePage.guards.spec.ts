@@ -19,6 +19,7 @@
 import { describe, expect, it } from 'vitest'
 
 import PAGE from '../RetrievePage.vue?raw'
+import DATA_PLANE_PANEL from '../../components/DataPlanePanel.vue?raw'
 import SESSION from '../../lib/apiKeySession.ts?raw'
 
 function count(source: string, needle: string): number {
@@ -41,7 +42,7 @@ describe('Key 改成主面板常驻输入框', () => {
     // 失败文案取后端原文（数据面 20010 有四种成因，通用文案会盖掉唯一有用的那句）。
     expect(PAGE).toContain('backendErrorText')
     expect(PAGE).toContain('keyApplyError')
-    expect(PAGE).toContain('text-red-700')
+    expect(PAGE).toContain('text-fail')
     // 不允许选库：置灰 + openKbDialog 自己再挡一道。
     expect(PAGE).toContain(':disabled="pickerDisabled"')
     expect(PAGE).toContain('if (pickerDisabled.value) return')
@@ -146,5 +147,14 @@ describe('问题分解双视图接入（#246）', () => {
     expect(PAGE).toContain('<DecomposeResultView')
     expect(PAGE).toContain('v-if="decomposeResult !== null"')
     expect(PAGE).not.toContain('v-if="decomposeResult !== null && emptyCopy === null"')
+  })
+})
+
+describe('PR-B 回归守卫：Research 评分可用与 DataPlanePanel 无字面反引号', () => {
+  it('评分与结果计数使用 activeRunResult（覆盖 Research 模式），且 DataPlanePanel 渲染 code 标签', () => {
+    expect(PAGE).toContain('activeRunResult')
+    expect(PAGE).toContain('if (activeRunResult.value === null)')
+    expect(DATA_PLANE_PANEL).not.toContain('`Authorization: Bearer`')
+    expect(DATA_PLANE_PANEL).toContain('<code class="mono-tag">Authorization: Bearer</code>')
   })
 })
