@@ -282,10 +282,11 @@ def test_score_cases_delivered_evaluates_full_deduplicated_returned_list() -> No
 
 
 def test_resolve_question_slice_and_by_slice_aggregation() -> None:
-    """能力切片映射按显式 slice 优先、缺省按题型确定性回落，并聚合至 ScoreSummary.by_slice。"""
-    from app.eval.scoring import resolve_question_slice
+    """能力分层映射按显式 slice 优先、缺省按题型确定性回落，并聚合全部 4 个标准分层至 ScoreSummary.by_slice。"""
+    from app.eval.runner import render_slice_matrix_section
+    from app.eval.scoring import order_slices, resolve_question_slice
 
-    # 4 个标准切片的确定性映射
+    # 4 个标准分层的确定性映射
     assert resolve_question_slice("absent") == "negative_guard"
     assert resolve_question_slice("false_premise") == "negative_guard"
     for t in (
@@ -316,10 +317,16 @@ def test_resolve_question_slice_and_by_slice_aggregation() -> None:
     ):
         assert resolve_question_slice(t) == "core_regression"
 
-    # 显式 slice 优先于题型默认回落
+    # 显式 slice 优先于题型默认回落；order_slices 保持标准分层顺序并将未知分层附后
     assert resolve_question_slice("exact_code", "rewrite_target") == "rewrite_target"
     assert resolve_question_slice("colloquial", "  decompose_target  ") == "decompose_target"
     assert resolve_question_slice("colloquial", "   ") == "rewrite_target"
+    assert order_slices(["custom_b", "negative_guard", "core_regression", "custom_a"]) == [
+        "core_regression",
+        "negative_guard",
+        "custom_a",
+        "custom_b",
+    ]
 
     u1 = AnswerUnit(document="d1", start=0, end=100)
     u2 = AnswerUnit(document="d2", start=0, end=100)
@@ -357,6 +364,14 @@ def test_resolve_question_slice_and_by_slice_aggregation() -> None:
             relevant=(),
             returned=(),
         ),
+        EvalCase(
+            id="q_abs_fp",
+            type="absent",
+            relevant=(),
+            returned=(
+                RetrievedChunk(chunk_id="fp1", document="d1", text="xxxxxx", start=0, end=50),
+            ),
+        ),
     ]
 
     cs_override = score_case(cases[2], k=5, token_counter=len)
@@ -368,6 +383,7 @@ def test_resolve_question_slice_and_by_slice_aggregation() -> None:
         "core_regression",
         "rewrite_target",
         "decompose_target",
+        "negative_guard",
     ]
     assert summary.by_slice["core_regression"]["count"] == 1
     assert summary.by_slice["core_regression"]["hit_at_1"] == pytest.approx(1.0)
@@ -375,7 +391,22 @@ def test_resolve_question_slice_and_by_slice_aggregation() -> None:
     assert summary.by_slice["rewrite_target"]["hit_at_1"] == pytest.approx(0.5)
     assert summary.by_slice["decompose_target"]["count"] == 1
     assert summary.by_slice["decompose_target"]["full_hit_at_k"] == pytest.approx(0.0)
+    neg = summary.by_slice["negative_guard"]
+    assert neg["count"] == 2
+    assert neg["hit_at_1"] is None
+    assert neg["hit_at_k"] is None
+    assert neg["full_hit_at_k"] is None
+    assert neg["mrr"] is None
+    assert neg["recall_at_k"] is None
+    assert neg["ndcg_at_k"] is None
+    assert neg["avg_delivered_chars"] == pytest.approx(3.0)
+    assert neg["avg_delivered_tokens"] == pytest.approx(3.0)
+    assert neg["absent_false_positive_rate"] == pytest.approx(0.5)
     assert summary.to_dict()["by_slice"] == summary.by_slice
+
+    matrix_md = "\n".join(render_slice_matrix_section([("stage4", summary.by_slice)], k=5))
+    assert "能力分层矩阵（Stage × Slice）" in matrix_md
+    assert "| `stage4` | `negative_guard` | 2 | - | - | - | - | - | - |" in matrix_md
 
 
 def test_ndcg_at_k_truth_table_and_token_efficiency() -> None:
@@ -487,7 +518,14 @@ def test_ndcg_at_k_truth_table_and_token_efficiency() -> None:
     assert d["by_type"]["exact_code"]["ndcg_at_k"] == pytest.approx(1.0)
     assert d["by_slice"]["decompose_target"]["ndcg_at_k"] == pytest.approx(1.0)
 
-    # full_hit == 0 时 full_hit_per_1k_tokens 为 None
+    # full_hit == 0 且 avg_delivered_tokens > 0 时，full_hit_per_1k_tokens 如实为 0.0
     zero_summary = score_cases([c_zero], k=5, token_counter=len)
-    assert zero_summary.full_hit_per_1k_tokens is None
-    assert zero_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] is None
+    assert zero_summary.full_hit_per_1k_tokens == pytest.approx(0.0)
+    assert zero_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] == pytest.approx(
+        0.0
+    )
+
+    # avg_delivered_tokens == 0 时无定义，返回 None
+    empty_summary = score_cases([c_empty], k=5, token_counter=len)
+    assert empty_summary.full_hit_per_1k_tokens is None
+    assert empty_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] is None

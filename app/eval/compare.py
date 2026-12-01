@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.eval._helpers import format_delta, format_metric
-from app.eval.scoring import EXCLUDED_QUESTION_TYPES, STANDARD_SLICES
+from app.eval.scoring import EXCLUDED_QUESTION_TYPES, order_slices
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +71,8 @@ def exact_mcnemar_pvalue(b: int, c: int) -> float:
     """双侧精确 McNemar 检验 p-value（二项分布 ``Binomial(b + c, 0.5)`` 精确求和，零第三方依赖）。
 
     参数 ``b`` 为「base 命中而 target 未命中」题数，``c`` 为「base 未命中而 target 命中」题数。
+    当 ``n = b + c <= 1000`` 时采用整数精确比值；当 ``n > 1000`` 时改用 ``math.lgamma``
+    对数空间稳定求和，避免大样本 ``int / float`` 转换触发 ``OverflowError``。
     """
     if b < 0 or c < 0:
         raise ValueError(f"McNemar 不一致对计数不可为负: b={b}, c={c}")
@@ -78,8 +80,22 @@ def exact_mcnemar_pvalue(b: int, c: int) -> float:
     if n == 0:
         return 1.0
     k = min(b, c)
-    tail_sum = sum(math.comb(n, i) for i in range(k + 1))
-    return min(1.0, (2 * tail_sum) / (1 << n))
+    if n <= 1000:
+        tail_sum = sum(math.comb(n, i) for i in range(k + 1))
+        return min(1.0, (2 * tail_sum) / (1 << n))
+
+    log_n_fact = math.lgamma(n + 1)
+    log_two_n = n * math.log(2.0)
+    log_terms = [
+        log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_two_n
+        for i in range(k + 1)
+    ]
+    max_log = max(log_terms)
+    log_tail = max_log + math.log(sum(math.exp(t - max_log) for t in log_terms))
+    log_p = log_tail + math.log(2.0)
+    if log_p >= 0.0:
+        return 1.0
+    return min(1.0, max(0.0, math.exp(log_p)))
 
 
 def _linear_percentile(sorted_vals: Sequence[float], pct: float) -> float:
@@ -428,11 +444,7 @@ def _compute_by_slice_delta(
 ) -> dict[str, dict[str, float | None]]:
     base_by_slice = (base_detail.get("summary") or {}).get("by_slice") or {}
     target_by_slice = (target_detail.get("summary") or {}).get("by_slice") or {}
-    all_keys = set(base_by_slice.keys()) | set(target_by_slice.keys())
-    ordered = [
-        *[sl for sl in STANDARD_SLICES if sl in all_keys],
-        *sorted(sl for sl in all_keys if sl not in STANDARD_SLICES),
-    ]
+    ordered = order_slices(set(base_by_slice.keys()) | set(target_by_slice.keys()))
     result: dict[str, dict[str, float | None]] = {}
     for slice_name in ordered:
         b_item = base_by_slice.get(slice_name) or {}
@@ -464,6 +476,9 @@ def _load_stage_cases_from_disk(
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
+            continue
+        payload_stage = payload.get("stage")
+        if payload_stage is not None and str(payload_stage) != stage_key:
             continue
         cases = payload.get("cases")
         if isinstance(cases, list):
@@ -505,6 +520,8 @@ def compare_runs(
     allow_cross_chunking: bool = False,
     base_cases: Sequence[Mapping[str, Any]] | None = None,
     target_cases: Sequence[Mapping[str, Any]] | None = None,
+    base_stage_cases: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    target_stage_cases: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
     bootstrap_seed: int = 42,
     bootstrap_resamples: int = 2000,
 ) -> RunCompareResult:
@@ -541,8 +558,20 @@ def compare_runs(
     )
     by_slice_delta = _compute_by_slice_delta(rep_base, rep_target)
     rep_k = int((rep_target.get("summary") or {}).get("k") or (rep_base.get("summary") or {}).get("k") or 5)
-    resolved_base_cases = _resolve_stage_cases(base_run, rep_base, base_cases)
-    resolved_target_cases = _resolve_stage_cases(target_run, rep_target, target_cases)
+    rep_base_stage = str(rep_base.get("stage") or "")
+    rep_target_stage = str(rep_target.get("stage") or "")
+    rep_base_explicit = (
+        base_cases
+        if base_cases is not None
+        else (base_stage_cases.get(rep_base_stage) if base_stage_cases else None)
+    )
+    rep_target_explicit = (
+        target_cases
+        if target_cases is not None
+        else (target_stage_cases.get(rep_target_stage) if target_stage_cases else None)
+    )
+    resolved_base_cases = _resolve_stage_cases(base_run, rep_base, rep_base_explicit)
+    resolved_target_cases = _resolve_stage_cases(target_run, rep_target, rep_target_explicit)
     significance = compute_paired_significance(
         resolved_base_cases,
         resolved_target_cases,
@@ -562,6 +591,31 @@ def compare_runs(
             b_d = base_by_stage[stage_key]
             t_d = target_by_stage[stage_key]
             b_m, t_m, o_d, bt_d = _compare_stage_pair(b_d, t_d)
+            if b_d is rep_base and t_d is rep_target:
+                stage_sig = significance
+            else:
+                stage_k = int(
+                    (t_d.get("summary") or {}).get("k")
+                    or (b_d.get("summary") or {}).get("k")
+                    or 5
+                )
+                s_base_cases = _resolve_stage_cases(
+                    base_run,
+                    b_d,
+                    base_stage_cases.get(stage_key) if base_stage_cases else None,
+                )
+                s_target_cases = _resolve_stage_cases(
+                    target_run,
+                    t_d,
+                    target_stage_cases.get(stage_key) if target_stage_cases else None,
+                )
+                stage_sig = compute_paired_significance(
+                    s_base_cases,
+                    s_target_cases,
+                    k=stage_k,
+                    seed=bootstrap_seed,
+                    resamples=bootstrap_resamples,
+                )
             stage_deltas.append(
                 {
                     "stage": stage_key,
@@ -572,6 +626,7 @@ def compare_runs(
                     "delta": o_d,
                     "by_type_delta": bt_d,
                     "by_slice_delta": _compute_by_slice_delta(b_d, t_d),
+                    "significance": stage_sig,
                 }
             )
     elif len(base_details) == 1 and len(target_details) == 1:
@@ -585,6 +640,7 @@ def compare_runs(
                 "delta": overall_delta,
                 "by_type_delta": by_type_delta,
                 "by_slice_delta": by_slice_delta,
+                "significance": significance,
             }
         )
 
@@ -685,20 +741,20 @@ def render_compare_report(result: RunCompareResult) -> str:
         lines.extend(
             [
                 "",
-                "## 能力切片 Δ 明细",
+                "## 能力分层 Δ 明细",
                 "",
-                "| 切片 | Δ `hit@1` | Δ `hit@k` | Δ `full_hit@k` | Δ `MRR` | Δ `R@k` | Δ `NDCG@k` |",
+                "| 分层 | Δ `hit@1` | Δ `hit@k` | Δ `full_hit@k` | Δ `MRR` | Δ `R@k` | Δ `NDCG@k` |",
                 "| --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
         for slice_name, s_delta in result.by_slice_delta.items():
             lines.append(
-                f"| `{slice_name}` | `{format_delta(s_delta.get('hit_at_1'))}` | "
-                f"`{format_delta(s_delta.get('hit_at_k'))}` | "
-                f"`{format_delta(s_delta.get('full_hit_at_k'))}` | "
-                f"`{format_delta(s_delta.get('mrr'))}` | "
-                f"`{format_delta(s_delta.get('recall_at_k'))}` | "
-                f"`{format_delta(s_delta.get('ndcg_at_k'))}` |"
+                f"| `{slice_name}` | `{format_delta(s_delta.get('hit_at_1'), missing='-')}` | "
+                f"`{format_delta(s_delta.get('hit_at_k'), missing='-')}` | "
+                f"`{format_delta(s_delta.get('full_hit_at_k'), missing='-')}` | "
+                f"`{format_delta(s_delta.get('mrr'), missing='-')}` | "
+                f"`{format_delta(s_delta.get('recall_at_k'), missing='-')}` | "
+                f"`{format_delta(s_delta.get('ndcg_at_k'), missing='-')}` |"
             )
 
     lines.append("")
@@ -815,8 +871,8 @@ def render_run_report(run: Any) -> str:
         [
             "## 阶段指标总览",
             "",
-            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均 Token | `P50` (ms) | `P95` (ms) | 降级率 |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均 Token | `full_hit_per_1k_tokens` | `P50` (ms) | `P95` (ms) | 降级率 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
 
@@ -833,6 +889,7 @@ def render_run_report(run: Any) -> str:
             f"{format_metric(m.get(f'cp_at_{k}'))} | {format_metric(m.get(f'cr_at_{k}'))} | "
             f"{format_metric(m.get('avg_delivered_chars'), digits=1)} | "
             f"{format_metric(m.get('avg_delivered_tokens'), digits=1)} | "
+            f"{format_metric(m.get('full_hit_per_1k_tokens'))} | "
             f"{format_metric(m.get('p50_ms'), digits=1)} | {format_metric(m.get('p95_ms'), digits=1)} | "
             f"{format_metric(degraded_rate)} |"
         )

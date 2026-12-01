@@ -13,7 +13,7 @@ from app.utils.tokenizer import token_count
 #: 不进主平均的题型（与 scripts/eval_gate.py 保持同一口径）。
 EXCLUDED_QUESTION_TYPES: frozenset[str] = frozenset({"absent", "false_premise"})
 
-#: 标准能力切片顺序（用于矩阵报告与汇总稳定排序）。
+#: 标准能力分层顺序（用于矩阵报告与汇总稳定排序；与检索返回单元「切片 Chunk」正交）。
 STANDARD_SLICES: tuple[str, ...] = (
     "core_regression",
     "rewrite_target",
@@ -21,7 +21,7 @@ STANDARD_SLICES: tuple[str, ...] = (
     "negative_guard",
 )
 
-#: 按题型的确定性默认能力切片映射；未显式列出的可答题统一落入 ``core_regression``。
+#: 按题型的确定性默认能力分层映射；未显式列出的可答题统一落入 ``core_regression``。
 SLICE_BY_QUESTION_TYPE: dict[str, str] = {
     # negative_guard
     "absent": "negative_guard",
@@ -41,11 +41,20 @@ SLICE_BY_QUESTION_TYPE: dict[str, str] = {
 
 
 def resolve_question_slice(q_type: str, explicit_slice: str = "") -> str:
-    """确定性解析题目所属能力切片：显式非空 ``explicit_slice`` 优先，缺省按题型映射至 4 个标准切片。"""
+    """确定性解析题目所属能力分层：显式非空 ``explicit_slice`` 优先，缺省按题型映射至 4 个标准分层。"""
     cleaned = explicit_slice.strip() if isinstance(explicit_slice, str) else ""
     if cleaned:
         return cleaned
     return SLICE_BY_QUESTION_TYPE.get(q_type.strip(), "core_regression")
+
+
+def order_slices(keys: Iterable[str]) -> list[str]:
+    """按标准能力分层顺序（``STANDARD_SLICES``）稳定排序，其余自定义分层按字母序附于末尾。"""
+    unique = set(keys)
+    return [
+        *[sl for sl in STANDARD_SLICES if sl in unique],
+        *sorted(sl for sl in unique if sl not in STANDARD_SLICES),
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +369,29 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
     }
 
 
+def _aggregate_negative_guard_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
+    """聚合负向防线分层（``negative_guard``）：排除题无金标故排序指标为 ``None``，保留体积与 ``absent`` 误召率。"""
+    absent_in_group = [s for s in scores if s.type == "absent"]
+    entry: dict[str, Any] = {
+        "count": len(scores),
+        "hit_at_1": None,
+        "hit_at_k": None,
+        "full_hit_at_k": None,
+        "mrr": None,
+        "recall_at_k": None,
+        "ndcg_at_k": None,
+        "cp_at_k": None,
+        "cr_at_k": None,
+        "avg_delivered_chars": _mean(s.delivered_chars for s in scores),
+        "avg_delivered_tokens": _mean(s.delivered_tokens for s in scores),
+    }
+    if absent_in_group:
+        entry["absent_false_positive_rate"] = sum(
+            1 for s in absent_in_group if s.cp_denominator > 0
+        ) / len(absent_in_group)
+    return entry
+
+
 def _summarize_scores(
     cases: Sequence[EvalCase],
     all_scores: Sequence[CaseScore],
@@ -371,13 +403,17 @@ def _summarize_scores(
     main_scores: list[CaseScore] = []
     absent_scores: list[CaseScore] = []
     trap_candidates: list[CaseScore] = []
+    negative_guard_scores: list[CaseScore] = []
 
     case_by_id = {c.id: c for c in cases}
     for s in all_scores:
         if s.type == "absent":
             absent_scores.append(s)
+        slice_name = resolve_question_slice(s.type, s.slice or case_by_id[s.id].slice)
         if s.type in EXCLUDED_QUESTION_TYPES or not case_by_id[s.id].relevant:
             excluded_counts[s.type] += 1
+            if slice_name == "negative_guard":
+                negative_guard_scores.append(s)
         else:
             main_scores.append(s)
             if case_by_id[s.id].trap:
@@ -391,11 +427,13 @@ def _summarize_scores(
         slice_name = resolve_question_slice(s.type, s.slice or case_by_id[s.id].slice)
         grouped_slices.setdefault(slice_name, []).append(s)
     by_type = {t: _aggregate_group(grouped[t]) for t in sorted(grouped)}
-    ordered_slice_keys = [
-        *[sl for sl in STANDARD_SLICES if sl in grouped_slices],
-        *sorted(sl for sl in grouped_slices if sl not in STANDARD_SLICES),
-    ]
-    by_slice = {sl: _aggregate_group(grouped_slices[sl]) for sl in ordered_slice_keys}
+    raw_by_slice: dict[str, dict[str, Any]] = {
+        sl: _aggregate_group(scores) for sl, scores in grouped_slices.items()
+    }
+    if negative_guard_scores and "negative_guard" not in raw_by_slice:
+        raw_by_slice["negative_guard"] = _aggregate_negative_guard_group(negative_guard_scores)
+    ordered_slice_keys = order_slices(raw_by_slice.keys())
+    by_slice = {sl: raw_by_slice[sl] for sl in ordered_slice_keys}
 
     absent_total = len(absent_scores)
     fp_count = sum(1 for s in absent_scores if s.cp_denominator > 0)
@@ -420,12 +458,7 @@ def _summarize_scores(
     avg_tokens_val = main_agg["avg_delivered_tokens"]
     full_hit_per_1k_tokens = (
         round(full_hit_val / (avg_tokens_val / 1000.0), 4)
-        if (
-            full_hit_val is not None
-            and avg_tokens_val is not None
-            and full_hit_val > 0
-            and avg_tokens_val > 0
-        )
+        if (full_hit_val is not None and avg_tokens_val is not None and avg_tokens_val > 0)
         else None
     )
 

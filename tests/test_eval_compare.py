@@ -204,6 +204,7 @@ def test_render_run_report_includes_repro_commands_for_each_metric() -> None:
         "P95",
         "平均字符",
         "平均 Token",
+        "full_hit_per_1k_tokens",
     ):
         assert metric_token in md
     assert "阶段指标总览" in md
@@ -289,6 +290,15 @@ def test_exact_mcnemar_pvalue_and_paired_bootstrap_ci_determinism() -> None:
     assert exact_mcnemar_pvalue(0, 6) == pytest.approx(2.0 / 64.0)  # 0.03125 -> *
     assert exact_mcnemar_pvalue(6, 0) == pytest.approx(2.0 / 64.0)
     assert exact_mcnemar_pvalue(2, 10) == pytest.approx(158.0 / 4096.0)
+
+    # 大样本 n = b + c >= 1024：对数空间求和不触发 OverflowError 且返回合法概率
+    p_large = exact_mcnemar_pvalue(600, 500)
+    assert 0.0 <= p_large <= 1.0
+    assert p_large < 0.01  # z ≈ 3.015，显著不平衡
+    assert exact_mcnemar_pvalue(600, 600) == pytest.approx(1.0)
+    p_extreme = exact_mcnemar_pvalue(0, 1500)
+    assert 0.0 <= p_extreme <= 1.0
+    assert p_extreme < 1e-12
 
     with pytest.raises(ValueError):
         exact_mcnemar_pvalue(-1, 2)
@@ -445,3 +455,57 @@ def test_compare_runs_paired_significance_and_markdown_report(tmp_path) -> None:
         target_cases=[{"id": "qb", "type": "fact", "hit_at_1": 1.0, "cr_denominator": 1}],
     )
     assert res_disjoint.significance == {}
+
+    # 5. 多阶段阶梯对比：common_stages 逐阶段均附带各自的 significance（支持磁盘与显式 stage_cases）
+    base_s4 = _make_run("run-ladder-a", stage="stage4")["summary_metrics"]["stages_detail"][0]
+    base_s6 = _make_run("run-ladder-a", stage="stage6")["summary_metrics"]["stages_detail"][0]
+    target_s4 = _make_run("run-ladder-b", stage="stage4")["summary_metrics"]["stages_detail"][0]
+    target_s6 = _make_run("run-ladder-b", stage="stage6")["summary_metrics"]["stages_detail"][0]
+    ladder_a = {
+        **_make_run("run-ladder-a", stage="stage6"),
+        "run_type": "ladder",
+        "stages": ["stage4", "stage6"],
+        "artifact_path": str(tmp_path / "ladder-a"),
+        "summary_metrics": {"stages_detail": [base_s4, base_s6]},
+    }
+    ladder_b = {
+        **_make_run("run-ladder-b", stage="stage6"),
+        "run_type": "ladder",
+        "stages": ["stage4", "stage6"],
+        "artifact_path": str(tmp_path / "ladder-b"),
+        "summary_metrics": {"stages_detail": [target_s4, target_s6]},
+    }
+    for run_name, stg, payload_cases in (
+        ("ladder-a", "stage4", base_cases),
+        ("ladder-b", "stage4", base_cases),  # stage4 无变化 -> ns
+        ("ladder-a", "stage6", base_cases),
+        ("ladder-b", "stage6", target_cases),  # stage6 full_hit/ndcg 显著提升 -> *
+    ):
+        d = tmp_path / run_name / stg
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "results.json").write_text(
+            json.dumps({"stage": stg, "cases": payload_cases}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    res_ladder = compare_runs(ladder_a, ladder_b)
+    assert res_ladder.comparable is True
+    by_stg = {item["stage"]: item for item in res_ladder.stage_deltas}
+    assert set(by_stg.keys()) == {"stage4", "stage6"}
+    assert by_stg["stage4"]["significance"]["full_hit_at_5"]["significant"] is False
+    assert by_stg["stage4"]["significance"]["full_hit_at_5"]["p_value"] == 1.0
+    assert by_stg["stage6"]["significance"]["full_hit_at_5"]["significant"] is True
+    assert by_stg["stage6"]["significance"] == res_ladder.significance
+
+    # 显式传入 base_stage_cases / target_stage_cases（不依赖磁盘）
+    ladder_a_mem = {k: v for k, v in ladder_a.items() if k != "artifact_path"}
+    ladder_b_mem = {k: v for k, v in ladder_b.items() if k != "artifact_path"}
+    res_ladder_mem = compare_runs(
+        ladder_a_mem,
+        ladder_b_mem,
+        base_stage_cases={"stage4": base_cases, "stage6": base_cases},
+        target_stage_cases={"stage4": base_cases, "stage6": target_cases},
+    )
+    by_stg_mem = {item["stage"]: item for item in res_ladder_mem.stage_deltas}
+    assert by_stg_mem["stage4"]["significance"] == by_stg["stage4"]["significance"]
+    assert by_stg_mem["stage6"]["significance"] == by_stg["stage6"]["significance"]

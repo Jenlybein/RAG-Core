@@ -817,7 +817,12 @@ async def compare_eval_runs(
     target_row = await db.get(EvalRun, target_run_id)
     if target_row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"目标评测跑批不存在：{target_run_id}")
-    result = compare_runs(base_row, target_row, allow_cross_chunking=allow_cross_chunking)
+    result = await asyncio.to_thread(
+        compare_runs,
+        base_row,
+        target_row,
+        allow_cross_chunking=allow_cross_chunking,
+    )
     return ok(result.to_dict())
 
 

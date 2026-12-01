@@ -9,7 +9,7 @@
 _Avoid_: 搜索, 问答, chat, 对话, 检索服务（指单条端点时）
 
 **问题分解双视图（DecomposeData）**：
-`/rag/decompose`（HTTP 与 MCP `rag_decompose`）专属的结构化响应契约：同时携带 `action`（`direct` 单问题直查快路径或 `decompose` 正交拆解并行路径）、按子查询分组且组内分数严格可比的 `sub_results`（每组含 `sub_query` / `chunks` / `degraded_reason`，上限由 `KeyPolicy.decompose_per_sub_top_k` 控制）与跨子查询按 `(section_id, section_part)` 轮转去重后的全局 `retrieved_chunks`（保留 `matched_queries`，上限为 `N × decompose_per_sub_top_k`）。与 `ResearchPlan` 彻底解耦（[ADR-0010](docs/adr/0010-retrieval-contract.md)、[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+`/rag/decompose`（HTTP 与 MCP `rag_decompose`）专属的结构化响应契约：同时携带 `action`（`direct` 单问题直查快路径或 `decompose` 正交拆解并行路径；`direct` 路径在口语/噪音单问题下可附带可选单句改写 `rewritten_query` 走对称双路召回与并发双路重排，清洁精确单问题则保留 `rewritten_query=null` 走零改写单路）、按子查询分组且组内分数严格可比的 `sub_results`（每组含 `sub_query` / `chunks` / `degraded_reason`，上限由 `KeyPolicy.decompose_per_sub_top_k` 控制）与跨子查询按 `(section_id, section_part)` 轮转保底去重后的全局 `retrieved_chunks`（保留 `matched_queries`，第 1 轮每流保底 1 条，第 2 轮起跳过已交付项补齐 `matched_queries`，同轮候选按「跨流共识度 → 是否具重排分分桶 + 分值 → 原流序号」排序，上限为 `N × decompose_per_sub_top_k`）。与 `ResearchPlan` 彻底解耦（[ADR-0010](docs/adr/0010-retrieval-contract.md)、[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
 _Avoid_: 扁平分解列表, Research 规划结果
 
 **授权位（capability bit）**：
@@ -569,8 +569,12 @@ _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
 _Avoid_: 跑批列表, 消融脚本集合
 
 **直观排序指标（ranking metrics）**：
-按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部标注答案单元均被完整命中的题目占比，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）。Stage 6 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
 _Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
+
+**能力分层（Capability Slice）**：
+评测题库按目标检索能力划分的四档分析子集（字段名 `slice`，聚合键 `by_slice`）：`core_regression`（常规精确/结构基线回归）、`rewrite_target`（口语化/噪音/症状转术语等改写目标题）、`decompose_target`（多实体对比/跨文档复合等分解目标题）与 `negative_guard`（`absent` / `false_premise` 负向防线题，无金标故排序指标留空 `-` 并附 `absent_false_positive_rate` 与交付体积）。它描述的是**评测题目的能力分组**，与检索返回单元**切片（Chunk）**毫无关系，行文中禁止把两者混称为「切片」（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+_Avoid_: 能力切片（与「切片 Chunk」撞词）, 题型（题型是更细的原始标签，能力分层是面向 Stage × Slice 矩阵的 4 档归并）
 
 **集合门禁指标（set gate metrics）**：
 基于答案单元集合、不看排序名次的回归门禁读数：`CP`（返回去重单元中命中标注的比例，分母为返回条数）与 `CR`（标注单元被找回的比例，分母为标注条数）。由于 `top_k=5` 时每题标注常只有 1~2 条，CP 理论上限约 0.24，**禁止与 `hit@5` 或文档级精确率混称或换算**。
@@ -581,7 +585,7 @@ _Avoid_: 检索准确率（当 CP=0.22 时极易引起误解）
 _Avoid_: heading_path 匹配（固定切块没有章节路径，无法跨粒度比较）
 
 **交付上下文体积（delivered context volume）**：
-一次检索最终交付给下游的切片总字符数与总 token 数均值。它是父节折叠（small2big）与普通切片对比时的必测代价尺子——只看召回提升不看上下文膨胀，会把「塞入更多正文」误判为纯收益（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+一次检索最终交付给下游的切片总字符数（`avg_delivered_chars`）、总 token 数均值（`avg_delivered_tokens`）及 Token 效率指标 `full_hit_per_1k_tokens`（每千交付 token 换取的 `full_hit@k`，即 `full_hit@k / (avg_delivered_tokens / 1000)`；只要 `avg_delivered_tokens > 0` 即有定义，零全命中时为 `0.0`，无交付正文时为 `null`）。它是父节折叠（small2big）与普通切片对比时的必测代价尺子——只看召回提升不看上下文膨胀，会把「塞入更多正文」误判为纯收益（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
 _Avoid_: 切片长度（那是单片平均，不是单次请求交付总量）
 
 **评测隔离空间（eval isolation scope）**：

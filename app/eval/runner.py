@@ -26,12 +26,12 @@ from app.eval.isolation import (
     prepare_eval_scope,
 )
 from app.eval.scoring import (
-    STANDARD_SLICES,
     CaseScore,
     CharSpan,
     EvalCase,
     RetrievedChunk,
     ScoreSummary,
+    order_slices,
     score_case,
     score_cases,
     score_cases_delivered,
@@ -518,23 +518,20 @@ def render_slice_matrix_section(
     stage_slices: Sequence[tuple[str, Mapping[str, Mapping[str, Any]]]],
     *,
     k: int,
-    heading: str = "## 能力切片矩阵（Stage × Slice）",
+    heading: str = "## 能力分层矩阵（Stage × Slice）",
 ) -> list[str]:
-    """生成单阶段与阶梯报告共用的能力切片矩阵（Stage × Slice）Markdown 表格。"""
+    """生成单阶段与阶梯报告共用的能力分层矩阵（Stage × Slice）Markdown 表格。"""
     present_slices: set[str] = set()
     for _stage_id, by_slice in stage_slices:
         present_slices.update(by_slice.keys())
     if not present_slices:
         return []
 
-    ordered_slices = [
-        *[sl for sl in STANDARD_SLICES if sl in present_slices],
-        *sorted(sl for sl in present_slices if sl not in STANDARD_SLICES),
-    ]
+    ordered_slices = order_slices(present_slices)
     lines = [
         heading,
         "",
-        f"| Stage | 切片 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` |",
+        f"| Stage | 分层 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for stage_id, by_slice in stage_slices:
@@ -544,9 +541,12 @@ def render_slice_matrix_section(
                 continue
             lines.append(
                 f"| `{stage_id}` | `{slice_name}` | {stats.get('count', 0)} | "
-                f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
-                f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
-                f"{format_metric(stats.get('recall_at_k'))} | {format_metric(stats.get('ndcg_at_k'))} |"
+                f"{format_metric(stats.get('hit_at_1'), missing='-')} | "
+                f"{format_metric(stats.get('hit_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('full_hit_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('mrr'), missing='-')} | "
+                f"{format_metric(stats.get('recall_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('ndcg_at_k'), missing='-')} |"
             )
     return lines
 
