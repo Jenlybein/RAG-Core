@@ -20,6 +20,9 @@ from app.eval.scoring import (
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 
+#: 语料加载器支持的源文件后缀集合（纯 ``.md`` 目录走零解析直读快路径）。
+SUPPORTED_CORPUS_EXTENSIONS: frozenset[str] = frozenset({".md", ".pdf", ".docx", ".html", ".txt"})
+
 
 @dataclass(frozen=True, slots=True)
 class EvalQuestion:
@@ -64,14 +67,52 @@ class ValidationReport:
         }
 
 
+def _normalize_lf(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def load_corpus(corpus_dir: Path) -> dict[str, str]:
-    """读取目录下所有 ``*.md`` 语料并统一换行符为 LF，按文件 stem 索引。"""
+    """读取目录下所有受支持格式语料（``.md`` / ``.pdf`` / ``.docx`` / ``.html`` / ``.txt``）并归一化为 LF Markdown。
+
+    - 纯 ``.md`` 目录走零解析直读快路径（保持 ``golden-v1`` 行为与 ``corpus_hash`` 逐字节不变）；
+    - 存在非 ``.md`` 文件时，经生产文档解析器注册表解析（PDF 使用原生文本层抽取 ``ocr_mode="off"``）并归一化换行符；
+    - 同目录下出现不同后缀但同 stem 的冲突文件时抛出 ``ValueError``。
+    """
     if not corpus_dir.is_dir():
         raise FileNotFoundError(f"语料目录不存在: {corpus_dir}")
+
+    matched_files = [
+        path
+        for path in sorted(corpus_dir.iterdir(), key=lambda p: p.name)
+        if path.is_file() and path.suffix.lower() in SUPPORTED_CORPUS_EXTENSIONS
+    ]
+
+    seen_stems: dict[str, Path] = {}
+    for path in matched_files:
+        existing = seen_stems.get(path.stem)
+        if existing is not None:
+            raise ValueError(
+                f"语料目录存在同 stem 多格式冲突: {path.stem!r} ({existing.name} vs {path.name})"
+            )
+        seen_stems[path.stem] = path
+
+    if all(path.suffix.lower() == ".md" for path in matched_files):
+        return {
+            path.stem: _normalize_lf(path.read_text(encoding="utf-8"))
+            for path in sorted(matched_files, key=lambda p: p.stem)
+        }
+
+    from app.providers.parsers import get_parser_registry
+
+    registry = get_parser_registry(pdf_ocr_mode="off")
     corpus: dict[str, str] = {}
-    for path in sorted(corpus_dir.glob("*.md")):
-        raw = path.read_text(encoding="utf-8")
-        corpus[path.stem] = raw.replace("\r\n", "\n").replace("\r", "\n")
+    for path in sorted(matched_files, key=lambda p: p.stem):
+        if path.suffix.lower() == ".md":
+            content = path.read_text(encoding="utf-8")
+        else:
+            parsed = registry.parse(path.read_bytes(), filename=path.name)
+            content = parsed.content
+        corpus[path.stem] = _normalize_lf(content)
     return corpus
 
 
@@ -269,11 +310,11 @@ def validate_dataset(
 
         relevant = list(item.get("relevant") or [])
         traps = list(item.get("trap") or [])
-        if type_name == "absent":
+        if type_name in ("absent", "no_content"):
             if relevant:
-                problems.append(f"{qid}: absent 题不该有标注")
+                problems.append(f"{qid}: {type_name} 题不该有标注")
         elif not relevant:
-            problems.append(f"{qid}: 非 absent 题必须有至少一条标注")
+            problems.append(f"{qid}: 非 absent/no_content 题必须有至少一条标注")
         else:
             answerable += 1
             if type_name not in EXCLUDED_QUESTION_TYPES:

@@ -41,6 +41,13 @@ from app.eval.compare import compare_runs, load_stage_details_from_disk, render_
 from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
 from app.eval.feedback_export import export_low_score_feedback_draft
 from app.eval.ladder import parse_stage_selection
+from app.eval.registry import (
+    DEFAULT_BUILTIN_DATASET_ID,
+    BuiltinDatasetSpec,
+    get_builtin_dataset,
+    list_builtin_datasets,
+    resolve_corpus_dir,
+)
 from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
@@ -263,29 +270,43 @@ def side_evidence_status(
     )
 
 
-# ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231）
+# ──────────────────────────────────────────────── 评测子系统：数据集与阶梯跑批（#231 / #255）
 
 DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
 DEFAULT_QUESTIONS_PATH = REPO_ROOT / "eval" / "questions.json"
-BUILTIN_DATASET_ID = "golden-v1"
+BUILTIN_DATASET_ID = DEFAULT_BUILTIN_DATASET_ID
+
+_LoadedBuiltinSpec = tuple[
+    BuiltinDatasetSpec,
+    dict[str, Any],
+    str,
+    int,
+    int,
+    str,
+    dict[str, Any],
+]
 
 
 def _load_eval_corpus() -> dict[str, str]:
-    """读取评测语料库（独立函数便于单测注入）。"""
+    """读取默认评测语料库（独立无参函数便于既有单测注入）。"""
 
     return load_corpus(DEFAULT_CORPUS_DIR)
 
 
-def _load_builtin_golden_spec() -> (
-    tuple[dict[str, Any], str, int, int, str, dict[str, Any]] | None
-):
-    """同步读取仓库内置 ``golden-v1`` 题库与语料摘要（供 ``asyncio.to_thread`` 调用）。"""
+def _load_corpus_for_spec(spec: BuiltinDatasetSpec) -> dict[str, str]:
+    if spec.dataset_id == BUILTIN_DATASET_ID and spec.corpus_dir == DEFAULT_CORPUS_DIR:
+        return _load_eval_corpus()
+    return load_corpus(spec.corpus_dir)
 
-    if not DEFAULT_QUESTIONS_PATH.is_file():
+
+def _load_builtin_dataset_spec(spec: BuiltinDatasetSpec) -> _LoadedBuiltinSpec | None:
+    """同步读取单个内置评测集题库与语料摘要（供 ``asyncio.to_thread`` 调用）。"""
+
+    if not spec.is_available():
         return None
     try:
-        payload = json.loads(DEFAULT_QUESTIONS_PATH.read_text(encoding="utf-8"))
-        corpus = _load_eval_corpus()
+        payload = json.loads(spec.questions_path.read_text(encoding="utf-8"))
+        corpus = _load_corpus_for_spec(spec)
     except (OSError, ValueError):
         return None
 
@@ -293,25 +314,34 @@ def _load_builtin_golden_spec() -> (
     questions = payload.get("questions") or []
     q_count = len(questions)
     k_val = int(payload.get("k") or 5)
-    description = f"仓库内置黄金评测集（{q_count} 题，跨粒度区间重叠判据）"
+    description = spec.format_description(q_count)
     validation_stats = {
         "ok": True,
         "source": "builtin",
         "questions": q_count,
         "corpus_hash": c_hash,
     }
-    return payload, c_hash, q_count, k_val, description, validation_stats
+    return spec, payload, c_hash, q_count, k_val, description, validation_stats
 
 
-def _new_builtin_golden_row(
-    spec: tuple[dict[str, Any], str, int, int, str, dict[str, Any]],
-) -> EvalDataset:
-    payload, c_hash, q_count, k_val, description, validation_stats = spec
+def _load_missing_builtin_rows(specs: list[BuiltinDatasetSpec]) -> list[EvalDataset]:
+    """在后台线程中构造尚未落库的就绪内置评测集只读视图（不写库，严格遵守 ADR-0024）。"""
+
+    rows: list[EvalDataset] = []
+    for spec in specs:
+        loaded = _load_builtin_dataset_spec(spec)
+        if loaded is not None:
+            rows.append(_new_builtin_dataset_row(loaded))
+    return rows
+
+
+def _new_builtin_dataset_row(loaded: _LoadedBuiltinSpec) -> EvalDataset:
+    spec, payload, c_hash, q_count, k_val, description, validation_stats = loaded
     timestamp = now()
     return EvalDataset(
-        id=BUILTIN_DATASET_ID,
-        name="黄金评测集 (golden-v1)",
-        version="v1",
+        id=spec.dataset_id,
+        name=spec.name,
+        version=spec.version,
         description=description,
         k=k_val,
         question_count=q_count,
@@ -325,22 +355,27 @@ def _new_builtin_golden_row(
     )
 
 
-async def _ensure_builtin_golden_dataset(
+async def _ensure_builtin_dataset(
     db: AsyncSession,
+    dataset_id: str,
     *,
     commit: bool = True,
 ) -> EvalDataset | None:
-    """确保内置 ``golden-v1`` 评测集在空库时自动可用；已有记录直接返回，不读盘也不改写。"""
+    """确保指定内置评测集在写路径触发时已落库；已有记录直接返回，不读盘也不改写。"""
 
-    existing = await db.get(EvalDataset, BUILTIN_DATASET_ID)
+    existing = await db.get(EvalDataset, dataset_id)
     if existing is not None:
         return existing
 
-    spec = await asyncio.to_thread(_load_builtin_golden_spec)
+    spec = get_builtin_dataset(dataset_id)
     if spec is None:
         return None
 
-    row = _new_builtin_golden_row(spec)
+    loaded = await asyncio.to_thread(_load_builtin_dataset_spec, spec)
+    if loaded is None:
+        return None
+
+    row = _new_builtin_dataset_row(loaded)
     db.add(row)
     await db.flush()
     if commit:
@@ -348,21 +383,26 @@ async def _ensure_builtin_golden_dataset(
     return row
 
 
-async def sync_builtin_golden_dataset(
+async def sync_builtin_dataset(
     db: AsyncSession,
+    dataset_id: str,
     *,
     commit: bool = True,
 ) -> EvalDataset | None:
-    """显式将仓库最新内置 ``golden-v1`` 题库同步进数据库（供运维脚本或显式任务调用，不在读路径触发）。"""
+    """显式将指定仓库内置评测集同步进数据库（供显式同步接口或运维脚本调用，不在 GET 读路径触发）。"""
 
-    spec = await asyncio.to_thread(_load_builtin_golden_spec)
-    existing = await db.get(EvalDataset, BUILTIN_DATASET_ID)
+    spec = get_builtin_dataset(dataset_id)
+    existing = await db.get(EvalDataset, dataset_id)
     if spec is None:
         return existing
 
-    payload, c_hash, q_count, k_val, expected_desc, expected_stats = spec
+    loaded = await asyncio.to_thread(_load_builtin_dataset_spec, spec)
+    if loaded is None:
+        return existing
+
+    _spec, payload, c_hash, q_count, k_val, expected_desc, expected_stats = loaded
     if existing is None:
-        row = _new_builtin_golden_row(spec)
+        row = _new_builtin_dataset_row(loaded)
         db.add(row)
         await db.flush()
         if commit:
@@ -370,13 +410,17 @@ async def sync_builtin_golden_dataset(
         return row
 
     if existing.source == "builtin" and (
-        existing.question_count != q_count
+        existing.name != spec.name
+        or existing.version != spec.version
+        or existing.question_count != q_count
         or existing.corpus_hash != c_hash
         or existing.k != k_val
         or existing.description != expected_desc
         or existing.payload_json != payload
         or existing.validation_stats != expected_stats
     ):
+        existing.name = spec.name
+        existing.version = spec.version
         existing.description = expected_desc
         existing.k = k_val
         existing.question_count = q_count
@@ -390,6 +434,34 @@ async def sync_builtin_golden_dataset(
     return existing
 
 
+async def sync_builtin_datasets(
+    db: AsyncSession,
+    *,
+    commit: bool = True,
+) -> list[EvalDataset]:
+    """显式同步注册表中全部磁盘已就绪的内置评测集。"""
+
+    specs = await asyncio.to_thread(lambda: list(list_builtin_datasets(only_available=True)))
+    synced: list[EvalDataset] = []
+    for spec in specs:
+        row = await sync_builtin_dataset(db, spec.dataset_id, commit=False)
+        if row is not None:
+            synced.append(row)
+    if commit:
+        await async_commit_now(db)
+    return synced
+
+
+async def sync_builtin_golden_dataset(
+    db: AsyncSession,
+    *,
+    commit: bool = True,
+) -> EvalDataset | None:
+    """向后兼容别名：显式同步内置 ``golden-v1`` 题库。"""
+
+    return await sync_builtin_dataset(db, BUILTIN_DATASET_ID, commit=commit)
+
+
 async def _resolve_dataset(
     db: AsyncSession,
     dataset_id: str,
@@ -397,14 +469,15 @@ async def _resolve_dataset(
     persist: bool = True,
     commit: bool = False,
 ) -> EvalDataset:
-    if dataset_id == BUILTIN_DATASET_ID:
+    spec = get_builtin_dataset(dataset_id)
+    if spec is not None:
         if persist:
-            row = await _ensure_builtin_golden_dataset(db, commit=commit)
+            row = await _ensure_builtin_dataset(db, dataset_id, commit=commit)
         else:
-            row = await db.get(EvalDataset, BUILTIN_DATASET_ID)
+            row = await db.get(EvalDataset, dataset_id)
             if row is None:
-                spec = await asyncio.to_thread(_load_builtin_golden_spec)
-                row = _new_builtin_golden_row(spec) if spec is not None else None
+                loaded = await asyncio.to_thread(_load_builtin_dataset_spec, spec)
+                row = _new_builtin_dataset_row(loaded) if loaded is not None else None
     else:
         row = await db.get(EvalDataset, dataset_id)
     if row is None:
@@ -467,6 +540,7 @@ class DatasetImportRequest(BaseModel):
     version: str = Field("v1", min_length=1, max_length=32)
     description: str | None = Field(None, max_length=512)
     source: str = Field("custom", max_length=32)
+    corpus_ref: str | None = Field(None, max_length=64)
     payload: dict[str, Any]
 
 
@@ -504,17 +578,46 @@ class RunTriggerRequest(BaseModel):
 @router.get(
     "/eval/datasets",
     response_model=ApiResponse[dict],
-    summary="列出已导入的评测数据集",
+    summary="列出已导入与仓库内置的评测数据集（严格只读，ADR-0024）",
 )
 async def list_eval_datasets(
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
-    await _ensure_builtin_golden_dataset(db, commit=True)
-    rows = (
-        await db.execute(select(EvalDataset).order_by(EvalDataset.created_at.desc()))
-    ).scalars().all()
-    return ok({"items": [_serialize_dataset(r) for r in rows]})
+    rows = list(
+        (await db.execute(select(EvalDataset).order_by(EvalDataset.created_at.desc())))
+        .scalars()
+        .all()
+    )
+    existing_ids = {r.id for r in rows}
+    missing_specs = [
+        spec
+        for spec in list_builtin_datasets(only_available=False)
+        if spec.dataset_id not in existing_ids
+    ]
+    synthesized: list[EvalDataset] = []
+    if missing_specs:
+        synthesized = await asyncio.to_thread(_load_missing_builtin_rows, missing_specs)
+    return ok({"items": [_serialize_dataset(r) for r in [*rows, *synthesized]]})
+
+
+@router.post(
+    "/eval/datasets/sync",
+    response_model=ApiResponse[dict],
+    summary="显式同步仓库内置评测集至数据库",
+)
+async def sync_builtin_eval_datasets(
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    synced = await sync_builtin_datasets(db, commit=False)
+    return ok(
+        {
+            "items": [_serialize_dataset(r) for r in synced],
+            "synced_count": len(synced),
+        }
+    )
 
 
 @router.post(
@@ -528,7 +631,11 @@ async def import_eval_dataset(
     db: AsyncSession = Depends(get_async_db),
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
-    corpus = await asyncio.to_thread(_load_eval_corpus)
+    if not body.corpus_ref or body.corpus_ref == BUILTIN_DATASET_ID:
+        corpus = await asyncio.to_thread(_load_eval_corpus)
+    else:
+        target_corpus_dir = resolve_corpus_dir(body.corpus_ref)
+        corpus = await asyncio.to_thread(load_corpus, target_corpus_dir)
     report = validate_dataset(body.payload, corpus)
     if not report.ok:
         raise AppError(
@@ -540,6 +647,9 @@ async def import_eval_dataset(
     c_hash = str(report.stats.get("corpus_hash") or compute_corpus_hash(corpus))
     q_count = int(report.stats.get("questions") or len(body.payload.get("questions", [])))
     k_val = int(body.payload.get("k") or 5)
+    validation_payload = report.to_dict()
+    if body.corpus_ref:
+        validation_payload["corpus_ref"] = body.corpus_ref
 
     existing = await db.get(EvalDataset, body.id)
     if existing is None:
@@ -552,7 +662,7 @@ async def import_eval_dataset(
             question_count=q_count,
             corpus_hash=c_hash,
             payload_json=body.payload,
-            validation_stats=report.to_dict(),
+            validation_stats=validation_payload,
             source=body.source,
             created_by=identity.username,
             created_at=now(),
@@ -567,7 +677,7 @@ async def import_eval_dataset(
         existing.question_count = q_count
         existing.corpus_hash = c_hash
         existing.payload_json = body.payload
-        existing.validation_stats = report.to_dict()
+        existing.validation_stats = validation_payload
         existing.source = body.source
         existing.updated_at = now()
         row = existing
@@ -677,6 +787,7 @@ async def trigger_eval_run(
     resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
     total_steps = max(1, q_count) if is_suite_r else len(stages_list) * max(1, q_count)
 
+    corpus_ref = (dataset_row.validation_stats or {}).get("corpus_ref")
     if is_suite_r:
         run_type_val: str = EvalRunType.SUITE_R
         config_snapshot: dict[str, Any] = {
@@ -684,6 +795,8 @@ async def trigger_eval_run(
             "dry_run": body.dry_run,
             "confirm_budget": body.confirm_budget,
         }
+        if corpus_ref:
+            config_snapshot["corpus_ref"] = corpus_ref
         comparability_key: dict[str, Any] = {
             "dataset_id": dataset_row.id,
             "dataset_version": dataset_row.version,
@@ -702,6 +815,8 @@ async def trigger_eval_run(
             "avg_sub_queries": body.avg_sub_queries,
             "confirm_budget": body.confirm_budget,
         }
+        if corpus_ref:
+            config_snapshot["corpus_ref"] = corpus_ref
         comparability_key = {
             "dataset_id": dataset_row.id,
             "dataset_version": dataset_row.version,

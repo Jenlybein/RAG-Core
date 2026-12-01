@@ -26,6 +26,7 @@ from app.eval.isolation import (
     prepare_eval_scope,
 )
 from app.eval.scoring import (
+    INTENT_GATE_ERROR_CODE,
     CaseScore,
     CharSpan,
     EvalCase,
@@ -551,6 +552,87 @@ def render_slice_matrix_section(
     return lines
 
 
+def render_trap_report_section(
+    stage_traps: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    heading: str = "## 对抗陷阱指标（Trap Report）",
+) -> list[str]:
+    """生成单阶段、阶梯与控制台报告共用的对抗陷阱（``trap_report``）Markdown 表格。"""
+    active = [
+        (stage_id, rep)
+        for stage_id, rep in stage_traps
+        if isinstance(rep, Mapping) and int(rep.get("total") or 0) > 0
+    ]
+    if not active:
+        return []
+
+    lines = [
+        heading,
+        "",
+        "| Stage | 含陷阱题数 | `trap_at_1_count` | `trap_at_1_rate` | `trap_in_top_k_count` | `trap_cases` |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for stage_id, rep in active:
+        raw_cases = rep.get("trap_cases") or ()
+        case_labels: list[str] = []
+        for item in raw_cases:
+            if isinstance(item, Mapping):
+                cid = str(item.get("id") or "")
+                if cid:
+                    case_labels.append(f"`{cid}`(@1)" if item.get("trap_at_1") else f"`{cid}`")
+            elif isinstance(item, str) and item.strip():
+                case_labels.append(f"`{item.strip()}`")
+        if len(case_labels) > 10:
+            cases_cell = ", ".join(case_labels[:10]) + f" … (+{len(case_labels) - 10})"
+        elif case_labels:
+            cases_cell = ", ".join(case_labels)
+        else:
+            cases_cell = "-"
+        lines.append(
+            f"| `{stage_id}` | {int(rep.get('total') or 0)} | "
+            f"{int(rep.get('trap_at_1_count') or 0)} | "
+            f"{format_metric(rep.get('trap_at_1_rate'), missing='-')} | "
+            f"{int(rep.get('trap_in_top_k_count') or 0)} | {cases_cell} |"
+        )
+    return lines
+
+
+def render_intent_gate_section(
+    stage_gates: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    heading: str = "## 无意图拦截指标（Intent Gate Report）",
+) -> list[str]:
+    """生成单阶段、阶梯与控制台报告共用的意图门禁（``intent_gate_report``）Markdown 表格。"""
+    active = [
+        (stage_id, rep)
+        for stage_id, rep in stage_gates
+        if isinstance(rep, Mapping)
+        and (
+            int(rep.get("no_content_total") or 0) > 0
+            or int(rep.get("valid_false_refusal") or 0) > 0
+        )
+    ]
+    if not active:
+        return []
+
+    lines = [
+        heading,
+        "",
+        "| Stage | `no_content_total` | `no_content_blocked` | `no_content_block_rate` | `valid_total` | `valid_false_refusal` | `valid_false_refusal_rate` |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for stage_id, rep in active:
+        lines.append(
+            f"| `{stage_id}` | {int(rep.get('no_content_total') or 0)} | "
+            f"{int(rep.get('no_content_blocked') or 0)} | "
+            f"{format_metric(rep.get('no_content_block_rate'), missing='-')} | "
+            f"{int(rep.get('valid_total') or 0)} | "
+            f"{int(rep.get('valid_false_refusal') or 0)} | "
+            f"{format_metric(rep.get('valid_false_refusal_rate'), missing='-')} |"
+        )
+    return lines
+
+
 def render_by_type_section(
     by_type: Mapping[str, Mapping[str, Any]],
     *,
@@ -624,6 +706,17 @@ def render_stage_report(
     if summary.by_slice:
         lines.append("")
         lines.extend(render_slice_matrix_section([(spec.stage, summary.by_slice)], k=k))
+
+    trap_lines = render_trap_report_section([(spec.stage, summary.trap_report)])
+    if trap_lines:
+        lines.append("")
+        lines.extend(trap_lines)
+
+    gate_report = summary.intent_gate_report or operational.get("intent_gate_report") or {}
+    gate_lines = render_intent_gate_section([(spec.stage, gate_report)])
+    if gate_lines:
+        lines.append("")
+        lines.extend(gate_lines)
 
     if summary.by_type:
         lines.append("")
@@ -798,6 +891,8 @@ async def run_stage(
 
         t0 = time.perf_counter()
         case_error: str | None = None
+        case_error_code: int | None = None
+        intent_gate_blocked = False
         try:
             if spec.decompose:
                 resp = await active_decompose(
@@ -818,8 +913,12 @@ async def run_stage(
                     index_name=scope.index_name,
                 )
         except AppError as exc:
-            error_count += 1
-            case_error = f"{exc.code}: {exc.msg}"
+            case_error_code = int(exc.code)
+            if case_error_code == INTENT_GATE_ERROR_CODE and question.type == "no_content":
+                intent_gate_blocked = True
+            else:
+                error_count += 1
+                case_error = f"{exc.code}: {exc.msg}"
             resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.append(elapsed_ms)
@@ -830,7 +929,7 @@ async def run_stage(
             degraded_count += 1
 
         if spec.decompose:
-            if case_error is None:
+            if case_error_code is None:
                 decomp_meta = retrieval_meta.get("decomposition") or {}
                 is_direct_rewritten = (
                     isinstance(decomp_meta, Mapping)
@@ -863,23 +962,24 @@ async def run_stage(
                     rerank_calls += question_rerank_calls
             llm_calls += 1
         else:
-            q_opt = retrieval_meta.get("query_optimization")
-            if isinstance(q_opt, Mapping) and isinstance(q_opt.get("recall_queries"), Sequence):
-                embedding_calls += max(1, len(q_opt["recall_queries"]))
-            elif spec.query_variant == "rewrite":
-                embedding_calls += 2
-            else:
-                embedding_calls += 1
+            if case_error_code is None:
+                q_opt = retrieval_meta.get("query_optimization")
+                if isinstance(q_opt, Mapping) and isinstance(q_opt.get("recall_queries"), Sequence):
+                    embedding_calls += max(1, len(q_opt["recall_queries"]))
+                elif spec.query_variant == "rewrite":
+                    embedding_calls += 2
+                else:
+                    embedding_calls += 1
 
-            rerank_meta = retrieval_meta.get("rerank")
-            if isinstance(rerank_meta, Mapping):
-                raw_calls = rerank_meta.get("calls")
-                if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
-                    rerank_calls += max(0, raw_calls)
-                elif rerank_meta.get("applied", True):
+                rerank_meta = retrieval_meta.get("rerank")
+                if isinstance(rerank_meta, Mapping):
+                    raw_calls = rerank_meta.get("calls")
+                    if isinstance(raw_calls, int) and not isinstance(raw_calls, bool):
+                        rerank_calls += max(0, raw_calls)
+                    elif rerank_meta.get("applied", True):
+                        rerank_calls += 1
+                elif spec.rerank and not is_degraded:
                     rerank_calls += 1
-            elif spec.rerank and not is_degraded:
-                rerank_calls += 1
 
             if spec.query_variant == "rewrite":
                 llm_calls += 1
@@ -898,6 +998,7 @@ async def run_stage(
             trap=question.trap,
             returned=returned,
             slice=question.slice,
+            error_code=case_error_code,
         )
         cases.append(eval_case)
         c_score = score_case(eval_case, k=resolved_top_k, min_overlap=min_overlap)
@@ -911,6 +1012,8 @@ async def run_stage(
             "latency_ms": round(elapsed_ms, 2),
             "degraded": is_degraded,
             "error": case_error,
+            "error_code": case_error_code,
+            "intent_gate_blocked": intent_gate_blocked,
             "returned": [
                 {
                     "chunk_id": ch.chunk_id,
@@ -961,6 +1064,7 @@ async def run_stage(
         "degraded_count": degraded_count,
         "degraded_rate": (degraded_count / total_q) if total_q else 0.0,
         "error_count": error_count,
+        "intent_gate_report": summary.intent_gate_report,
         "model_calls": {
             "embedding": embedding_calls,
             "rerank": rerank_calls,

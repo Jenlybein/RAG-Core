@@ -62,3 +62,12 @@
 3. **Token 效率指标 `full_hit_per_1k_tokens`**：当 `full_hit_at_k is not None` 且 `avg_delivered_tokens > 0` 时计算 `round(full_hit_at_k / (avg_delivered_tokens / 1000.0), 4)`（零全命中时如实返回 `0.0`，无交付 token 时返回 `None`），随 `delivered_volume` 同步归档并在单阶段、阶梯与控制台报告总览表中展示。
 4. **双 Run 配对统计显著性检验**：可比双 Run 均具逐题明细时按 `question_id` 内连接对齐共同有效题（排除 `absent` / `false_premise`）：二元指标（`hit@1`、`hit@k`、`full_hit@k`）采用双侧精确 McNemar 检验（`n = b + c <= 1000` 用整数精确 `math.comb / 2^n`，`n > 1000` 切换至 `math.lgamma` 对数空间稳定求和避免大样本溢出）；连续指标（`MRR`、`R@k`、`NDCG@k`）采用固定种子 `random.Random(42)`、2000 次重采样的 Paired Bootstrap 95% 置信区间与双侧 `p-value`，并在顶层对比与逐阶段 `stage_deltas` 中同步产出、在对比报告中标注 `*`（`p < 0.05`）或 `ns`；缺少逐题明细或有效配对为 0 时诚实留空不报错。
 
+## 后续修订（#255，2026-12-01）：`sequential_multihop` 能力分层、`no_content` 意图拦截指标与 `trap_report` 报告呈现
+
+为支撑高干扰多格式评测集中的对抗陷阱、无意图门禁与串行多跳题型，对算分与报告协议补充四项确定性口径：
+
+1. **标准能力分层扩至 5 档（新增 `sequential_multihop`）**：`STANDARD_SLICES` 固定排序为 `core_regression` → `rewrite_target` → `decompose_target` → `sequential_multihop` → `negative_guard`，并将题型 `sequential_multihop` 默认映射至 `sequential_multihop` 能力分层，便于在单阶段与阶梯能力分层矩阵中独立观测单轮并行检索面对串行依赖多跳题的真实天花板。
+2. **`no_content` 纳入负向排除题型与校验器**：将 `no_content` 加入 `EXCLUDED_QUESTION_TYPES` 并映射至 `negative_guard` 能力分层，不计入可答题主平均；离线校验器 `validate_dataset` 与 `absent` 同口径要求 `no_content` 题目 `relevant` 为空并计入 `excluded` 统计。
+3. **意图门禁指标 `intent_gate_report`**：在 `ScoreSummary` 与 `StageRunResult.operational` 中同步产出 `intent_gate_report`（含 `no_content_total`、`no_content_blocked`、`no_content_block_rate`、`valid_total`、`valid_false_refusal`、`valid_false_refusal_rate`），以错误码 `20033`（`ErrorCode.QUERY_HAS_NO_CONTENT`）为统一判定依据；`run_stage` 将 `no_content` 题目触发的 `20033` 记为预期意图拦截而不计入致命 `error_count`，将有效可答题触发的 `20033` 记为误杀并计入错误数。
+4. **报告显式渲染 `trap_report` 与 `intent_gate_report`**：`trap_report` 补齐命中陷阱题例清单 `trap_cases`，单阶段报告（`render_stage_report`）、阶梯报告（`render_ladder_report`）与控制台单 Run 报告（`render_run_report`）在存在陷阱题或无意图/误杀记录时显式渲染对抗陷阱指标表（含 `trap_at_1_rate`、`trap_in_top_k_count`、`trap_cases`）与意图门禁指标表。
+

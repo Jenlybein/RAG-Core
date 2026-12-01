@@ -678,3 +678,105 @@ async def test_sync_builtin_golden_dataset_explicitly_updates_stale_row(
     assert synced.question_count == expected_count
     assert synced.description == f"仓库内置黄金评测集（{expected_count} 题，跨粒度区间重叠判据）"
     assert synced.corpus_hash != "stalehash000"
+
+
+def test_admin_get_datasets_is_strictly_read_only_and_sync_endpoint_persists_multi_builtin(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /datasets 严格只读不写库（ADR-0024），按注册表暴露就绪内置集；POST /datasets/sync 显式同步落库并按 dataset_id 路由。"""
+    import json
+    from pathlib import Path
+
+    import app.eval.registry as reg_mod
+    from app.eval.registry import BuiltinDatasetSpec
+
+    client, db, dispatched = console_env
+
+    # 未登录与非管理员调用 sync 端点 -> 20010 / 20011
+    assert client.post("/console/eval/datasets/sync").json()["code"] == 20010
+    _login(client, "tenant-user", "UserPass123!")
+    assert client.post("/console/eval/datasets/sync").json()["code"] == 20011
+
+    _login(client, "admin", "AdminPass123!")
+
+    # 构造已就绪的 hard-distractor-v1 临时资产并注入只读注册表
+    hard_corpus = tmp_path / "corpus_hard"
+    hard_corpus.mkdir()
+    doc_text = "# 产品规格\n\n## 新版条款\n\n保修期 36 个月。\n"
+    (hard_corpus / "spec_v2.md").write_text(doc_text, encoding="utf-8")
+    hard_questions = tmp_path / "questions_hard.json"
+    hard_questions.write_text(
+        json.dumps(
+            {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "hq1",
+                        "type": "sequential_multihop",
+                        "slice": "sequential_multihop",
+                        "query": "新版保修期多久？",
+                        "relevant": [{"document": "spec_v2", "start": 0, "end": len(doc_text)}],
+                    },
+                    {
+                        "id": "hq2",
+                        "type": "no_content",
+                        "slice": "negative_guard",
+                        "query": "你好啊",
+                        "relevant": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    golden_spec = reg_mod.BUILTIN_DATASETS["golden-v1"]
+    hard_spec = BuiltinDatasetSpec(
+        dataset_id="hard-distractor-v1",
+        name="高干扰多格式评测集 (hard-distractor-v1)",
+        version="v1",
+        corpus_dir=Path(hard_corpus),
+        questions_path=Path(hard_questions),
+        kb_name="企业综合产品、制度与技术运维知识库",
+        kb_description="中性企业知识库描述",
+        description_template="仓库内置高干扰多格式评测集（{question_count} 题，跨粒度区间重叠与对抗拦截判据）",
+        suite_r_cases_path=Path(tmp_path / "suite_r_hard.json"),
+    )
+    monkeypatch.setattr(
+        reg_mod,
+        "BUILTIN_DATASETS",
+        {"golden-v1": golden_spec, "hard-distractor-v1": hard_spec},
+    )
+
+    # 1) 空库 GET /datasets：同时返回两个已就绪内置集，且严格零写库（ADR-0024）
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    ids = {item["id"] for item in ds_resp["data"]["items"]}
+    assert {"golden-v1", "hard-distractor-v1"}.issubset(ids)
+    assert db._rows[EvalDataset] == [], "GET /console/eval/datasets 必须严格只读，不得写库"
+
+    # 2) POST /datasets/sync：显式同步落库
+    sync_resp = client.post("/console/eval/datasets/sync").json()
+    assert sync_resp["code"] == 0
+    assert sync_resp["data"]["synced_count"] == 2
+    assert {row.id for row in db._rows[EvalDataset]} == {"golden-v1", "hard-distractor-v1"}
+
+    # 3) 按 dataset_id=hard-distractor-v1 预估与触发评测
+    est = client.post(
+        "/console/eval/runs/estimate",
+        json={"dataset_id": "hard-distractor-v1", "select": "stage1"},
+    ).json()
+    assert est["code"] == 0
+    assert est["data"]["question_count"] == 2
+
+    trig = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "hard-distractor-v1", "select": "stage1"},
+    ).json()
+    assert trig["code"] == 0
+    assert trig["data"]["dataset_id"] == "hard-distractor-v1"
+    assert trig["data"]["comparability_key"]["dataset_id"] == "hard-distractor-v1"
+    assert len(dispatched) == 1

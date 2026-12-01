@@ -1274,3 +1274,140 @@ async def test_run_stage_6_direct_with_rewritten_query_metering_and_slice_matrix
         "`full_hit_per_1k_tokens`",
     ):
         assert token in report_md
+
+
+@pytest.mark.asyncio
+async def test_run_stage_records_intent_gate_20033_and_renders_trap_and_intent_gate_reports(
+    tmp_path: Path,
+) -> None:
+    """run_stage 将 no_content 的 20033 记为意图拦截而不计入错误数，准确统计误杀率并在报告渲染 trap 与 intent_gate。"""
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = (
+        "# 规章制度\n\n"
+        "## 现行条款\n现行报销周期为 5 个工作日。\n\n"
+        "## 已废止条款\n旧版报销周期为 15 个工作日（已废止）。\n"
+    )
+    corpus = {"policy": doc_text}
+    s_gold = doc_text.index("## 现行条款")
+    e_gold = doc_text.index("## 已废止条款")
+    s_trap = doc_text.index("## 已废止条款")
+    e_trap = len(doc_text.rstrip())
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_trap",
+                type="adversarial_trap",
+                slice="core_regression",
+                query="当前报销周期是几天？",
+                relevant=(AnswerUnit(document="policy", start=s_gold, end=e_gold),),
+                trap=(AnswerUnit(document="policy", start=s_trap, end=e_trap),),
+            ),
+            EvalQuestion(
+                id="q_seq_refused",
+                type="sequential_multihop",
+                slice="sequential_multihop",
+                query="先查对应制度再查审批人",
+                relevant=(AnswerUnit(document="policy", start=s_gold, end=e_gold),),
+            ),
+            EvalQuestion(
+                id="q_nc_blocked",
+                type="no_content",
+                slice="negative_guard",
+                query="哈哈哈！！！",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="q_nc_leaked",
+                type="no_content",
+                slice="negative_guard",
+                query="在吗",
+                relevant=(),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+
+    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
+        q = kwargs["query"]
+        if q in ("哈哈哈！！！", "先查对应制度再查审批人"):
+            raise AppError(ErrorCode.QUERY_HAS_NO_CONTENT, "问题不包含可检索内容")
+        if "报销周期" in q:
+            return {
+                "retrieved_chunks": [
+                    {
+                        "chunk_id": "c-trap",
+                        "document_id": doc_id,
+                        "content": "旧版报销周期为 15 个工作日（已废止）。",
+                        "heading_path": "规章制度 > 已废止条款",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "c-gold",
+                        "document_id": doc_id,
+                        "content": "现行报销周期为 5 个工作日。",
+                        "heading_path": "规章制度 > 现行条款",
+                        "chunk_type": "text",
+                    },
+                ],
+                "metadata": {"retrieval": {"degraded": False}},
+            }
+        return {
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c-leak",
+                    "document_id": doc_id,
+                    "content": "现行报销周期为 5 个工作日。",
+                    "heading_path": "规章制度 > 现行条款",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {"retrieval": {"degraded": False}},
+        }
+
+    out_dir = tmp_path / "stage5_gate"
+    res = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="hard-demo",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        retrieve_fn=fake_retrieve,
+    )
+
+    # q_nc_blocked 不得计入致命 runner error_count；仅 q_seq_refused 误杀计 1 次错误
+    assert res.operational["error_count"] == 1
+    expected_ig = {
+        "no_content_total": 2,
+        "no_content_blocked": 1,
+        "no_content_block_rate": pytest.approx(0.5),
+        "valid_total": 2,
+        "valid_false_refusal": 1,
+        "valid_false_refusal_rate": pytest.approx(0.5),
+    }
+    assert res.summary.intent_gate_report == expected_ig
+    assert res.operational["intent_gate_report"] == expected_ig
+
+    archived = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    by_id = {c["id"]: c for c in archived["cases"]}
+    assert by_id["q_nc_blocked"]["error"] is None
+    assert by_id["q_nc_blocked"]["error_code"] == int(ErrorCode.QUERY_HAS_NO_CONTENT)
+    assert by_id["q_nc_blocked"]["intent_gate_blocked"] is True
+    assert by_id["q_seq_refused"]["error_code"] == int(ErrorCode.QUERY_HAS_NO_CONTENT)
+    assert by_id["q_seq_refused"]["error"] is not None
+
+    report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+    for token in (
+        "trap_at_1_rate",
+        "trap_in_top_k_count",
+        "q_trap",
+        "no_content_block_rate",
+        "valid_false_refusal_rate",
+        "`sequential_multihop`",
+    ):
+        assert token in report_md

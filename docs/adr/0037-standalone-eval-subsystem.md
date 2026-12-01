@@ -72,3 +72,9 @@
 2. **Stage 6 `@k=5` vs `@delivered` 双口径对照**：主阶梯表统一对 `retrieved_chunks[:k]`（`k=5`）公平算分；当 `spec.decompose=True` 时额外计算完整去重交付口径 `delivered_summary`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`），落盘至 `results.json` 并在 `report.md` 渲染对照表，同时逐题归档 `decomposition` 快照。
 3. **评测零污染**：Stage 6 跑批固定传入 `write_trace=False`、`decompose_max_sub_queries=4`、`decompose_per_sub_top_k=3`，不向业务 `usage_events` 与观测旁路写入脏数据；评测集 `golden-v1` 在保持既有 171 题与 21 篇冻结语料不变的前提下无作弊追加 30 道多要点复合题（`q172`–`q201`，总计 201 题）。
 
+## 后续修订（#255，2026-12-01）：多内置评测集注册表与原生多格式解析入库评测
+
+1. **只读多内置评测集注册表（`app/eval/registry.py`）**：将硬编码的单一内置集升级为只读注册表 `BUILTIN_DATASETS`，并行登记 `golden-v1`（回归基线，21 篇冻结语料与 201 题及 `corpus_hash` 逐字节不变）与 `hard-distractor-v1`（高干扰多格式压测集，`eval/corpus_hard`、`eval/questions_hard.json`、可选 Suite R 用例 `eval/suite_r_hard.json` 及独立中性企业知识库描述）。磁盘资产尚未就绪时静默不暴露，就绪后自动在管理台、异步任务（`execute_eval_run`）与 CLI（`python -m app.eval`）按 `dataset_id` 路由语料目录与独立隔离空间；自定义数据集按 `config_snapshot` / `validation_stats` 的 `corpus_ref` 路由并平稳回落至 `golden-v1`。
+2. **严格遵守 ADR-0024 读路径只读红线**：`GET /console/eval/datasets` 保持绝对只读（不写库，且对未落库的就绪内置集经 `asyncio.to_thread` 合成只读视图）；显式播种/更新内置集统一收口于受异步事务保护的 `POST /console/eval/datasets/sync` 或写路径触发与运维脚本。
+3. **原生多格式语料加载（`app/eval/dataset.py`）**：`load_corpus` 扩展支持 `.md` / `.pdf` / `.docx` / `.html` / `.txt`：纯 `.md` 目录继续走零解析直读快路径；含非 `.md` 文件时经生产 `ParserRegistry`（PDF 固定走原生文本层抽取 `ocr_mode="off"`，无需 OCR 依赖）输出归一化 LF Markdown，拒绝同目录同 stem 多格式冲突（`ValueError`），并产出跨环境确定性的 `corpus_hash`。
+

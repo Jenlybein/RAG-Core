@@ -509,3 +509,40 @@ def test_compare_runs_paired_significance_and_markdown_report(tmp_path) -> None:
     by_stg_mem = {item["stage"]: item for item in res_ladder_mem.stage_deltas}
     assert by_stg_mem["stage4"]["significance"] == by_stg["stage4"]["significance"]
     assert by_stg_mem["stage6"]["significance"] == by_stg["stage6"]["significance"]
+
+
+def test_render_run_report_includes_trap_and_intent_gate_sections() -> None:
+    """render_run_report 在 summary 包含 trap_report 与 intent_gate_report 时显式渲染对应章节。"""
+    run = _make_run("run-hard-1", stage="stage5")
+    stage_summary = run["summary_metrics"]["stages_detail"][0]["summary"]
+    stage_summary["trap_report"] = {
+        "total": 2,
+        "trap_at_1_count": 1,
+        "trap_in_top_k_count": 1,
+        "trap_at_1_rate": 0.5,
+        "trap_cases": [
+            {
+                "id": "q_trap_1",
+                "type": "adversarial_trap",
+                "trap_at_1": True,
+                "trap_in_top_k": True,
+            }
+        ],
+    }
+    stage_summary["intent_gate_report"] = {
+        "no_content_total": 4,
+        "no_content_blocked": 3,
+        "no_content_block_rate": 0.75,
+        "valid_total": 10,
+        "valid_false_refusal": 0,
+        "valid_false_refusal_rate": 0.0,
+    }
+    md = render_run_report(run)
+    for token in (
+        "trap_at_1_rate",
+        "trap_in_top_k_count",
+        "q_trap_1",
+        "no_content_block_rate",
+        "valid_false_refusal_rate",
+    ):
+        assert token in md

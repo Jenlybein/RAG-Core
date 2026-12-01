@@ -60,6 +60,7 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("DELETE", "/console/model-configs/{config_id}"),
     ("GET", "/console/model-configs/{config_id}/secret"),
     ("POST", "/console/eval/datasets"),
+    ("POST", "/console/eval/datasets/sync"),
     ("POST", "/console/eval/runs"),
     ("POST", "/console/eval/runs/{run_id}/baseline"),
     ("POST", "/console/eval/runs/{run_id}/resume"),

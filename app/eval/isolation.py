@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from typing import Any, Iterator, Protocol
 
 from app.core.config import settings
+from app.eval.registry import (
+    DEFAULT_EVAL_KB_DESCRIPTION,
+    DEFAULT_EVAL_KB_NAME,
+    resolve_kb_profile,
+)
 from app.models.knowledge_base import (
     DEFAULT_CHUNK_SIZE,
     SPLIT_SIZE,
@@ -20,11 +25,8 @@ from app.models.knowledge_base import (
 _SAFE_TOKEN_RE = re.compile(r"[^a-z0-9_-]+")
 
 #: 评测隔离知识库默认采用真实中性的业务域名称与描述，贴近生产租户用法，不泄露具体题目或答案。
-EVAL_KB_NAME = "企业产品与运维知识库"
-EVAL_KB_DESCRIPTION = (
-    "涵盖硬件产品型号与规格、售后故障码与退换修政策、计费账务与SLA条款、"
-    "部署实施、变更发布与值班排障、安全合规及接口配置说明"
-)
+EVAL_KB_NAME = DEFAULT_EVAL_KB_NAME
+EVAL_KB_DESCRIPTION = DEFAULT_EVAL_KB_DESCRIPTION
 
 
 def _sanitize_slug(raw: str, *, fallback: str = "default") -> str:
@@ -393,6 +395,8 @@ async def prepare_eval_scope(
     }
     expected_doc_ids = set(doc_id_to_stem)
 
+    kb_name, kb_description = resolve_kb_profile(scope.dataset_id)
+
     if not rebuild:
         existing_kb = await backend.get_kb(scope.tenant_id, scope.kb_id)
         if (
@@ -403,14 +407,14 @@ async def prepare_eval_scope(
             ready_ids = await backend.list_ready_doc_ids(scope.tenant_id, scope.kb_id)
             if expected_doc_ids.issubset(ready_ids) and await backend.index_exists(scope.index_name):
                 if (
-                    existing_kb.get("name") != EVAL_KB_NAME
-                    or existing_kb.get("description") != EVAL_KB_DESCRIPTION
+                    existing_kb.get("name") != kb_name
+                    or existing_kb.get("description") != kb_description
                 ):
                     await backend.ensure_kb(
                         tenant_id=scope.tenant_id,
                         kb_id=scope.kb_id,
-                        name=EVAL_KB_NAME,
-                        description=EVAL_KB_DESCRIPTION,
+                        name=kb_name,
+                        description=kb_description,
                         split_strategy=scope.split_strategy,
                         chunk_size=scope.chunk_size,
                     )
@@ -438,8 +442,8 @@ async def prepare_eval_scope(
     await backend.ensure_kb(
         tenant_id=scope.tenant_id,
         kb_id=scope.kb_id,
-        name=EVAL_KB_NAME,
-        description=EVAL_KB_DESCRIPTION,
+        name=kb_name,
+        description=kb_description,
         split_strategy=scope.split_strategy,
         chunk_size=scope.chunk_size,
     )

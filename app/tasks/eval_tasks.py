@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -18,6 +19,7 @@ from app.db.worker_loop import run_in_worker_loop
 from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
 from app.eval.isolation import EvalIsolationBackend
 from app.eval.ladder import compute_small2big_delta, render_ladder_report
+from app.eval.registry import get_builtin_dataset, resolve_corpus_dir
 from app.eval.runner import (
     DecomposeCallable,
     RetrieveCallable,
@@ -119,6 +121,7 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         by_slice=dict(summary_raw.get("by_slice") or {}),
         absent_report=dict(summary_raw.get("absent_report") or {}),
         trap_report=dict(summary_raw.get("trap_report") or {}),
+        intent_gate_report=dict(summary_raw.get("intent_gate_report") or {}),
     )
 
 
@@ -163,6 +166,12 @@ def _load_completed_stage_result(
     except (ValueError, OSError, KeyError, TypeError) as exc:
         logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
         return None
+
+
+def _load_json_if_exists(path: Path) -> Any:
+    if not path.is_file():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 async def execute_eval_run(
@@ -221,15 +230,37 @@ async def execute_eval_run(
         await async_commit_now(db)
 
         try:
-            resolved_corpus = corpus if corpus is not None else load_corpus(DEFAULT_CORPUS_DIR)
-            corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
             cfg = run_row.config_snapshot or {}
+            if corpus is not None:
+                resolved_corpus = corpus
+            else:
+                corpus_dir = resolve_corpus_dir(
+                    run_row.dataset_id,
+                    config_snapshot=cfg,
+                    validation_stats=dataset_row.validation_stats or {},
+                )
+                resolved_corpus = await asyncio.to_thread(load_corpus, corpus_dir)
+            corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
 
             if is_suite_r:
                 conditions = tuple(str(c).upper() for c in stages) or ("A", "B", "C")
                 dry_run = bool(cfg.get("dry_run", False))
+                suite_r_payload: dict[str, Any] = dict(dataset_row.payload_json or {})
+                builtin_spec = get_builtin_dataset(run_row.dataset_id)
+                if (
+                    builtin_spec is not None
+                    and builtin_spec.suite_r_cases_path is not None
+                    and not any(
+                        isinstance(q, Mapping) and q.get("answer_points")
+                        for q in (suite_r_payload.get("questions") or ())
+                    )
+                ):
+                    suite_r_path = builtin_spec.suite_r_cases_path
+                    loaded_sr = await asyncio.to_thread(_load_json_if_exists, suite_r_path)
+                    if isinstance(loaded_sr, dict):
+                        suite_r_payload = loaded_sr
                 cases = build_suite_r_cases_from_payload(
-                    dataset_row.payload_json or {},
+                    suite_r_payload,
                     resolved_corpus,
                     conditions=conditions,
                     fallback_to_query=True,

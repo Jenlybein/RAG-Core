@@ -259,3 +259,152 @@ def test_score_summary_from_dict_reads_new_fields_and_keeps_legacy_compatibility
     assert legacy.ndcg_at_k is None
     assert legacy.full_hit_per_1k_tokens is None
     assert legacy.by_slice == {}
+    assert legacy.intent_gate_report == {}
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_routes_corpus_by_registry_dataset_id_and_preserves_intent_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """execute_eval_run 按 dataset_id 自动路由多格式内置语料目录与隔离空间，且 _score_summary_from_dict 保留 intent_gate_report。"""
+    import app.eval.registry as reg_mod
+    from app.eval.dataset import compute_corpus_hash, load_corpus
+    from app.eval.isolation import eval_document_id
+    from app.eval.registry import BuiltinDatasetSpec
+    from app.tasks.eval_tasks import _score_summary_from_dict
+
+    hard_corpus_dir = tmp_path / "corpus_hard"
+    hard_corpus_dir.mkdir()
+    (hard_corpus_dir / "doc_html.html").write_text(
+        "<html><body><h1>路由验证</h1><p>多格式高干扰语料正文。</p></body></html>",
+        encoding="utf-8",
+    )
+    parsed_corpus = load_corpus(hard_corpus_dir)
+    c_hash = compute_corpus_hash(parsed_corpus)
+
+    hard_spec = BuiltinDatasetSpec(
+        dataset_id="hard-distractor-v1",
+        name="高干扰多格式评测集 (hard-distractor-v1)",
+        version="v1",
+        corpus_dir=hard_corpus_dir,
+        questions_path=tmp_path / "questions_hard.json",
+        kb_name="企业综合产品、制度与技术运维知识库",
+        kb_description="中性企业知识库描述",
+    )
+    monkeypatch.setattr(
+        reg_mod,
+        "BUILTIN_DATASETS",
+        {**dict(reg_mod.BUILTIN_DATASETS), "hard-distractor-v1": hard_spec},
+    )
+
+    doc_text = parsed_corpus["doc_html"]
+    dataset_row = EvalDatasetModel(
+        id="hard-distractor-v1",
+        name=hard_spec.name,
+        version="v1",
+        k=5,
+        question_count=1,
+        corpus_hash=c_hash,
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "hq1",
+                    "type": "sequential_multihop",
+                    "slice": "sequential_multihop",
+                    "query": "路由验证正文是什么？",
+                    "relevant": [{"document": "doc_html", "start": 0, "end": len(doc_text)}],
+                }
+            ],
+        },
+        source="builtin",
+    )
+    run_row = EvalRun(
+        id="run-hard-1",
+        dataset_id="hard-distractor-v1",
+        run_type="stage",
+        stages=["stage1"],
+        status="queued",
+        config_snapshot={"top_k": 5, "min_overlap": 0.3, "rebuild": False},
+        comparability_key={"dataset_id": "hard-distractor-v1", "corpus_hash": c_hash, "k": 5},
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "hard-distractor-v1"): dataset_row,
+            (EvalRun, "run-hard-1"): run_row,
+        }
+    )
+
+    doc_id = eval_document_id("hard-distractor-v1", "structure", "doc_html")
+    observed_index_names: list[str] = []
+
+    class _FakeIsolation:
+        async def get_kb(self, tenant_id: str, kb_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def delete_scope_data(self, tenant_id: str, kb_id: str) -> dict[str, int]:
+            return {}
+
+        async def ensure_kb(self, **_kwargs: Any) -> None:
+            return None
+
+        async def list_ready_doc_ids(self, tenant_id: str, kb_id: str) -> set[str]:
+            return {doc_id}
+
+        async def upsert_queued_document(self, **_kwargs: Any) -> None:
+            return None
+
+        async def index_document(self, **_kwargs: Any) -> int:
+            return 1
+
+        async def index_exists(self, index_name: str) -> bool:
+            return True
+
+        async def delete_index(self, index_name: str) -> str:
+            return "absent"
+
+    async def _fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        observed_index_names.append(str(kwargs.get("index_name") or ""))
+        return {
+            "metadata": {"retrieval": {"degraded": False}},
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "chunk_type": "text",
+                    "content": doc_text,
+                    "heading_path": "路由验证",
+                }
+            ],
+        }
+
+    # 不显式传 corpus，验证 execute_eval_run 自动通过 registry 路由到 hard_corpus_dir 并解析 .html
+    result = await execute_eval_run(
+        "run-hard-1",
+        session_factory=lambda: session,
+        isolation_backend=_FakeIsolation(),
+        retrieve_fn=_fake_retrieve,
+        output_root=tmp_path / "runs",
+    )
+    assert result["status"] == "ok"
+    assert observed_index_names == ["rag_chunks_eval_hard-distractor-v1_structure"]
+    assert run_row.summary_metrics is not None
+    stage_summary = run_row.summary_metrics["stages_detail"][0]["summary"]
+    assert stage_summary["ranking"]["hit_at_1"] == 1.0
+    assert "intent_gate_report" in stage_summary
+
+    restored = _score_summary_from_dict(
+        {
+            **stage_summary,
+            "intent_gate_report": {
+                "no_content_total": 4,
+                "no_content_blocked": 3,
+                "no_content_block_rate": 0.75,
+                "valid_total": 10,
+                "valid_false_refusal": 0,
+                "valid_false_refusal_rate": 0.0,
+            },
+        }
+    )
+    assert restored.intent_gate_report["no_content_block_rate"] == pytest.approx(0.75)
