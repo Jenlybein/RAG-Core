@@ -1,12 +1,12 @@
 <script setup lang="ts">
 /**
- * 渐进式阶梯评测可视化看板（ECharts + 自适应主题令牌）：
- * - 顶部 4 个克制清晰的 KPI 卡片（跟随系统浅/深色令牌）
- * - 左图：Stage 质量演进平滑折线（hit@1 / hit@K / MRR / R@K）
+ * 渐进式阶梯评测可视化看板（按需 ECharts + 自适应主题令牌）：
+ * - 顶部 4 个克制清晰的只读 KPI 卡片（跟随浅/深色令牌，无伪交互态）
+ * - 左图：Stage 质量演进折线（hit@1 / hit@K / MRR / R@K）
  * - 右图：代价权衡双轴图（平均交付 Token 渐变柱 + P95 延迟折线）
  */
-import * as echarts from 'echarts'
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { chartPalette, echarts, onThemeChange } from '../lib/charts'
 
 export interface StageDetailItem {
   stage: string
@@ -36,6 +36,7 @@ const costChartRef = ref<HTMLElement | null>(null)
 let qualityChart: echarts.ECharts | null = null
 let costChart: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
+let disposeThemeWatch: (() => void) | null = null
 
 const kValue = computed(() => props.stages[0]?.summary?.k ?? 5)
 
@@ -74,10 +75,6 @@ function pct(val: number | undefined): string {
   return `${(val * 100).toFixed(1)}%`
 }
 
-function reducedMotion(): boolean {
-  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-}
-
 const METRIC_HINTS: Record<string, string> = {
   'hit@1': '首条即命中金标答案单元的题目占比（越高越好）',
   MRR: '首个命中位置的倒数均值（第 1 名=1.0，第 2 名=0.5，越高越好）',
@@ -92,20 +89,24 @@ function legendHint(name: string): string {
   return name
 }
 
-function readCssRgb(varName: string, fallback: string): string {
-  if (typeof window === 'undefined') return fallback
-  const raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim()
-  if (!raw) return fallback
-  const parts = raw.split(/\s+/).join(', ')
-  return `rgb(${parts})`
+function resizeCharts(): void {
+  qualityChart?.resize()
+  costChart?.resize()
+}
+
+function attachResizeObserver(): void {
+  if (typeof ResizeObserver === 'undefined') return
+  resizeObserver?.disconnect()
+  resizeObserver = new ResizeObserver(() => {
+    resizeCharts()
+  })
+  if (qualityChartRef.value) resizeObserver.observe(qualityChartRef.value)
+  if (costChartRef.value) resizeObserver.observe(costChartRef.value)
 }
 
 function renderCharts(): void {
   if (!props.stages.length) return
-  const animate = !reducedMotion()
-  const inkColor = readCssRgb('--c-ink', '#1e293b')
-  const mutedColor = readCssRgb('--c-muted', '#64748b')
-  const lineColor = readCssRgb('--c-line', '#e2e8f0')
+  const palette = chartPalette()
 
   const labels = props.stages.map((s) => s.stage)
   const hit1Data = props.stages.map((s) => Number(((s.summary?.ranking?.hit_at_1 ?? 0) * 100).toFixed(2)))
@@ -127,16 +128,33 @@ function renderCharts(): void {
     Number((s.operational?.p95_ms ?? 0).toFixed(1)),
   )
 
+  const tooltipSurface = {
+    backgroundColor: palette.surface,
+    borderColor: palette.line,
+    borderWidth: 1,
+    textStyle: { color: palette.ink, fontSize: 12, fontFamily: palette.font },
+  }
+
+  const legendTooltip = {
+    show: true,
+    confine: true,
+    ...tooltipSurface,
+    formatter: (params: { name?: string }) =>
+      `<b>${params.name ?? ''}</b><br/>${legendHint(params.name ?? '')}`,
+  }
+
   if (qualityChartRef.value) {
     if (!qualityChart) {
       qualityChart = echarts.init(qualityChartRef.value)
     }
     qualityChart.setOption(
       {
-        animation: animate,
-        animationDuration: 360,
+        animation: false,
+        backgroundColor: 'transparent',
+        textStyle: { color: palette.ink, fontFamily: palette.font },
         tooltip: {
           trigger: 'axis',
+          ...tooltipSurface,
           valueFormatter: (val: unknown) => `${val}%`,
         },
         legend: {
@@ -144,33 +162,61 @@ function renderCharts(): void {
           icon: 'circle',
           itemWidth: 8,
           itemHeight: 8,
-          textStyle: { fontSize: 11, color: mutedColor },
-          tooltip: {
-            show: true,
-            confine: true,
-            formatter: (params: { name?: string }) =>
-              `<b>${params.name ?? ''}</b><br/>${legendHint(params.name ?? '')}`,
-          },
+          textStyle: { fontSize: 11, color: palette.muted, fontFamily: palette.font },
+          tooltip: legendTooltip,
         },
         grid: { left: 42, right: 16, top: 36, bottom: 26 },
         xAxis: {
           type: 'category',
           data: labels,
-          axisLine: { lineStyle: { color: lineColor } },
-          axisLabel: { color: mutedColor, fontSize: 11 },
+          axisLine: { lineStyle: { color: palette.line } },
+          axisTick: { show: false },
+          axisLabel: { color: palette.muted, fontSize: 11, fontFamily: palette.font },
         },
         yAxis: {
           type: 'value',
           min: (v: { min: number }) => Math.max(0, Math.floor((v.min - 5) / 5) * 5),
           max: 100,
-          axisLabel: { formatter: '{value}%', color: mutedColor, fontSize: 11 },
-          splitLine: { lineStyle: { color: 'rgba(148, 163, 184, 0.14)' } },
+          axisLabel: { formatter: '{value}%', color: palette.muted, fontSize: 11, fontFamily: palette.font },
+          splitLine: { lineStyle: { color: palette.line, type: 'dashed' } },
         },
         series: [
-          { name: 'hit@1', type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: hit1Data, itemStyle: { color: '#2563eb' } },
-          { name: `hit@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: hitKData, itemStyle: { color: '#0d9488' } },
-          { name: 'MRR', type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: mrrData, itemStyle: { color: '#6366f1' } },
-          { name: `R@${kValue.value}`, type: 'line', smooth: true, symbolSize: 6, lineStyle: { width: 2.2 }, data: recallData, itemStyle: { color: '#d97706' } },
+          {
+            name: 'hit@1',
+            type: 'line',
+            smooth: true,
+            symbolSize: 6,
+            lineStyle: { width: 2.2 },
+            data: hit1Data,
+            itemStyle: { color: palette.accent },
+          },
+          {
+            name: `hit@${kValue.value}`,
+            type: 'line',
+            smooth: true,
+            symbolSize: 6,
+            lineStyle: { width: 2.2 },
+            data: hitKData,
+            itemStyle: { color: palette.teal },
+          },
+          {
+            name: 'MRR',
+            type: 'line',
+            smooth: true,
+            symbolSize: 6,
+            lineStyle: { width: 2.2 },
+            data: mrrData,
+            itemStyle: { color: palette.violet },
+          },
+          {
+            name: `R@${kValue.value}`,
+            type: 'line',
+            smooth: true,
+            symbolSize: 6,
+            lineStyle: { width: 2.2 },
+            data: recallData,
+            itemStyle: { color: palette.warm },
+          },
         ],
       },
       true,
@@ -183,42 +229,42 @@ function renderCharts(): void {
     }
     costChart.setOption(
       {
-        animation: animate,
-        animationDuration: 360,
-        tooltip: { trigger: 'axis' },
+        animation: false,
+        backgroundColor: 'transparent',
+        textStyle: { color: palette.ink, fontFamily: palette.font },
+        tooltip: {
+          trigger: 'axis',
+          ...tooltipSurface,
+        },
         legend: {
           top: 0,
           icon: 'circle',
           itemWidth: 8,
           itemHeight: 8,
-          textStyle: { fontSize: 11, color: mutedColor },
-          tooltip: {
-            show: true,
-            confine: true,
-            formatter: (params: { name?: string }) =>
-              `<b>${params.name ?? ''}</b><br/>${legendHint(params.name ?? '')}`,
-          },
+          textStyle: { fontSize: 11, color: palette.muted, fontFamily: palette.font },
+          tooltip: legendTooltip,
         },
         grid: { left: 52, right: 54, top: 36, bottom: 26 },
         xAxis: {
           type: 'category',
           data: labels,
-          axisLine: { lineStyle: { color: lineColor } },
-          axisLabel: { color: mutedColor, fontSize: 11 },
+          axisLine: { lineStyle: { color: palette.line } },
+          axisTick: { show: false },
+          axisLabel: { color: palette.muted, fontSize: 11, fontFamily: palette.font },
         },
         yAxis: [
           {
             type: 'value',
             name: 'Token',
-            nameTextStyle: { color: mutedColor, fontSize: 10 },
-            axisLabel: { color: mutedColor, fontSize: 11 },
-            splitLine: { lineStyle: { color: 'rgba(148, 163, 184, 0.14)' } },
+            nameTextStyle: { color: palette.muted, fontSize: 10, fontFamily: palette.font },
+            axisLabel: { color: palette.muted, fontSize: 11, fontFamily: palette.font },
+            splitLine: { lineStyle: { color: palette.line, type: 'dashed' } },
           },
           {
             type: 'value',
             name: 'P95 (ms)',
-            nameTextStyle: { color: mutedColor, fontSize: 10 },
-            axisLabel: { color: mutedColor, fontSize: 11 },
+            nameTextStyle: { color: palette.muted, fontSize: 10, fontFamily: palette.font },
+            axisLabel: { color: palette.muted, fontSize: 11, fontFamily: palette.font },
             splitLine: { show: false },
           },
         ],
@@ -229,10 +275,17 @@ function renderCharts(): void {
             barMaxWidth: 26,
             itemStyle: {
               borderRadius: [6, 6, 0, 0],
-              color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
-                { offset: 0, color: 'rgba(99, 102, 241, 0.65)' },
-                { offset: 1, color: 'rgba(99, 102, 241, 0.18)' },
-              ]),
+              color: {
+                type: 'linear',
+                x: 0,
+                y: 0,
+                x2: 0,
+                y2: 1,
+                colorStops: [
+                  { offset: 0, color: 'rgba(94, 92, 230, 0.72)' },
+                  { offset: 1, color: 'rgba(94, 92, 230, 0.18)' },
+                ],
+              },
             },
             data: tokenData,
           },
@@ -243,15 +296,16 @@ function renderCharts(): void {
             smooth: true,
             symbolSize: 6,
             lineStyle: { width: 2.2 },
-            itemStyle: { color: '#e11d48' },
+            itemStyle: { color: palette.danger },
             data: p95Data,
           },
         ],
-        textStyle: { color: inkColor },
       },
       true,
     )
   }
+
+  attachResizeObserver()
 }
 
 watch(
@@ -264,18 +318,16 @@ watch(
 
 onMounted(() => {
   void nextTick().then(renderCharts)
-  if (typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(() => {
-      qualityChart?.resize()
-      costChart?.resize()
-    })
-    if (qualityChartRef.value) resizeObserver.observe(qualityChartRef.value)
-    if (costChartRef.value) resizeObserver.observe(costChartRef.value)
-  }
+  disposeThemeWatch = onThemeChange(() => renderCharts())
+  window.addEventListener('resize', resizeCharts)
 })
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', resizeCharts)
+  disposeThemeWatch?.()
+  disposeThemeWatch = null
   resizeObserver?.disconnect()
+  resizeObserver = null
   qualityChart?.dispose()
   costChart?.dispose()
   qualityChart = null
@@ -285,18 +337,15 @@ onUnmounted(() => {
 
 <template>
   <div v-if="stages.length > 0" class="space-y-4">
-    <p
-      v-if="partial"
-      class="rounded-control border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-ink"
-    >
+    <p v-if="partial" class="callout callout--warn text-xs">
       该跑批尚未全部完成，当前展示已完成阶段（{{ stages.length }}<span v-if="plannedCount"> / {{ plannedCount }}</span> 个阶段）的实测效果。
     </p>
 
-    <!-- 克制的 Apple 风格 KPI 卡片（跟随浅/深色主题令牌） -->
+    <!-- 静态只读 KPI 卡片（无伪按压态） -->
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#2563eb]" />
+          <span class="h-1.5 w-1.5 rounded-full bg-accent" />
           <p class="kpi-label">最佳 hit@1</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestHit1?.val) }}</p>
@@ -304,7 +353,7 @@ onUnmounted(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#0d9488]" />
+          <span class="h-1.5 w-1.5 rounded-full bg-[#30b0c7]" />
           <p class="kpi-label">最佳 hit@{{ kValue }}</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestHitK?.val) }}</p>
@@ -312,7 +361,7 @@ onUnmounted(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#6366f1]" />
+          <span class="h-1.5 w-1.5 rounded-full bg-[#5e5ce6]" />
           <p class="kpi-label">最佳 MRR</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestMrr?.val) }}</p>
@@ -320,7 +369,7 @@ onUnmounted(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#64748b]" />
+          <span class="h-1.5 w-1.5 rounded-full bg-muted" />
           <p class="kpi-label">最低平均交付 Token</p>
         </div>
         <p class="kpi-value">{{ bestMetrics.minTokens ? Math.round(bestMetrics.minTokens.val) : '—' }}</p>
@@ -332,11 +381,11 @@ onUnmounted(() => {
     <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <div class="chart-panel">
         <h4 class="chart-title">质量演进曲线（Stage 对比）</h4>
-        <div ref="qualityChartRef" class="h-60 w-full" />
+        <div ref="qualityChartRef" class="h-60 w-full" role="img" aria-label="Stage 质量演进曲线" />
       </div>
       <div class="chart-panel">
         <h4 class="chart-title">代价权衡（交付 Token vs P95 延迟）</h4>
-        <div ref="costChartRef" class="h-60 w-full" />
+        <div ref="costChartRef" class="h-60 w-full" role="img" aria-label="平均交付 Token 与 P95 延迟对比图" />
       </div>
     </div>
   </div>
@@ -344,19 +393,10 @@ onUnmounted(() => {
 
 <style scoped>
 .kpi-card {
-  border-radius: 12px;
+  border-radius: var(--r-control, 10px);
   border: 1px solid rgb(var(--c-line));
-  background: rgb(var(--c-surface-sunken) / 0.65);
+  background: rgb(var(--c-surface-muted));
   padding: 12px 14px;
-  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms ease;
-}
-
-.kpi-card:hover {
-  border-color: rgb(var(--c-line-strong));
-}
-
-.kpi-card:active {
-  transform: scale(0.985);
 }
 
 .kpi-label {
@@ -385,7 +425,7 @@ onUnmounted(() => {
 .chart-panel {
   border-radius: 14px;
   border: 1px solid rgb(var(--c-line));
-  background: rgb(var(--c-surface-sunken) / 0.5);
+  background: rgb(var(--c-surface-muted));
   padding: 14px 16px 10px;
 }
 
@@ -395,11 +435,5 @@ onUnmounted(() => {
   font-weight: 600;
   letter-spacing: -0.01em;
   color: rgb(var(--c-ink));
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .kpi-card {
-    transition: none;
-  }
 }
 </style>
