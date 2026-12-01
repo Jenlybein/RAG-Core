@@ -109,7 +109,13 @@ from app.services.retrieval_trace import (
     missing_generation_count,
     record_retrieval_trace,
 )
-from app.services.usage_meter import ENDPOINT_RESEARCH, current_key, current_key_id, record_refusal
+from app.services.usage_meter import (
+    ENDPOINT_RESEARCH,
+    current_key,
+    current_key_id,
+    metered_rerank_calls,
+    record_refusal,
+)
 from app.services.trace_identity import (
     delivered_chunk_ids,
     delivered_doc_versions,
@@ -147,12 +153,16 @@ def build_kernel_search(
     on_degraded: Callable[[str], None] | None = None,
     on_rerank: Callable[[], None] | None = None,
     stage_timer: StageTimer | None = None,
+    recall_queries: Sequence[str] | None = None,
+    rerank_queries: Sequence[str] | None = None,
 ) -> SearchCallable:
     """把「一次子查询」装配成「一次内核调用」（ADR-0028 §4 的注入缝在生产侧的实现）。
 
-    三条查询串全等于子查询本身，这是**故意的**：规划器已经把问题分解好了，再改写一轮会
-    把已分解的子查询揉回原问题（ADR-0028 背景第 1 条），而且每条子查询再多一次模型调用
-    就直接撞破「4 次模型调用」的上限。
+    缺省（Research 与 ``decompose`` 多子查询）时三条查询串全等于子查询本身，这是**故意的**：
+    规划器已经把问题分解好了，再改写一轮会把已分解的子查询揉回原问题（ADR-0028 背景第 1 条），
+    而且每条子查询再多一次模型调用就直接撞破「4 次模型调用」的上限。当 ``/rag/decompose`` 的
+    ``direct`` 分支携带规划器顺手产出的去噪 ``rewritten_query`` 时（#250），允许显式传入
+    ``recall_queries`` 与 ``rerank_queries`` 复用既有的单通道池内 RRF 与双路并行重排。
 
     条数与折叠口径与 ``/rag/retrieve`` 逐项相同（读同一份 :class:`RetrievalOptions`）：
     同一个集成用它自己的档位参数跑子检索，Research 不发明第二套「检索多好」。两个服务端
@@ -163,9 +173,9 @@ def build_kernel_search(
     但它又不许变成「每条子查询各写一行归属索引」或者「各发一份观测」——所以它被交回给
     调用方攒成一个列表，最后进响应的 ``metadata`` 与那唯一一行归属索引。
 
-    ``on_rerank`` 是**重排实际发生的观察点**（第 13 步）：子检索每真跑一次重排调它一次，
-    外层据此按实际发生记 rerank 账。与 ``on_degraded`` 同一条纪律：内核只交回事实，
-    记账仍在门禁那唯一一处。
+    ``on_rerank`` 是**重排实际发生的观察点**（第 13 步 / #250）：按内核实际生效的重排调用次数
+    （``0 / 1 / 2``，由 ``metered_rerank_calls(outcome.rerank)`` 读出）逐次回调，外层据此按
+    实际发生记 rerank 账。与 ``on_degraded`` 同一条纪律：内核只交回事实，记账仍在门禁那唯一一处。
 
     ``stage_timer`` 是**共用的收集器**（第 13 步）：分解检索要把 N 次内核的耗时记进
     **同一份** trace，段名与 ``/rag/retrieve`` 同源（``StageTimer`` 允许同名段依次追加）。
@@ -179,6 +189,8 @@ def build_kernel_search(
     )
     recall_depth = max(options.top_k, settings.HYBRID_RECALL_TOP_K)
     rerank_candidates = settings.RERANK_MAX_CANDIDATES if options.rerank else None
+    fixed_recall_queries = tuple(recall_queries) if recall_queries is not None else None
+    fixed_rerank_queries = tuple(rerank_queries) if rerank_queries is not None else None
 
     async def search(sub_query: str) -> list[dict[str, Any]]:
         outcome = await retrieve_kernel(
@@ -187,9 +199,9 @@ def build_kernel_search(
             kb_ids=list(kb_ids),
             query=sub_query,
             mode=options.mode,
-            # 不做改写：召回用句与重排用句都是这一条子查询。
-            recall_queries=[sub_query],
+            recall_queries=fixed_recall_queries if fixed_recall_queries is not None else [sub_query],
             rerank_query=sub_query,
+            rerank_queries=fixed_rerank_queries,
             top_k=options.top_k,
             recall_top_k=recall_top_k,
             recall_depth=recall_depth,
@@ -210,10 +222,11 @@ def build_kernel_search(
         # （重排、耗时）由外层的观测负责（ADR-0028：子检索不单独发观测）。
         if outcome.degraded_reason and on_degraded is not None:
             on_degraded(outcome.degraded_reason)
-        # 重排**真的发生了**才报一次：外层据此按实际发生记 rerank 账（ADR-0032）。
+        # 按实际生效的重排调用次数（0 / 1 / 2）逐次报给外层，外层据此如实记 rerank 账（ADR-0032）。
         # 内核不碰账本，它只交回事实——记账仍是外层那唯一一处。
-        if on_rerank is not None and (outcome.rerank or {}).get("applied"):
-            on_rerank()
+        if on_rerank is not None:
+            for _ in range(metered_rerank_calls(outcome.rerank)):
+                on_rerank()
         # 只要交付单元。
         return outcome.chunks
 

@@ -99,3 +99,12 @@
 2. **`direct | decompose` 快路径与双视图**：单一问题走 `action="direct"`（仅 1 次内核 + `options.top_k`，零冗余召回/重排）；真复合问题拆为 `2 ~ decompose_max_sub_queries` 条 10~25 字自包含短句并行执行（每条 `decompose_per_sub_top_k`），收敛后 `<= 1` 条自动折叠回 `direct`。HTTP 与 MCP 统一返回 `DecomposeData`（`sub_results` + 按 `(section_id, section_part)` 轮转去重后的 `retrieved_chunks`）。
 3. **三本计量账严格按实记账**：`retrieve` 账记 `len(result.sub_results)`（`direct` 记 `1`、`decompose` 记实际执行的子查询数 `N`），`rerank` 账记实际生效重排次数（与 `metadata.retrieval.rerank.calls` 一致），`llm` 账记 `1`（规划调用）；`no_content` 拒返 `20033` 且零下游调用、零扣账；规划超时或异常拒返 `50003`。
 
+## 后续修订（#249 / #250，2026-12-01）：`/rag/decompose` 轮内共识置信排序、`direct` 单句去噪双路协同与二元对比防拆碎
+
+在不改变四条端点边界、数据库表结构与 `DecomposeData` 顶层返回契约的前提下，对 `/rag/decompose` 作三项系统精修，使其成为 `/rag/rewrite` 单句改写与多子查询并行分解的严格超集：
+
+1. **保底不漏 + 同轮共识与置信度排序**：`merge_sub_query_results` 保留第 1 轮每条子查询各保底 1 条（不受 `top_k` 截断）、后续轮转补满预算与 `(section_id, section_part)` 去重（缺失回落 `chunk_id`）；合并前预统计每个交付单元跨不同子查询流出现的次数 `consensus_count`，在每轮产出的候选批次内部按 `(-consensus_count, -confidence_score, stream_index)` 稳定排序（`confidence_score` 优先取有限数值 `rerank_score`，缺省回落 `score`），同时保持 `sub_results` 各子查询分组内部原序不变。
+2. **`direct` 分支零额外 LLM 调用融合单句去噪**：`DecomposePlan` / `DecomposeOutcome` 新增可选 `rewritten_query: str | None = None`。仅当 `action="direct"` 且原句含口语、黑话/缩写或长噪音时输出一条 10~25 字书面 `rewritten_query`（清晰精确句为 `null`；`action="decompose"` 强制忽略并置 `None`；折叠单条去噪子查询回 `direct` 时保留该去噪句为 `rewritten_query`）。当 `direct` 携带非空 `rewritten_query` 时，单次内核调用对称透传 `recall_queries=(query, rewritten_query)` 与 `rerank_queries=(query, rewritten_query)`，直接复用 #238/#241 的单通道池内 RRF 与双路并行重排 `max(score_raw, score_rewritten)` 取优及单路存活兜底；`metadata.retrieval.decomposition` 在非空时透明记录 `rewritten_query`，三本账按实际内核次数（`1`）与实际生效重排次数（`0 / 1 / 2`，与 `metadata.retrieval.rerank.calls` 严格一致）如实记账。
+3. **二元对比/区别类通用防拆碎原则**：在分解系统提示词中增补零语料泄露的通用规则——单纯询问两概念/规则的区别、差异、对比或兼容/共用关系时优先走 `direct`（必要时附精炼对比 `rewritten_query`），伴随其他独立子问题需拆解时保留一条联合对比子查询，避免拆碎为孤立单概念句而漏召综合对比节。
+
+

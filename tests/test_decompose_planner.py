@@ -79,6 +79,7 @@ def test_decompose_plan_defaults_and_lenient_validators() -> None:
     assert plan.intent == "search"
     assert plan.action == ACTION_DIRECT
     assert plan.sub_queries == []
+    assert plan.rewritten_query is None
     assert plan.reason is None
 
     weird = DecomposePlan.model_validate(
@@ -87,6 +88,7 @@ def test_decompose_plan_defaults_and_lenient_validators() -> None:
     assert weird.intent == "search"
     assert weird.action == ACTION_DIRECT
     assert weird.sub_queries == []
+    assert weird.rewritten_query is None
 
     no_content = DecomposePlan.model_validate(
         {"intent": "no_content", "action": "direct", "sub_queries": [], "reason": "只有感叹词"}
@@ -249,13 +251,164 @@ async def test_plan_decompose_provider_failure_or_malformed_output_raises_50003(
 
 
 def test_system_prompt_is_universal_and_mentions_core_rules() -> None:
-    """系统提示词必须包含四条通用规则且不夹带任何特定语料词汇。"""
+    """系统提示词必须包含通用拆解、direct 可选改写与二元对比防拆碎规则，且不夹带任何特定语料词汇。"""
 
     assert "no_content" in _SYSTEM_PROMPT
     assert "direct" in _SYSTEM_PROMPT
     assert "decompose" in _SYSTEM_PROMPT
+    assert "rewritten_query" in _SYSTEM_PROMPT
     assert "10~25" in _SYSTEM_PROMPT
+    for keyword in ("区别", "对比", "兼容"):
+        assert keyword in _SYSTEM_PROMPT
     for pronoun in ("它", "前者", "两者"):
         assert pronoun in _SYSTEM_PROMPT
     for forbidden in ("星云", "XR-", "E1025", "Nebula", "Aero"):
         assert forbidden not in _SYSTEM_PROMPT
+
+
+# ──────────────────────────────────────────────── direct rewritten_query 收敛规则
+
+
+@pytest.mark.asyncio
+async def test_plan_decompose_direct_keeps_normalized_distinct_rewritten_query() -> None:
+    """``action="direct"`` 时保留空白规范化后非空且不同于原句的 ``rewritten_query``。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "direct",
+            "sub_queries": [],
+            "rewritten_query": "  无线连接超时   故障排查步骤  ",
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(
+        query="这玩意老是连不上网咋回事啊",
+        llm_factory=_factory(llm),
+    )
+
+    assert outcome.action == ACTION_DIRECT
+    assert outcome.sub_queries == ()
+    assert outcome.rewritten_query == "无线连接超时 故障排查步骤"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "raw_rewritten"),
+    [
+        ("退款多久到账", None),
+        ("退款多久到账", ""),
+        ("退款多久到账", "   \t\n  "),
+        ("  退款   多久到账 ", "退款 多久到账"),
+    ],
+)
+async def test_plan_decompose_direct_coerces_blank_or_identical_rewritten_query_to_none(
+    query: str,
+    raw_rewritten: str | None,
+) -> None:
+    """空白或与原句空白规范化后一致的 ``rewritten_query`` 一律归一为 ``None``。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "direct",
+            "sub_queries": [],
+            "rewritten_query": raw_rewritten,
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(query=query, llm_factory=_factory(llm))
+
+    assert outcome.action == ACTION_DIRECT
+    assert outcome.rewritten_query is None
+
+
+@pytest.mark.asyncio
+async def test_plan_decompose_decompose_action_ignores_rewritten_query() -> None:
+    """``action="decompose"`` 产出 >= 2 条子查询时强制忽略 ``rewritten_query``。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "decompose",
+            "sub_queries": ["方案 A 费用", "方案 B 费用"],
+            "rewritten_query": "不应该保留的单句改写",
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(query="方案 A 和方案 B 各自怎么收费", llm_factory=_factory(llm))
+
+    assert outcome.action == ACTION_DECOMPOSE
+    assert outcome.sub_queries == ("方案 A 费用", "方案 B 费用")
+    assert outcome.rewritten_query is None
+
+
+@pytest.mark.asyncio
+async def test_plan_decompose_folded_single_sub_query_preserves_denoised_rewritten_query() -> None:
+    """折叠单条去噪子查询回 ``direct`` 时，不浪费模型已做的书面化去噪，保留为 ``rewritten_query``。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "decompose",
+            "sub_queries": ["  账户注销   申请条件与流程  ", "账户注销 申请条件与流程"],
+            "rewritten_query": None,
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(
+        query="不想用了号怎么彻底销掉",
+        llm_factory=_factory(llm),
+    )
+
+    assert outcome.action == ACTION_DIRECT
+    assert outcome.sub_queries == ()
+    assert outcome.rewritten_query == "账户注销 申请条件与流程"
+
+
+@pytest.mark.asyncio
+async def test_plan_decompose_folded_identical_single_sub_query_yields_none_rewritten_query() -> (
+    None
+):
+    """折叠单条子查询与原句规范化后一致时，``rewritten_query`` 归一为 ``None``。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "decompose",
+            "sub_queries": ["退款流程是什么"],
+            "rewritten_query": None,
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(query="  退款流程是什么  ", llm_factory=_factory(llm))
+
+    assert outcome.action == ACTION_DIRECT
+    assert outcome.sub_queries == ()
+    assert outcome.rewritten_query is None
+
+
+@pytest.mark.asyncio
+async def test_plan_decompose_folded_empty_sub_queries_keeps_distinct_rewritten_query() -> None:
+    """``action="decompose"`` 但 ``sub_queries`` 为空折叠回 ``direct`` 时，若带去噪 ``rewritten_query`` 则保留。"""
+
+    llm = _StubLLM(
+        {
+            "intent": "search",
+            "action": "decompose",
+            "sub_queries": [],
+            "rewritten_query": "企业账号权限回收规则",
+            "reason": None,
+        }
+    )
+
+    outcome = await plan_decompose(query="员工离职号怎么收回", llm_factory=_factory(llm))
+
+    assert outcome.action == ACTION_DIRECT
+    assert outcome.sub_queries == ()
+    assert outcome.rewritten_query == "企业账号权限回收规则"

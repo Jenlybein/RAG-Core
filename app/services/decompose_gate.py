@@ -4,12 +4,15 @@
 ``direct``（单问题直查快路径）或 ``decompose``（多子查询并行执行），交付双视图结构
 ``DecomposeData``：
 
-* ``action == "direct"``：仅执行 1 次检索内核（``top_k = options.top_k``），零冗余召回与重排，
-  ``sub_results`` 含 1 项，``retrieved_chunks`` 与其一致；
+* ``action == "direct"``：仅执行 1 次检索内核（``top_k = options.top_k``），``sub_results`` 含 1 项，
+  ``retrieved_chunks`` 与其一致；当规划器未产出 ``rewritten_query`` 时零冗余召回与重排，当产出
+  去噪 ``rewritten_query`` 时复用单通道池内 RRF 与双路并行重排 ``max`` 取优（含单路存活兜底，
+  #250），``metadata.retrieval.decomposition`` 如实记录 ``rewritten_query``；
 * ``action == "decompose"``：``N`` 条子查询并行执行（每条 ``top_k = options.decompose_per_sub_top_k``），
   通过共享 ``asyncio.Lock`` 串行化共享 ``AsyncSession`` 的数据库读调用（Embedding / ES / Rerank
-  全程并行且 PG 回表零并发竞争），再按 ``(section_id, section_part)`` 轮转去重合成
-  ``retrieved_chunks``（上限 ``N * options.decompose_per_sub_top_k``，保留 ``matched_queries``）。
+  全程并行且 PG 回表零并发竞争），再按 ``(section_id, section_part)`` 轮转去重并在每轮内按
+  「跨流共识度 + 置信分」排序合成 ``retrieved_chunks``（上限 ``N * options.decompose_per_sub_top_k``，
+  保留 ``matched_queries``，``sub_results`` 组内原序不变）。
 
 外层仍严格遵循「一次调用只做一次」纪律：可见性校验、配额记账、归属索引写入与观测提交各一次；
 离线评测可传入 ``write_trace=False`` 跳过归属索引与观测旁路写入。
@@ -158,14 +161,26 @@ async def decompose_retrieve(
     if action == ACTION_DIRECT:
         executed_queries = [query]
         sub_degraded: list[str] = []
+        direct_queries: tuple[str, ...] | None = (
+            (query, planned.rewritten_query) if planned.rewritten_query is not None else None
+        )
+        # 双句并发向量召回会同时执行两条 PG 读查询，借同一会话锁消除连接竞争，
+        # 同时保持 Embedding / ES / 双路重排全程并发。
+        direct_db = (
+            cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
+            if direct_queries is not None
+            else db
+        )
         search = build_kernel_search(
-            db,
+            direct_db,
             tenant_id=tenant_id,
             kb_ids=kb_ids,
             options=options,
             on_degraded=sub_degraded.append,
             on_rerank=_count_rerank,
             stage_timer=timer,
+            recall_queries=direct_queries,
+            rerank_queries=direct_queries,
         )
         chunks = [dict(row) for row in await search(query)]
         sub_reason = sub_degraded[0] if sub_degraded else None
@@ -225,6 +240,13 @@ async def decompose_retrieve(
 
     empty_reason = await _empty_reason(db, tenant_id=tenant_id, kb_ids=kb_ids, chunks=merged)
 
+    decomposition_meta: dict[str, object] = {
+        "action": action,
+        "queries": executed_queries,
+    }
+    if planned.rewritten_query is not None:
+        decomposition_meta["rewritten_query"] = planned.rewritten_query
+
     retrieval_meta: dict[str, object] = {
         "mode": options.mode,
         "degraded": degraded_reason is not None,
@@ -235,10 +257,7 @@ async def decompose_retrieve(
             "calls": rerank_count,
             "per_sub_query": True,
         },
-        "decomposition": {
-            "action": action,
-            "queries": executed_queries,
-        },
+        "decomposition": decomposition_meta,
     }
 
     # ③ 观测与归属索引：仅在 write_trace=True 时写入（离线评测传 write_trace=False）。

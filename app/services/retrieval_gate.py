@@ -294,7 +294,8 @@ async def _gated_decompose(
     # 第 3.5 步：重排额度用尽 → 跳过重排 + 记原因（不拒绝整单），与直接检索同一条纪律。
     options = await degrade_rerank_if_exhausted(options, key)
 
-    # 第 4 步：独立规划 → direct 或 N 次内核 → 双视图合并。重排实际发生几次由观察点交回。
+    # 第 4 步：独立规划 → direct（可选单句去噪双路召回/重排）或 N 次内核 → 双视图合并。
+    # 重排实际生效次数（direct+rewritten 为 0/1/2，decompose 为 0..N）由观察点逐次交回。
     rerank_count = 0
 
     def _count_rerank() -> None:
