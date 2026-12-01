@@ -24,27 +24,27 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
-# 1) 依赖层：只有 pyproject.toml / uv.lock 变了才重建。
-WORKDIR /app
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-group dev --no-install-project
-
-# 2) OCR 原生运行时（Linux x64）：摊平成 /opt/ocr/lib/libpdfium.so 与 libonnxruntime.so。
+# 1) OCR 原生运行时（Linux x64）：摊平成 /opt/ocr/lib/libpdfium.so 与 libonnxruntime.so。
+#    放在依赖层之前，避免 pyproject.toml / uv.lock 变更反复失效大体积二进制缓存。
+#    ONNX Runtime 改走 Microsoft 官方 NuGet 源（microsoft/onnxruntime GitHub 仓库于 2026-11 下线返回 404），
+#    解出的 libonnxruntime.so 字节数与 SHA-256 与原 GitHub Release 产物逐字节一致。
 ARG PDFIUM_URL=https://github.com/firecrawl/pdfium-rs/releases/download/native-v7988/firecrawl-pdfium-linux-x64.tgz
 ARG PDFIUM_SHA256=6248189e07bbc33cdeb31976c539a88614307c8a19f3276dbd018efbe5b4a2a2
-ARG ORT_URL=https://github.com/microsoft/onnxruntime/releases/download/v1.27.0/onnxruntime-linux-x64-1.27.0.tgz
-ARG ORT_SHA256=547e40a48f1fe73e3f812d7c88a948612c23f896b91e4e2ee1e232d7b468246f
+ARG ORT_URL=https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.27.0/microsoft.ml.onnxruntime.1.27.0.nupkg
+ARG ORT_SHA256=c725e8cefdfe4de08befb9f79b3f218c162439cdcdb97cbbb5192888d58ea669
+ARG ORT_LIB_SHA256=4061866361d9a8d2872f5f419c5515ce35a830a0c5c77ce1723320ac0dbabfc7
 RUN set -eux; \
     mkdir -p /opt/ocr/lib; \
     cd /tmp; \
     curl -fsSL "$PDFIUM_URL" -o pdfium.tgz; \
-    curl -fsSL "$ORT_URL" -o ort.tgz; \
+    curl -fsSL "$ORT_URL" -o ort.nupkg; \
     echo "$PDFIUM_SHA256  pdfium.tgz" | sha256sum -c -; \
-    echo "$ORT_SHA256  ort.tgz" | sha256sum -c -; \
+    echo "$ORT_SHA256  ort.nupkg" | sha256sum -c -; \
     tar -xzf pdfium.tgz; \
-    tar -xzf ort.tgz; \
+    python3 -c "import zipfile; z = zipfile.ZipFile('ort.nupkg'); open('/opt/ocr/lib/libonnxruntime.so', 'wb').write(z.read('runtimes/linux-x64/native/libonnxruntime.so'))"; \
+    chmod 0755 /opt/ocr/lib/libonnxruntime.so; \
     cp -L "$(find . -name 'libpdfium.so' -print -quit)" /opt/ocr/lib/libpdfium.so; \
-    cp -L "$(find . -name 'libonnxruntime.so' -print -quit)" /opt/ocr/lib/libonnxruntime.so; \
+    echo "$ORT_LIB_SHA256  /opt/ocr/lib/libonnxruntime.so" | sha256sum -c -; \
     test "$(stat -c%s /opt/ocr/lib/libpdfium.so)" = 7668864; \
     test "$(stat -c%s /opt/ocr/lib/libonnxruntime.so)" = 23658512; \
     rm -rf /tmp/*
@@ -53,7 +53,7 @@ ENV PDFIUM_LIB_PATH=/opt/ocr/lib/libpdfium.so \
     ORT_DYLIB_PATH=/opt/ocr/lib/libonnxruntime.so \
     PDF_INSPECTOR_MODEL_CACHE=/opt/ocr/models
 
-# 3) OCR 模型：预灌进镜像缓存目录，运行期不再联网。
+# 2) OCR 模型：预灌进镜像缓存目录，运行期不再联网。
 #    目录布局必须是 <cache_root>/pp-ocrv6-small/oar-ocr-v0.7.0/。
 ARG MODEL_BASE=https://github.com/GreatV/oar-ocr/releases/download/v0.7.0
 ARG MODEL_DET_SHA256=d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e
@@ -71,6 +71,11 @@ RUN set -eux; \
     test "$(stat -c%s pp-ocrv6_small_det.onnx)" = 9880512; \
     test "$(stat -c%s pp-ocrv6_small_rec.onnx)" = 21159378; \
     test "$(stat -c%s ppocrv6_dict.txt)" = 74947
+
+# 3) 依赖层：只有 pyproject.toml / uv.lock 变了才重建。
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-group dev --no-install-project
 
 # 4) 项目本体。
 COPY . .

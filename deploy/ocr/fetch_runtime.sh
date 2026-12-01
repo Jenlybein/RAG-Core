@@ -3,7 +3,7 @@
 #
 # 产物：
 #   $OCR_LIB_DIR/libpdfium.so       ← firecrawl-pdfium-linux-x64.tgz（native-v7988）
-#   $OCR_LIB_DIR/libonnxruntime.so  ← onnxruntime-linux-x64-1.27.0.tgz
+#   $OCR_LIB_DIR/libonnxruntime.so  ← microsoft.ml.onnxruntime.1.27.0.nupkg（官方 NuGet 源）
 #   $OCR_MODEL_CACHE/pp-ocrv6-small/oar-ocr-v0.7.0/{det,rec}.onnx + ppocrv6_dict.txt
 #
 # 目标路径默认落在仓库根的 .ocr/ 下（.dockerignore 已排除，不进镜像）；CI 可用
@@ -30,10 +30,10 @@ PDFIUM_LIB_SIZE=7668864
 PDFIUM_LIB_SHA256="0c6b5e32e878b04784ced0995dc42c6f106ad02348b2fd3aa89d7886e075b66e"
 
 ORT_VERSION="1.27.0"
-ORT_ARCHIVE="onnxruntime-linux-x64-${ORT_VERSION}.tgz"
-ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/${ORT_ARCHIVE}"
-ORT_ARCHIVE_SIZE=8831605
-ORT_ARCHIVE_SHA256="547e40a48f1fe73e3f812d7c88a948612c23f896b91e4e2ee1e232d7b468246f"
+ORT_ARCHIVE="microsoft.ml.onnxruntime.${ORT_VERSION}.nupkg"
+ORT_URL="https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ORT_VERSION}/${ORT_ARCHIVE}"
+ORT_ARCHIVE_SIZE=134994248
+ORT_ARCHIVE_SHA256="c725e8cefdfe4de08befb9f79b3f218c162439cdcdb97cbbb5192888d58ea669"
 ORT_LIB="libonnxruntime.so"
 ORT_LIB_SIZE=23658512
 ORT_LIB_SHA256="4061866361d9a8d2872f5f419c5515ce35a830a0c5c77ce1723320ac0dbabfc7"
@@ -127,11 +127,21 @@ install_lib() { # archive lib_name expected_size expected_sha
     fi
     local work_dir
     work_dir="$(mktemp -d)"
-    # 在压缩包所在目录里按 basename 解压：Windows 路径里的 "C:" 会被 GNU tar 当成远端主机。
-    if ! (cd "$(dirname "$archive")" && tar -xzf "$(basename "$archive")" -C "$work_dir"); then
-        # Windows / Git Bash 建不了符号链接，tar 只在该步报错；Linux（CI 与容器）不受影响。
-        [ "$(uname -s)" = "Linux" ] && die "$archive 解压失败"
-        log "警告：解压 $archive 时符号链接创建失败（非 Linux 权限限制），改用版本化实体 .so"
+    if [[ "$archive" == *.nupkg || "$archive" == *.zip ]]; then
+        if command -v unzip >/dev/null 2>&1; then
+            unzip -q "$archive" "runtimes/linux-x64/native/$lib" -d "$work_dir"
+        elif command -v python3 >/dev/null 2>&1; then
+            python3 -c "import os, sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); out = os.path.join(sys.argv[2], sys.argv[3]); open(out, 'wb').write(z.read('runtimes/linux-x64/native/' + sys.argv[3]))" "$archive" "$work_dir" "$lib"
+        else
+            die "解压 $archive 需要 unzip 或 python3"
+        fi
+    else
+        # 在压缩包所在目录里按 basename 解压：Windows 路径里的 "C:" 会被 GNU tar 当成远端主机。
+        if ! (cd "$(dirname "$archive")" && tar -xzf "$(basename "$archive")" -C "$work_dir"); then
+            # Windows / Git Bash 建不了符号链接，tar 只在该步报错；Linux（CI 与容器）不受影响。
+            [ "$(uname -s)" = "Linux" ] && die "$archive 解压失败"
+            log "警告：解压 $archive 时符号链接创建失败（非 Linux 权限限制），改用版本化实体 .so"
+        fi
     fi
     # ONNX Runtime 的 libonnxruntime.so 是链接（→ .so.1 → .so.1.27.0），cp -L 取实体内容。
     local source
