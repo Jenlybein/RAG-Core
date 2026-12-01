@@ -997,3 +997,55 @@ async def test_load_builtin_dataset_spec_handles_app_error_and_concurrent_seed_i
     assert synced is winner_row
     assert racing_db2.nested_entered == 1
     assert racing_db2.nested_rolled_back == 1
+
+
+def test_admin_budget_estimate_and_trigger_support_stage7_and_full_0_to_7_ladder(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    """管理员评测 API 支持 stage7 单阶段与 0-7 / all 全阶梯预估与触发。"""
+    from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+    client, db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    db._rows[EvalDataset].append(
+        EvalDataset(
+            id="ds-s7",
+            name="Stage7 小题库",
+            version="v1",
+            k=5,
+            question_count=10,
+            corpus_hash="hashs7",
+            payload_json={"k": 5, "questions": []},
+            source="custom",
+        )
+    )
+
+    est_s7 = client.post(
+        "/console/eval/runs/estimate",
+        json={"dataset_id": "ds-s7", "select": "stage7"},
+    ).json()
+    assert est_s7["code"] == 0
+    assert (
+        est_s7["data"]["total_embedding_calls"] == 10 * DEFAULT_RESEARCH_LIMITS.max_total_searches
+    )
+    assert est_s7["data"]["total_rerank_calls"] == 10 * DEFAULT_RESEARCH_LIMITS.max_total_searches
+    assert est_s7["data"]["total_llm_calls"] == 10 * DEFAULT_RESEARCH_LIMITS.max_model_calls
+
+    trig_ladder = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "ds-s7", "select": "0-7", "confirm_budget": True},
+    ).json()
+    assert trig_ladder["code"] == 0
+    assert trig_ladder["data"]["run_type"] == "ladder"
+    assert trig_ladder["data"]["stages"] == [
+        "stage0",
+        "stage1",
+        "stage2",
+        "stage3",
+        "stage4",
+        "stage5",
+        "stage6",
+        "stage7",
+    ]
+    assert len(dispatched) == 1

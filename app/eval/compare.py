@@ -87,8 +87,7 @@ def exact_mcnemar_pvalue(b: int, c: int) -> float:
     log_n_fact = math.lgamma(n + 1)
     log_two_n = n * math.log(2.0)
     log_terms = [
-        log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_two_n
-        for i in range(k + 1)
+        log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) - log_two_n for i in range(k + 1)
     ]
     max_log = max(log_terms)
     log_tail = max_log + math.log(sum(math.exp(t - max_log) for t in log_terms))
@@ -185,7 +184,9 @@ def compute_paired_significance(
         return {}
 
     base_map = {
-        str(c["id"]): c for c in base_cases if isinstance(c, Mapping) and _is_valid_answerable_case(c)
+        str(c["id"]): c
+        for c in base_cases
+        if isinstance(c, Mapping) and _is_valid_answerable_case(c)
     }
     target_map = {
         str(c["id"]): c
@@ -332,7 +333,11 @@ def check_comparability(
         reasons.append(
             f"语料内容哈希（corpus_hash）不一致：base={base_meta['corpus_hash']!r} vs target={target_meta['corpus_hash']!r}"
         )
-    if not allow_cross_chunking and _is_single_stage_run(base_run) and _is_single_stage_run(target_run):
+    if (
+        not allow_cross_chunking
+        and _is_single_stage_run(base_run)
+        and _is_single_stage_run(target_run)
+    ):
         b_split = base_meta.get("split_strategy")
         t_split = target_meta.get("split_strategy")
         if b_split and t_split and b_split != t_split:
@@ -468,7 +473,9 @@ def _load_stage_cases_from_disk(
     elif run_id:
         from app.services.eval_manifest import REPO_ROOT
 
-        candidates.append(REPO_ROOT / "eval" / "runs" / "subsystem" / run_id / stage_key / "results.json")
+        candidates.append(
+            REPO_ROOT / "eval" / "runs" / "subsystem" / run_id / stage_key / "results.json"
+        )
 
     for path in candidates:
         if not path.is_file():
@@ -505,7 +512,12 @@ def _resolve_stage_cases(
 def _compare_stage_pair(
     base_detail: Mapping[str, Any],
     target_detail: Mapping[str, Any],
-) -> tuple[dict[str, float | None], dict[str, float | None], dict[str, float | None], dict[str, dict[str, float | None]]]:
+) -> tuple[
+    dict[str, float | None],
+    dict[str, float | None],
+    dict[str, float | None],
+    dict[str, dict[str, float | None]],
+]:
     base_metrics = _extract_stage_metrics(base_detail)
     target_metrics = _extract_stage_metrics(target_detail)
     overall_delta = _compute_dict_delta(base_metrics, target_metrics)
@@ -557,7 +569,9 @@ def compare_runs(
         rep_base, rep_target
     )
     by_slice_delta = _compute_by_slice_delta(rep_base, rep_target)
-    rep_k = int((rep_target.get("summary") or {}).get("k") or (rep_base.get("summary") or {}).get("k") or 5)
+    rep_k = int(
+        (rep_target.get("summary") or {}).get("k") or (rep_base.get("summary") or {}).get("k") or 5
+    )
     rep_base_stage = str(rep_base.get("stage") or "")
     rep_target_stage = str(rep_target.get("stage") or "")
     rep_base_explicit = (
@@ -595,9 +609,7 @@ def compare_runs(
                 stage_sig = significance
             else:
                 stage_k = int(
-                    (t_d.get("summary") or {}).get("k")
-                    or (b_d.get("summary") or {}).get("k")
-                    or 5
+                    (t_d.get("summary") or {}).get("k") or (b_d.get("summary") or {}).get("k") or 5
                 )
                 s_base_cases = _resolve_stage_cases(
                     base_run,
@@ -715,7 +727,9 @@ def render_compare_report(result: RunCompareResult) -> str:
         )
 
     for key in overall_delta:
-        digits = 1 if key in ("p50_ms", "p95_ms", "avg_delivered_chars", "avg_delivered_tokens") else 4
+        digits = (
+            1 if key in ("p50_ms", "p95_ms", "avg_delivered_chars", "avg_delivered_tokens") else 4
+        )
         b_str = format_metric(base_metrics.get(key), digits=digits)
         t_str = format_metric(target_metrics.get(key), digits=digits)
         d_str = format_delta(overall_delta.get(key), digits=digits)
@@ -796,6 +810,8 @@ def load_stage_details_from_disk(
                 detail_entry["delivered_summary"] = payload["delivered_summary"]
             if payload.get("delivered_metrics") is not None:
                 detail_entry["delivered_metrics"] = payload["delivered_metrics"]
+            if payload.get("research_metrics") is not None:
+                detail_entry["research_metrics"] = payload["research_metrics"]
             details.append(detail_entry)
         except (ValueError, OSError):
             continue
@@ -834,7 +850,8 @@ def render_run_report(run: Any) -> str:
         "## 跑批概览与口径",
         "",
         f"- **Run ID**：`{run_id}`",
-        f"- **状态**：`{status_val or 'unknown'}`" + (f"（原因：`{error_val}`）" if error_val else ""),
+        f"- **状态**：`{status_val or 'unknown'}`"
+        + (f"（原因：`{error_val}`）" if error_val else ""),
         f"- **基线标记**：{'是（当前基线）' if is_baseline else '否'}",
         f"- **评测集**：`{dataset_id}`（版本 `{dataset_version}`）",
         f"- **语料内容哈希**：`{corpus_hash}`",
@@ -897,6 +914,7 @@ def render_run_report(run: Any) -> str:
     from app.eval.runner import (
         render_delivered_comparison_section,
         render_intent_gate_section,
+        render_research_metrics_section,
         render_slice_matrix_section,
         render_trap_report_section,
     )
@@ -949,8 +967,15 @@ def render_run_report(run: Any) -> str:
                     summary=m,
                     delivered_metrics=dm,
                     k=k,
+                    stage_label="Stage 7" if detail.get("stage") == "stage7" else "Stage 6",
                 )
             )
+        rm = detail.get("research_metrics") or (detail.get("operational") or {}).get(
+            "research_metrics"
+        )
+        if isinstance(rm, Mapping) and rm:
+            lines.append("")
+            lines.extend(render_research_metrics_section(rm))
 
     if len(details) >= 2:
         lines.extend(

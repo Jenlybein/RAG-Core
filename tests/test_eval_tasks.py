@@ -463,3 +463,143 @@ async def test_execute_eval_run_suite_r_initializes_progress_total_from_suite_r_
     assert observed_progress[0]["total"] == 75
     assert observed_progress[-1]["done"] == 75
     assert observed_progress[-1]["total"] == 75
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_supports_stage7_with_research_fn_and_resume_cache(
+    tmp_path: Path,
+) -> None:
+    """execute_eval_run 支持 stage7（注入 research_fn），持久化 research_metrics，并可在续跑时从磁盘恢复。"""
+    from app.eval.isolation import eval_document_id
+    from app.tasks.eval_tasks import _load_completed_stage_result
+
+    doc_text = "# 规则手册\n\n## 1. 退款时效\n\n退款将在 3 个工作日内原路退回。\n"
+    corpus = {"doc1": doc_text}
+    dataset_row = EvalDatasetModel(
+        id="ds-s7",
+        name="Stage 7 测试集",
+        version="v1",
+        k=5,
+        question_count=1,
+        corpus_hash="hashs7",
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "sequential_multihop",
+                    "slice": "sequential_multihop",
+                    "query": "退款几天到账？",
+                    "relevant": [
+                        {
+                            "document": "doc1",
+                            "start": doc_text.index("## 1. 退款时效"),
+                            "end": len(doc_text.rstrip()),
+                        }
+                    ],
+                }
+            ],
+        },
+        source="custom",
+    )
+    run_row = EvalRun(
+        id="run-s7-1",
+        dataset_id="ds-s7",
+        run_type="stage",
+        stages=["stage7"],
+        status="queued",
+        config_snapshot={"top_k": 5, "min_overlap": 0.3, "rebuild": False},
+        comparability_key={"dataset_id": "ds-s7", "corpus_hash": "hashs7", "k": 5},
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "ds-s7"): dataset_row,
+            (EvalRun, "run-s7-1"): run_row,
+        }
+    )
+
+    doc_id = eval_document_id("ds-s7", "structure", "doc1")
+
+    class _FakeIsolation:
+        async def get_kb(self, tenant_id: str, kb_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def delete_scope_data(self, tenant_id: str, kb_id: str) -> dict[str, int]:
+            return {}
+
+        async def ensure_kb(self, **_kwargs: Any) -> None:
+            return None
+
+        async def list_ready_doc_ids(self, tenant_id: str, kb_id: str) -> set[str]:
+            return {doc_id}
+
+        async def upsert_queued_document(self, **_kwargs: Any) -> None:
+            return None
+
+        async def index_document(self, **_kwargs: Any) -> int:
+            return 1
+
+    async def _fake_research(**kwargs: Any) -> dict[str, Any]:
+        on_rerank = kwargs.get("on_rerank")
+        if on_rerank is not None:
+            on_rerank()
+        return {
+            "query": kwargs["query"],
+            "kb_ids": kwargs["kb_ids"],
+            "answer": "退款将在 3 个工作日内原路退回（E1）",
+            "citations": [
+                {
+                    "text": "退款将在 3 个工作日内原路退回",
+                    "evidence_ids": ["E1"],
+                    "status": "supported",
+                }
+            ],
+            "materials": [
+                {
+                    "chunk_id": "c1",
+                    "document_id": doc_id,
+                    "content": "退款将在 3 个工作日内原路退回。",
+                    "heading_path": "规则手册 > 1. 退款时效",
+                    "chunk_type": "text",
+                }
+            ],
+            "plan": {"points": [], "queries": []},
+            "rounds": {"searches": 1, "followup": 0},
+            "coverage": {
+                "points": [{"point_id": "A1", "status": "supported", "evidence_ids": ["E1"]}],
+                "gaps": [],
+            },
+            "metadata": {
+                "plan_name": "research_fixed",
+                "duration_ms": 180,
+                "model_calls": 2,
+                "stop_reason": "evidence_complete",
+                "trace_id": "trace-task-s7",
+                "evidence_state": "complete",
+                "sub_search_degraded_reasons": [],
+            },
+        }
+
+    result = await execute_eval_run(
+        "run-s7-1",
+        session_factory=lambda: session,
+        isolation_backend=_FakeIsolation(),
+        research_fn=_fake_research,
+        corpus=corpus,
+        output_root=tmp_path,
+    )
+
+    assert result["status"] == "ok"
+    assert run_row.summary_metrics is not None
+    detail = run_row.summary_metrics["stages_detail"][0]
+    assert detail["stage"] == "stage7"
+    assert detail["summary"]["ranking"]["hit_at_1"] == 1.0
+    assert detail["research_metrics"]["citation_traceability_rate"] == pytest.approx(1.0)
+    assert detail["research_metrics"]["answer_accepted_rate"] == pytest.approx(1.0)
+
+    cached = _load_completed_stage_result(
+        tmp_path / "run-s7-1" / "stage7", "stage7", dataset_id="ds-s7"
+    )
+    assert cached is not None
+    assert cached.research_metrics is not None
+    assert cached.research_metrics["citation_traceability_rate"] == pytest.approx(1.0)

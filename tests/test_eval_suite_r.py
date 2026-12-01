@@ -375,3 +375,133 @@ async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_c
     assert [c["document"] for c in ok_verdict.citations] == ["doc_b", "doc_a"]
     assert ok_verdict.citations[0]["snippet"] == "B" * 80
     assert ok_verdict.citations[1]["snippet"] == "A" * 80
+
+
+@pytest.mark.asyncio
+async def test_default_live_judge_reuses_research_v2_controller_and_calibrated_finalizer() -> None:
+    """_default_live_judge 复用受控 Research v2 覆盖控制器（兼容 extracted_fact 与 DEFAULT_RESEARCH_LIMITS）及校准后 Finalizer 缺口闸。"""
+    from app.eval.suite_r import _default_live_judge
+    from app.services.citation_blocks import (
+        FINALIZER_SYSTEM,
+        REJECTED_GAP_NOT_DECLARED,
+        AnswerOut,
+    )
+    from app.services.research import CoverageJudgement
+
+    seen_calls: list[tuple[type[Any], str]] = []
+
+    class _FakeGapGateProvider:
+        def __init__(self, *, declare_gap: bool) -> None:
+            self._declare_gap = declare_gap
+
+        async def chat_structured(self, schema: type[Any], *, system: str, user: str) -> Any:
+            seen_calls.append((schema, system))
+            if schema is CoverageJudgement:
+                return {
+                    "points": [
+                        {
+                            "point": 1,
+                            "status": "supported",
+                            "materials": [1],
+                            "extracted_fact": "退款以银行实际到账时间为准",
+                        },
+                        {
+                            "point": 2,
+                            "status": "none",
+                            "materials": [],
+                            "extracted_fact": None,
+                        },
+                    ],
+                    "queries": [],
+                }
+            if schema is AnswerOut:
+                assert system == FINALIZER_SYSTEM
+                if self._declare_gap:
+                    return {
+                        "blocks": [
+                            {
+                                "text": "退款周期以银行实际到账时间为准，需等待清算完成。",
+                                "kind": "supported",
+                                "primary": [1],
+                                "supporting": [2],
+                            },
+                            {
+                                "text": "未找到跨境外汇通道手续费说明，材料不足。",
+                                "kind": "insufficient",
+                                "primary": [],
+                                "supporting": [],
+                            },
+                        ]
+                    }
+                # 故意遗漏缺口声明以触发缺口闸拦截
+                return {
+                    "blocks": [
+                        {
+                            "text": "退款将在 3 个工作日内完成。",
+                            "kind": "supported",
+                            "primary": [1],
+                            "supporting": [],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected schema: {schema}")
+
+    pool = (
+        {
+            "document": "refund_a",
+            "document_id": "doc-a",
+            "title": "refund_a",
+            "section": "1. 到账说明",
+            "heading_path": "1. 到账说明",
+            "content": "银行卡退款以银行实际到账时间为准。",
+        },
+        {
+            "document": "refund_b",
+            "document_id": "doc-b",
+            "title": "refund_b",
+            "section": "2. 清算备注",
+            "heading_path": "2. 清算备注",
+            "content": "清算完成后通知用户。",
+        },
+    )
+    gate_case = SuiteRCase(
+        case_id="sr_gate_1",
+        query="退款到账规则与跨境手续费是什么？",
+        condition="gate",
+        case_type="gap_gate",
+        pool=pool,
+        expectations=(
+            SuiteRPointExpectation(index=0, text="退款到账规则", expected="supported"),
+            SuiteRPointExpectation(index=1, text="跨境手续费", expected="none"),
+        ),
+    )
+
+    # 1) 模型隐瞒缺口 -> 触发 citation_blocks.REJECTED_GAP_NOT_DECLARED 并被 score_suite_r_verdicts 计为有效拦截
+    async def _factory_unhonest() -> Any:
+        return _FakeGapGateProvider(declare_gap=False)
+
+    intercepted = await _default_live_judge(gate_case, llm_factory=_factory_unhonest)
+    assert intercepted.statuses == ("supported", "none")
+    assert intercepted.gaps == ("A2",)
+    assert intercepted.answer is None
+    assert intercepted.answer_rejected_reason == REJECTED_GAP_NOT_DECLARED
+    assert intercepted.model_calls == 2
+
+    summary = score_suite_r_verdicts([gate_case], [intercepted])
+    assert summary.gap_appearance_rate == pytest.approx(1.0)
+    assert summary.intercept_rate == pytest.approx(1.0)
+
+    # 2) 模型诚实声明缺口且含正常原文表述「以银行实际到账时间为准」 -> 校准后引用块校验放行，不被误杀
+    async def _factory_honest() -> Any:
+        return _FakeGapGateProvider(declare_gap=True)
+
+    accepted = await _default_live_judge(gate_case, llm_factory=_factory_honest)
+    assert accepted.statuses == ("supported", "none")
+    assert accepted.gaps == ("A2",)
+    assert accepted.answer is not None
+    assert "材料不足" in accepted.answer
+    assert accepted.answer_rejected_reason is None
+    assert accepted.insufficient_blocks == 1
+    assert accepted.model_calls == 2
+    assert any(schema is CoverageJudgement for schema, _ in seen_calls)
+    assert any(schema is AnswerOut for schema, _ in seen_calls)

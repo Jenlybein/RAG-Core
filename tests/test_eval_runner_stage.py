@@ -318,8 +318,8 @@ def test_cli_run_stage_parses_args_and_rejects_unsupported_stage(
     assert json.loads(capsys.readouterr().out)["stage"] == "stage1"
 
 
-def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> None:
-    """Stage 0~6 配置按单变量递进展开。"""
+def test_stage_specs_cover_stage_0_through_7_single_variable_progression() -> None:
+    """Stage 0~7 配置按单变量递进展开。"""
     from app.eval.runner import get_stage_spec
 
     s0 = get_stage_spec("0")
@@ -329,6 +329,7 @@ def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> No
     s4 = get_stage_spec("stage4")
     s5 = get_stage_spec("stage5")
     s6 = get_stage_spec("stage6")
+    s7 = get_stage_spec("stage7")
 
     assert (s0.split_strategy, s0.chunk_size, s0.chunk_overlap, s0.mode) == (
         "size",
@@ -350,13 +351,40 @@ def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> No
         True,
         True,
     )
-    assert (s5.query_variant, s5.decompose) == ("rewrite", False)
-    assert (s6.query_variant, s6.decompose, s6.fold_to_sections, s6.rerank) == (
+    assert (s5.query_variant, s5.decompose, s5.research) == ("rewrite", False, False)
+    assert (s6.query_variant, s6.decompose, s6.research, s6.fold_to_sections, s6.rerank) == (
         "direct",
         True,
+        False,
         True,
         True,
     )
+    assert (
+        s7.stage,
+        s7.split_strategy,
+        s7.chunk_size,
+        s7.chunk_overlap,
+        s7.mode,
+        s7.fold_to_sections,
+        s7.expand_table_rows,
+        s7.rerank,
+        s7.query_variant,
+        s7.decompose,
+        s7.research,
+    ) == (
+        "stage7",
+        "structure",
+        512,
+        50,
+        "hybrid",
+        True,
+        True,
+        True,
+        "direct",
+        False,
+        True,
+    )
+    assert "Stage 7" in s7.name
 
 
 @pytest.mark.asyncio
@@ -1895,3 +1923,509 @@ async def test_run_stage_does_not_abort_on_retryable_upstream_transient_errors()
     assert res.operational["fault_capability"] is None
     assert res.operational["upstream_code"] is None
     assert res.operational["error_count"] == 1
+
+
+# ─────────────────────────── Stage 7 受控 Research 评测（Ticket #270）
+
+
+@pytest.mark.asyncio
+async def test_run_stage_7_computes_dual_metrics_research_summary_and_archives_artifacts(
+    tmp_path: Path,
+) -> None:
+    """Stage 7 同时产出 @k=5 与 @delivered 双口径指标、research_metrics（引用回溯/答案通过/缺口诚实度/停止原因/均值）与归档报告。"""
+    from app.eval.budget import estimate_cost_from_calls
+
+    doc_hop1 = "# 故障复盘\n\n## 1. 告警详情\n\n触发告警 ALM-100 并关联决议 CAB-01。\n"
+    doc_hop2 = "# 评审决议\n\n## 2. 核心阈值\n\n强制检测阈值为 300ms 且冷却 30 分钟。\n"
+    doc_filler = (
+        "# 背景手册\n\n"
+        "## 1. 章节一\n\n无关填充内容一。\n\n"
+        "## 2. 章节二\n\n无关填充内容二。\n\n"
+        "## 3. 章节三\n\n无关填充内容三。\n\n"
+        "## 4. 章节四\n\n无关填充内容四。\n"
+    )
+    corpus = {
+        "hop1_doc": doc_hop1,
+        "hop2_doc": doc_hop2,
+        "filler_doc": doc_filler,
+    }
+    u1 = AnswerUnit(
+        document="hop1_doc",
+        start=doc_hop1.index("## 1. 告警详情"),
+        end=len(doc_hop1.rstrip()),
+        heading_path="故障复盘 > 1. 告警详情",
+    )
+    u2 = AnswerUnit(
+        document="hop2_doc",
+        start=doc_hop2.index("## 2. 核心阈值"),
+        end=len(doc_hop2.rstrip()),
+        heading_path="评审决议 > 2. 核心阈值",
+    )
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_multi",
+                type="sequential_multihop",
+                slice="sequential_multihop",
+                query="ALM-100 对应的强制检测阈值是多少？",
+                relevant=(u1, u2),
+            ),
+            EvalQuestion(
+                id="q_rejected",
+                type="concept",
+                slice="core_regression",
+                query="ALM-100 关联了哪个决议？",
+                relevant=(u1,),
+            ),
+            EvalQuestion(
+                id="q_absent",
+                type="absent",
+                slice="negative_guard",
+                query="火星数据中心的 SLA 是多少？",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="q_false_premise",
+                type="false_premise",
+                slice="negative_guard",
+                query="既然已废止 300ms 阈值，替代方案是什么？",
+                relevant=(),
+            ),
+        ),
+    )
+
+    from app.eval.isolation import eval_document_id
+
+    backend = _FakeIsolationBackend()
+    doc_ids = {
+        stem: eval_document_id("s7-bench", "structure", stem)
+        for stem in ("hop1_doc", "hop2_doc", "filler_doc")
+    }
+
+    async def fake_research(**kwargs: Any) -> dict[str, Any]:
+        query = kwargs["query"]
+        on_rerank = kwargs.get("on_rerank")
+
+        def _fire_rerank(n: int) -> None:
+            if on_rerank is not None:
+                for _ in range(n):
+                    on_rerank()
+
+        if "强制检测阈值" in query:
+            _fire_rerank(3)
+            return {
+                "query": query,
+                "kb_ids": kwargs["kb_ids"],
+                "answer": "告警 ALM-100 关联决议 CAB-01（E1）\n强制检测阈值为 300ms（E6）",
+                "citations": [
+                    {
+                        "text": "告警 ALM-100 关联决议 CAB-01",
+                        "evidence_ids": ["E1"],
+                        "status": "supported",
+                    },
+                    {"text": "强制检测阈值为 300ms", "evidence_ids": ["E6"], "status": "supported"},
+                ],
+                "materials": [
+                    {
+                        "chunk_id": "m1",
+                        "document_id": doc_ids["hop1_doc"],
+                        "content": "触发告警 ALM-100 并关联决议 CAB-01。",
+                        "heading_path": "故障复盘 > 1. 告警详情",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "f1",
+                        "document_id": doc_ids["filler_doc"],
+                        "content": "无关填充内容一。",
+                        "heading_path": "背景手册 > 1. 章节一",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "f2",
+                        "document_id": doc_ids["filler_doc"],
+                        "content": "无关填充内容二。",
+                        "heading_path": "背景手册 > 2. 章节二",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "f3",
+                        "document_id": doc_ids["filler_doc"],
+                        "content": "无关填充内容三。",
+                        "heading_path": "背景手册 > 3. 章节三",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "f4",
+                        "document_id": doc_ids["filler_doc"],
+                        "content": "无关填充内容四。",
+                        "heading_path": "背景手册 > 4. 章节四",
+                        "chunk_type": "text",
+                    },
+                    {
+                        "chunk_id": "m6",
+                        "document_id": doc_ids["hop2_doc"],
+                        "content": "强制检测阈值为 300ms 且冷却 30 分钟。",
+                        "heading_path": "评审决议 > 2. 核心阈值",
+                        "chunk_type": "text",
+                    },
+                ],
+                "plan": {"points": [], "queries": []},
+                "rounds": {"searches": 3, "followup": 1},
+                "coverage": {
+                    "points": [
+                        {"point_id": "A1", "status": "supported", "evidence_ids": ["E1"]},
+                        {"point_id": "A2", "status": "supported", "evidence_ids": ["E6"]},
+                    ],
+                    "gaps": [],
+                },
+                "metadata": {
+                    "plan_name": "research_fixed",
+                    "duration_ms": 1200,
+                    "model_calls": 4,
+                    "stop_reason": "evidence_complete",
+                    "trace_id": "t-multi",
+                    "evidence_state": "complete",
+                    "sub_search_degraded_reasons": [],
+                },
+            }
+
+        if "关联了哪个决议" in query:
+            _fire_rerank(2)
+            return {
+                "query": query,
+                "kb_ids": kwargs["kb_ids"],
+                "answer": None,
+                "citations": [],
+                "materials": [
+                    {
+                        "chunk_id": "m1",
+                        "document_id": doc_ids["hop1_doc"],
+                        "content": "触发告警 ALM-100 并关联决议 CAB-01。",
+                        "heading_path": "故障复盘 > 1. 告警详情",
+                        "chunk_type": "text",
+                    }
+                ],
+                "plan": {"points": [], "queries": []},
+                "rounds": {"searches": 2, "followup": 1},
+                "coverage": {"points": [], "gaps": []},
+                "metadata": {
+                    "plan_name": "research_fixed",
+                    "duration_ms": 900,
+                    "model_calls": 4,
+                    "stop_reason": "max_rounds",
+                    "trace_id": "t-rej",
+                    "evidence_state": "missing",
+                    "sub_search_degraded_reasons": [],
+                },
+            }
+
+        if "火星数据中心" in query:
+            _fire_rerank(2)
+            return {
+                "query": query,
+                "kb_ids": kwargs["kb_ids"],
+                "answer": "未找到火星数据中心 SLA（材料不足）",
+                "citations": [
+                    {"text": "未找到火星数据中心 SLA", "evidence_ids": [], "status": "insufficient"}
+                ],
+                "materials": [
+                    {
+                        "chunk_id": "f1",
+                        "document_id": doc_ids["filler_doc"],
+                        "content": "无关填充内容一。",
+                        "heading_path": "背景手册 > 1. 章节一",
+                        "chunk_type": "text",
+                    }
+                ],
+                "plan": {"points": [], "queries": []},
+                "rounds": {"searches": 2, "followup": 1},
+                "coverage": {
+                    "points": [{"point_id": "A1", "status": "none", "evidence_ids": []}],
+                    "gaps": ["A1"],
+                },
+                "metadata": {
+                    "plan_name": "research_fixed",
+                    "duration_ms": 800,
+                    "model_calls": 3,
+                    "stop_reason": "no_new_evidence",
+                    "trace_id": "t-abs",
+                    "evidence_state": "missing",
+                    "sub_search_degraded_reasons": [],
+                },
+            }
+
+        # q_false_premise: 模拟未诚实拒答且无 gap（用于验证 absent_gap_honesty_rate = 0.5）
+        _fire_rerank(1)
+        return {
+            "query": query,
+            "kb_ids": kwargs["kb_ids"],
+            "answer": "替代方案见文档（E1）",
+            "citations": [
+                {"text": "替代方案见文档", "evidence_ids": ["E1"], "status": "supported"}
+            ],
+            "materials": [
+                {
+                    "chunk_id": "m6",
+                    "document_id": doc_ids["hop2_doc"],
+                    "content": "强制检测阈值为 300ms 且冷却 30 分钟。",
+                    "heading_path": "评审决议 > 2. 核心阈值",
+                    "chunk_type": "text",
+                }
+            ],
+            "plan": {"points": [], "queries": []},
+            "rounds": {"searches": 1, "followup": 0},
+            "coverage": {
+                "points": [{"point_id": "A1", "status": "supported", "evidence_ids": ["E1"]}],
+                "gaps": [],
+            },
+            "metadata": {
+                "plan_name": "research_fixed",
+                "duration_ms": 500,
+                "model_calls": 2,
+                "stop_reason": "evidence_complete",
+                "trace_id": "t-fp",
+                "evidence_state": "complete",
+                "sub_search_degraded_reasons": [],
+            },
+        }
+
+    out_dir = tmp_path / "stage7_run"
+    res = await run_stage(
+        "stage7",
+        dataset,
+        corpus,
+        dataset_id="s7-bench",
+        tenant_id="dev-eval-tenant",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        research_fn=fake_research,
+    )
+
+    assert res.stage == "stage7"
+    assert res.delivered_summary is not None
+    assert res.delivered_metrics is not None
+    # q_multi 的第 2 跳在 rank 6：@k=5 full_hit=0.5，@delivered full_hit=1.0
+    assert res.summary.full_hit_at_k == pytest.approx(0.5)
+    assert res.delivered_summary.full_hit_at_k == pytest.approx(1.0)
+    assert res.delivered_metrics["full_hit_at_delivered"] == pytest.approx(1.0)
+
+    rm = res.operational["research_metrics"]
+    assert res.research_metrics == rm
+    assert rm["total_citations"] == 3
+    assert rm["traceable_citations"] == 3
+    assert rm["citation_traceability_rate"] == pytest.approx(1.0)
+    assert rm["answer_accepted_rate"] == pytest.approx(0.5)
+    assert rm["absent_gap_honesty_rate"] == pytest.approx(0.5)
+    assert rm["stop_reason_counts"] == {
+        "evidence_complete": 2,
+        "max_rounds": 1,
+        "no_new_evidence": 1,
+    }
+    assert rm["avg_searches"] == pytest.approx(2.0)
+    assert rm["avg_followup_rounds"] == pytest.approx(0.75)
+    assert rm["avg_model_calls"] == pytest.approx(3.25)
+
+    assert res.operational["model_calls"] == {"embedding": 8, "rerank": 8, "llm": 13}
+    assert res.operational["estimated_cost_usd"] == pytest.approx(
+        round(estimate_cost_from_calls(8, 8, 13), 6)
+    )
+
+    results_json = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert results_json["research_metrics"] == rm
+    assert results_json["delivered_metrics"]["full_hit_at_delivered"] == pytest.approx(1.0)
+    assert results_json["cases"][0]["research"]["stop_reason"] == "evidence_complete"
+    assert "Stage 7 `@k=5` vs `@delivered` 对照表" in report_md
+    assert "citation_traceability_rate" in report_md
+    assert "answer_accepted_rate" in report_md
+    assert "absent_gap_honesty_rate" in report_md
+    assert "evidence_complete" in report_md
+
+
+@pytest.mark.asyncio
+async def test_stage7_default_path_uses_research_retrieve_write_trace_false_and_pre_llm_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage 7 默认路径在 pinned_eval_index 下调用 research_retrieve(write_trace=False)，并执行 pre-LLM 硬闸。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.isolation import build_eval_scope, eval_document_id
+    from app.schemas.research import ResearchData
+    from app.services import research_gate
+    from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+    doc_text = "# 手册\n\n## 1. 规则\n\n退款将在 3 个工作日内完成。\n"
+    corpus = {"manual": doc_text}
+    unit = AnswerUnit(
+        document="manual",
+        start=doc_text.index("## 1. 规则"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 1. 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="nc_punct",
+                type="no_content",
+                slice="negative_guard",
+                query="？？？",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="nc_sem",
+                type="no_content",
+                slice="negative_guard",
+                query="哈哈哈！！！",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="q_valid",
+                type="concept",
+                slice="core_regression",
+                query="退款几天完成？",
+                relevant=(unit,),
+            ),
+        ),
+    )
+
+    scope = build_eval_scope("s7-default", "structure", tenant_id="dev-eval-tenant")
+    doc_id = eval_document_id("s7-default", "structure", "manual")
+    observed_calls: list[dict[str, Any]] = []
+
+    async def _fake_research_retrieve(_db: Any, **kwargs: Any) -> ResearchData:
+        observed_calls.append(kwargs)
+        if kwargs["query"] == "哈哈哈！！！":
+            raise AppError(ErrorCode.QUERY_HAS_NO_CONTENT, "llm semantic no_content")
+        on_rerank = kwargs.get("on_rerank")
+        if on_rerank is not None:
+            on_rerank()
+        return ResearchData.model_validate(
+            {
+                "query": kwargs["query"],
+                "kb_ids": kwargs["kb_ids"],
+                "answer": "退款将在 3 个工作日内完成（E1）",
+                "citations": [
+                    {
+                        "text": "退款将在 3 个工作日内完成",
+                        "evidence_ids": ["E1"],
+                        "status": "supported",
+                    }
+                ],
+                "materials": [
+                    {
+                        "chunk_id": "c1",
+                        "document_id": doc_id,
+                        "kb_id": scope.kb_id,
+                        "content": "退款将在 3 个工作日内完成。",
+                        "heading_path": "手册 > 1. 规则",
+                        "score": 0.9,
+                        "title": "manual",
+                    }
+                ],
+                "plan": {"points": [{"point_id": "A1", "text": "退款时效"}], "queries": []},
+                "rounds": {"searches": 1, "followup": 0},
+                "coverage": {
+                    "points": [{"point_id": "A1", "status": "supported", "evidence_ids": ["E1"]}],
+                    "gaps": [],
+                },
+                "metadata": {
+                    "plan_name": "research_fixed",
+                    "duration_ms": 200,
+                    "model_calls": 2,
+                    "stop_reason": "evidence_complete",
+                    "trace_id": "trace-s7",
+                    "evidence_state": "complete",
+                    "sub_search_degraded_reasons": [],
+                },
+            }
+        )
+
+    monkeypatch.setattr(research_gate, "research_retrieve", _fake_research_retrieve)
+
+    res = await run_stage(
+        "stage7",
+        dataset,
+        corpus,
+        dataset_id="s7-default",
+        tenant_id="dev-eval-tenant",
+        db=object(),
+        isolation_backend=_FakeIsolationBackend(),
+    )
+
+    # 标点问句 "？？？" 在进入 research_retrieve 前即被 pre-LLM 硬闸拦截
+    assert [c["query"] for c in observed_calls] == ["哈哈哈！！！", "退款几天完成？"]
+    assert all(c["write_trace"] is False for c in observed_calls)
+    assert all(c["limits"] == DEFAULT_RESEARCH_LIMITS for c in observed_calls)
+    assert res.summary.intent_gate_report["no_content_blocked"] == 2
+    assert res.operational["error_count"] == 0
+    # 1 LLM call for semantic no_content + 2 LLM calls for valid question = 3
+    assert res.operational["model_calls"] == {"embedding": 1, "rerank": 1, "llm": 3}
+    assert res.summary.hit_at_1 == pytest.approx(1.0)
+    assert res.operational["research_metrics"]["citation_traceability_rate"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_run_stage_7_aborts_immediately_on_fatal_upstream_billing_error(
+    tmp_path: Path,
+) -> None:
+    """Stage 7 命中不可重试的上游账务欠费致命错时立即熔断，停止后续题目。"""
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=tuple(
+            EvalQuestion(id=f"q{i}", type="concept", query=f"研究问题{i}", relevant=(unit,))
+            for i in range(1, 5)
+        ),
+    )
+
+    calls: list[str] = []
+
+    async def _fatal_research(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["query"])
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data={
+                "upstream": {
+                    "provider": "ark",
+                    "capability": "llm",
+                    "status_code": 403,
+                    "upstream_code": "AccountOverdueError",
+                    "retryable": False,
+                    "category": "billing",
+                }
+            },
+        )
+
+    out_dir = tmp_path / "stage7_aborted"
+    res = await run_stage(
+        "stage7",
+        dataset,
+        corpus,
+        dataset_id="circuit-s7",
+        tenant_id="dev-eval-tenant",
+        output_dir=out_dir,
+        isolation_backend=_FakeIsolationBackend(),
+        research_fn=_fatal_research,
+    )
+
+    assert len(calls) == 1
+    assert res.operational["aborted"] is True
+    assert res.operational["fault_provider"] == "ark"
+    assert res.operational["fault_capability"] == "llm"
+    assert res.operational["upstream_code"] == "AccountOverdueError"
+    assert res.summary.count == 0
+    assert res.summary.hit_at_1 is None

@@ -13,6 +13,7 @@ vi.mock('../../lib/consoleHttp', () => ({
 }))
 
 import {
+  EVAL_STAGE_OPTIONS,
   compareEvalRuns,
   estimateEvalRun,
   exportFeedbackDraft,
@@ -98,5 +99,42 @@ describe('evalService', () => {
 
     await fetchEvalRunReport('run-2')
     expect(getMock).toHaveBeenCalledWith('/console/eval/runs/run-2/report')
+  })
+
+  it('exposes unified Stage 0~7 ladder options including Stage 7 Controlled Research and Suite R', async () => {
+    postMock.mockResolvedValue({})
+
+    const values = EVAL_STAGE_OPTIONS.map((opt) => opt.value)
+    expect(values).toEqual([
+      'all',
+      'stage0',
+      'stage1',
+      'stage2',
+      'stage3',
+      'stage4',
+      'stage5',
+      'stage6',
+      'stage7',
+      'suite_r',
+    ])
+    expect(EVAL_STAGE_OPTIONS[0].label).toContain('Stage 0 ~ Stage 7')
+    expect(EVAL_STAGE_OPTIONS.find((o) => o.value === 'stage7')?.label).toContain('Stage 7')
+
+    await estimateEvalRun({ dataset_id: 'hard-distractor-v1', select: 'stage7' })
+    expect(postMock).toHaveBeenCalledWith('/console/eval/runs/estimate', {
+      dataset_id: 'hard-distractor-v1',
+      select: 'stage7',
+    })
+
+    await triggerEvalRun({
+      dataset_id: 'hard-distractor-v1',
+      select: '0-7',
+      confirm_budget: true,
+    })
+    expect(postMock).toHaveBeenCalledWith('/console/eval/runs', {
+      dataset_id: 'hard-distractor-v1',
+      select: '0-7',
+      confirm_budget: true,
+    })
   })
 })

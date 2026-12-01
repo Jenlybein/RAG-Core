@@ -24,6 +24,7 @@ import {
   type SideEvidenceRun,
 } from '../services/sideEvidenceService'
 import {
+  EVAL_STAGE_OPTIONS,
   cancelEvalRun,
   compareEvalRuns,
   estimateEvalRun,
@@ -40,6 +41,7 @@ import {
   type EvalCompareResult,
   type EvalDatasetItem,
   type EvalRunItem,
+  type StageResearchMetrics,
 } from '../services/evalService'
 
 const activeTab = ref<'ladder' | 'side-evidence'>('ladder')
@@ -53,17 +55,7 @@ const datasetsError = ref<string | null>(null)
 const selectedDatasetId = ref<string>('')
 const selectedStage = ref<string>('all')
 const rebuildIndex = ref(false)
-const stageOptions = [
-  { value: 'all', label: '全阶梯 (Stage 0 ~ Stage 6)' },
-  { value: 'stage0', label: 'Stage 0: 固定切块 + 单向量' },
-  { value: 'stage1', label: 'Stage 1: 结构化切块 + 单向量' },
-  { value: 'stage2', label: 'Stage 2: 结构化切块 + 混合检索 (RRF)' },
-  { value: 'stage3', label: 'Stage 3: 混合检索 + 重排' },
-  { value: 'stage4', label: 'Stage 4: 混合检索 + 重排 + small2big' },
-  { value: 'stage5', label: 'Stage 5: small2big + 查询改写' },
-  { value: 'stage6', label: 'Stage 6: small2big + 子问题分解' },
-  { value: 'suite_r', label: 'Suite R: 受控 Research 缺口与引用回溯评测' },
-]
+const stageOptions = EVAL_STAGE_OPTIONS
 
 // 导入自定义评测集弹窗
 const importDialogOpen = ref(false)
@@ -298,6 +290,15 @@ function openRunDetail(run: EvalRunItem): void {
   detailRun.value = run
   detailDialogOpen.value = true
 }
+
+const detailResearchMetrics = computed<StageResearchMetrics | null>(() => {
+  const details = detailRun.value?.summary_metrics?.stages_detail ?? []
+  for (const item of details) {
+    const rm = item.research_metrics ?? item.operational?.research_metrics
+    if (rm) return rm
+  }
+  return null
+})
 
 const compareOverallRows = computed(() => {
   if (!compareResult.value?.comparable || !compareResult.value.overall_delta) return []
@@ -1183,6 +1184,54 @@ onUnmounted(() => {
           <div>
             <p class="metric-value">{{ fmtMetric(detailRun.summary_metrics.summary.citation_traceability_rate) }}</p>
             <p class="metric-label">引用回溯率</p>
+          </div>
+        </div>
+
+        <!-- Stage 7 受控 Research 质量与诚实度指标 -->
+        <div
+          v-if="detailResearchMetrics"
+          class="space-y-3 rounded-control border border-line bg-surface p-3"
+        >
+          <p class="text-xs font-medium text-ink">Stage 7 受控 Research 质量与诚实度</p>
+          <div class="grid grid-cols-2 gap-4 sm:grid-cols-6">
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.citation_traceability_rate) }}</p>
+              <p class="metric-label">引用回溯率</p>
+            </div>
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.answer_accepted_rate) }}</p>
+              <p class="metric-label">答案通过率</p>
+            </div>
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.absent_gap_honesty_rate) }}</p>
+              <p class="metric-label">缺口诚实度</p>
+            </div>
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.avg_searches, 2) }}</p>
+              <p class="metric-label">平均子检索</p>
+            </div>
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.avg_followup_rounds, 2) }}</p>
+              <p class="metric-label">平均补证轮数</p>
+            </div>
+            <div>
+              <p class="metric-value">{{ fmtMetric(detailResearchMetrics.avg_model_calls, 2) }}</p>
+              <p class="metric-label">平均模型调用</p>
+            </div>
+          </div>
+          <div
+            v-if="Object.keys(detailResearchMetrics.stop_reason_counts ?? {}).length > 0"
+            class="flex flex-wrap items-center gap-2 text-xs text-muted"
+          >
+            <span>停止原因分布:</span>
+            <el-tag
+              v-for="(count, reason) in detailResearchMetrics.stop_reason_counts"
+              :key="reason"
+              size="small"
+              type="info"
+            >
+              {{ reason }}: {{ count }}
+            </el-tag>
           </div>
         </div>
 

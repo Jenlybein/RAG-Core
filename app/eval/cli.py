@@ -206,7 +206,9 @@ def _build_thresholds(args: argparse.Namespace) -> BudgetThresholds:
     defaults = BudgetThresholds()
     return BudgetThresholds(
         max_total_calls=args.max_calls if args.max_calls is not None else defaults.max_total_calls,
-        max_llm_calls=args.max_llm_calls if args.max_llm_calls is not None else defaults.max_llm_calls,
+        max_llm_calls=args.max_llm_calls
+        if args.max_llm_calls is not None
+        else defaults.max_llm_calls,
         max_estimated_cost_usd=(
             args.max_cost_usd if args.max_cost_usd is not None else defaults.max_estimated_cost_usd
         ),
@@ -363,9 +365,7 @@ def _cmd_freeze_hard_assets(args: argparse.Namespace) -> int:
         print(text)
         return 0
     target = (
-        Path(args.manifest)
-        if args.manifest
-        else ((root or REPO_ROOT) / HARD_ASSETS_MANIFEST_REL)
+        Path(args.manifest) if args.manifest else ((root or REPO_ROOT) / HARD_ASSETS_MANIFEST_REL)
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
@@ -405,7 +405,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("--min-overlap", type=float, default=0.3)
     p_score.set_defaults(func=_cmd_score)
 
-    p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 ~ stage6）")
+    p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 ~ stage7）")
     p_run.add_argument("--stage", required=True, choices=list(ALL_STAGES))
     p_run.add_argument("--dataset-id", default="default")
     p_run.add_argument("--questions", default=None)
@@ -417,7 +417,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.set_defaults(func=_cmd_run_stage)
 
     p_est = sub.add_parser("estimate", help="跑前预估阶梯模型调用次数与费用")
-    p_est.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
+    p_est.add_argument(
+        "--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-7）"
+    )
     p_est.add_argument("--dataset-id", default=None)
     p_est.add_argument("--questions", default=None)
     p_est.add_argument("--corpus", default=None)
@@ -428,8 +430,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_est.add_argument("--max-cost-usd", type=float, default=None)
     p_est.set_defaults(func=_cmd_estimate)
 
-    p_ladder = sub.add_parser("run-ladder", help="执行渐进式阶段阶梯（Stage 0 ~ Stage 6）")
-    p_ladder.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
+    p_ladder = sub.add_parser("run-ladder", help="执行渐进式阶段阶梯（Stage 0 ~ Stage 7）")
+    p_ladder.add_argument(
+        "--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-7）"
+    )
     p_ladder.add_argument("--dataset-id", default="default")
     p_ladder.add_argument("--questions", default=None)
     p_ladder.add_argument("--corpus", default=None)
@@ -437,7 +441,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ladder.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
     p_ladder.add_argument("--top-k", type=int, default=None)
     p_ladder.add_argument("--min-overlap", type=float, default=0.3)
-    p_ladder.add_argument("--confirm-budget", action="store_true", help="显式确认超出预算阈值后继续执行")
+    p_ladder.add_argument(
+        "--confirm-budget", action="store_true", help="显式确认超出预算阈值后继续执行"
+    )
     p_ladder.add_argument("--avg-sub-queries", type=int, default=3)
     p_ladder.add_argument("--max-calls", type=int, default=None)
     p_ladder.add_argument("--max-llm-calls", type=int, default=None)
