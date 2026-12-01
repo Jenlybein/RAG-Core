@@ -1411,3 +1411,84 @@ async def test_run_stage_records_intent_gate_20033_and_renders_trap_and_intent_g
         "`sequential_multihop`",
     ):
         assert token in report_md
+
+
+@pytest.mark.asyncio
+async def test_stage5_and_stage6_default_paths_trigger_pre_llm_intent_gate_without_charging_llm_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage 5/6 真实默认路径在调底层 LLM 前触发 ensure_query_has_content 硬闸（20033），且零计费 llm_calls。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.services import decompose_gate, rag_service
+
+    corpus = {"doc": "# 标题\n正文内容。\n"}
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="nc_punct",
+                type="no_content",
+                slice="negative_guard",
+                query="？？？",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="nc_emoji",
+                type="no_content",
+                slice="negative_guard",
+                query="🙂👍🔥",
+                relevant=(),
+            ),
+            EvalQuestion(
+                id="nc_semantic",
+                type="no_content",
+                slice="negative_guard",
+                query="哈哈哈！！！",
+                relevant=(),
+            ),
+        ),
+    )
+
+    rag_called: list[str] = []
+    decomp_called: list[str] = []
+
+    async def _fake_rag_retrieve(_db: Any, **kwargs: Any) -> dict[str, Any]:
+        rag_called.append(kwargs["query"])
+        raise AppError(ErrorCode.QUERY_HAS_NO_CONTENT, "llm semantic no_content")
+
+    async def _fake_decompose_retrieve(_db: Any, **kwargs: Any) -> dict[str, Any]:
+        decomp_called.append(kwargs["query"])
+        raise AppError(ErrorCode.QUERY_HAS_NO_CONTENT, "llm semantic no_content")
+
+    monkeypatch.setattr(rag_service, "retrieve", _fake_rag_retrieve)
+    monkeypatch.setattr(decompose_gate, "decompose_retrieve", _fake_decompose_retrieve)
+
+    backend = _FakeIsolationBackend()
+    fake_db = object()
+
+    res5 = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="pre-gate-s5",
+        db=fake_db,
+        isolation_backend=backend,
+    )
+    assert rag_called == ["哈哈哈！！！"]
+    assert res5.operational["error_count"] == 0
+    assert res5.operational["model_calls"]["llm"] == 1
+    assert res5.summary.intent_gate_report["no_content_blocked"] == 3
+
+    res6 = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="pre-gate-s6",
+        db=fake_db,
+        isolation_backend=backend,
+    )
+    assert decomp_called == ["哈哈哈！！！"]
+    assert res6.operational["error_count"] == 0
+    assert res6.operational["model_calls"]["llm"] == 1
+    assert res6.summary.intent_gate_report["no_content_blocked"] == 3

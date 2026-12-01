@@ -38,6 +38,7 @@ from app.eval.scoring import (
     score_cases_delivered,
 )
 from app.models.knowledge_base import DEFAULT_CHUNK_SIZE, SPLIT_SIZE, SPLIT_STRUCTURE
+from app.services.query_content import ensure_query_has_content, has_no_content
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
 from app.services.retrieval_options import (
     DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
@@ -813,6 +814,7 @@ async def run_stage(
                 index_name: str,
                 on_rerank: Callable[[], None] | None = None,
             ) -> dict[str, Any]:
+                ensure_query_has_content(query)
                 with pinned_eval_index(index_name):
                     return await decompose_gate.decompose_retrieve(
                         db,
@@ -842,6 +844,8 @@ async def run_stage(
                 query_variant: str,
                 index_name: str,
             ) -> dict[str, Any]:
+                if query_variant == "rewrite":
+                    ensure_query_has_content(query)
                 with pinned_eval_index(index_name):
                     return await rag_service.retrieve(
                         db,
@@ -928,6 +932,9 @@ async def run_stage(
         if is_degraded:
             degraded_count += 1
 
+        pre_llm_gate_blocked = (
+            case_error_code == INTENT_GATE_ERROR_CODE and has_no_content(question.query)
+        )
         if spec.decompose:
             if case_error_code is None:
                 decomp_meta = retrieval_meta.get("decomposition") or {}
@@ -960,7 +967,8 @@ async def run_stage(
                         rerank_calls += question_rerank_calls
                 else:
                     rerank_calls += question_rerank_calls
-            llm_calls += 1
+            if not pre_llm_gate_blocked:
+                llm_calls += 1
         else:
             if case_error_code is None:
                 q_opt = retrieval_meta.get("query_optimization")
@@ -981,7 +989,7 @@ async def run_stage(
                 elif spec.rerank and not is_degraded:
                     rerank_calls += 1
 
-            if spec.query_variant == "rewrite":
+            if spec.query_variant == "rewrite" and not pre_llm_gate_blocked:
                 llm_calls += 1
 
         raw_chunks = resp.get("retrieved_chunks") or []

@@ -24,9 +24,11 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import structlog
 from fastapi import APIRouter, Depends, Path as PathParam, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.console_deps import get_console_admin
@@ -46,7 +48,6 @@ from app.eval.registry import (
     BuiltinDatasetSpec,
     get_builtin_dataset,
     list_builtin_datasets,
-    resolve_corpus_dir,
 )
 from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
@@ -63,6 +64,7 @@ from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
 
 router = APIRouter(prefix="/console", tags=["console"])
+logger = structlog.get_logger(__name__)
 
 #: 服务自己生成的 run_id 形状。校验它不是洁癖：它会拼进 ``eval/runs/`` 的路径。
 _RUN_ID = re.compile(r"^\d{8}T\d{6}Z$")
@@ -307,7 +309,12 @@ def _load_builtin_dataset_spec(spec: BuiltinDatasetSpec) -> _LoadedBuiltinSpec |
     try:
         payload = json.loads(spec.questions_path.read_text(encoding="utf-8"))
         corpus = _load_corpus_for_spec(spec)
-    except (OSError, ValueError):
+    except (OSError, ValueError, AppError) as exc:
+        logger.warning(
+            "failed to load builtin eval dataset",
+            dataset_id=spec.dataset_id,
+            error=str(exc),
+        )
         return None
 
     c_hash = compute_corpus_hash(corpus)
@@ -355,6 +362,27 @@ def _new_builtin_dataset_row(loaded: _LoadedBuiltinSpec) -> EvalDataset:
     )
 
 
+async def _insert_builtin_dataset_row(
+    db: AsyncSession,
+    row: EvalDataset,
+    *,
+    dataset_id: str,
+) -> EvalDataset | None:
+    """并发安全地写入内置评测集行；遇主键冲突时回滚子事务并重读已有记录。"""
+
+    try:
+        if callable(getattr(db, "begin_nested", None)):
+            async with db.begin_nested():
+                db.add(row)
+                await db.flush()
+        else:
+            db.add(row)
+            await db.flush()
+    except IntegrityError:
+        return await db.get(EvalDataset, dataset_id)
+    return row
+
+
 async def _ensure_builtin_dataset(
     db: AsyncSession,
     dataset_id: str,
@@ -376,11 +404,10 @@ async def _ensure_builtin_dataset(
         return None
 
     row = _new_builtin_dataset_row(loaded)
-    db.add(row)
-    await db.flush()
-    if commit:
+    persisted = await _insert_builtin_dataset_row(db, row, dataset_id=dataset_id)
+    if persisted is not None and commit:
         await async_commit_now(db)
-    return row
+    return persisted
 
 
 async def sync_builtin_dataset(
@@ -403,11 +430,10 @@ async def sync_builtin_dataset(
     _spec, payload, c_hash, q_count, k_val, expected_desc, expected_stats = loaded
     if existing is None:
         row = _new_builtin_dataset_row(loaded)
-        db.add(row)
-        await db.flush()
-        if commit:
+        persisted = await _insert_builtin_dataset_row(db, row, dataset_id=dataset_id)
+        if persisted is not None and commit:
             await async_commit_now(db)
-        return row
+        return persisted
 
     if existing.source == "builtin" and (
         existing.name != spec.name
@@ -620,6 +646,30 @@ async def sync_builtin_eval_datasets(
     )
 
 
+def _read_suite_r_question_count(path: Path) -> int | None:
+    """同步读取内置 Suite R 题库文件的题目数（供 ``asyncio.to_thread`` 调用）。"""
+
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    questions = payload.get("questions") if isinstance(payload, dict) else None
+    return len(questions) if isinstance(questions, list) else None
+
+
+async def _resolve_suite_r_question_count(dataset_row: EvalDataset) -> int:
+    """解析 Suite R 评测题数：内置集若配置独立 ``suite_r_cases_path`` 则按其题数计数。"""
+
+    spec = get_builtin_dataset(dataset_row.id)
+    if spec is not None and spec.suite_r_cases_path is not None:
+        sr_count = await asyncio.to_thread(_read_suite_r_question_count, spec.suite_r_cases_path)
+        if sr_count is not None:
+            return max(0, sr_count)
+    return max(0, int(dataset_row.question_count))
+
+
 @router.post(
     "/eval/datasets",
     response_model=ApiResponse[dict],
@@ -631,11 +681,20 @@ async def import_eval_dataset(
     db: AsyncSession = Depends(get_async_db),
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
-    if not body.corpus_ref or body.corpus_ref == BUILTIN_DATASET_ID:
-        corpus = await asyncio.to_thread(_load_eval_corpus)
+    canonical_corpus_ref: str | None = None
+    if body.corpus_ref:
+        ref = body.corpus_ref.strip()
+        spec = get_builtin_dataset(ref)
+        is_avail = await asyncio.to_thread(spec.is_available) if spec is not None else False
+        if spec is None or not is_avail:
+            raise AppError(
+                ErrorCode.PARAM_ERROR,
+                f"不支持或未就绪的语料引用 corpus_ref：{body.corpus_ref}",
+            )
+        corpus = await asyncio.to_thread(_load_corpus_for_spec, spec)
+        canonical_corpus_ref = spec.dataset_id
     else:
-        target_corpus_dir = resolve_corpus_dir(body.corpus_ref)
-        corpus = await asyncio.to_thread(load_corpus, target_corpus_dir)
+        corpus = await asyncio.to_thread(_load_eval_corpus)
     report = validate_dataset(body.payload, corpus)
     if not report.ok:
         raise AppError(
@@ -648,8 +707,8 @@ async def import_eval_dataset(
     q_count = int(report.stats.get("questions") or len(body.payload.get("questions", [])))
     k_val = int(body.payload.get("k") or 5)
     validation_payload = report.to_dict()
-    if body.corpus_ref:
-        validation_payload["corpus_ref"] = body.corpus_ref
+    if canonical_corpus_ref is not None:
+        validation_payload["corpus_ref"] = canonical_corpus_ref
 
     existing = await db.get(EvalDataset, body.id)
     if existing is None:
@@ -724,9 +783,10 @@ async def estimate_eval_run_budget(
     q_count = max(0, int(dataset_row.question_count))
     try:
         if body.run_type == EvalRunType.SUITE_R:
+            sr_q_count = await _resolve_suite_r_question_count(dataset_row)
             conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
             estimate = estimate_suite_r_budget(
-                question_count=q_count,
+                question_count=sr_q_count,
                 conditions=conditions,
                 dry_run=body.dry_run,
             )
@@ -756,11 +816,13 @@ async def trigger_eval_run(
     dataset_row = await _resolve_dataset(db, body.dataset_id, persist=True, commit=False)
     q_count = max(0, int(dataset_row.question_count))
     is_suite_r = body.run_type == EvalRunType.SUITE_R
+    sr_q_count = q_count
     try:
         if is_suite_r:
+            sr_q_count = await _resolve_suite_r_question_count(dataset_row)
             conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
             estimate = estimate_suite_r_budget(
-                question_count=q_count,
+                question_count=sr_q_count,
                 conditions=conditions,
                 dry_run=body.dry_run,
             )
@@ -785,7 +847,11 @@ async def trigger_eval_run(
 
     run_id = f"{new_run_id()}-{uuid4().hex[:6]}"
     resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
-    total_steps = max(1, q_count) if is_suite_r else len(stages_list) * max(1, q_count)
+    total_steps = (
+        max(1, sr_q_count * len(stages_list))
+        if is_suite_r
+        else len(stages_list) * max(1, q_count)
+    )
 
     corpus_ref = (dataset_row.validation_stats or {}).get("corpus_ref")
     if is_suite_r:

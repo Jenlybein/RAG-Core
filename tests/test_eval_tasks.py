@@ -408,3 +408,58 @@ async def test_execute_eval_run_routes_corpus_by_registry_dataset_id_and_preserv
         }
     )
     assert restored.intent_gate_report["no_content_block_rate"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_suite_r_initializes_progress_total_from_suite_r_cases_and_conditions(
+    tmp_path: Path,
+) -> None:
+    """execute_eval_run 执行 hard-distractor-v1 Suite R 时，初始 RUNNING 进度总步数为 20 × len(conditions) = 60。"""
+    dataset_row = EvalDatasetModel(
+        id="hard-distractor-v1",
+        name="高干扰多格式评测集 (hard-distractor-v1)",
+        version="v1",
+        k=5,
+        question_count=120,
+        corpus_hash="da2bef4d076a",
+        payload_json={"k": 5, "questions": []},
+        source="builtin",
+    )
+    run_row = EvalRun(
+        id="run-hard-sr-progress",
+        dataset_id="hard-distractor-v1",
+        run_type="suite_r",
+        stages=["A", "B", "C"],
+        status="queued",
+        config_snapshot={"conditions": ["A", "B", "C"], "dry_run": True},
+        comparability_key={
+            "dataset_id": "hard-distractor-v1",
+            "corpus_hash": "da2bef4d076a",
+            "scoring_criterion": "suite_r",
+        },
+    )
+
+    observed_progress: list[dict[str, Any]] = []
+
+    class _TrackingSession(_FakeAsyncSession):
+        async def commit(self) -> None:
+            await super().commit()
+            if isinstance(run_row.progress, dict):
+                observed_progress.append(dict(run_row.progress))
+
+    session = _TrackingSession(
+        {
+            (EvalDatasetModel, "hard-distractor-v1"): dataset_row,
+            (EvalRun, "run-hard-sr-progress"): run_row,
+        }
+    )
+
+    result = await execute_eval_run(
+        "run-hard-sr-progress",
+        session_factory=lambda: session,
+        output_root=tmp_path / "sr_runs",
+    )
+    assert result["status"] == "ok"
+    assert observed_progress[0]["total"] == 60
+    assert observed_progress[-1]["done"] == 60
+    assert observed_progress[-1]["total"] == 60

@@ -21,7 +21,9 @@ from app.eval.scoring import (
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 
 #: 语料加载器支持的源文件后缀集合（纯 ``.md`` 目录走零解析直读快路径）。
-SUPPORTED_CORPUS_EXTENSIONS: frozenset[str] = frozenset({".md", ".pdf", ".docx", ".html", ".txt"})
+SUPPORTED_CORPUS_EXTENSIONS: frozenset[str] = frozenset(
+    {".md", ".pdf", ".docx", ".html", ".htm", ".txt"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,13 +353,20 @@ def validate_dataset(
     )
 
 
-def load_dataset(questions_path: Path, corpus_dir: Path | None = None) -> EvalDataset:
-    """加载评测集 JSON；若提供 ``corpus_dir`` 则先执行区间与结构校验。"""
+def load_dataset(
+    questions_path: Path,
+    corpus_dir: Path | None = None,
+    *,
+    corpus: Mapping[str, str] | None = None,
+) -> EvalDataset:
+    """加载评测集 JSON；若提供 ``corpus`` 或 ``corpus_dir`` 则先执行区间与结构校验。"""
     payload = json.loads(questions_path.read_text(encoding="utf-8"))
     c_hash = ""
-    if corpus_dir is not None:
-        corpus = load_corpus(corpus_dir)
-        report = validate_dataset(payload, corpus)
+    resolved_corpus: Mapping[str, str] | None = corpus
+    if resolved_corpus is None and corpus_dir is not None:
+        resolved_corpus = load_corpus(corpus_dir)
+    if resolved_corpus is not None:
+        report = validate_dataset(payload, resolved_corpus)
         if not report.ok:
             raise ValueError("数据集校验失败: " + "; ".join(report.problems))
         c_hash = str(report.stats["corpus_hash"])

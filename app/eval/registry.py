@@ -100,8 +100,12 @@ def _resolve_path_or_ref(raw_ref: Any) -> Path | None:
     builtin = get_builtin_dataset(cleaned)
     if builtin is not None:
         return builtin.corpus_dir
+    allowed_root = (REPO_ROOT / "eval").resolve()
     candidate = Path(cleaned)
-    return candidate if candidate.is_absolute() else (REPO_ROOT / candidate)
+    resolved = (candidate if candidate.is_absolute() else (REPO_ROOT / candidate)).resolve()
+    if not resolved.is_relative_to(allowed_root):
+        raise ValueError(f"非法语料引用路径（超出允许目录 eval/）: {cleaned!r}")
+    return resolved
 
 
 def resolve_corpus_dir(

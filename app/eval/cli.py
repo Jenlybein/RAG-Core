@@ -32,6 +32,7 @@ from app.eval.registry import get_builtin_dataset
 from app.eval.runner import run_stage
 from app.eval.scoring import EvalCase, RetrievedChunk, score_cases
 from app.eval.suite_r import load_suite_r_cases, run_suite_r
+from app.services.eval_manifest import REPO_ROOT
 
 DEFAULT_QUESTIONS_PATH = Path("eval/questions.json")
 DEFAULT_CORPUS_DIR = Path("eval/corpus")
@@ -48,20 +49,18 @@ def _resolve_cli_paths(
 ) -> tuple[Path, Path]:
     """按 ``--dataset-id`` 优先从只读内置注册表解析题库与语料路径，显式参数始终覆盖默认值。"""
     spec = get_builtin_dataset(dataset_id) if dataset_id else None
+    use_refs_fallback = suite_r and (spec is None or spec.suite_r_cases_path is None)
+
     if questions is not None:
         q_path = Path(questions)
-    elif spec is not None:
-        q_path = (
-            (spec.suite_r_cases_path or DEFAULT_REFS_QUESTIONS_PATH)
-            if suite_r
-            else spec.questions_path
-        )
+    elif spec is not None and not use_refs_fallback:
+        q_path = spec.suite_r_cases_path if suite_r else spec.questions_path  # type: ignore[assignment]
     else:
         q_path = DEFAULT_REFS_QUESTIONS_PATH if suite_r else DEFAULT_QUESTIONS_PATH
 
     if corpus is not None:
         c_dir = Path(corpus)
-    elif spec is not None:
+    elif spec is not None and not use_refs_fallback:
         c_dir = spec.corpus_dir
     else:
         c_dir = DEFAULT_REFS_CORPUS_DIR if suite_r else DEFAULT_CORPUS_DIR
@@ -153,8 +152,8 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
     _wire_eval_runtime()
 
     questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
-    dataset = load_dataset(questions_path, corpus_dir)
     corpus = load_corpus(corpus_dir)
+    dataset = load_dataset(questions_path, corpus=corpus)
     if args.output_dir:
         out_dir = Path(args.output_dir)
     else:
@@ -240,8 +239,8 @@ async def _run_ladder_async(args: argparse.Namespace) -> int:
     _wire_eval_runtime()
 
     questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
-    dataset = load_dataset(questions_path, corpus_dir)
     corpus = load_corpus(corpus_dir)
+    dataset = load_dataset(questions_path, corpus=corpus)
     if args.output_dir:
         out_dir = Path(args.output_dir)
     else:
@@ -302,6 +301,8 @@ def _cmd_run_ladder(args: argparse.Namespace) -> int:
 
 
 async def _run_suite_r_async(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        _wire_eval_runtime()
     conditions = tuple(c.strip().upper() for c in str(args.conditions).split(",") if c.strip())
     questions_path, corpus_dir = _resolve_cli_paths(
         args.dataset_id, args.questions, args.corpus, suite_r=True
@@ -364,7 +365,7 @@ def _cmd_freeze_hard_assets(args: argparse.Namespace) -> int:
     target = (
         Path(args.manifest)
         if args.manifest
-        else ((root or Path.cwd()) / HARD_ASSETS_MANIFEST_REL)
+        else ((root or REPO_ROOT) / HARD_ASSETS_MANIFEST_REL)
     )
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")

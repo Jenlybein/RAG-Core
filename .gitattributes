@@ -9,3 +9,10 @@ Dockerfile text eol=lf
 
 # 二进制测试夹具（PDF）：不允许任何换行符转换，否则 xref 偏移被破坏。
 *.pdf binary
+
+# hard-distractor-v1 语料与题库文本资产锁定 LF，避免 Windows core.autocrlf=true 检出 CRLF 破坏行尾校验。
+eval/corpus_hard/*.md text eol=lf
+eval/corpus_hard/*.html text eol=lf
+eval/questions_hard.json text eol=lf
+eval/suite_r_hard.json text eol=lf
+eval/hard-assets.sha256.json text eol=lf

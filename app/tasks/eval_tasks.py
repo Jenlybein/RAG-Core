@@ -38,7 +38,6 @@ logger = structlog.get_logger(__name__)
 
 #: 阶梯评测逐题归档目录，锚在仓库根。
 EVAL_RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "subsystem"
-DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
 
 
 def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
@@ -217,7 +216,28 @@ async def execute_eval_run(
         is_suite_r = run_row.run_type == EvalRunType.SUITE_R
         dataset = _dataset_from_model(dataset_row)
         total_q = max(1, len(dataset.questions))
-        total_steps = total_q if is_suite_r else len(stages) * total_q
+        suite_r_payload: dict[str, Any] = {}
+        conditions: tuple[str, ...] = ()
+        if is_suite_r:
+            conditions = tuple(str(c).upper() for c in stages) or ("A", "B", "C")
+            suite_r_payload = dict(dataset_row.payload_json or {})
+            builtin_spec = get_builtin_dataset(run_row.dataset_id)
+            if (
+                builtin_spec is not None
+                and builtin_spec.suite_r_cases_path is not None
+                and not any(
+                    isinstance(q, Mapping) and q.get("answer_points")
+                    for q in (suite_r_payload.get("questions") or ())
+                )
+            ):
+                suite_r_path = builtin_spec.suite_r_cases_path
+                loaded_sr = await asyncio.to_thread(_load_json_if_exists, suite_r_path)
+                if isinstance(loaded_sr, dict):
+                    suite_r_payload = loaded_sr
+            sr_q_count = len(suite_r_payload.get("questions") or ())
+            total_steps = max(1, (sr_q_count or total_q) * len(conditions))
+        else:
+            total_steps = len(stages) * total_q
 
         run_row.status = EvalRunStatus.RUNNING
         run_row.started_at = now()
@@ -243,22 +263,7 @@ async def execute_eval_run(
             corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
 
             if is_suite_r:
-                conditions = tuple(str(c).upper() for c in stages) or ("A", "B", "C")
                 dry_run = bool(cfg.get("dry_run", False))
-                suite_r_payload: dict[str, Any] = dict(dataset_row.payload_json or {})
-                builtin_spec = get_builtin_dataset(run_row.dataset_id)
-                if (
-                    builtin_spec is not None
-                    and builtin_spec.suite_r_cases_path is not None
-                    and not any(
-                        isinstance(q, Mapping) and q.get("answer_points")
-                        for q in (suite_r_payload.get("questions") or ())
-                    )
-                ):
-                    suite_r_path = builtin_spec.suite_r_cases_path
-                    loaded_sr = await asyncio.to_thread(_load_json_if_exists, suite_r_path)
-                    if isinstance(loaded_sr, dict):
-                        suite_r_payload = loaded_sr
                 cases = build_suite_r_cases_from_payload(
                     suite_r_payload,
                     resolved_corpus,

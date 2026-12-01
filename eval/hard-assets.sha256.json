@@ -96,6 +96,6 @@
     "eval/corpus_hard/rel_v4_2.md": "82bcdbe85c8903609286873a126ef17d7f372789ed28ecea85f97459e50aacc2",
     "eval/corpus_hard/rel_v4_3.md": "174a7d61e1ae302637a51408ff8306a0ced40a00cbb7911209e235626bf85735",
     "eval/questions_hard.json": "bc83e80aa5049c3caa70d638f954656034086df2ba01bba319b1b56746eea526",
-    "eval/suite_r_hard.json": "8b154bf6da35e1e3a51ea6f80a8481dbd767dbff9d760db68fde3d19dc66bdcf"
+    "eval/suite_r_hard.json": "1f237b5e7b5d91c0d36d91895672ceffc45a476c00c8ffa2559577a3318fc158"
   }
 }

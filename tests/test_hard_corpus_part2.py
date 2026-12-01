@@ -98,7 +98,7 @@ def test_long_markdown_structure_and_splitter_stress(filename: str) -> None:
 
     text = path.read_text(encoding="utf-8")
     assert len(text) >= 10_000, f"{filename} 长度不足 10,000 字符（实际 {len(text)}）"
-    assert "\r" not in text, f"{filename} 必须使用 LF 换行符"
+    assert b"\r" not in path.read_bytes(), f"{filename} 必须使用 LF 换行符"
 
     assert len(_H3_RE.findall(text)) >= 4, f"{filename} 应包含多层 ### 标题"
     assert len(_H4_RE.findall(text)) >= 6, f"{filename} 应包含多层 #### 标题"

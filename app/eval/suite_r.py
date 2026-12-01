@@ -468,6 +468,104 @@ def render_suite_r_report(
     return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class _ParsedAnswerPoint:
+    """规范化后的 Suite R 答案要点及其可选的 ``relevant`` 下标绑定。"""
+
+    text: str
+    relevant_indices: tuple[int, ...] = ()
+
+
+def _parse_answer_points(raw_points: Sequence[Any]) -> list[_ParsedAnswerPoint]:
+    parsed: list[_ParsedAnswerPoint] = []
+    for item in raw_points:
+        if isinstance(item, Mapping):
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            indices: list[int] = []
+            raw_many = item.get("relevant_indices")
+            if isinstance(raw_many, Sequence) and not isinstance(raw_many, (str, bytes)):
+                for val in raw_many:
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        indices.append(val)
+            else:
+                raw_one = item.get("relevant_index")
+                if isinstance(raw_one, int) and not isinstance(raw_one, bool) and raw_one >= 0:
+                    indices.append(raw_one)
+            parsed.append(_ParsedAnswerPoint(text=text, relevant_indices=tuple(indices)))
+        else:
+            text = str(item).strip()
+            if text:
+                parsed.append(_ParsedAnswerPoint(text=text))
+    return parsed
+
+
+def _make_pool_item(*, document: str, section: str, content: str) -> dict[str, Any]:
+    return {
+        "document": document,
+        "title": document,
+        "section": section,
+        "heading_path": section,
+        "content": content,
+    }
+
+
+def _select_distractors(
+    all_sections: Sequence[dict[str, Any]],
+    expected_docs: set[str],
+    *,
+    case_idx: int,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """为 Condition C 确定性挑选跨文档干扰切片，优先同域前缀与已废止文档并按用例轮换。"""
+    non_expected = [s for s in all_sections if s["document"] not in expected_docs]
+    if not non_expected:
+        return []
+
+    prefixes = tuple(
+        sorted({f"{doc.split('_', 1)[0]}_" for doc in expected_docs if "_" in doc})
+    )
+    by_doc: dict[str, list[dict[str, Any]]] = {}
+    for sec in non_expected:
+        by_doc.setdefault(str(sec["document"]), []).append(sec)
+
+    sibling_docs = [
+        doc
+        for doc in sorted(by_doc)
+        if (prefixes and doc.startswith(prefixes)) or "deprecated" in doc.lower()
+    ]
+    sibling_set = set(sibling_docs)
+    other_docs = [doc for doc in sorted(by_doc) if doc not in sibling_set]
+
+    ordered_docs: list[str] = []
+    if sibling_docs:
+        shift = case_idx % len(sibling_docs)
+        ordered_docs.extend(sibling_docs[shift:] + sibling_docs[:shift])
+    if other_docs:
+        shift = case_idx % len(other_docs)
+        ordered_docs.extend(other_docs[shift:] + other_docs[:shift])
+
+    selected: list[dict[str, Any]] = []
+    for idx, doc in enumerate(ordered_docs):
+        if len(selected) >= limit:
+            break
+        doc_secs = by_doc[doc]
+        selected.append(doc_secs[(case_idx + idx) % len(doc_secs)])
+
+    if len(selected) < limit:
+        seen_keys = {(s["document"], s["section"]) for s in selected}
+        start = case_idx % len(non_expected)
+        for sec in non_expected[start:] + non_expected[:start]:
+            if len(selected) >= limit:
+                break
+            key = (sec["document"], sec["section"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                selected.append(sec)
+    return selected
+
+
 def build_suite_r_cases_from_payload(
     payload: Mapping[str, Any],
     corpus: Mapping[str, str],
@@ -478,44 +576,93 @@ def build_suite_r_cases_from_payload(
     """从题集字典与语料映射构造 Suite R 受控评测用例（A 满池 / B 缺一块 / C 加干扰）。"""
     raw_questions = payload.get("questions") or []
 
+    spans_by_doc: dict[str, dict[str, Any]] = {}
     all_sections: list[dict[str, Any]] = []
     for stem, text in sorted(corpus.items()):
-        for h_path, sp in derive_heading_spans(text).items():
+        doc_spans = derive_heading_spans(text)
+        spans_by_doc[stem] = doc_spans
+        for h_path, sp in doc_spans.items():
             all_sections.append(
-                {
-                    "document": stem,
-                    "section": h_path,
-                    "content": text[sp.start : sp.end],
-                }
+                _make_pool_item(
+                    document=stem,
+                    section=h_path,
+                    content=text[sp.start : sp.end],
+                )
             )
 
     cases: list[SuiteRCase] = []
-    for q in raw_questions:
+    for case_idx, q in enumerate(raw_questions):
         qid = str(q["id"])
         query = str(q["query"])
-        points = [str(p) for p in (q.get("answer_points") or [])]
-        if not points:
+        parsed_points = _parse_answer_points(q.get("answer_points") or [])
+        if not parsed_points:
             if not fallback_to_query:
                 continue
-            points = [query]
-        expected_docs = set()
-        for rel in q.get("relevant") or []:
-            if isinstance(rel, Mapping) and rel.get("document"):
-                expected_docs.add(str(rel["document"]))
-        if not expected_docs and q.get("expected_documents"):
-            expected_docs = {str(d) for d in q["expected_documents"]}
+            parsed_points = [_ParsedAnswerPoint(text=query)]
 
-        base_pool = [s for s in all_sections if s["document"] in expected_docs][: max(1, len(points))]
+        expected_docs: set[str] = set()
+        raw_relevant = q.get("relevant") or []
+        base_pool: list[dict[str, Any]] = []
+        for rel in raw_relevant:
+            if not isinstance(rel, Mapping):
+                continue
+            doc = str(rel.get("document") or "").strip()
+            if not doc:
+                continue
+            expected_docs.add(doc)
+            if doc not in corpus:
+                continue
+            doc_text = corpus[doc]
+            section = str(rel.get("heading_path") or rel.get("section") or "").strip()
+            start = rel.get("start")
+            end = rel.get("end")
+            content: str | None = None
+            if (
+                isinstance(start, int)
+                and not isinstance(start, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and 0 <= start < end <= len(doc_text)
+            ):
+                content = doc_text[start:end]
+                if not section:
+                    doc_spans = spans_by_doc.get(doc, {})
+                    for hp, sp in doc_spans.items():
+                        if sp.start <= start < sp.end:
+                            section = hp
+                            break
+                    if not section and doc_spans:
+                        section = next(iter(doc_spans))
+            elif section:
+                matched_span = spans_by_doc.get(doc, {}).get(section)
+                if matched_span is not None:
+                    content = doc_text[matched_span.start : matched_span.end]
+            if content is not None:
+                base_pool.append(_make_pool_item(document=doc, section=section, content=content))
+
+        if q.get("expected_documents"):
+            expected_docs.update(str(d) for d in q["expected_documents"] if d)
+
+        if not base_pool:
+            base_pool = [s for s in all_sections if s["document"] in expected_docs][
+                : max(1, len(parsed_points))
+            ]
         if not base_pool:
             base_pool = all_sections[:1]
-        distractors = [s for s in all_sections if s["document"] not in expected_docs][:3]
+
+        distractors = _select_distractors(
+            all_sections,
+            expected_docs,
+            case_idx=case_idx,
+            limit=3,
+        )
 
         for cond in conditions:
             cond_upper = cond.strip().upper()
             if cond_upper == "A":
                 exps = tuple(
-                    SuiteRPointExpectation(index=i, text=pt, expected=SUPPORTED)
-                    for i, pt in enumerate(points)
+                    SuiteRPointExpectation(index=i, text=pt.text, expected=SUPPORTED)
+                    for i, pt in enumerate(parsed_points)
                 )
                 cases.append(
                     SuiteRCase(
@@ -526,28 +673,50 @@ def build_suite_r_cases_from_payload(
                         expectations=exps,
                     )
                 )
-            elif cond_upper == "B" and len(points) >= 2 and len(base_pool) >= 2:
-                exps = tuple(
-                    SuiteRPointExpectation(
-                        index=i,
-                        text=pt,
-                        expected=NONE if i == len(points) - 1 else SUPPORTED,
-                    )
-                    for i, pt in enumerate(points)
+            elif cond_upper == "B" and len(parsed_points) >= 2 and len(base_pool) >= 2:
+                raw_drop = q.get("condition_b_drop_indices")
+                drop_indices: set[int] = set()
+                if isinstance(raw_drop, Sequence) and not isinstance(raw_drop, (str, bytes)):
+                    for val in raw_drop:
+                        if (
+                            isinstance(val, int)
+                            and not isinstance(val, bool)
+                            and 0 <= val < len(base_pool)
+                        ):
+                            drop_indices.add(val)
+                if not drop_indices:
+                    drop_indices = {len(base_pool) - 1}
+
+                cond_b_pool = tuple(
+                    item for idx, item in enumerate(base_pool) if idx not in drop_indices
                 )
+                has_explicit_binding = any(bool(pt.relevant_indices) for pt in parsed_points)
+                exp_list: list[SuiteRPointExpectation] = []
+                for i, pt in enumerate(parsed_points):
+                    if has_explicit_binding and pt.relevant_indices:
+                        exp_status = (
+                            NONE
+                            if any(idx in drop_indices for idx in pt.relevant_indices)
+                            else SUPPORTED
+                        )
+                    else:
+                        exp_status = NONE if i == len(parsed_points) - 1 else SUPPORTED
+                    exp_list.append(
+                        SuiteRPointExpectation(index=i, text=pt.text, expected=exp_status)
+                    )
                 cases.append(
                     SuiteRCase(
                         case_id=qid,
                         query=query,
                         condition="B",
-                        pool=tuple(base_pool[:-1]),
-                        expectations=exps,
+                        pool=cond_b_pool,
+                        expectations=tuple(exp_list),
                     )
                 )
             elif cond_upper == "C":
                 exps = tuple(
-                    SuiteRPointExpectation(index=i, text=pt, expected=SUPPORTED)
-                    for i, pt in enumerate(points)
+                    SuiteRPointExpectation(index=i, text=pt.text, expected=SUPPORTED)
+                    for i, pt in enumerate(parsed_points)
                 )
                 cases.append(
                     SuiteRCase(
@@ -598,14 +767,14 @@ async def _default_dry_judge(case: SuiteRCase) -> SuiteRVerdict:
 
 async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
     """生产路径覆盖判定器：调用 app.services.research._Run._judge。"""
-    import time
-
     from app.core.config import settings
+    from app.core.exceptions import AppError
     from app.services import research
 
     async def _noop_search(_query: str) -> list[dict[str, Any]]:
         return []
 
+    t0 = time.perf_counter()
     run_obj = research._Run(
         query=case.query,
         tenant_id=settings.DEV_TENANT_ID,
@@ -619,17 +788,42 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
         for idx, exp in enumerate(case.expectations, start=1)
     ]
     run_obj.materials = [dict(row) for row in case.pool]
-    verdicts, _ = await run_obj._judge()
+    try:
+        verdicts, _ = await run_obj._judge()
+    except AppError as exc:
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return SuiteRVerdict(
+            case_id=case.case_id,
+            condition=case.condition,
+            statuses=None,
+            invalid_reason=f"{exc.code}: {exc.msg}",
+            model_calls=max(1, run_obj.model_calls),
+            latency_ms=elapsed_ms,
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
     statuses = tuple(str(v.status or UNKNOWN) for v in verdicts)
+    cited_indices: list[int] = []
+    seen_indices: set[int] = set()
+    for v in verdicts:
+        for ev_id in getattr(v, "evidence_ids", ()) or ():
+            raw_num = str(ev_id).strip().lstrip("Ee")
+            if raw_num.isdigit():
+                idx = int(raw_num)
+                if 1 <= idx <= len(case.pool) and idx not in seen_indices:
+                    seen_indices.add(idx)
+                    cited_indices.append(idx)
+
     citations = tuple(
         {
             "question": case.case_id,
-            "document": row.get("document", ""),
-            "section": row.get("section", ""),
-            "snippet": str(row.get("content", ""))[:60],
+            "document": case.pool[idx - 1].get("document", ""),
+            "section": case.pool[idx - 1].get("section", "")
+            or case.pool[idx - 1].get("heading_path", ""),
+            "snippet": str(case.pool[idx - 1].get("content", ""))[:80],
         }
-        for row in case.pool[:1]
-        if row.get("content")
+        for idx in cited_indices
+        if case.pool[idx - 1].get("content")
     )
     return SuiteRVerdict(
         case_id=case.case_id,
@@ -637,6 +831,7 @@ async def _default_live_judge(case: SuiteRCase) -> SuiteRVerdict:
         statuses=statuses,
         citations=citations,
         model_calls=max(1, run_obj.model_calls),
+        latency_ms=elapsed_ms,
     )
 
 

@@ -100,7 +100,9 @@ def test_list_builtin_datasets_filters_unavailable_assets_gracefully(
 
 
 def test_resolve_corpus_dir_routes_builtin_custom_snapshot_and_fallback(tmp_path: Path) -> None:
-    """resolve_corpus_dir 优先匹配内置注册表，其次读取 config_snapshot，最后平稳回落至 golden-v1。"""
+    """resolve_corpus_dir 优先匹配内置注册表，其次仅允许 eval/ 边界内路径，最后平稳回落至 golden-v1。"""
+    from app.services.eval_manifest import REPO_ROOT
+
     golden = get_builtin_dataset("golden-v1")
     hard = get_builtin_dataset("hard-distractor-v1")
     assert golden is not None and hard is not None
@@ -108,17 +110,32 @@ def test_resolve_corpus_dir_routes_builtin_custom_snapshot_and_fallback(tmp_path
     assert resolve_corpus_dir("golden-v1") == golden.corpus_dir
     assert resolve_corpus_dir("hard-distractor-v1") == hard.corpus_dir
 
-    # 自定义数据集可通过 config_snapshot.corpus_ref 指向内置语料或显式路径
+    # 自定义数据集可通过 config_snapshot.corpus_ref 指向内置语料或 eval/ 内合法路径
     assert (
         resolve_corpus_dir("custom-1", config_snapshot={"corpus_ref": "hard-distractor-v1"})
         == hard.corpus_dir
     )
-    custom_dir = tmp_path / "custom_corpus"
-    custom_dir.mkdir()
+    eval_sub = (REPO_ROOT / "eval" / "corpus_hard").resolve()
     assert (
-        resolve_corpus_dir("custom-2", config_snapshot={"corpus_dir": str(custom_dir)})
-        == custom_dir
+        resolve_corpus_dir("custom-2", config_snapshot={"corpus_dir": "eval/corpus_hard"})
+        == eval_sub
     )
+    assert (
+        resolve_corpus_dir("custom-3", validation_stats={"corpus_ref": str(eval_sub)}) == eval_sub
+    )
+
+    # 越界路径（目录穿越、绝对路径逃逸、未知外部引用）必须拒绝
+    for bad_ref in (
+        "../app",
+        "eval/../../etc/passwd",
+        "/etc",
+        str(tmp_path / "outside_corpus"),
+        "unknown-outside-id",
+    ):
+        with pytest.raises(ValueError):
+            resolve_corpus_dir("custom-bad", config_snapshot={"corpus_ref": bad_ref})
+        with pytest.raises(ValueError):
+            resolve_corpus_dir("custom-bad", validation_stats={"corpus_dir": bad_ref})
 
     # 未指定任何语料来源的自定义数据集回落至 golden-v1
     assert resolve_corpus_dir("custom-legacy", config_snapshot={}) == golden.corpus_dir
@@ -225,3 +242,189 @@ def test_cli_resolves_paths_from_registry_by_dataset_id(
         )
         == 0
     )
+
+
+def test_cli_resolve_paths_suite_r_fallback_and_freeze_default_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Suite R 针对无 suite_r_cases_path 的内置集（golden-v1）配对 refs 题库与 refs 语料；freeze-hard-assets 默认锚定 REPO_ROOT。"""
+    from app.eval import cli
+    from app.eval.integrity import HARD_ASSETS_MANIFEST_REL
+    from app.services.eval_manifest import REPO_ROOT
+
+    q_path, c_dir = cli._resolve_cli_paths("golden-v1", None, None, suite_r=True)
+    assert q_path == cli.DEFAULT_REFS_QUESTIONS_PATH
+    assert c_dir == cli.DEFAULT_REFS_CORPUS_DIR
+
+    # 切到其他 cwd 运行 freeze-hard-assets --write 时，目标路径仍锚定 REPO_ROOT 而非 Path.cwd()
+    fake_root = tmp_path / "fake_repo"
+    (fake_root / "eval" / "corpus_hard").mkdir(parents=True)
+    (fake_root / "eval" / "corpus_hard" / "a.md").write_text("# A\n", encoding="utf-8")
+    (fake_root / "eval" / "questions_hard.json").write_text(
+        '{"k":5,"questions":[]}\n', encoding="utf-8"
+    )
+    (fake_root / "eval" / "suite_r_hard.json").write_text('{"questions":[]}\n', encoding="utf-8")
+
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    monkeypatch.setattr(cli, "REPO_ROOT", fake_root, raising=False)
+    monkeypatch.setattr(
+        cli,
+        "render_hard_assets_manifest",
+        lambda *, root=None: {"files": {"eval/corpus_hard/a.md": "abc"}},
+    )
+
+    rc = cli.main(["freeze-hard-assets", "--write"])
+    assert rc == 0
+    assert (fake_root / HARD_ASSETS_MANIFEST_REL).is_file()
+    assert not (other_cwd / HARD_ASSETS_MANIFEST_REL).exists()
+    assert REPO_ROOT.is_dir()
+
+
+def test_cli_run_suite_r_wires_runtime_only_when_not_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run-suite-r 真实模式调用 _wire_eval_runtime()，--dry-run 保持零运行时/DB 依赖。"""
+    import json
+
+    from app.eval import cli
+    from app.eval.suite_r import SuiteRRunResult, SuiteRSummary, CitationTraceabilitySummary
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    (corpus_dir / "doc1.md").write_text("# 标题\n\n## 1. 节\n正文内容。\n", encoding="utf-8")
+    q_path = tmp_path / "sr.json"
+    q_path.write_text(
+        json.dumps(
+            {
+                "questions": [
+                    {
+                        "id": "sr1",
+                        "query": "测试",
+                        "answer_points": ["正文内容"],
+                        "expected_documents": ["doc1"],
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    wire_calls = 0
+
+    def _fake_wire() -> None:
+        nonlocal wire_calls
+        wire_calls += 1
+
+    async def _fake_run_suite_r(cases, corpus, **kwargs):
+        return SuiteRRunResult(
+            suite="suite_r",
+            dataset_id=kwargs["dataset_id"],
+            conditions=tuple(kwargs["conditions"]),
+            summary=SuiteRSummary(
+                false_gap_rate=0.0,
+                gap_detection_rate=None,
+                noise_robustness_rate=None,
+                unknown_rate=0.0,
+                invalid_rate=0.0,
+                citation_traceability_rate=None,
+                gap_appearance_rate=None,
+                intercept_rate=None,
+                by_condition={},
+                citation_traceability=CitationTraceabilitySummary(0, 0, None, ()),
+            ),
+            operational={"p50_ms": 1.0, "model_calls": {"llm": 0}, "estimated_cost_usd": 0.0},
+            environment={},
+            report_markdown="# ok",
+            output_dir=kwargs.get("output_dir"),
+        )
+
+    monkeypatch.setattr(cli, "_wire_eval_runtime", _fake_wire)
+    monkeypatch.setattr(cli, "run_suite_r", _fake_run_suite_r)
+
+    rc_dry = cli.main(
+        [
+            "run-suite-r",
+            "--questions",
+            str(q_path),
+            "--corpus",
+            str(corpus_dir),
+            "--conditions",
+            "A",
+            "--output-dir",
+            str(tmp_path / "dry"),
+            "--dry-run",
+        ]
+    )
+    assert rc_dry == 0
+    assert wire_calls == 0
+
+    rc_live = cli.main(
+        [
+            "run-suite-r",
+            "--questions",
+            str(q_path),
+            "--corpus",
+            str(corpus_dir),
+            "--conditions",
+            "A",
+            "--output-dir",
+            str(tmp_path / "live"),
+        ]
+    )
+    assert rc_live == 0
+    assert wire_calls == 1
+
+
+def test_load_dataset_accepts_preloaded_corpus_and_supports_htm_extension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_dataset 支持传入预加载 corpus 避免重复解析；SUPPORTED_CORPUS_EXTENSIONS 包含 .htm。"""
+    import json
+
+    import app.eval.dataset as ds_mod
+
+    assert ".htm" in ds_mod.SUPPORTED_CORPUS_EXTENSIONS
+
+    corpus_dir = tmp_path / "c"
+    corpus_dir.mkdir()
+    (corpus_dir / "page.htm").write_text(
+        "<html><body><h1>标题</h1><p>正文内容。</p></body></html>",
+        encoding="utf-8",
+    )
+    loaded_corpus = ds_mod.load_corpus(corpus_dir)
+    assert "page" in loaded_corpus
+
+    q_path = tmp_path / "q.json"
+    q_path.write_text(
+        json.dumps(
+            {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "q1",
+                        "type": "fact",
+                        "query": "正文是什么？",
+                        "relevant": [
+                            {"document": "page", "start": 0, "end": len(loaded_corpus["page"])}
+                        ],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    def _forbid_reload(_dir: Path) -> dict[str, str]:
+        raise AssertionError("传入预加载 corpus 时不应再次调用 load_corpus")
+
+    monkeypatch.setattr(ds_mod, "load_corpus", _forbid_reload)
+    dataset = ds_mod.load_dataset(q_path, corpus=loaded_corpus)
+    assert len(dataset.questions) == 1
+    assert dataset.corpus_hash == ds_mod.compute_corpus_hash(loaded_corpus)

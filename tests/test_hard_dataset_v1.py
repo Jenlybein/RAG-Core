@@ -230,6 +230,64 @@ async def test_suite_r_hard_loads_runs_and_achieves_100pct_citation_traceability
     assert len(cases) == 60
     assert Counter(c.condition for c in cases) == {"A": 20, "B": 20, "C": 20}
 
+    cases_by_key = {(c.case_id, c.condition): c for c in cases}
+    raw_by_id = {str(q["id"]): q for q in raw_questions}
+
+    # 校验全部 20 题：Condition A 完整包含跳 1 与跳 2/3 且带非空 title/heading_path；
+    # Condition B 按显式 relevant_index 精确对齐；Condition C 干扰项在用例间具备多样性。
+    distractor_signatures: set[tuple[str, ...]] = set()
+    for qid, raw_q in raw_by_id.items():
+        case_a = cases_by_key[(qid, "A")]
+        case_b = cases_by_key[(qid, "B")]
+        case_c = cases_by_key[(qid, "C")]
+
+        pool_docs_a = {row["document"] for row in case_a.pool}
+        assert set(raw_q["expected_documents"]).issubset(pool_docs_a), (
+            f"{qid} Condition A 丢失预期多跳文档: expected={raw_q['expected_documents']} got={pool_docs_a}"
+        )
+        assert len(case_a.pool) == len(raw_q["relevant"])
+        for row in case_a.pool:
+            assert row.get("title"), f"{qid} Condition A pool 缺少 title"
+            assert row.get("heading_path"), f"{qid} Condition A pool 缺少 heading_path"
+
+        raw_aps = raw_q["answer_points"]
+        assert all(isinstance(ap, dict) and "relevant_index" in ap for ap in raw_aps), (
+            f"{qid} 每个 answer_point 必须显式标注 relevant_index"
+        )
+        dropped_idx = len(raw_q["relevant"]) - 1
+        assert len(case_b.pool) == len(case_a.pool) - 1
+        token_re = re.compile(
+            r"[A-Za-z][A-Za-z0-9_.-]*[0-9][A-Za-z0-9_.-]*|\d+(?:,\d{3})*(?:\.\d+)?%?"
+        )
+        for ap, exp in zip(raw_aps, case_b.expectations, strict=True):
+            rel_idx = ap["relevant_index"]
+            assert isinstance(rel_idx, int) and 0 <= rel_idx < len(raw_q["relevant"])
+            backing = raw_q["relevant"][rel_idx]
+            backing_span = corpus[backing["document"]][backing["start"] : backing["end"]]
+            missing_tokens = [
+                tok for tok in token_re.findall(ap["text"]) if tok not in backing_span
+            ]
+            assert not missing_tokens, (
+                f"{qid} answer_point 含未出现在 relevant[{rel_idx}] 原文中的事实标识: {missing_tokens}"
+            )
+            expected_status = "none" if rel_idx == dropped_idx else "supported"
+            assert exp.expected == expected_status, (
+                f"{qid} Condition B 期望与 relevant_index={rel_idx} 不一致: got={exp.expected}"
+            )
+
+        distractors_c = case_c.pool[len(case_a.pool) :]
+        assert len(distractors_c) == 3
+        for row in distractors_c:
+            assert row.get("title") and row.get("heading_path")
+        distractor_signatures.add(tuple(row["document"] for row in distractors_c))
+
+    assert len(distractor_signatures) >= 10, (
+        f"Condition C 干扰项缺乏多样性，仅出现 {len(distractor_signatures)} 种组合"
+    )
+    # 核验 sr002 AP[0] 不含对应 span 中不存在的 "640" 事实（NIT N2）
+    sr002_ap0 = raw_by_id["sr002"]["answer_points"][0]["text"]
+    assert "640" not in sr002_ap0
+
     result = await run_suite_r(
         cases,
         corpus,
