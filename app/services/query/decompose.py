@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.services.query_intent import (
     INTENT_NO_CONTENT,
     INTENT_SEARCH,
@@ -158,7 +159,9 @@ def _extract_raw_intent(raw: Any) -> tuple[str | None, str | None]:
     if isinstance(raw, DecomposePlan):
         return raw.intent.strip().lower(), raw.reason
     payload: Mapping[str, Any] | None = (
-        raw.model_dump() if isinstance(raw, BaseModel) else (raw if isinstance(raw, Mapping) else None)
+        raw.model_dump()
+        if isinstance(raw, BaseModel)
+        else (raw if isinstance(raw, Mapping) else None)
     )
     if payload is None:
         return None, None
@@ -248,12 +251,17 @@ async def plan_decompose(
         )
     except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        upstream = extract_upstream_error(exc)
         logger.warning(
             "decompose planner model call failed",
             duration_ms=duration_ms,
             error=type(exc).__name__,
+            **(upstream.log_fields() if upstream is not None else {}),
         )
-        raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data=upstream_error_data(upstream) if upstream is not None else None,
+        ) from exc
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 

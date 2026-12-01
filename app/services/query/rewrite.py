@@ -29,6 +29,7 @@ from pydantic import BaseModel, field_validator
 
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.services.query_intent import (
     INTENT_NO_CONTENT,
     INTENT_SEARCH,
@@ -173,13 +174,18 @@ async def rewrite_query(
         result = _coerce(raw)
     except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        upstream = extract_upstream_error(exc)
         logger.warning(
             "query rewrite model call failed",
             duration_ms=duration_ms,
-            # 只记异常类型，不记原文：异常文案可能夹带用户提问或提示词。
+            # 只记异常类型与脱敏归因，不记原文：异常文案可能夹带用户提问或提示词。
             error=type(exc).__name__,
+            **(upstream.log_fields() if upstream is not None else {}),
         )
-        raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data=upstream_error_data(upstream) if upstream is not None else None,
+        ) from exc
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 

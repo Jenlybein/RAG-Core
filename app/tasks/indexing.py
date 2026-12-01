@@ -45,6 +45,7 @@ from app.db.session_factory import async_session_factory
 from app.db.transaction import async_commit_now, async_rollback_now
 from app.db.worker_loop import run_in_worker_loop
 from app.providers.llm import set_role_resolver
+from app.providers.upstream_errors import extract_upstream_error
 from app.repositories import document_repository
 from app.services.indexing_service import INDEXING_FAILED_MESSAGE, IndexingService
 from app.services import model_config_service, runtime_settings
@@ -68,7 +69,12 @@ def _is_retryable(exc: BaseException) -> bool:
     纯函数，不碰数据库、不碰 Celery：任务体的重试决策与测试的真值表都读它。
     """
 
-    return isinstance(exc, AppError) and exc.code in RETRYABLE_ERROR_CODES
+    if not (isinstance(exc, AppError) and exc.code in RETRYABLE_ERROR_CODES):
+        return False
+    upstream = extract_upstream_error(exc)
+    if upstream is not None and not upstream.retryable:
+        return False
+    return True
 
 
 def _failure_message(exc: BaseException | None) -> str:

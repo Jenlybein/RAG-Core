@@ -1638,3 +1638,237 @@ def test_locate_text_span_prefers_leaf_slice_when_prepended_parent_intro_is_adja
     assert len(converted) == 1
     chunk = converted[0]
     assert (chunk.start, chunk.end) == (leaf_start, leaf_end)
+
+
+# ─────────────────────────── 评测执行器上游账务/鉴权致命错熔断（Ticket #265）
+
+
+@pytest.mark.asyncio
+async def test_run_stage_aborts_immediately_on_fatal_upstream_billing_error_with_zero_wasted_calls(
+    tmp_path: Path,
+) -> None:
+    """命中不可重试的上游账务欠费致命错（Ark 403 AccountOverdueError）时立刻熔断，零后续空转调用。"""
+
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=tuple(
+            EvalQuestion(id=f"q{i}", type="concept", query=f"退款规则第{i}题", relevant=(unit,))
+            for i in range(1, 5)
+        ),
+    )
+
+    calls: list[str] = []
+
+    async def _fatal_retrieve(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["query"])
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data={
+                "upstream": {
+                    "provider": "ark",
+                    "capability": "llm",
+                    "status_code": 403,
+                    "upstream_code": "AccountOverdueError",
+                    "retryable": False,
+                    "category": "billing",
+                }
+            },
+        )
+
+    out_dir = tmp_path / "stage5_aborted"
+    res = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="circuit-bench",
+        tenant_id="dev-eval-tenant",
+        output_dir=out_dir,
+        isolation_backend=_FakeIsolationBackend(),
+        retrieve_fn=_fatal_retrieve,
+    )
+
+    # 零浪费调用：第 1 题触发致命欠费错即熔断，剩余 3 题完全不再发起请求
+    assert len(calls) == 1
+    assert res.operational["aborted"] is True
+    assert res.operational["aborted_reason"]
+    assert res.operational["fault_provider"] == "ark"
+    assert res.operational["fault_capability"] == "llm"
+    assert res.operational["upstream_code"] == "AccountOverdueError"
+    assert res.operational["error_count"] == 1
+    # 熔断样本绝不伪装成 0.0000 有效评测分数
+    assert res.summary.count == 0
+    assert res.summary.hit_at_1 is None
+    assert res.summary.hit_at_k is None
+
+    # results.json 与 report.md 均如实落盘熔断归因
+    results_json = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert results_json["aborted"] is True
+    assert results_json["fault_provider"] == "ark"
+    assert results_json["fault_capability"] == "llm"
+    assert results_json["upstream_code"] == "AccountOverdueError"
+    assert results_json["operational"]["aborted"] is True
+    assert results_json["operational"]["aborted_reason"] == res.operational["aborted_reason"]
+    assert "ark" in report_md
+    assert "llm" in report_md
+    assert "AccountOverdueError" in report_md
+    assert "熔断" in report_md
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_aborts_after_partial_progress_on_dashscope_auth_fatal_error(
+    tmp_path: Path,
+) -> None:
+    """Stage 6 第 1 题成功、第 2 题命中 DashScope 401 InvalidApiKey 即刻熔断，后续题目零调用。"""
+
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=tuple(
+            EvalQuestion(id=f"q{i}", type="concept", query=f"问题{i}", relevant=(unit,))
+            for i in range(1, 5)
+        ),
+    )
+
+    backend = _FakeIsolationBackend()
+    calls: list[str] = []
+
+    async def _partial_fatal_decompose(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["query"])
+        if len(calls) == 1:
+            doc_id = next(iter(backend.docs))
+            return {
+                "retrieved_chunks": [
+                    {
+                        "chunk_id": "c1",
+                        "document_id": doc_id,
+                        "content": "退款需在七日内提交。",
+                        "heading_path": "手册 > 规则",
+                    }
+                ],
+                "metadata": {
+                    "retrieval": {
+                        "degraded": False,
+                        "decomposition": {"action": "direct", "queries": []},
+                        "rerank": {"applied": True, "calls": 1},
+                    }
+                },
+            }
+        raise AppError(
+            ErrorCode.EMBEDDING_FAILED,
+            data={
+                "upstream": {
+                    "provider": "dashscope",
+                    "capability": "embedding",
+                    "status_code": 401,
+                    "upstream_code": "InvalidApiKey",
+                    "retryable": False,
+                }
+            },
+        )
+
+    out_dir = tmp_path / "stage6_aborted"
+    res = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="circuit-s6",
+        tenant_id="dev-eval-tenant",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        decompose_fn=_partial_fatal_decompose,
+    )
+
+    assert len(calls) == 2
+    assert res.operational["aborted"] is True
+    assert res.operational["fault_provider"] == "dashscope"
+    assert res.operational["fault_capability"] == "embedding"
+    assert res.operational["upstream_code"] == "InvalidApiKey"
+    assert res.summary.count == 1
+    assert res.summary.hit_at_1 == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_run_stage_does_not_abort_on_retryable_upstream_transient_errors() -> None:
+    """可重试的瞬态上游错误（429 / 503 / Timeout）不触发熔断，继续跑完剩余题目。"""
+
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=tuple(
+            EvalQuestion(id=f"q{i}", type="concept", query=f"瞬态错第{i}题", relevant=(unit,))
+            for i in range(1, 4)
+        ),
+    )
+
+    calls: list[str] = []
+
+    async def _transient_retrieve(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["query"])
+        if len(calls) == 1:
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data={
+                    "upstream": {
+                        "provider": "ark",
+                        "capability": "llm",
+                        "status_code": 429,
+                        "upstream_code": "RateLimitError",
+                        "retryable": True,
+                        "category": "rate_limit",
+                    }
+                },
+            )
+        return {
+            "retrieved_chunks": [],
+            "metadata": {"retrieval": {"degraded": False}},
+        }
+
+    res = await run_stage(
+        "stage5",
+        dataset,
+        corpus,
+        dataset_id="transient-bench",
+        tenant_id="dev-eval-tenant",
+        isolation_backend=_FakeIsolationBackend(),
+        retrieve_fn=_transient_retrieve,
+    )
+
+    assert len(calls) == 3
+    assert res.operational["aborted"] is False
+    assert res.operational["aborted_reason"] is None
+    assert res.operational["fault_provider"] is None
+    assert res.operational["fault_capability"] is None
+    assert res.operational["upstream_code"] is None
+    assert res.operational["error_count"] == 1

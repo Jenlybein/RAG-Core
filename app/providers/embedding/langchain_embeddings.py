@@ -28,6 +28,13 @@ from langchain_core.embeddings import Embeddings
 
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.embedding.base import EmbeddingProvider
+from app.providers.upstream_errors import (
+    CAPABILITY_EMBEDDING,
+    classify_upstream_error,
+    format_sanitized_upstream_message,
+    infer_provider_name,
+    upstream_error_data,
+)
 
 
 class LangChainEmbedding(EmbeddingProvider):
@@ -45,6 +52,8 @@ class LangChainEmbedding(EmbeddingProvider):
         embeddings_factory: Callable[[], Embeddings] | None = None,
         batch_size: int = 10,
         dimensions: int | None = None,
+        provider_name: str | None = None,
+        base_url: str | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
@@ -54,6 +63,28 @@ class LangChainEmbedding(EmbeddingProvider):
         self._embeddings_factory = embeddings_factory
         self._batch_size = batch_size
         self._dimensions = dimensions
+        resolved_base_url = base_url
+        if not resolved_base_url and embeddings is not None:
+            candidate = getattr(embeddings, "openai_api_base", None) or getattr(
+                embeddings, "base_url", None
+            )
+            if isinstance(candidate, str) and candidate.strip():
+                resolved_base_url = candidate
+        self._base_url = resolved_base_url
+        self.provider_name = infer_provider_name(provider=provider_name, base_url=resolved_base_url)
+
+    def _wrap_upstream_error(self, exc: Exception) -> AppError:
+        info = classify_upstream_error(
+            exc,
+            provider=self.provider_name,
+            capability=CAPABILITY_EMBEDDING,
+            base_url=self._base_url,
+        )
+        return AppError(
+            ErrorCode.EMBEDDING_FAILED,
+            format_sanitized_upstream_message(info),
+            data=upstream_error_data(info),
+        )
 
     def _model(self) -> Embeddings:
         """这一次调用该用的框架实现：注入的那个原样返回，否则现装一个。
@@ -85,8 +116,10 @@ class LangChainEmbedding(EmbeddingProvider):
             batch = texts[start : start + self._batch_size]
             try:
                 batch_vectors = await embeddings.aembed_documents(batch)
+            except AppError:
+                raise
             except Exception as exc:  # noqa: BLE001 - 上游实现各式各样，统一成一个业务码
-                raise AppError(ErrorCode.EMBEDDING_FAILED, f"嵌入调用失败：{exc}") from exc
+                raise self._wrap_upstream_error(exc) from exc
             self._check(batch_vectors, expected=len(batch))
             vectors.extend(batch_vectors)
         return vectors
@@ -94,8 +127,10 @@ class LangChainEmbedding(EmbeddingProvider):
     async def embed_query(self, query: str) -> list[float]:
         try:
             vector = await self._model().aembed_query(query)
+        except AppError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            raise AppError(ErrorCode.EMBEDDING_FAILED, f"嵌入调用失败：{exc}") from exc
+            raise self._wrap_upstream_error(exc) from exc
         self._check([vector], expected=1)
         return vector
 

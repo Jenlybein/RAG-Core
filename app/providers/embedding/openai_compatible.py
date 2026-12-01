@@ -13,7 +13,15 @@ httpx.AsyncClient(...)``，也就是每条请求都重做一次 TLS 握手、每
 import httpx
 
 from app.core import http_clients
+from app.core.exceptions import AppError, ErrorCode
 from app.providers.embedding.base import EmbeddingProvider
+from app.providers.upstream_errors import (
+    CAPABILITY_EMBEDDING,
+    classify_upstream_error,
+    format_sanitized_upstream_message,
+    infer_provider_name,
+    upstream_error_data,
+)
 
 #: 嵌入请求的时间预算。与旧直连实现一致：批量嵌入一篇长文档往往要几十秒。
 REQUEST_TIMEOUT_SECONDS = 60.0
@@ -28,27 +36,45 @@ class OpenAICompatibleEmbedding(EmbeddingProvider):
         model: str,
         dimensions: int,
         batch_size: int = 10,
+        provider_name: str | None = None,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1")
+        self._base_url = base_url
         self._url = base_url.rstrip("/") + "/embeddings"
         self._api_key = api_key
         self._model = model
         self._dimensions = dimensions
         self._batch_size = batch_size
+        self.provider_name = infer_provider_name(provider=provider_name, base_url=base_url)
 
     async def _post(self, inputs: list[str]) -> list[list[float]]:
         payload = {"model": self._model, "input": inputs, "dimensions": self._dimensions}
         headers = {"Authorization": f"Bearer {self._api_key}"}
-        resp: httpx.Response = await http_clients.get_http_client().post(
-            self._url,
-            headers=headers,
-            json=payload,
-            # 预算按用途传：注册表里的客户端是共用的，超时不能写死在它身上。
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
-        resp.raise_for_status()
-        data = resp.json()["data"]
+        try:
+            resp: httpx.Response = await http_clients.get_http_client().post(
+                self._url,
+                headers=headers,
+                json=payload,
+                # 预算按用途传：注册表里的客户端是共用的，超时不能写死在它身上。
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
+            resp.raise_for_status()
+            data = resp.json()["data"]
+        except AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 统一归一为带脱敏归因的 EMBEDDING_FAILED
+            info = classify_upstream_error(
+                exc,
+                provider=self.provider_name,
+                capability=CAPABILITY_EMBEDDING,
+                base_url=self._base_url,
+            )
+            raise AppError(
+                ErrorCode.EMBEDDING_FAILED,
+                format_sanitized_upstream_message(info),
+                data=upstream_error_data(info),
+            ) from exc
         # OpenAI 兼容协议不保证返回顺序，按 index 排回去
         return [item["embedding"] for item in sorted(data, key=lambda x: x["index"])]
 
