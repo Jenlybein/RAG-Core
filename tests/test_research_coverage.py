@@ -212,15 +212,15 @@ def test_the_planner_input_is_the_question_and_nothing_else() -> None:
 
 
 def test_the_planner_builder_has_no_way_to_carry_material() -> None:
-    """规划提示词的构造函数**没有第二个参数**：不是「这次恰好没传材料」。
+    """规划提示词的构造函数只收问题与可选中性知识库语境——没有任何可装检索材料的参数。
 
-    与上面那条一起构成结构性防护：一条证明这次没喂，一条证明喂不进去。ADR-0029 把这条写成
-    「喂材料进去必须红」，两条断言合起来才是那个意思。
+    与上面那条一起构成结构性防护：一条证明这次没喂材料，一条证明喂不进去（``kb_context``
+    仅承载知识库名称/描述，与 Stage 5/6 同源）。ADR-0029 把这条写成「喂材料进去必须红」。
     """
 
     signature = inspect.signature(research.build_planner_prompt)
 
-    assert list(signature.parameters) == ["query"]
+    assert list(signature.parameters) == ["query", "kb_context"]
     assert all(
         parameter.kind is inspect.Parameter.KEYWORD_ONLY
         for parameter in signature.parameters.values()

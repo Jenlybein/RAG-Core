@@ -41,7 +41,7 @@ from app.services.query.decompose import (
     LLMFactory,
     plan_decompose,
 )
-from app.services.research_gate import build_kernel_search
+from app.services.research_gate import _LockedAsyncSession, build_kernel_search
 from app.services.retrieval_options import RetrievalOptions, tenant_policy_echo
 from app.services.retrieval_trace import (
     delivered_generations,
@@ -58,49 +58,6 @@ from app.services.usage_meter import current_key_id, current_meter_counts
 from app.utils.id_generator import new_retrieval_log_id
 
 logger = structlog.get_logger(__name__)
-
-
-class _LockedAsyncSession:
-    """串行化共享 ``AsyncSession`` 的并发读调用，避免 ``asyncio.gather`` 触发连接竞争。
-
-    仅锁住 ``execute`` / ``scalar`` / ``scalars`` / ``get`` 四个异步数据库读方法，
-    让 Embedding、Elasticsearch 与 Rerank 网络 I/O 完全在锁外并行执行，同时保留调用方
-    原有事务与测试替身会话的兼容性。
-
-    当底层会话处于真实事务且支持 ``begin_nested()``（PostgreSQL SAVEPOINT）时，每次受保护的
-    数据库调用包裹在独立 savepoint 内，防止单条子查询的 SQL 错误将共享事务置入中止态
-    （``InFailedSQLTransactionError``）而污染同批兄弟子查询。
-    """
-
-    def __init__(self, session: AsyncSession, lock: asyncio.Lock) -> None:
-        self._session = session
-        self._lock = lock
-
-    def _supports_savepoint(self) -> bool:
-        return callable(getattr(self._session, "begin_nested", None))
-
-    async def _run_guarded(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        async with self._lock:
-            method = getattr(self._session, method_name)
-            if self._supports_savepoint():
-                async with self._session.begin_nested():
-                    return await method(*args, **kwargs)
-            return await method(*args, **kwargs)
-
-    async def execute(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("execute", *args, **kwargs)
-
-    async def scalar(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("scalar", *args, **kwargs)
-
-    async def scalars(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("scalars", *args, **kwargs)
-
-    async def get(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("get", *args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._session, name)
 
 
 async def decompose_retrieve(
@@ -130,9 +87,7 @@ async def decompose_retrieve(
 
     visible_kbs = [await ensure_visible(db, tenant_id=tenant_id, kb_id=kb_id) for kb_id in kb_ids]
     resolved_kb_context = (
-        kb_context.strip() or None
-        if kb_context is not None
-        else format_kb_context(visible_kbs)
+        kb_context.strip() or None if kb_context is not None else format_kb_context(visible_kbs)
     )
 
     # ① 独立极简分解规划（与 ResearchPlan 彻底解耦）。

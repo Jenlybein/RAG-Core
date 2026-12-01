@@ -1,19 +1,24 @@
-"""受控 Research：固定六步状态机（第 11 步票 #148 / #149；收窄见票 #164；⑤ 复查见 #165 的结论）。
+"""受控 Research v2：有界证据图谱状态机（票 #148 / #149 / #164 / #165 / #267 / #269）。
 
 ```text
-① 规划        问题（**只有问题**）→ ≤5 个要点 + 每个要点各一条首轮查询（≤3 条被执行）
-      │ 模型调用失败 → 整单 50003（客户重试；第 13 步起没有降级出口）
-② 并行检索    每条查询各跑一次「检索内核」（asyncio.gather）→ 材料池 pool0
-      │
-③ 覆盖判定    逐要点问「材料里有没有**直接读出**它的事实」→ supported(材料序号) / none
-      │ 模型调用失败 → 整单 50003
-④ 定向补证    只对 none 的要点补检索（≤2 条，≤1 轮），并行执行、合并新材料
-      │ 捞到了材料 → 那一批要点先记 unknown（材料到了，但还没人判过）
-⑤ 复查        仅当补证**真的捞到材料**：把那批 unknown 送回同一次判定提示词 → supported / none
-      │ 只有 unknown 会被改判（supported 与 none 保住原判）；失败 → 整单 50003
-⑥ 最终回答    最终材料池 → 引用块（只能点下标）→ 四条硬校验 → 任一不过 answer = null
-      │ 有 gap 时答案必须声明「材料不足」，否则同样作废（缺口闸）
-      │ 强模型未配 / 失败 / 超时 → 快模型兜底一次，并在 metadata 标记（不报错）
+① 规划（问题 + 可选中性知识库范围，绝不进检索材料）
+      │ 输出 route（direct / parallel / multihop）+ 带 depends_on 依赖边的原子要点 DAG + 无依赖根要点查询
+      │ intent=no_content → 20033；模型调用失败 → 整单 50003（携带上游账务/鉴权归因）
+      ├─ route=direct 且单要点 → 单次检索 → 直通 ⑥ 引用块合成（仅 2 次 LLM 调用，反推 A1 覆盖）
+      ▼
+② 并行检索（共享 AsyncSession 读锁）→ (section_id, section_part) 去重 + 同轮轮转共识与重排分融合
+      ▼
+③ 覆盖判定与桥接控制器（优先级配额渲染 22,000 字）
+      │ 逐要点判「材料里能不能**直接读出**该事实」→ supported(序号, extracted_fact) / none
+      │ 全部 supported → evidence_complete
+      ▼
+④ 迭代定向补证循环（最多 limits.max_followup_rounds 轮，默认 2 轮支持 2~3 跳）
+      │ 已解锁下游依赖要点强制结合上游 extracted_fact 构造 bridge_hop 查询
+      │ 捞回新材料 → 全部 none 置 unknown → ⑤ 复查（补证新材料优先级 1 进入控制器视野）
+      │ 复查合并对 supported 单调；捞不到新材料 → no_new_evidence；重复查询 → duplicate_query
+      ▼
+⑥ 支撑优先重排（Tier 1 支撑核心证据 → Tier 2 其余候选，同步重映射 E1..En）→ 引用块合成 + 四条硬校验 + 缺口闸
+      │ 硬校验/缺口闸/结构拒绝 → answer = null + 完整材料与 coverage.gaps（绝不误报 50003）
 ```
 
 **基准在问题侧，不在材料侧**（ADR-0029 决策三，本票的核心）。要点由「只看得见问题的」那次
@@ -75,6 +80,7 @@ trace，子检索在它里面以阶段出现；归属索引那一行因此写在
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -94,8 +100,7 @@ from app.services.query_intent import (
 from app.services.citation_blocks import (
     COMPLETENESS_MISSING,
     FINALIZER_SYSTEM,
-    REJECTED_EMPTY_BLOCK,
-    REJECTED_MALFORMED,
+    STATUS_SUPPORTED,
     AnswerOut,
     AnswerRejected,
     FinalAnswer,
@@ -129,8 +134,9 @@ LLMFactory = Callable[[], Awaitable[Any]]
 Clock = Callable[[], float]
 
 #: 判断阶段的提示词预算（字符）：材料再长也不能把一次判断变成一次读整库。
-#: 它**不是**六条硬上限之一（那六条是成本契约），只是提示词长度的上限。
-MAX_DECIDER_MATERIAL_CHARS = 12000
+#: 它**不是**六条硬上限之一（那六条是成本契约），只是提示词长度的上限（#269 提升至 22,000）。
+MAX_DECIDER_MATERIAL_CHARS = 22000
+MAX_DECIDER_ITEM_CHARS = 2000
 
 #: 逐要点覆盖判定的三个词（**一处定义**，响应里的 ``coverage.points[].status`` 取它们）：
 #:
@@ -145,23 +151,27 @@ SUPPORT_SUPPORTED: Final[str] = "supported"
 SUPPORT_NONE: Final[str] = "none"
 SUPPORT_UNKNOWN: Final[str] = "unknown"
 
-#: 这些拒绝码来自「结构本身不对」：它不是一次「模型答了但不能发」，而是一次「没答出来」，
-#: 因此值得换一个模型再问一次。四条硬校验的码不在此列——那些是「答了，但结论不能发」，
-#: 换模型重问等于用成本换概率，而 ADR-0026 要的是整单不生成。
-_STRUCTURAL_REJECTIONS: Final[frozenset[str]] = frozenset(
-    {REJECTED_MALFORMED, REJECTED_EMPTY_BLOCK}
-)
+#: 规划路由：``direct`` 单事实快路径（2 次 LLM 调用）、``parallel`` 多要点并行、``multihop`` 依赖多跳。
+ResearchRoute = Literal["direct", "parallel", "multihop"]
+ROUTE_DIRECT: Final[ResearchRoute] = "direct"
+ROUTE_PARALLEL: Final[ResearchRoute] = "parallel"
+ROUTE_MULTIHOP: Final[ResearchRoute] = "multihop"
 
-
-class _AttemptFailed(Exception):
-    """一次生成尝试没拿到可用的结构化输出（结构不对 / 超时）。只在本模块内部流转。"""
+FollowupReason = Literal["bridge_hop", "rephrase", "absent_likely"]
 
 
 # ─────────────────────────────────────────────────────────── 结构化输出（模型只给两种文本）
 
 
+class PlanPointIn(BaseModel):
+    """规划器输出的单个要点：一句话 + 可选前置依赖（1-based 序号或 ``A1`` 形式）。"""
+
+    text: str
+    depends_on: list[int | str] = Field(default_factory=list)
+
+
 class PlannedQuery(BaseModel):
-    """一条查询 + 它绑定的要点序号（1-based，指向本次要点清单）。
+    """一条查询 + 它绑定的要点序号（1-based，指向本次要点清单）+ 可选补证原因。
 
     「绑定」是**结构性**的：模型只能点已经由它自己列出的要点序号，点不到别处去。于是
     「这条查询是为了补哪一块」不需要模型再用自然语言交代——那正是最容易被注入的内容。
@@ -169,55 +179,64 @@ class PlannedQuery(BaseModel):
 
     point: int
     query: str
+    reason: FollowupReason | None = None
+
+    @field_validator("reason", mode="before")
+    @classmethod
+    def _unknown_reason_is_none(cls, value: Any) -> str | None:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned in ("bridge_hop", "rephrase", "absent_likely"):
+                return cleaned
+        return None
 
 
 class ResearchPlan(BaseModel):
-    """规划阶段的结构化输出：意图判定 + 要点 + 首轮查询。**没有答案，没有正文。**
+    """规划阶段的结构化输出：意图判定 + 路由 + 依赖要点 DAG + 首轮查询。**没有答案，没有正文。**
 
-    ``intent`` 与 ``/rewrite`` 共用一套词表（``app.services.query_intent``）：规划器本来
-    就要读一遍问题，顺手判「这句话到底有没有想查的东西」不额外花钱；判成
-    ``no_content`` 时端点在任何子检索之前停下（``/decompose`` 省掉 N 次内核，
-    ``/research`` 省掉子检索、补证与生成）。
-
-    缺省 ``search``、不认识的值也归到 ``search``——判定失败应放行，不该让所有请求都
-    变成 ``50003``。
+    ``intent`` 与 ``/rewrite`` 共用一套词表（``app.services.query_intent``）：判成 ``no_content``
+    时端点在任何子检索之前停下。``route`` 缺省或不可识别时回落 ``parallel``，保证既有调用与
+    测试替身 100% 向后兼容；``points`` 同时接受旧版 ``list[str]`` 与新版 ``list[PlanPointIn]``。
     """
 
-    points: list[str] = Field(default_factory=list)
+    points: list[str | PlanPointIn] = Field(default_factory=list)
     queries: list[PlannedQuery] = Field(default_factory=list)
     intent: QueryIntent = INTENT_SEARCH
+    route: ResearchRoute = ROUTE_PARALLEL
+    rewritten_query: str | None = None
     reason: str | None = None
 
     @field_validator("intent", mode="before")
+    @classmethod
     def _unknown_intent_means_search(cls, value: Any) -> QueryIntent:
         return INTENT_NO_CONTENT if value == INTENT_NO_CONTENT else INTENT_SEARCH  # type: ignore[return-value]
 
+    @field_validator("route", mode="before")
+    @classmethod
+    def _unknown_route_means_parallel(cls, value: Any) -> ResearchRoute:
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if cleaned in (ROUTE_DIRECT, ROUTE_PARALLEL, ROUTE_MULTIHOP):
+                return cleaned  # type: ignore[return-value]
+        return ROUTE_PARALLEL  # type: ignore[return-value]
+
 
 class PointSupportOut(BaseModel):
-    """一个要点的覆盖判定，**模型能表达的全部**：要点序号 + 状态 + 支撑它的材料序号。
+    """一个要点的覆盖判定，**模型能表达的全部**：要点序号 + 状态 + 支撑它的材料序号 + 桥接事实。
 
     状态只有两个（``supported`` / ``none``）：要模型「有就说有、没有就说没有」，不许它拿
-    一个「部分支持」逃出去——那一档既不能当支撑用（会变乐观），也不该算缺口（会变悲观）。
-    ``unknown`` 不是模型能写的东西，它是**状态机**在判定没跑成时给每条要点盖的章。
+    一个「部分支持」逃出去。``extracted_fact`` 仅在 ``supported`` 时用于提炼可供下游多跳要点
+    使用的关键桥接实体、错误码、版本或阈值。
     """
 
     point: int
     status: Literal["supported", "none"]
     materials: list[int] = Field(default_factory=list)
+    extracted_fact: str | None = None
 
 
 class CoverageJudgement(BaseModel):
-    """③ 覆盖判定的结构化输出：逐要点结论 + 只针对 ``none`` 的补证查询。
-
-    两个字段的分工是固定的，**结论是唯一事实来源**：``points`` 说「这个要点有没有支撑」，
-    ``queries`` 只说「为了那个没有支撑的要点，我想换一种说法再查一次」。于是旧设计里那句
-    「两份输出可能互相矛盾」有了裁决处——补证查询绑到已判为 supported 的要点上时，那条查询
-    直接丢掉（:func:`_targeted_followup`），结论不受影响。
-
-    这也解释了为什么 ``none`` 必须是一个显式状态而不是「没有给查询」：没有查询只说明模型
-    想不出更好的说法，不说明材料里没有；反之材料里没有的时候，它完全可能还提出一条查询。
-    两件事各自有各自的字段，谁也不替谁说话。
-    """
+    """③ 覆盖判定的结构化输出：逐要点结论 + 只针对 ``none`` 的补证查询。"""
 
     points: list[PointSupportOut] = Field(default_factory=list)
     queries: list[PlannedQuery] = Field(default_factory=list)
@@ -228,15 +247,16 @@ class CoverageJudgement(BaseModel):
 
 @dataclass(frozen=True)
 class PlanPoint:
-    """计划里的一个要点：``A1`` 起编号 + 模型给的一句话（不是正文）。"""
+    """计划里的一个要点：``A1`` 起编号 + 模型给的一句话（不是正文）+ 规范化前置依赖。"""
 
     point_id: str
     text: str
+    depends_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class PlanQuery:
-    """计划里的一条查询：绑定要点 + 轮次（1 首轮 / 2 补证）。
+    """计划里的一条查询：绑定要点 + 轮次（1 首轮 / 2.. 补证）。
 
     ``round`` 是「它属于哪一轮」的唯一表达：响应只给轮次计数与每条查询的轮次，**不给**
     每一轮内部的分组结构——那是内部候选池的形状（父 spec：「不返回内部候选池全文」）。
@@ -249,20 +269,17 @@ class PlanQuery:
 
 @dataclass(frozen=True)
 class PointVerdict:
-    """一个要点的覆盖判定（**已收敛、已校验**）：要点编号 + 状态 + 它引到的证据编号。
+    """一个要点的覆盖判定（**已收敛、已校验**）：要点编号 + 状态 + 证据编号 + 可选桥接事实。
 
     ``status`` 取 :data:`SUPPORT_SUPPORTED` / :data:`SUPPORT_NONE` / :data:`SUPPORT_UNKNOWN`。
-    前两个来自模型（模型只写这两个），第三个由状态机盖：判定没跑成、或补证捞到了新材料却
-    没有再审一次。
-
-    ``evidence_ids``（``E1`` 起）与引用块用的是同一套编号、同一个材料池，于是「这个要点靠
-    哪几条材料站着」在响应里直接可读——那是 ``coverage`` 作为「答案为什么不完整」的解释，
-    而不是一份新的自评。
+    ``evidence_ids``（``E1`` 起）与引用块用的是同一套编号、同一个材料池；``extracted_fact``
+    仅作为内部多跳桥接上下文，不改变对外 ``coverage`` 响应契约。
     """
 
     point_id: str
     status: str
     evidence_ids: tuple[str, ...] = ()
+    extracted_fact: str | None = None
 
 
 def _gap_point_ids(coverage: Sequence["PointVerdict"]) -> tuple[str, ...]:
@@ -326,32 +343,41 @@ class ResearchOutcome:
 
 def _planner_system(limits: ResearchLimits) -> str:
     return (
-        "你在为一次知识库检索做计划。给定用户的问题：第一步，先判**意图**——如果这句话里"
-        "没有任何想查的东西（只有标点、符号、感叹词、复读的字符，或纯粹是情绪发泄而没有"
-        "信息需求），把 intent 设为 no_content、reason 用一句话说明，**要点与查询都留空**，"
-        "到此为止；只要它问到了任何具体的事，intent 就是 search，再照下面继续。"
-        "第二步（intent 为 search 时）：列出回答它需要的要点，"
-        f"每个要点一句不超过 30 字的中文，最多 {limits.max_points} 个；第三，为**每一个**要点各给一条"
-        f"可以直接拿去检索的查询（一个要点一条，一条都不能少），每条查询绑定它对应的要点序号"
-        f"（从 1 起）；首轮最多执行 {limits.max_first_round_queries} 条查询，但**不要为了省查询而少列要点**"
-        "——要点列少了，那一块就永远不会被检索到，缺口也不会出现（这是这次设计最忌讳的失败）。"
-        "要求：只做检索计划，不要生成答案正文，不要复述材料，不要输出"
-        "切片 id 或文档 id；查询写成文档里可能出现的陈述句，不要写成向助手提的问句。"
-    )
+        "你在为一次知识库受控研究做检索规划。给定用户的问题（以及可选的知识库范围语境）：\n"
+        "1. 先判**意图（intent）**：如果这句话里没有任何想查的东西（只有标点、符号、感叹词、"
+        "复读字符或纯情绪发泄而无具体信息需求），把 intent 设为 no_content、reason 用一句话说明，"
+        "points 与 queries 留空，到此为止；只要问到了任何具体的事，intent 设为 search。\n"
+        "2. 判定**路由（route）**：\n"
+        "   - direct：单一事实、单一概念、单一规则或单错误码查询，只需 1 个原子要点和 1 次检索；"
+        "若原句含口语或背景噪音，可在 rewritten_query 中给出 1 条 10~25 字的规范书面检索短句，否则留 null。\n"
+        "   - parallel：多实体对比或彼此独立的多个方面，拆成 2~{max_points} 个无依赖根要点（depends_on=[]）。\n"
+        "   - multihop：存在先后依赖的串行多跳问题（后续要点依赖前置要点查出的实体、错误码、版本或阈值），"
+        "用 depends_on 标注前置要点序号（1-based，如 [1]）。\n"
+        "3. 列出回答问题所需的全部原子要点（points），每个要点一句不超过 30 字的中文，"
+        f"最多 {limits.max_points} 个；**不要为了省查询而少列要点**——要点列少了，缺口就永远不会出现。\n"
+        "4. 为**每个无依赖根要点**（depends_on=[]）各给一条可直接检索的陈述句查询（queries），"
+        f"绑定对应要点序号（从 1 起）；首轮最多执行 {limits.max_first_round_queries} 条查询。"
+        "下游依赖要点不在首轮盲搜，留待上游事实查明后由补证阶段桥接检索。\n"
+        "要求：只做检索规划，不生成答案正文，不输出切片 id 或文档 id；查询完全自包含，不使用「它/其/前者/后者」等指代词。"
+    ).replace("{max_points}", str(limits.max_points))
 
 
 def _judge_system(limits: ResearchLimits) -> str:
     return (
-        "你在判定一次检索的材料能不能支撑回答。**「支撑」的定义：材料里能直接读出该事实**，"
-        "不是「主题相关」——相关但读不出结论的材料不算支撑。"
-        "给定问题、要点清单（A1 起）与已经检索到的材料（带序号），"
-        "对**每一个要点**各给一条判定：status=supported 并列出能直接读出该事实的材料序号；"
-        f"或 status={SUPPORT_NONE}（材料里没有能直接读出它的事实）——没有支撑时必须写 {SUPPORT_NONE}，"
-        "不要为了凑出一个完整答案把它算成 supported，也不要因为「看起来相关」就当成支撑。"
-        f"对 status 为 {SUPPORT_NONE} 的要点，各给一条换过说法、可以直接拿去检索的定向补证查询，"
-        f"最多 {limits.max_followup_queries} 条。要求：每个要点都要有一条判定，一个都不许漏；"
-        "只输出要点序号、状态、材料序号与查询文本；不要输出材料正文，不要输出切片 id，"
-        "不要生成答案。"
+        "你在担任受控研究的覆盖判定与多跳桥接控制器。**「支撑」的定义：材料里能直接读出该事实**，"
+        "不是「主题相关」——相关但读不出结论的材料不算支撑。\n"
+        "给定问题、带依赖关系的要点清单（A1 起）、已知上游桥接事实（若有）以及已检索到的材料（带真实池序号）：\n"
+        "1. 对**每一个要点**各给一条判定：status=supported 并列出能直接读出该事实的材料序号，"
+        "同时用一句话提炼 concise 的 extracted_fact（供下游依赖要点使用的实体名、错误码、版本、规则名或关键数值）；"
+        f"或 status={SUPPORT_NONE}（材料里没有能直接读出它的事实，materials 留空，extracted_fact 为 null）"
+        f"——没有支撑时必须写 {SUPPORT_NONE}，绝不把「主题相关」算成 supported。\n"
+        f"2. 对 status 为 {SUPPORT_NONE} 的要点，生成最多 {limits.max_followup_queries} 条定向补证查询"
+        "（每条含 point、query、reason）：\n"
+        "   - 若该要点是**已解锁的下游依赖要点**（其 depends_on 均已 supported），**必须**结合上游 "
+        "extracted_fact 构造精确查询，reason 填 bridge_hop；\n"
+        "   - 若为无依赖要点或换词补搜，reason 填 rephrase；若判断库中大概率无该信息，reason 填 absent_likely。\n"
+        "要求：每个要点都必须有一条判定，一个都不许漏；只输出要点序号、状态、材料序号、extracted_fact 与查询文本；"
+        "不要输出材料正文，不要输出切片 id，不要生成最终答案。"
     )
 
 
@@ -378,50 +404,114 @@ _JUDGE_SYSTEM = _judge_system(
 )
 
 
-def build_planner_prompt(*, query: str) -> str:
-    """规划阶段的用户消息：**只有原问题**。
+def build_planner_prompt(*, query: str, kb_context: str | None = None) -> str:
+    """规划阶段的用户消息：原问题 + 可选的中性知识库范围语境（绝不含任何检索材料）。
 
-    不给它任何材料是刻意的：规划发生在检索之前，此时手里没有任何材料；把「以往的结果」
-    塞进来会让它按上一轮的记忆列要点（同一句话两次调用得到两份不一样的计划，而这次没有
-    任何东西变了）。
+    不给它任何材料是刻意的：规划发生在检索之前，此时手里没有任何材料；``kb_context`` 仅含
+    知识库名称与描述（与 Stage 5/6 同源），帮助消歧通用术语而不引入任何语料正文。
     """
 
+    cleaned = kb_context.strip() if isinstance(kb_context, str) else ""
+    if cleaned:
+        return f"问题：{query}\n知识库范围：{cleaned}"
     return f"问题：{query}"
 
 
 def build_judge_prompt(
-    *, query: str, points: Sequence[PlanPoint], materials: Sequence[Mapping[str, Any]]
+    *,
+    query: str,
+    points: Sequence[PlanPoint],
+    materials: Sequence[Mapping[str, Any]],
+    prior_verdicts: Sequence[PointVerdict] = (),
+    latest_round_indices: Sequence[int] = (),
+    supported_indices: Sequence[int] = (),
 ) -> str:
-    """覆盖判定的用户消息：问题 + 要点清单 + 已到手的材料（带序号、带预算）。
+    """覆盖判定的用户消息：问题 + 依赖要点清单 + 已知桥接事实 + 优先级配额渲染的材料（带真实池序号）。
 
-    材料带序号而不带 id：模型能表达的只有「第几条撑住了第几个要点」，不许它指向某一条具体
-    材料的身份（那会变成一次隐式的角色分配——那是已撤销的编排块干的事，不是这里）。正文仍然按
-    :data:`MAX_DECIDER_MATERIAL_CHARS` 截断：截断只影响这一次提示词，不影响交回给调用方的
-    材料（「成本可以截断，材料不许截断」）。
+    材料带真实 1-based 池序号而不带 id：模型能表达的只有「第几条撑住了第几个要点」。正文按
+    :data:`MAX_DECIDER_MATERIAL_CHARS` 优先级配额截断：最新补证轮材料 > 已确认支撑核心证据 >
+    其余候选，截断只影响提示词，不影响交回给调用方的完整材料（「成本可以截断，材料不许截断」）。
     """
 
-    point_lines = "\n".join(f"{point.point_id}. {point.text}" for point in points)
-    return (
-        f"问题：{query}\n\n"
-        f"要点清单：\n{point_lines}\n\n"
-        f"已检索到的材料（共 {len(materials)} 条）：\n{_render_materials(materials)}"
+    point_lines = "\n".join(
+        f"{point.point_id}. {point.text}"
+        + (f" [依赖: {', '.join(point.depends_on)}]" if point.depends_on else "")
+        for point in points
     )
+    sections = [
+        f"问题：{query}",
+        f"要点清单：\n{point_lines}",
+    ]
+    bridge_facts = [
+        f"- {verdict.point_id}：{verdict.extracted_fact}"
+        for verdict in prior_verdicts
+        if verdict.status == SUPPORT_SUPPORTED and verdict.extracted_fact
+    ]
+    if bridge_facts:
+        sections.append("已知上游桥接事实：\n" + "\n".join(bridge_facts))
+    rendered = _render_materials(
+        materials,
+        latest_round_indices=latest_round_indices,
+        supported_indices=supported_indices,
+    )
+    sections.append(f"已检索到的材料（共 {len(materials)} 条，序号即真实池序号）：\n{rendered}")
+    return "\n\n".join(sections)
 
 
-def _render_materials(materials: Sequence[Mapping[str, Any]]) -> str:
-    """材料进提示词的形态：序号 + 标题 + 章节路径 + 摘录；正文合计受预算约束。
+def _render_materials(
+    materials: Sequence[Mapping[str, Any]],
+    *,
+    latest_round_indices: Sequence[int] = (),
+    supported_indices: Sequence[int] = (),
+) -> str:
+    """优先级配额渲染器：最新补证轮新材料 > 已确认支撑证据 > 其余候选；每条保留真实 1-based 池序号。
 
     截断只影响**提示词**，不影响交回给调用方的材料（``materials`` 里的正文逐字完整）：
     「成本可以截断，材料不许截断」。
     """
 
-    lines: list[str] = []
+    total_count = len(materials)
+    if total_count == 0:
+        return ""
+
+    seen: set[int] = set()
+    p1: list[int] = []
+    for idx in latest_round_indices:
+        if 1 <= idx <= total_count and idx not in seen:
+            seen.add(idx)
+            p1.append(idx)
+
+    p2: list[int] = []
+    for idx in supported_indices:
+        if 1 <= idx <= total_count and idx not in seen:
+            seen.add(idx)
+            p2.append(idx)
+
+    p3: list[int] = [idx for idx in range(1, total_count + 1) if idx not in seen]
+
+    ordered: list[tuple[int, int]] = (
+        [(idx, 1) for idx in p1] + [(idx, 2) for idx in p2] + [(idx, 3) for idx in p3]
+    )
+    total_chars = sum(len(str(row.get("content") or "")) for row in materials)
+    p1_chars = sum(len(str(materials[idx - 1].get("content") or "")) for idx in p1)
     budget = MAX_DECIDER_MATERIAL_CHARS
-    for index, row in enumerate(materials, start=1):
+
+    lines: list[str] = []
+    for index, priority in ordered:
         if budget <= 0:
             break
+        row = materials[index - 1]
         content = str(row.get("content") or "")
-        excerpt = content[:budget]
+        if total_chars <= MAX_DECIDER_MATERIAL_CHARS:
+            item_limit = budget
+        elif priority == 1:
+            if p1_chars <= MAX_DECIDER_MATERIAL_CHARS:
+                item_limit = budget
+            else:
+                item_limit = min(budget, max(1000, MAX_DECIDER_MATERIAL_CHARS // max(1, len(p1))))
+        else:
+            item_limit = min(budget, MAX_DECIDER_ITEM_CHARS)
+        excerpt = content[:item_limit]
         budget -= len(excerpt)
         heading = str(row.get("heading_path") or "")
         title = str(row.get("title") or "")
@@ -464,22 +554,90 @@ def _normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def _coerce_points(raw: Any, *, max_points: int = MAX_POINTS) -> list[str]:
-    """要点：非空文本列表；超过上限按上限截断（截断后就是本次真实使用的清单）。"""
+def _parse_dep_index(value: Any, *, total: int, self_index: int) -> int | None:
+    """将 ``depends_on`` 里的单个依赖（``1`` / ``"A1"`` / ``"1"``）解析成 1-based 序号。"""
+
+    idx: int | None = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        idx = value
+    elif isinstance(value, str):
+        cleaned = value.strip().upper()
+        if cleaned.startswith("A") and cleaned[1:].isdigit():
+            idx = int(cleaned[1:])
+        elif cleaned.isdigit():
+            idx = int(cleaned)
+    if idx is None or idx == self_index or not 1 <= idx <= total:
+        return None
+    return idx
+
+
+def _break_cycles(deps_by_idx: dict[int, list[int]]) -> dict[int, tuple[str, ...]]:
+    """保证依赖图为无环 DAG：用 DFS 剔除任何回边，确保至少存在 1 个无依赖根要点。"""
+
+    # 0=unvisited, 1=visiting, 2=visited
+    state: dict[int, int] = {idx: 0 for idx in deps_by_idx}
+    cleaned: dict[int, list[int]] = {idx: [] for idx in deps_by_idx}
+
+    def _dfs(node: int) -> None:
+        state[node] = 1
+        for dep in deps_by_idx[node]:
+            if state[dep] == 1:
+                # 回边构成环：丢弃该依赖边以保持 DAG 有效。
+                continue
+            cleaned[node].append(dep)
+            if state[dep] == 0:
+                _dfs(dep)
+        state[node] = 2
+
+    for node in sorted(deps_by_idx):
+        if state[node] == 0:
+            _dfs(node)
+
+    return {
+        node: tuple(f"A{dep}" for dep in dict.fromkeys(cleaned[node])) for node in sorted(cleaned)
+    }
+
+
+def _coerce_points(raw: Any, *, max_points: int = MAX_POINTS) -> list[PlanPoint]:
+    """要点：支持旧版 ``list[str]`` 与新版 ``list[{text, depends_on}]``，规范化为无环 DAG。"""
 
     items = _field(raw, "points")
     if not isinstance(items, list):
         raise _IllegalOutput("points is not a list")
 
-    points: list[str] = []
+    raw_entries: list[tuple[str, Sequence[Any]]] = []
     for item in items:
-        text = item.get("text") if isinstance(item, dict) else item
+        if isinstance(item, BaseModel):
+            item = item.model_dump()
+        if isinstance(item, dict):
+            text = item.get("text")
+            raw_deps = item.get("depends_on")
+            deps: Sequence[Any] = raw_deps if isinstance(raw_deps, list) else ()
+        else:
+            text = item
+            deps = ()
         if not isinstance(text, str) or not text.strip():
             raise _IllegalOutput("a point is not a non-empty text")
-        points.append(text.strip())
-    if not points:
+        raw_entries.append((text.strip(), deps))
+    if not raw_entries:
         raise _IllegalOutput("no usable point")
-    return points[:max_points]
+
+    kept = raw_entries[:max_points]
+    total = len(kept)
+    deps_by_idx: dict[int, list[int]] = {}
+    for index, (_text, raw_deps) in enumerate(kept, start=1):
+        parsed = [
+            dep_idx
+            for dep_val in raw_deps
+            if (dep_idx := _parse_dep_index(dep_val, total=total, self_index=index)) is not None
+        ]
+        deps_by_idx[index] = parsed
+
+    dag_deps = _break_cycles(deps_by_idx)
+    return [
+        PlanPoint(point_id=f"A{index}", text=text, depends_on=dag_deps[index])
+        for index, (text, _deps) in enumerate(kept, start=1)
+    ]
 
 
 def _coerce_query_items(raw: Any) -> list[tuple[int, str]]:
@@ -552,37 +710,44 @@ def _bound_queries(
 
 
 def _ensure_every_point_queried(
-    pairs: Sequence[tuple[int, str]], *, points: Sequence[PlanPoint]
+    pairs: Sequence[tuple[int, str]],
+    *,
+    points: Sequence[PlanPoint],
+    target_indices: Sequence[int] | None = None,
 ) -> list[tuple[int, str]]:
-    """**每个要点都要有一条绑定它的检索查询**；缺的用要点正文补上。
+    """**每个目标要点（缺省为全部要点，DAG 模式下为无依赖根要点）都要有一条绑定它的检索查询**；缺的用要点正文补上。"""
 
-    这件事必须**由后端保证**，不能靠提示词自觉，而且三种取法里只有一种是对的：
-
-    * **补一条空查询**（错）：那一次检索等于没查，覆盖判定会把「没查过」判成「材料里没有」——
-      凭空造一个假缺口；
-    * **去掉这个要点**（错，且最危险）：缺口根本不会出现——正是 ADR-0029 决策三点名的盲区
-      （输出空间里没有「没有」）。要点是从**问题**里分解出来的，不许被可行性倒删；
-    * **整份计划作废、退回原问题跑一次普通检索**（也对，但代价大）：一次本该出结果的
-      Research 被降级成单轮检索，为了一条查询赔掉整个多轮能力。
-
-    取的是第四条路：**用要点正文当查询**。要点就是一句为这个问题写的话，拿它去检索是**真查询**
-    （不是空查询），所以不会造假缺口；代价是零（不花模型调用），也不丢要点。这与补证阶段
-    :meth:`_Run._targeted_followup` 对缺口要点的取法**是同一条规则**，两处一致。
-
-    上限截断（:data:`MAX_FIRST_ROUND_QUERIES`）在**这条之后**发生：截断影响「执行几条」，
-    不影响「计划里有没有」。
-    """
-
-    queried = {point for point, _text in pairs}
     if not pairs:
-        # **一条查询都没有**与「漏了几条」是两件事：前者是模型没按格式给输出（整份计划不成立，
-        # 走规划失败那条降级出口），后者只需补齐。所以这里不补，把空清单交回调用方去拒。
+        # **一条查询都没有**与「漏了几条」是两件事：前者是模型没按格式给输出（整份计划不成立），
+        # 后者只需补齐。所以这里不补，把空清单交回调用方去拒。
         return []
+    targets = (
+        list(target_indices) if target_indices is not None else list(range(1, len(points) + 1))
+    )
+    queried = {point for point, _text in pairs}
     filled = list(pairs)
-    for index in range(1, len(points) + 1):
+    for index in targets:
         if index not in queried:
             filled.append((index, points[index - 1].text))
     return filled
+
+
+def _plan_route(raw: Any) -> str:
+    """提取规划路由；旧版替身缺省未填时统一回落 ``parallel``。"""
+
+    value = _field(raw, "route")
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in (ROUTE_DIRECT, ROUTE_PARALLEL, ROUTE_MULTIHOP):
+            return cleaned
+    return ROUTE_PARALLEL
+
+
+def _plan_rewritten_query(raw: Any) -> str | None:
+    value = _field(raw, "rewritten_query")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def _plan_intent(raw: Any) -> tuple[str, str | None]:
@@ -615,20 +780,55 @@ def _coerce_plan(
     *,
     max_points: int = MAX_POINTS,
     max_first_round_queries: int = MAX_FIRST_ROUND_QUERIES,
-) -> tuple[list[PlanPoint], list[PlanQuery]]:
-    """规划输出 → (要点清单, 首轮查询)。任一处不合法都抛 :class:`_IllegalOutput`。"""
+) -> tuple[str, list[PlanPoint], list[PlanQuery]]:
+    """规划输出 → (路由, 要点清单, 首轮查询)。任一处不合法都抛 :class:`_IllegalOutput`。"""
 
-    texts = _coerce_points(raw, max_points=max_points)
-    points = [
-        PlanPoint(point_id=f"A{index}", text=text) for index, text in enumerate(texts, start=1)
-    ]
-    pairs = _ensure_every_point_queried(_coerce_query_items(raw), points=points)
+    points = _coerce_points(raw, max_points=max_points)
+    route = _plan_route(raw)
+    rewritten_query = _plan_rewritten_query(raw)
+
+    raw_queries_field = _field(raw, "queries")
+    if route == ROUTE_DIRECT and len(points) == 1:
+        # 仍校验模型显式给出的 queries 序号，防止越界指向不存在的要点
+        pairs: list[tuple[int, str]] = (
+            _coerce_query_items(raw) if raw_queries_field is not None else []
+        )
+        for point_idx, _text in pairs:
+            if not 1 <= point_idx <= len(points):
+                raise _IllegalOutput("a query points at a point that does not exist")
+        if rewritten_query is not None:
+            queries = [PlanQuery(point_id=points[0].point_id, query=rewritten_query, round=1)]
+        else:
+            queries = _bound_queries(pairs, points=points, round_no=1, limit=1)
+        if not queries:
+            raise _IllegalOutput("a plan without queries")
+        return ROUTE_DIRECT, points, queries
+
+    has_dependencies = any(bool(point.depends_on) for point in points)
+    if route == ROUTE_DIRECT and len(points) > 1:
+        route = ROUTE_MULTIHOP if has_dependencies else ROUTE_PARALLEL
+
+    raw_pairs = _coerce_query_items(raw)
+    for point_idx, _text in raw_pairs:
+        if not 1 <= point_idx <= len(points):
+            raise _IllegalOutput("a query points at a point that does not exist")
+
+    if has_dependencies:
+        root_indices = [idx for idx, point in enumerate(points, start=1) if not point.depends_on]
+        root_set = set(root_indices)
+        root_pairs = [(p, q) for p, q in raw_pairs if p in root_set]
+        # 若模型给的查询全落在下游（罕见）但确实有查询，回退到用各根要点文本发起首轮检索；
+        # 若模型压根没给查询（raw_pairs 为空），仍按非法计划拒绝。
+        if raw_pairs and not root_pairs:
+            root_pairs = [(idx, points[idx - 1].text) for idx in root_indices]
+        pairs = _ensure_every_point_queried(root_pairs, points=points, target_indices=root_indices)
+    else:
+        pairs = _ensure_every_point_queried(raw_pairs, points=points)
+
     queries = _bound_queries(pairs, points=points, round_no=1, limit=max_first_round_queries)
     if not queries:
-        # 要点有了、查询一条都没有：这不构成一次检索计划（没法检索）。按规划失败处理，
-        # 退回原问题跑一次普通检索——比交回一份「有要点、没材料」的材料诚实。
         raise _IllegalOutput("a plan without queries")
-    return points, queries
+    return route, points, queries
 
 
 def _coerce_judged_queries(raw: Any) -> list[tuple[int, str]]:
@@ -705,10 +905,17 @@ def _coerce_coverage(
             raise _IllegalOutput("a supported verdict without materials")
         if status == SUPPORT_NONE and orders:
             raise _IllegalOutput("a none verdict carrying materials")
+        raw_fact = item.get("extracted_fact")
+        extracted_fact = (
+            raw_fact.strip()
+            if status == SUPPORT_SUPPORTED and isinstance(raw_fact, str) and raw_fact.strip()
+            else None
+        )
         seen[order] = PointVerdict(
             point_id=points[order - 1].point_id,
             status=status,
             evidence_ids=tuple(evidence_id(index) for index in sorted(set(orders))),
+            extracted_fact=extracted_fact,
         )
 
     if len(seen) != len(points):
@@ -719,14 +926,34 @@ def _coerce_coverage(
 # ─────────────────────────────────────────────────────────── 材料
 
 
-def material_key(row: Mapping[str, Any]) -> str:
-    """一条材料的身份：优先**节**（交付单元是节，ADR-0013），退化到代表片。
+def _confidence_score(row: Mapping[str, Any]) -> tuple[int, float]:
+    """提取轮内融合与 Tier 1 排序置信键 ``(has_rerank_score, value)``。"""
 
-    两条子查询命中同一节时只交付一次——「材料」是给调用方看的那一份，不是每次子检索的
-    原始回包。这也是「不返回内部候选池全文」的落地方式：池子留在内层，出去了就只剩并集。
+    for bucket, field in ((1, "rerank_score"), (0, "score")):
+        value = row.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            as_float = float(value)
+            if math.isfinite(as_float):
+                return (bucket, as_float)
+    return (0, 0.0)
+
+
+def material_key(row: Mapping[str, Any]) -> str:
+    """一条材料的身份：优先 ``(section_id, section_part)``，无 ``section_id`` 时退化到 ``chunk_id``。
+
+    超长叶子节在索引期会拆成多段（``section_part=0, 1, ...``），共享同一个 ``section_id``；
+    带入 ``section_part`` 后，首轮与补证轮命中同一节的不同段不会互相吞掉（#269）。
     """
 
-    return str(row.get("section_id") or row.get("chunk_id") or "")
+    section_id = row.get("section_id")
+    if isinstance(section_id, str) and section_id:
+        raw_part = row.get("section_part")
+        part = raw_part if isinstance(raw_part, int) and not isinstance(raw_part, bool) else 0
+        return f"{section_id}#{part}"
+    chunk_id = row.get("chunk_id")
+    if isinstance(chunk_id, str) and chunk_id:
+        return chunk_id
+    return ""
 
 
 # ─────────────────────────────────────────────────────────── 状态机
@@ -762,12 +989,16 @@ class _Run:
         sub_search_degraded: Sequence[str],
         clock: Clock,
         limits: ResearchLimits | None = None,
+        kb_context: str | None = None,
     ) -> None:
         self.query = query
         self.tenant_id = tenant_id
         self.search = search
         self.llm_factory = llm_factory or _default_llm_factory
         self.clock = clock
+        self.kb_context: str | None = (
+            kb_context.strip() or None if isinstance(kb_context, str) else None
+        )
         self.limits: ResearchLimits = (
             limits
             if limits is not None
@@ -781,6 +1012,8 @@ class _Run:
             )
         )
 
+        self.route: str = ROUTE_PARALLEL
+        self._is_direct_fast_path: bool = False
         self.points: list[PlanPoint] = []
         self.queries: list[PlanQuery] = []
         self.materials: list[dict[str, Any]] = []
@@ -798,6 +1031,11 @@ class _Run:
         self._sub_search_degraded: Sequence[str] = sub_search_degraded
         self._judged = False
         self._delivered: set[str] = set()
+        self._material_rounds: list[int] = []
+        self._latest_round: int = 1
+        self._next_round_no: int = 2
+        self._next_proposed: list[PlanQuery] = []
+        self._tier1_count: int = 0
         self._provider: Any = None
         self._started = clock()
 
@@ -805,61 +1043,119 @@ class _Run:
 
     async def execute(self) -> ResearchOutcome:
         reason = await self._stages()
-        # ⑤ 最终回答位：**进入新阶段前的最后一次阶段预算检查**（父 spec 点名的两处之一）。
+        # 最终回答位：**进入新阶段前的最后一次阶段预算检查**（父 spec 点名的两处之一）。
         # 预算已经用尽时**不进这一阶段**：与前面每一个阶段同一个规矩——阶段间检查挡的是
         # 「还没开始的阶段」，而「生成」就是一个阶段（它还会花掉一次模型调用）。
+        # 若已有覆盖判定，先按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排材料并同步重映射 E1..En，
+        # 确保无论后续是否进入 Finalizer，交付材料与 coverage 编号都完全一致。
+        if self._judged and not self._is_direct_fast_path and self.materials:
+            self._compact_materials_by_support()
         gate = self._budget_stop()
         if gate is not None:
             reason = gate
         else:
             await self._finalize()
+            if self._is_direct_fast_path and self.answer is not None and self.points:
+                supported_eids: list[str] = []
+                seen_eids: set[str] = set()
+                for citation in self.citations:
+                    if citation.get("status") == STATUS_SUPPORTED:
+                        for eid in citation.get("evidence_ids") or ():
+                            if eid not in seen_eids:
+                                seen_eids.add(eid)
+                                supported_eids.append(eid)
+                if supported_eids:
+                    supported_eids.sort(
+                        key=lambda item: (
+                            int(item[1:]) if item.startswith("E") and item[1:].isdigit() else 0
+                        )
+                    )
+                    self.coverage = [
+                        PointVerdict(
+                            point_id=self.points[0].point_id,
+                            status=SUPPORT_SUPPORTED,
+                            evidence_ids=tuple(supported_eids),
+                        )
+                    ]
+                    self._judged = True
+                else:
+                    self.coverage = [
+                        PointVerdict(point_id=self.points[0].point_id, status=SUPPORT_NONE)
+                    ]
+                    self._judged = True
+                    if reason is StopReason.EVIDENCE_COMPLETE:
+                        reason = StopReason.NO_NEW_EVIDENCE
         return self._outcome(reason)
 
     async def _stages(self) -> StopReason:
         # ① 规划。模型调用失败即整单 50003（第 13 步），不再退回原问题伪装有结果。
         await self._plan()
 
-        # ② 并行检索：每条首轮查询各跑一次内核。
-        await self._parallel(self.queries)
+        # 快路径（route=="direct" 且单要点）：1 次检索后直通最终引用块合成（全链路仅 2 次 LLM 调用）。
+        if self.route == ROUTE_DIRECT and len(self.points) == 1:
+            self._is_direct_fast_path = True
+            await self._parallel(self.queries)
+            gate = self._budget_stop()
+            if gate is not None:
+                return gate
+            if not self.materials:
+                self.coverage = [
+                    PointVerdict(point_id=self.points[0].point_id, status=SUPPORT_NONE)
+                ]
+                self._judged = True
+                return StopReason.NO_NEW_EVIDENCE
+            return StopReason.EVIDENCE_COMPLETE
+
+        # ② 并行检索：每条首轮查询各跑一次内核，按轮转共识融合并入材料池。
+        await self._parallel(self.queries, round_no=1)
 
         # 阶段间检查（覆盖判定前）：预算或模型调用用尽 → 不进新阶段，材料照给。
         gate = self._budget_stop()
         if gate is not None:
             return gate
 
-        # ③ 覆盖判定（逐要点）。模型调用失败即整单 50003。
-        verdicts, proposed = await self._judge()
+        # ③ 覆盖判定（逐要点 + 桥接事实抽取）。模型调用失败即整单 50003。
+        verdicts, proposed = await self._judge(round_no=2)
         self.coverage = list(verdicts)
         self._judged = True
         if not self._gap_verdicts():
             return StopReason.EVIDENCE_COMPLETE
 
-        # ④ 定向补证：只对没有支撑的要点补检索。
+        # ④ 迭代定向补证与多跳桥接循环（最多 max_followup_rounds 轮，默认 2 轮支持 2~3 跳链）。
         if self.limits.max_followup_rounds <= 0:
             return StopReason.MAX_ROUNDS
-        targeted = self._targeted_followup(proposed)
-        fresh = self._fresh(targeted)[: self.limits.max_followup_queries]
-        if not fresh:
-            return StopReason.DUPLICATE_QUERY
 
-        # 阶段间检查（补证前）。
-        gate = self._budget_stop()
-        if gate is not None:
-            return gate
+        for hop in range(self.limits.max_followup_rounds):
+            next_round = hop + 2
+            targeted = self._targeted_followup(proposed, round_no=next_round)
+            fresh = self._fresh(targeted)[: self.limits.max_followup_queries]
+            if not fresh:
+                return StopReason.DUPLICATE_QUERY
 
-        # 补证（≤1 轮）。捞到了材料 = max_rounds，白跑一趟 = no_new_evidence。
-        added = await self._parallel(fresh, followup=True)
-        self._settle_after_followup(fresh, added)
-        if not sum(added):
-            # 一条新材料都没有：被补的要点仍是 ``none``（真缺口），没有可复查的对象。
-            return StopReason.NO_NEW_EVIDENCE
+            # 阶段间检查（补证前）。
+            gate = self._budget_stop()
+            if gate is not None:
+                return gate
 
-        # ⑤ 复查：材料到了，但**还没有人回答过**「它支撑这些要点吗」。不复查就等于把
-        # ``unknown`` 交给一个看不见它的缺口闸（ADR-0029 实施备注第 4 条：文本级）。
-        gate = self._budget_stop()
-        if gate is not None:
-            return gate
-        await self._rejudge()
+            added = await self._parallel(fresh, followup=True, round_no=next_round)
+            self._settle_after_followup(fresh, added)
+            if not sum(added):
+                return StopReason.NO_NEW_EVIDENCE
+
+            # ⑤ 复查：补证捞回新材料后，重评全部未支撑要点（支持跨要点与下游桥接解锁）。
+            gate = self._budget_stop()
+            if gate is not None:
+                return gate
+            self._next_round_no = next_round + 1
+            self._next_proposed = []
+            await self._rejudge()
+            proposed = list(self._next_proposed)
+
+            if not self._gap_verdicts():
+                if self.followup_rounds < self.limits.max_followup_rounds:
+                    return StopReason.EVIDENCE_COMPLETE
+                return StopReason.MAX_ROUNDS
+
         return StopReason.MAX_ROUNDS
 
     # ── ① 规划 ──
@@ -878,7 +1174,7 @@ class _Run:
             raw = await self._call(
                 ResearchPlan,
                 _planner_system(self.limits),
-                build_planner_prompt(query=self.query),
+                build_planner_prompt(query=self.query, kb_context=self.kb_context),
             )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
             upstream = extract_upstream_error(exc)
@@ -901,7 +1197,7 @@ class _Run:
         ensure_search_intent(intent=intent, reason=reason)
 
         try:
-            points, queries = _coerce_plan(
+            route, points, queries = _coerce_plan(
                 raw,
                 max_points=self.limits.max_points,
                 max_first_round_queries=self.limits.max_first_round_queries,
@@ -915,23 +1211,20 @@ class _Run:
             )
             raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
 
+        self.route = route
         self.points = points
         self.queries.extend(queries)
 
-    # ── ② / ④ 并行检索 ──
+    # ── ② / ④ 并行检索（跨查询轮转 + 共识融合）──
 
-    async def _parallel(self, queries: Sequence[PlanQuery], *, followup: bool = False) -> list[int]:
-        """并行跑一批查询，返回**每条查询各自新增**的材料条数（与入参同序）。
-
-        ``asyncio.gather`` 的顺序与入参一致，合并也按这个顺序：同样的输入两次跑出同样的
-        材料顺序（``E`` 编号将来要稳定，ADR-0026 §2）。
-
-        为什么要按条分开记「新增几条」：补证之后要判「这一条补证有没有给那个缺口要点带回
-        材料」，而「这一轮共新增 3 条」说不出是哪一条查询带回来的。
-        """
+    async def _parallel(
+        self, queries: Sequence[PlanQuery], *, followup: bool = False, round_no: int = 1
+    ) -> list[int]:
+        """并行跑一批查询，按「轮转 + 跨流共识度 + 重排分」融合入材料池，返回各查询新增条数。"""
 
         batches = await asyncio.gather(*(self._search_one(item.query) for item in queries))
-        added = [self._merge(batch) for batch in batches]
+        added = self._merge_batches(batches, round_no=round_no)
+        self._latest_round = round_no
         if followup:
             self.followup_rounds += 1
             self.queries.extend(queries)
@@ -944,23 +1237,104 @@ class _Run:
         self.searches += 1
         return rows
 
-    def _merge(self, rows: Sequence[Mapping[str, Any]]) -> int:
-        """并入材料池：按节去重；没有身份的行不进材料（它没法被引用）。"""
+    def _merge_batches(
+        self, batches: Sequence[Sequence[Mapping[str, Any]]], *, round_no: int
+    ) -> list[int]:
+        """按「跨流共识度 → 重排分/排序分 → 流序号」在每个轮转名次层内排序并去重并入材料池。"""
 
-        added = 0
-        for row in rows:
-            key = material_key(row)
-            if not key or key in self._delivered:
-                continue
-            self._delivered.add(key)
-            self.materials.append(dict(row))
-            added += 1
+        added = [0 for _ in batches]
+        if not batches:
+            return added
+
+        # 预统计本轮各交付单元的跨流共识度与有效流序列
+        streams: list[list[tuple[str, Mapping[str, Any]]]] = []
+        consensus_count: dict[str, int] = {}
+        for batch in batches:
+            stream_rows: list[tuple[str, Mapping[str, Any]]] = []
+            seen_in_stream: set[str] = set()
+            for row in batch:
+                key = material_key(row)
+                if not key:
+                    continue
+                stream_rows.append((key, row))
+                if key not in seen_in_stream:
+                    seen_in_stream.add(key)
+                    consensus_count[key] = consensus_count.get(key, 0) + 1
+            streams.append(stream_rows)
+
+        cursors = [0 for _ in streams]
+        while True:
+            # 每条流各取下一条尚未交付的候选
+            round_candidates: dict[str, tuple[int, tuple[int, float], Mapping[str, Any]]] = {}
+            for stream_idx, entries in enumerate(streams):
+                cursor = cursors[stream_idx]
+                while cursor < len(entries):
+                    key, row = entries[cursor]
+                    cursor += 1
+                    if key in self._delivered:
+                        continue
+                    conf = _confidence_score(row)
+                    existing = round_candidates.get(key)
+                    if existing is None or conf > existing[1]:
+                        round_candidates[key] = (
+                            stream_idx if existing is None else existing[0],
+                            conf,
+                            row,
+                        )
+                    break
+                cursors[stream_idx] = cursor
+
+            if not round_candidates:
+                break
+
+            ranked = sorted(
+                round_candidates.items(),
+                key=lambda item: (
+                    -consensus_count.get(item[0], 1),
+                    -item[1][1][0],
+                    -item[1][1][1],
+                    item[1][0],
+                ),
+            )
+            for key, (stream_idx, _conf, row) in ranked:
+                if key in self._delivered:
+                    continue
+                self._delivered.add(key)
+                self.materials.append(dict(row))
+                self._material_rounds.append(round_no)
+                added[stream_idx] += 1
+
         return added
 
-    # ── ③ 覆盖判定 ──
+    # ── ③ 覆盖判定与多跳桥接控制器 ──
 
-    async def _judge(self) -> tuple[list[PointVerdict], list[PlanQuery]]:
-        """逐要点判定「材料里有没有直接读出它的事实」。
+    def _latest_round_material_indices(self) -> list[int]:
+        """最新一轮新捞回材料的 1-based 池序号（首轮无历史轮次时不额外重排）。"""
+
+        if self._latest_round <= 1 or len(self._material_rounds) != len(self.materials):
+            return []
+        return [
+            idx for idx, r in enumerate(self._material_rounds, start=1) if r == self._latest_round
+        ]
+
+    def _supported_material_indices(self) -> list[int]:
+        """已被历史判定确认为支撑证据的 1-based 池序号。"""
+
+        indices: list[int] = []
+        seen: set[int] = set()
+        for verdict in self.coverage:
+            if verdict.status != SUPPORT_SUPPORTED:
+                continue
+            for eid in verdict.evidence_ids:
+                if eid.startswith("E") and eid[1:].isdigit():
+                    idx = int(eid[1:])
+                    if 1 <= idx <= len(self.materials) and idx not in seen:
+                        seen.add(idx)
+                        indices.append(idx)
+        return indices
+
+    async def _judge(self, *, round_no: int = 2) -> tuple[list[PointVerdict], list[PlanQuery]]:
+        """逐要点判定「材料里有没有直接读出它的事实」，并产出定向补证查询。
 
         模型调用失败 → 整单 50003（第 13 步）：整份判定作废比采信半份预测好，
         而「半份结果 + 一条降级标记」会让调用方误以为这次真的判过。
@@ -970,13 +1344,20 @@ class _Run:
             raw = await self._call(
                 CoverageJudgement,
                 _judge_system(self.limits),
-                build_judge_prompt(query=self.query, points=self.points, materials=self.materials),
+                build_judge_prompt(
+                    query=self.query,
+                    points=self.points,
+                    materials=self.materials,
+                    prior_verdicts=self.coverage,
+                    latest_round_indices=self._latest_round_material_indices(),
+                    supported_indices=self._supported_material_indices(),
+                ),
             )
             verdicts = _coerce_coverage(raw, points=self.points, material_count=len(self.materials))
             queries = _bound_queries(
                 _coerce_judged_queries(raw),
                 points=self.points,
-                round_no=2,
+                round_no=round_no,
                 limit=self.limits.max_followup_queries,
             )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
@@ -999,92 +1380,182 @@ class _Run:
 
         return _gap_point_ids(self.coverage)
 
-    def _targeted_followup(self, proposed: Sequence[PlanQuery]) -> list[PlanQuery]:
-        """补证查询：只留**绑在缺口要点上**的，缺口没给查询的拿要点文本顶上（定向补证）。
+    def _is_point_unlocked(self, point: PlanPoint, supported_ids: set[str]) -> bool:
+        return all(dep in supported_ids for dep in point.depends_on)
 
-        两条规则各有理由：
-
-        * **只留缺口要点上的**。结论是唯一事实来源：模型把一条查询绑到已判为 ``supported``
-          的要点上时，那条查询丢掉（记一条 warning）——重跑一个已经有材料的要点，白花一次
-          检索与一次嵌入，而且会让「补证只补没有支撑的那一块」这句话在行为上不成立；
-        * **缺口要点必须有一条自己的查询**。模型想不出更好的说法时（它给的查询可能是空），
-          就拿要点本身当查询：要点就是一句为这个问题写的话，直接拿去检索是合理的。这条让
-          「每个缺口都定向补一次」不依赖模型的自觉，也不额外花模型调用。
-        """
+    def _targeted_followup(
+        self, proposed: Sequence[PlanQuery], *, round_no: int = 2
+    ) -> list[PlanQuery]:
+        """补证查询：只留绑在缺口要点上的，优先已解锁的下游依赖要点，缺查询的已解锁要点以要点文本兜底。"""
 
         gaps = self._gap_verdicts()
         gap_ids = set(gaps)
-        kept = [item for item in proposed if item.point_id in gap_ids]
-        if len(kept) != len(proposed):
+        supported_ids = {
+            item.point_id for item in self.coverage if item.status == SUPPORT_SUPPORTED
+        }
+        point_by_id = {point.point_id: point for point in self.points}
+
+        filtered = [
+            PlanQuery(point_id=item.point_id, query=item.query, round=round_no)
+            for item in proposed
+            if item.point_id in gap_ids
+        ]
+        if len(filtered) != len(proposed):
             logger.warning(
                 "research followup retargeted",
                 tenant=tenant_fingerprint(self.tenant_id),
-                dropped=len(proposed) - len(kept),
+                dropped=len(proposed) - len(filtered),
             )
+
+        # 已解锁要点优先于仍被上游阻塞的下游要点
+        unlocked_kept = [
+            item
+            for item in filtered
+            if self._is_point_unlocked(point_by_id[item.point_id], supported_ids)
+        ]
+        blocked_kept = [
+            item
+            for item in filtered
+            if not self._is_point_unlocked(point_by_id[item.point_id], supported_ids)
+        ]
+        kept = unlocked_kept + blocked_kept
 
         seen = {_normalize(item.query) for item in kept}
         queried = {item.point_id for item in kept}
-        texts = {point.point_id: point.text for point in self.points}
-        for point_id in gaps:
+        unlocked_gaps = [
+            pid for pid in gaps if self._is_point_unlocked(point_by_id[pid], supported_ids)
+        ]
+        fallback_targets = unlocked_gaps if unlocked_gaps else list(gaps)
+        for point_id in fallback_targets:
             if point_id in queried:
                 continue
-            key = _normalize(texts[point_id])
+            text = point_by_id[point_id].text
+            key = _normalize(text)
             if key in seen:
                 continue
             seen.add(key)
-            kept.append(PlanQuery(point_id=point_id, query=texts[point_id], round=2))
+            kept.append(PlanQuery(point_id=point_id, query=text, round=round_no))
         return kept
 
     def _settle_after_followup(self, queries: Sequence[PlanQuery], added: Sequence[int]) -> None:
-        """补证之后把缺口收成两种状态：仍然没有材料的（``none``）与材料到了的（``unknown``）。
+        """补证之后只要捞回任何新材料（``sum(added) > 0``），把全部 ``none`` 要点标记为 ``unknown`` 以供全量重判。
 
-        「材料到了」不等于「这个要点被支撑了」：所以这里**不**记 ``supported``（那是乐观，
-        ADR-0029 反对的正是这种乐观），也**不**记 ``none``（那会让缺口闸把一份其实有材料的
-        答案判死）。只有 ``unknown`` 说的是实话。
-
-        紧接着的 :meth:`_rejudge`（⑤ 复查）会把这些 ``unknown`` 送回判定——**补证没捞到任何
-        材料的那些要点仍是 ``none``，它们是真缺口，不复查。**
+        这样当某条补证或桥接查询顺带捞回关联要点的证据时，所有未支撑要点都有机会在复判中被救回，
+        不再被锁定在单条查询自身的 ``added > 0``（#269）；而若一条新材料都没捞到，所有缺口原样保持 ``none``。
         """
 
-        recovered = {item.point_id for item, count in zip(queries, added, strict=True) if count > 0}
+        if not sum(added):
+            return
         self.coverage = [
-            PointVerdict(item.point_id, SUPPORT_UNKNOWN, item.evidence_ids)
-            if item.status == SUPPORT_NONE and item.point_id in recovered
+            PointVerdict(
+                item.point_id,
+                SUPPORT_UNKNOWN,
+                item.evidence_ids,
+                item.extracted_fact,
+            )
+            if item.status == SUPPORT_NONE
             else item
             for item in self.coverage
         ]
 
     async def _rejudge(self) -> None:
-        """⑤ 复查：补证捞到材料之后，把「没有人再判过」的要点送回判定（#165 的结论）。
+        """⑤ 复查：补证捞到新材料后，将全部 ``unknown`` 要点送回覆盖判定与桥接控制器。
 
-        **为什么必须有这一步**：``unknown`` 两边都不落地——不进 ``gaps``（缺口闸不会为它
-        声明不足），也不代表有支撑（没人读过那条材料）。而缺口闸是**文本级**的
-        （ADR-0029 实施备注第 4 条），它看不见 ``unknown``。于是「材料到了但没判」等于
-        「这条材料既不算数也没人管」，生成步还拿着它照答。
-
-        实测依据：真实跑批里 3/8 题停在 ``max_rounds``——这个停止原因的定义就是「补证捞到了
-        新材料」，所以它们必然带至少一个 ``unknown`` 要点（37.5%）。
-
-        **只有 ``unknown`` 会被改判**：``supported`` 与 ``none`` 都保住原判。
-
-        * ``supported`` 不翻：材料只增不减，上一轮能从池子里读出它，这一轮池子更大，没有理由
-          读不出。反过来让第二轮有权推翻第一轮，等于给「同一份材料两次判定不一致」开口子。
-        * ``none`` 也不翻：这些要点**已经跑过定向补证**（它们就是补证的目标）。补证没带回材料，
-          含义是「查过，没有」；让一个新样本把它们改成 ``supported``，缺口就会**静默消失**，
-          而缺口闸正是靠 ``gaps`` 工作的。
-
-        这一步不改变停止原因——它回答的是「材料够不够支撑」，不是「为什么停」。
-        模型调用失败按第 13 步的规矩整单 50003，不再保持 ``unknown``。
+        合并仍保持对 ``supported`` 单调：已经 ``supported`` 的要点保住原判与桥接事实，
+        所有 ``unknown`` 要点落成新的 ``supported`` / ``none``，并缓存下一跳补证建议。
         """
 
         if not any(item.status == SUPPORT_UNKNOWN for item in self.coverage):
             return
-        judged = await self._judge()
-        second = {item.point_id: item for item in judged[0]}
-        self.coverage = [
-            second.get(item.point_id, item) if item.status == SUPPORT_UNKNOWN else item
-            for item in self.coverage
-        ]
+        verdicts, proposed = await self._judge(round_no=self._next_round_no)
+        self._next_proposed = proposed
+        second = {item.point_id: item for item in verdicts}
+        merged: list[PointVerdict] = []
+        for item in self.coverage:
+            if item.status == SUPPORT_UNKNOWN:
+                merged.append(second.get(item.point_id, item))
+            elif item.status == SUPPORT_SUPPORTED:
+                updated = second.get(item.point_id)
+                fact = item.extracted_fact or (
+                    updated.extracted_fact if updated is not None else None
+                )
+                merged.append(
+                    PointVerdict(
+                        point_id=item.point_id,
+                        status=item.status,
+                        evidence_ids=item.evidence_ids,
+                        extracted_fact=fact,
+                    )
+                )
+            else:
+                merged.append(item)
+        self.coverage = merged
+
+    def _compact_materials_by_support(self) -> None:
+        """支撑优先材料重排（Tier 1 → Tier 2），并同步重映射 ``coverage[].evidence_ids``。
+
+        * Tier 1：被覆盖判定确认为 ``supported`` 的核心证据（按要点顺序 ``A1..Ak``，要点内按重排/排序分降序）；
+        * Tier 2：其余材料按融合原序跟随。
+        重排发生在 Finalizer 之前，使交付材料、``coverage`` 与引用块共用同一套 ``E1..En`` 编号。
+        """
+
+        tier1_indices: list[int] = []
+        tier1_seen: set[int] = set()
+        for verdict in self.coverage:
+            if verdict.status != SUPPORT_SUPPORTED:
+                continue
+            point_indices: list[int] = []
+            for eid in verdict.evidence_ids:
+                if eid.startswith("E") and eid[1:].isdigit():
+                    old_idx = int(eid[1:]) - 1
+                    if 0 <= old_idx < len(self.materials) and old_idx not in tier1_seen:
+                        point_indices.append(old_idx)
+            point_indices.sort(
+                key=lambda i: (
+                    -_confidence_score(self.materials[i])[0],
+                    -_confidence_score(self.materials[i])[1],
+                    i,
+                )
+            )
+            for old_idx in point_indices:
+                tier1_seen.add(old_idx)
+                tier1_indices.append(old_idx)
+
+        tier2_indices = [idx for idx in range(len(self.materials)) if idx not in tier1_seen]
+        new_order = tier1_indices + tier2_indices
+        self._tier1_count = len(tier1_indices)
+
+        if new_order == list(range(len(self.materials))):
+            return
+
+        self.materials = [self.materials[idx] for idx in new_order]
+        if len(self._material_rounds) == len(new_order):
+            self._material_rounds = [self._material_rounds[idx] for idx in new_order]
+
+        old_to_new_1based = {old_idx + 1: new_pos + 1 for new_pos, old_idx in enumerate(new_order)}
+        remapped: list[PointVerdict] = []
+        for verdict in self.coverage:
+            if not verdict.evidence_ids:
+                remapped.append(verdict)
+                continue
+            new_orders = sorted(
+                {
+                    old_to_new_1based[int(eid[1:])]
+                    for eid in verdict.evidence_ids
+                    if eid.startswith("E")
+                    and eid[1:].isdigit()
+                    and int(eid[1:]) in old_to_new_1based
+                }
+            )
+            remapped.append(
+                PointVerdict(
+                    point_id=verdict.point_id,
+                    status=verdict.status,
+                    evidence_ids=tuple(evidence_id(order) for order in new_orders),
+                    extracted_fact=verdict.extracted_fact,
+                )
+            )
+        self.coverage = remapped
 
     def _fresh(self, queries: Sequence[PlanQuery]) -> list[PlanQuery]:
         """去掉已经跑过的查询（首轮 + 已发生的补证），一条都不重跑。"""
@@ -1120,7 +1591,10 @@ class _Run:
 
         uncovered = self._uncovered_texts()
         prompt = build_finalizer_prompt(
-            query=self.query, materials=self.materials, uncovered=uncovered
+            query=self.query,
+            materials=self.materials,
+            uncovered=uncovered,
+            priority_count=self._tier1_count,
         )
         try:
             result = await self._answer_blocks(prompt, uncovered=uncovered)
@@ -1199,13 +1673,7 @@ class _Run:
             provider.chat_structured(AnswerOut, system=FINALIZER_SYSTEM, user=prompt),
             timeout=FINALIZER_TIMEOUT_SECONDS,
         )
-        try:
-            return finalize_answer(raw, materials=self.materials, uncovered=uncovered)
-        except AnswerRejected as exc:
-            if exc.reason in _STRUCTURAL_REJECTIONS:
-                # 结构不对 = 这一次没答出来（模型可能返回了别的东西）：值一次换模型重问。
-                raise _AttemptFailed(exc.reason) from exc
-            raise
+        return finalize_answer(raw, materials=self.materials, uncovered=uncovered)
 
     # ── 阶段间检查 ──
 
@@ -1313,6 +1781,7 @@ async def run_research(
     sub_search_degraded: Sequence[str] = (),
     clock: Clock | None = None,
     limits: ResearchLimits | None = None,
+    kb_context: str | None = None,
 ) -> ResearchOutcome:
     """跑一次「规划 → 并行检索 → 覆盖判定 → 定向补证 → 生成引用块」。
 
@@ -1334,18 +1803,24 @@ async def run_research(
         sub_search_degraded=sub_search_degraded,
         clock=clock or time.monotonic,
         limits=limits,
+        kb_context=kb_context,
     )
     return await run.execute()
 
 
 __all__ = [
     "CoverageJudgement",
+    "MAX_DECIDER_ITEM_CHARS",
     "MAX_DECIDER_MATERIAL_CHARS",
     "PlanPoint",
+    "PlanPointIn",
     "PlanQuery",
     "PlannedQuery",
     "PointSupportOut",
     "PointVerdict",
+    "ROUTE_DIRECT",
+    "ROUTE_MULTIHOP",
+    "ROUTE_PARALLEL",
     "ResearchOutcome",
     "ResearchPlan",
     "SUPPORT_NONE",

@@ -129,3 +129,12 @@ ADR-0001 写的是一条硬边界：中台对外的唯一业务动作是 `/rag/r
 ## 第 13 步修订（ADR-0032）
 
 Research 的模型调用失败改为整单 `50003`（客户重试），不再「失败即降级」；强模型兜底字段与两条固定串删除，单一 `default` 角色。引用块四条硬校验与 `answer=null` 行为不变。本 ADR「自检」第 3 条中「生成失败 → answer=null + 材料」的语义仅限于**硬校验不过**，模型调用失败不再走这条路径。
+
+## 后续修订（#267 / #269，2026-12-01）：受控 Research v2 预算上限、支撑优先编号与合成器校准
+
+在严守「只生成引用块、四条硬校验、缺口闸、外层单一归属索引与三本账记账」核心边界的前提下，对受控 Research 作四项演进：
+
+1. **密钥配置分级预算与全局硬封顶**：六项预算参数（`max_points` / `max_first_round_queries` / `max_followup_rounds` / `max_followup_queries` / `max_model_calls` / `stage_budget_seconds`）移入 `KeyPolicy` 独立可调，同时受代码硬编码的全局合法区间 `[MIN, MAX]` 封顶，默认 `ResearchLimits(5, 4, 2, 2, 5, 90)`，运行时于 `metadata.tenant_policy.research_limits` 透明回显。
+2. **支撑优先材料重排（Tier 1 → Tier 2）与 `E1..En` 同步编号**：进入 Finalizer 前将已确认支撑各要点的核心证据按要点顺序与重排分排入 Tier 1，其余候选按融合顺序排入 Tier 2，并同步重映射 `coverage.points[].evidence_ids`，使交付材料、覆盖判定与引用块共用同一套稳定 `E1..En` 下标。
+3. **引用块合成器校准**：Finalizer 材料上下文预算由 12,000 字符提升至 22,000 字符（优先完整保住 Tier 1 核心证据，其余候选按 2,000 字弹性截断），单块文本上限放宽至 200 字以支持多条件对比与数值推导；跨文档冲突裁决校验精准收窄至明确对文档/来源/版本单边定夺的措辞（如「以《某文档》为准」「应以…为准」「更权威」「建议采信」），消除对正常业务原文（如「以银行实际到账时间为准」）的误杀。
+4. **结构拒答收敛**：清除第 13 步残留的 `_AttemptFailed` 内部异常路径，Finalizer 返回空块或畸形结构时一律走 `AnswerRejected` → `answer = null` + 完整材料与 `coverage.gaps`，不再误翻为 `50003`。

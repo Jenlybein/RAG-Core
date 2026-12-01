@@ -116,5 +116,13 @@
 3. **收紧同主题单文档直查门禁**：同一主题/政策/故障下的紧邻追问（如时限+费用、根因+处置）优先走 `action="direct"` + 可选 `rewritten_query`，将单文档误拆率由 64% 压降至 12%–20%。
 4. **前后关联题保住前置锚点并避免同域碎拆**：前后关联/条件触发型提问保留 1 条定位前置事件/前提条款的子查询，并将同一目标规范内的多条追问合并为 1 条高信噪比子查询。
 
+## 后续修订（#267 / #269，2026-12-01）：`/rag/research` 有界证据图谱状态机与密钥配置独立预算
+
+在不改变四条端点边界、请求体形状（`kb_ids + query`）、六种 `stop_reason` 词表与外层单一归属索引 / 三本计量账按实记账纪律的前提下，升级 `/rag/research`（HTTP 与 MCP `rag_research` 共同入口）：
+
+1. **`KeyPolicy` 受控 Research 独立预算 + 全局硬上限**：新增 `research_max_points`（默认 5，1~6）、`research_max_first_round_queries`（默认 4，1~5）、`research_max_followup_rounds`（默认 2，0~3）、`research_max_followup_queries`（默认 2，1~4）、`research_max_model_calls`（默认 5，2~7）与 `research_stage_budget_seconds`（默认 90，15~180），经配置期 `20015` 自洽校验与运行时硬上限夹紧后传入状态机并在 `metadata.tenant_policy.research_limits` 回显。
+2. **有界证据图谱与 `direct` 快路径**：支持 `direct`（2 次 LLM 调用）/ `parallel` / `multihop`（基于 `depends_on` 与 `extracted_fact` 的 2~3 跳桥接补证），复用法定并发读锁 `_LockedAsyncSession`、`(section_id, section_part)` 跨段去重、轮转共识融合、22,000 字优先级配额渲染与 Tier 1 → Tier 2 支撑优先重排。
+3. **无 `KeyContext` 评测组合根**：`research_gate.research_retrieve(..., write_trace=False)` 复用同一份可见性校验、中性 `kb_context`、共享读锁与状态机，供统一阶段阶梯评测（Stage 7）旁路调用且不污染业务归属索引。
+
 
 

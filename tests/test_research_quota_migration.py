@@ -116,8 +116,8 @@ def test_the_research_quota_migration_sits_on_top_of_the_single_head() -> None:
     # 第六步的回收索引（``add_chunk_document_generation_index``），再接归属索引改记篇级代 +
     # 缺代计数列（``usage_events_index_generations``），最后是库级索引版本整层退场的
     # 删表 + 删两列（``drop_index_version_layer``）——当前链尾。
-    assert heads == [_revision_of(_migration_path("add_key_policy_decompose_params"))], (
-        f"链尾应当是 #244 key_policies 分解参数迁移，实际 {heads}"
+    assert heads == [_revision_of(_migration_path("add_key_policy_research_limits"))], (
+        f"链尾应当是 #267 key_policies 受控 Research 预算参数迁移，实际 {heads}"
     )
 
 
