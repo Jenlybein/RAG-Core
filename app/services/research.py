@@ -84,6 +84,7 @@ import structlog
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.services.query_intent import (
     INTENT_NO_CONTENT,
     INTENT_SEARCH,
@@ -880,13 +881,18 @@ class _Run:
                 build_planner_prompt(query=self.query),
             )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research planning model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="plan",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
 
         # 意图判定**先于**计划校验，且在两段 ``try`` 之间：判成 ``no_content`` 时计划本来
         # 就是空的（模型按提示词留空点与查询），先校验会把它当成「一份没法执行的计划」翻成
@@ -974,13 +980,18 @@ class _Run:
                 limit=self.limits.max_followup_queries,
             )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research coverage judgement model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="judge",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
         return verdicts, queries
 
     def _gap_verdicts(self) -> tuple[str, ...]:
@@ -1125,13 +1136,18 @@ class _Run:
             )
             return
         except Exception as exc:  # noqa: BLE001 - 模型调用失败：整单 50003，客户重试
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="finalize",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
 
         self._accept(result)
 

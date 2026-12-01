@@ -27,6 +27,7 @@ import httpx
 import pytest
 
 from app.core import http_clients
+from app.core.exceptions import AppError, ErrorCode
 from app.providers.rerank.qwen import (
     INSTRUCT,
     MAX_DOCUMENTS,
@@ -253,12 +254,20 @@ def test_no_candidates_means_no_remote_call() -> None:
 
 
 def test_a_non_2xx_response_is_an_error() -> None:
-    """非 2xx 一律抛出：降级由编排层决定，Provider 不假装自己排过序。"""
+    """非 2xx 一律抛出带脱敏归因的 RERANK_FAILED：降级由编排层决定，Provider 不假装自己排过序。"""
 
     recorder = _Recorder(lambda _request: httpx.Response(429, json={"message": "busy"}))
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(AppError) as excinfo:
         asyncio.run(_provider(recorder).rerank(query="q", chunks=[_chunk("c1")], top_n=1))
+
+    err = excinfo.value
+    assert err.code == ErrorCode.RERANK_FAILED
+    assert isinstance(err.__cause__, httpx.HTTPStatusError)
+    assert err.data["upstream"]["provider"] == "qwen3"
+    assert err.data["upstream"]["capability"] == "rerank"
+    assert err.data["upstream"]["status_code"] == 429
+    assert err.data["upstream"]["retryable"] is True
 
 
 @pytest.mark.parametrize(
@@ -288,7 +297,7 @@ def test_a_malformed_response_is_an_error(response: httpx.Response) -> None:
 
 
 def test_a_slow_endpoint_times_out() -> None:
-    """超时是失败的一种：``RERANK_TIMEOUT_SECONDS`` 真的兜住了慢调用。"""
+    """超时是可重试失败：``RERANK_TIMEOUT_SECONDS`` 兜住慢调用并附带脱敏归因。"""
 
     async def _slow(_request: httpx.Request) -> httpx.Response:
         await asyncio.sleep(0.5)
@@ -296,12 +305,117 @@ def test_a_slow_endpoint_times_out() -> None:
 
     recorder = _Recorder(_slow)
 
-    with pytest.raises(TimeoutError):
+    with pytest.raises(AppError) as excinfo:
         asyncio.run(
             _provider(recorder, timeout_seconds=0.01).rerank(
                 query="q", chunks=[_chunk("c1")], top_n=1
             )
         )
+
+    err = excinfo.value
+    assert err.code == ErrorCode.RERANK_FAILED
+    assert isinstance(err.__cause__, TimeoutError)
+    assert err.data["upstream"]["provider"] == "qwen3"
+    assert err.data["upstream"]["capability"] == "rerank"
+    assert err.data["upstream"]["retryable"] is True
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "expected_code"),
+    [
+        (
+            403,
+            {
+                "code": "Arrearage",
+                "message": "Account in arrears. key=sk-rerank-secret-555 query=机密重排问题 chunk=机密重排切片",
+            },
+            "Arrearage",
+        ),
+        (
+            401,
+            {
+                "error": {
+                    "code": "InvalidApiKey",
+                    "message": "Invalid key sk-rerank-secret-555",
+                }
+            },
+            "InvalidApiKey",
+        ),
+    ],
+)
+def test_dashscope_rerank_billing_and_auth_errors_attach_non_retryable_attribution(
+    status_code: int,
+    payload: dict[str, Any],
+    expected_code: str,
+) -> None:
+    """DashScope 重排 403 欠费与 401 鉴权失败均归因为 dashscope/rerank/retryable=False 且不泄露敏感值。"""
+
+    recorder = _Recorder(lambda _request: httpx.Response(status_code, json=payload))
+    provider = _provider(
+        recorder,
+        base_url="https://ws-xyz.cn-beijing.maas.aliyuncs.com/compatible-api/v1",
+        api_key="sk-rerank-secret-555",
+    )
+
+    with pytest.raises(AppError) as excinfo:
+        asyncio.run(
+            provider.rerank(
+                query="机密重排问题",
+                chunks=[_chunk("c1", content="机密重排切片")],
+                top_n=1,
+            )
+        )
+
+    err = excinfo.value
+    assert err.code == ErrorCode.RERANK_FAILED
+    upstream = err.data["upstream"]
+    assert upstream["provider"] == "dashscope"
+    assert upstream["capability"] == "rerank"
+    assert upstream["status_code"] == status_code
+    assert upstream["upstream_code"] == expected_code
+    assert upstream["retryable"] is False
+    serialized = f"{err.msg} {err.data}"
+    for secret in ("sk-rerank-secret-555", "机密重排问题", "机密重排切片"):
+        assert secret not in serialized
+
+
+def test_llm_rerank_provider_preserves_upstream_attribution_as_rerank_capability() -> None:
+    """LLM 重排捕获底层 Ark 欠费 AppError 时保留归因并标注 capability=rerank。"""
+
+    from app.providers.llm.base import LLMProvider
+    from app.providers.rerank.llm import LLMRerankProvider
+
+    class _ArkBillingFailLLM(LLMProvider):
+        async def chat_structured(self, schema: Any, *, system: str, user: str) -> Any:
+            raise AppError(
+                ErrorCode.LLM_FAILED,
+                "上游模型调用失败",
+                data={
+                    "upstream": {
+                        "provider": "ark",
+                        "capability": "llm",
+                        "status_code": 403,
+                        "upstream_code": "AccountOverdueError",
+                        "retryable": False,
+                        "category": "billing",
+                    }
+                },
+            )
+
+        async def chat_json(self, *, system: str, user: str) -> dict:  # pragma: no cover
+            raise AssertionError("unused")
+
+    provider = LLMRerankProvider(llm=_ArkBillingFailLLM())
+    with pytest.raises(AppError) as excinfo:
+        asyncio.run(provider.rerank(query="q", chunks=[_chunk("c1")], top_n=1))
+
+    err = excinfo.value
+    assert err.code == ErrorCode.LLM_FAILED
+    assert err.data["upstream"]["provider"] == "ark"
+    assert err.data["upstream"]["capability"] == "rerank"
+    assert err.data["upstream"]["status_code"] == 403
+    assert err.data["upstream"]["upstream_code"] == "AccountOverdueError"
+    assert err.data["upstream"]["retryable"] is False
 
 
 # ─────────────────────────────────────────────── 客户端注入与身份

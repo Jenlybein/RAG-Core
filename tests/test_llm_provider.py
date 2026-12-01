@@ -615,3 +615,127 @@ async def test_building_provider_switches_framework_telemetry_off(
     await get_llm_provider()
 
     assert os.environ["LANGCHAIN_TRACING_V2"] == "false"
+
+
+# ─────────────────────────── 上游供应商账务/鉴权报错归因（Ticket #265）
+
+
+class _FailingFakeChatModel(FakeListChatModel):
+    """在 ainvoke / with_structured_output 阶段抛出预置上游异常的离线替身。"""
+
+    error: Exception
+
+    def bind_tools(self, tools, *, tool_choice=None, **kwargs):  # type: ignore[no-untyped-def]
+        err = self.error
+
+        def _raise(_input: object) -> object:
+            raise err
+
+        return RunnableLambda(_raise)
+
+    async def ainvoke(self, input, config=None, **kwargs):  # type: ignore[no-untyped-def]
+        raise self.error
+
+
+@pytest.mark.asyncio
+async def test_ark_llm_account_overdue_attaches_sanitized_attribution_without_leaking_secrets() -> (
+    None
+):
+    """Ark 403 AccountOverdueError 在 chat_structured 与 chat_json 均附带脱敏归因且不泄露敏感值。"""
+
+    import httpx
+    import openai
+
+    request = httpx.Request("POST", "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
+    body = {
+        "error": {
+            "code": "AccountOverdueError",
+            "message": "Account overdue. key=sk-ark-secret-777 query=机密原问句 chunk=机密切片正文",
+        }
+    }
+    response = httpx.Response(403, json=body, request=request)
+    upstream_exc = openai.PermissionDeniedError(
+        message=f"Error code: 403 - {body}",
+        response=response,
+        body=body,
+    )
+    fake = _FailingFakeChatModel(responses=["unused"], error=upstream_exc)
+    provider = LangChainLLMProvider(
+        chat_model=fake,
+        model_name="doubao-seed-1-6",
+        provider_name="ark",
+    )
+
+    for call in (
+        provider.chat_structured(_RewriteResult, system="s", user="机密原问句"),
+        provider.chat_json(system="s", user="机密原问句"),
+    ):
+        with pytest.raises(AppError) as excinfo:
+            await call
+        err = excinfo.value
+        assert err.code == ErrorCode.LLM_FAILED
+        assert isinstance(err.data, dict)
+        upstream = err.data["upstream"]
+        assert upstream["provider"] == "ark"
+        assert upstream["capability"] == "llm"
+        assert upstream["status_code"] == 403
+        assert upstream["upstream_code"] == "AccountOverdueError"
+        assert upstream["retryable"] is False
+        serialized = f"{err.msg} {err.data}"
+        for secret in ("sk-ark-secret-777", "机密原问句", "机密切片正文"):
+            assert secret not in serialized
+
+
+@pytest.mark.asyncio
+async def test_factory_injects_dashscope_and_ark_provider_identities_and_transient_retryable(
+    isolated_settings: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """工厂按供应商/端点 URL 注入真实 provider 名，可分辨 DashScope 与 Ark，且瞬态错为 retryable=True。"""
+
+    import httpx
+    import openai
+
+    request = httpx.Request(
+        "POST", "https://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+    )
+    auth_body = {"error": {"code": "InvalidApiKey", "message": "bad key"}}
+    auth_exc = openai.AuthenticationError(
+        message="Error code: 401 - InvalidApiKey",
+        response=httpx.Response(401, json=auth_body, request=request),
+        body=auth_body,
+    )
+    rate_body = {"error": {"code": "RateLimitError", "message": "too many requests"}}
+    rate_exc = openai.RateLimitError(
+        message="Error code: 429 - RateLimitError",
+        response=httpx.Response(429, json=rate_body, request=request),
+        body=rate_body,
+    )
+
+    next_exc: list[Exception] = [auth_exc]
+
+    def _fake_init(_model_name: str, **_kwargs: object) -> FakeListChatModel:
+        return _FailingFakeChatModel(responses=["unused"], error=next_exc[0])
+
+    monkeypatch.setattr("app.providers.llm._init_chat_model", _fake_init)
+    isolated_settings.setattr(settings, "LLM_PROVIDER", "qwen")
+    isolated_settings.setattr(settings, "QWEN_API_KEY", "sk-dashscope-test")
+    isolated_settings.setattr(
+        settings, "LLM_BASE_URL", "https://ws-123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+    )
+
+    provider = await get_llm_provider()
+    with pytest.raises(AppError) as auth_caught:
+        await provider.chat_structured(_RewriteResult, system="s", user="u")
+    assert auth_caught.value.data["upstream"]["provider"] == "dashscope"
+    assert auth_caught.value.data["upstream"]["capability"] == "llm"
+    assert auth_caught.value.data["upstream"]["status_code"] == 401
+    assert auth_caught.value.data["upstream"]["upstream_code"] == "InvalidApiKey"
+    assert auth_caught.value.data["upstream"]["retryable"] is False
+
+    next_exc[0] = rate_exc
+    with pytest.raises(AppError) as rate_caught:
+        await provider.chat_structured(_RewriteResult, system="s", user="u")
+    assert rate_caught.value.data["upstream"]["provider"] == "dashscope"
+    assert rate_caught.value.data["upstream"]["status_code"] == 429
+    assert rate_caught.value.data["upstream"]["retryable"] is True

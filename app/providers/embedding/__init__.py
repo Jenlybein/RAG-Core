@@ -69,6 +69,7 @@ def get_embedding_provider() -> EmbeddingProvider:
                 embeddings_factory=_build_openai_embeddings,
                 batch_size=settings.EMBEDDING_BATCH_SIZE,
                 dimensions=settings.EMBEDDING_DIMENSIONS,
+                base_url=settings.MODEL_BASE_URL,
             )
             _PROVIDER_CACHE[key] = provider
         return provider

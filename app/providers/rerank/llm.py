@@ -29,8 +29,15 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from app.core.exceptions import AppError
 from app.providers.llm.base import LLMProvider
 from app.providers.rerank.base import RerankProvider
+from app.providers.upstream_errors import (
+    CAPABILITY_RERANK,
+    classify_upstream_error,
+    extract_upstream_error,
+    upstream_error_data,
+)
 
 # 契约字段的唯一填充点在 ``app/utils``：它不依赖 app 内任何其它层，因此 Provider
 # 可以放心 import——Provider 仍然只认识自己的 ABC 与这个纯函数，不认识任何业务层。
@@ -149,14 +156,29 @@ class LLMRerankProvider(RerankProvider):
         # 「送几条给模型」，不是「回几条」。
         limit = top_n
 
-        raw = await asyncio.wait_for(
-            self._llm.chat_structured(
-                RerankRanking,
-                system=_SYSTEM_PROMPT,
-                user=_build_user_prompt(query, candidates, self._chunk_max_chars),
-            ),
-            timeout=self._timeout_seconds,
-        )
+        try:
+            raw = await asyncio.wait_for(
+                self._llm.chat_structured(
+                    RerankRanking,
+                    system=_SYSTEM_PROMPT,
+                    user=_build_user_prompt(query, candidates, self._chunk_max_chars),
+                ),
+                timeout=self._timeout_seconds,
+            )
+        except AppError as exc:
+            existing = extract_upstream_error(exc)
+            if existing is not None:
+                rerank_info = classify_upstream_error(
+                    exc,
+                    provider=existing.provider,
+                    capability=CAPABILITY_RERANK,
+                )
+                raise AppError(
+                    exc.code,
+                    exc.msg,
+                    data=upstream_error_data(rerank_info),
+                ) from exc
+            raise
         ranking = _as_ranking(raw)
         if not ranking.ranking:
             raise ValueError("重排模型没有返回任何排序")
