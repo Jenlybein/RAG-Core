@@ -894,7 +894,12 @@ def render_run_report(run: Any) -> str:
             f"{format_metric(degraded_rate)} |"
         )
 
-    from app.eval.runner import render_delivered_comparison_section, render_slice_matrix_section
+    from app.eval.runner import (
+        render_delivered_comparison_section,
+        render_intent_gate_section,
+        render_slice_matrix_section,
+        render_trap_report_section,
+    )
 
     slice_pairs = [
         (str(detail.get("stage") or "stage1"), (detail.get("summary") or {}).get("by_slice") or {})
@@ -905,6 +910,34 @@ def render_run_report(run: Any) -> str:
     if slice_pairs:
         lines.append("")
         lines.extend(render_slice_matrix_section(slice_pairs, k=k))
+
+    trap_lines = render_trap_report_section(
+        [
+            (
+                str(detail.get("stage") or "stage1"),
+                (detail.get("summary") or {}).get("trap_report") or {},
+            )
+            for detail in details
+        ]
+    )
+    if trap_lines:
+        lines.append("")
+        lines.extend(trap_lines)
+
+    gate_lines = render_intent_gate_section(
+        [
+            (
+                str(detail.get("stage") or "stage1"),
+                (detail.get("summary") or {}).get("intent_gate_report")
+                or (detail.get("operational") or {}).get("intent_gate_report")
+                or {},
+            )
+            for detail in details
+        ]
+    )
+    if gate_lines:
+        lines.append("")
+        lines.extend(gate_lines)
 
     for detail in details:
         dm = detail.get("delivered_metrics")

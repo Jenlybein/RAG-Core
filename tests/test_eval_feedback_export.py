@@ -106,3 +106,76 @@ async def test_export_low_score_feedback_draft_filters_and_dedups() -> None:
         ],
     }
     assert validate_dataset(annotated, corpus).ok is True
+
+
+@pytest.mark.asyncio
+async def test_feedback_export_draft_with_slices_validates_against_multiformat_corpus(
+    tmp_path,
+) -> None:
+    """低分反馈导出的草稿（含 slice 字段）补全标注后可同时通过多格式多数据集语料校验。"""
+    from app.eval.dataset import load_corpus, validate_dataset
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        {
+            "log_id": "log-10",
+            "score": 1,
+            "created_at": now - timedelta(days=1),
+            "tenant_id": "t1",
+            "trace_id": "tr-10",
+            "kb_ids": ["kb-hard"],
+        },
+        {
+            "log_id": "log-11",
+            "score": 2,
+            "created_at": now - timedelta(days=1),
+            "tenant_id": "t1",
+            "trace_id": "tr-11",
+            "kb_ids": ["kb-hard"],
+        },
+    ]
+    queries = {
+        "tr-10": "旧型号故障码与现行替换方案分别是什么？",
+        "tr-11": "哈哈哈在吗！！！",
+    }
+    draft = await export_low_score_feedback_draft(
+        _FakeAsyncDB(rows),
+        max_score=2,
+        days=7,
+        limit=20,
+        query_of=lambda tid: queries[tid],
+    )
+    assert len(draft["questions"]) == 2
+    assert all("slice" in q for q in draft["questions"])
+
+    corpus_dir = tmp_path / "hard_corpus"
+    corpus_dir.mkdir()
+    (corpus_dir / "spec.html").write_text(
+        "<html><body><h1>故障码手册</h1><p>E-404 现行替换方案为升级固件至 v4.2。</p></body></html>",
+        encoding="utf-8",
+    )
+    corpus = load_corpus(corpus_dir)
+
+    annotated = {
+        "k": draft["k"],
+        "questions": [
+            {
+                **draft["questions"][0],
+                "type": "sequential_multihop",
+                "slice": "sequential_multihop",
+                "relevant": [
+                    {"document": "spec", "start": 0, "end": len(corpus["spec"])},
+                ],
+            },
+            {
+                **draft["questions"][1],
+                "type": "no_content",
+                "slice": "negative_guard",
+                "relevant": [],
+            },
+        ],
+    }
+    report = validate_dataset(annotated, corpus)
+    assert report.ok is True
+    assert report.stats["answerable"] == 1
+    assert report.stats["excluded"] == {"no_content": 1}

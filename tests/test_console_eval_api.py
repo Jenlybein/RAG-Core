@@ -678,3 +678,322 @@ async def test_sync_builtin_golden_dataset_explicitly_updates_stale_row(
     assert synced.question_count == expected_count
     assert synced.description == f"仓库内置黄金评测集（{expected_count} 题，跨粒度区间重叠判据）"
     assert synced.corpus_hash != "stalehash000"
+
+
+def test_admin_get_datasets_is_strictly_read_only_and_sync_endpoint_persists_multi_builtin(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /datasets 严格只读不写库（ADR-0024），按注册表暴露就绪内置集；POST /datasets/sync 显式同步落库并按 dataset_id 路由。"""
+    import json
+    from pathlib import Path
+
+    import app.eval.registry as reg_mod
+    from app.eval.registry import BuiltinDatasetSpec
+
+    client, db, dispatched = console_env
+
+    # 未登录与非管理员调用 sync 端点 -> 20010 / 20011
+    assert client.post("/console/eval/datasets/sync").json()["code"] == 20010
+    _login(client, "tenant-user", "UserPass123!")
+    assert client.post("/console/eval/datasets/sync").json()["code"] == 20011
+
+    _login(client, "admin", "AdminPass123!")
+
+    # 构造已就绪的 hard-distractor-v1 临时资产并注入只读注册表
+    hard_corpus = tmp_path / "corpus_hard"
+    hard_corpus.mkdir()
+    doc_text = "# 产品规格\n\n## 新版条款\n\n保修期 36 个月。\n"
+    (hard_corpus / "spec_v2.md").write_text(doc_text, encoding="utf-8")
+    hard_questions = tmp_path / "questions_hard.json"
+    hard_questions.write_text(
+        json.dumps(
+            {
+                "k": 5,
+                "questions": [
+                    {
+                        "id": "hq1",
+                        "type": "sequential_multihop",
+                        "slice": "sequential_multihop",
+                        "query": "新版保修期多久？",
+                        "relevant": [{"document": "spec_v2", "start": 0, "end": len(doc_text)}],
+                    },
+                    {
+                        "id": "hq2",
+                        "type": "no_content",
+                        "slice": "negative_guard",
+                        "query": "你好啊",
+                        "relevant": [],
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    golden_spec = reg_mod.BUILTIN_DATASETS["golden-v1"]
+    hard_spec = BuiltinDatasetSpec(
+        dataset_id="hard-distractor-v1",
+        name="高干扰多格式评测集 (hard-distractor-v1)",
+        version="v1",
+        corpus_dir=Path(hard_corpus),
+        questions_path=Path(hard_questions),
+        kb_name="企业综合产品、制度与技术运维知识库",
+        kb_description="中性企业知识库描述",
+        description_template="仓库内置高干扰多格式评测集（{question_count} 题，跨粒度区间重叠与对抗拦截判据）",
+        suite_r_cases_path=Path(tmp_path / "suite_r_hard.json"),
+    )
+    monkeypatch.setattr(
+        reg_mod,
+        "BUILTIN_DATASETS",
+        {"golden-v1": golden_spec, "hard-distractor-v1": hard_spec},
+    )
+
+    # 1) 空库 GET /datasets：同时返回两个已就绪内置集，且严格零写库（ADR-0024）
+    ds_resp = client.get("/console/eval/datasets").json()
+    assert ds_resp["code"] == 0
+    ids = {item["id"] for item in ds_resp["data"]["items"]}
+    assert {"golden-v1", "hard-distractor-v1"}.issubset(ids)
+    assert db._rows[EvalDataset] == [], "GET /console/eval/datasets 必须严格只读，不得写库"
+
+    # 2) POST /datasets/sync：显式同步落库
+    sync_resp = client.post("/console/eval/datasets/sync").json()
+    assert sync_resp["code"] == 0
+    assert sync_resp["data"]["synced_count"] == 2
+    assert {row.id for row in db._rows[EvalDataset]} == {"golden-v1", "hard-distractor-v1"}
+
+    # 3) 按 dataset_id=hard-distractor-v1 预估与触发评测
+    est = client.post(
+        "/console/eval/runs/estimate",
+        json={"dataset_id": "hard-distractor-v1", "select": "stage1"},
+    ).json()
+    assert est["code"] == 0
+    assert est["data"]["question_count"] == 2
+
+    trig = client.post(
+        "/console/eval/runs",
+        json={"dataset_id": "hard-distractor-v1", "select": "stage1"},
+    ).json()
+    assert trig["code"] == 0
+    assert trig["data"]["dataset_id"] == "hard-distractor-v1"
+    assert trig["data"]["comparability_key"]["dataset_id"] == "hard-distractor-v1"
+    assert len(dispatched) == 1
+
+
+def test_import_eval_dataset_strictly_validates_corpus_ref(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /console/eval/datasets 严格校验 corpus_ref 仅接受已注册且就绪的内置集 ID，并持久化规范 dataset_id。"""
+    from pathlib import Path
+
+    import app.eval.registry as reg_mod
+    from app.api.routes import console_eval
+    from app.core.exceptions import ErrorCode
+    from app.eval.registry import BuiltinDatasetSpec
+
+    client, db, _dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    ready_corpus = Path(tmp_path) / "ready_c"
+    ready_corpus.mkdir()
+    doc_text = "# 标题\n\n合法语料正文。\n"
+    (ready_corpus / "doc1.md").write_text(doc_text, encoding="utf-8")
+    ready_q = Path(tmp_path) / "ready_q.json"
+    ready_q.write_text('{"k": 5, "questions": []}', encoding="utf-8")
+
+    fake_specs = {
+        "golden-v1": BuiltinDatasetSpec(
+            dataset_id="golden-v1",
+            name="黄金集",
+            version="v1",
+            corpus_dir=ready_corpus,
+            questions_path=ready_q,
+            kb_name="知识库",
+            kb_description="描述",
+        ),
+        "pending-v1": BuiltinDatasetSpec(
+            dataset_id="pending-v1",
+            name="未就绪集",
+            version="v1",
+            corpus_dir=Path(tmp_path) / "missing_dir",
+            questions_path=Path(tmp_path) / "missing.json",
+            kb_name="知识库",
+            kb_description="描述",
+        ),
+    }
+    monkeypatch.setattr(reg_mod, "BUILTIN_DATASETS", fake_specs)
+    monkeypatch.setattr(console_eval, "_load_eval_corpus", lambda: {"doc1": doc_text})
+
+    valid_payload = {
+        "k": 5,
+        "questions": [
+            {
+                "id": "q1",
+                "type": "fact",
+                "query": "正文是什么？",
+                "relevant": [{"document": "doc1", "start": 0, "end": len(doc_text)}],
+            }
+        ],
+    }
+
+    for bad_ref in (
+        "unknown-id",
+        "pending-v1",
+        "eval/corpus",
+        "../etc/passwd",
+        "/etc/passwd",
+        "   ",
+    ):
+        resp = client.post(
+            "/console/eval/datasets",
+            json={
+                "id": "ds-reject",
+                "name": "非法语料引用",
+                "corpus_ref": bad_ref,
+                "payload": valid_payload,
+            },
+        ).json()
+        assert resp["code"] == int(ErrorCode.PARAM_ERROR), f"bad_ref={bad_ref!r} 应被拒绝: {resp}"
+
+    ok_resp = client.post(
+        "/console/eval/datasets",
+        json={
+            "id": "ds-canonical",
+            "name": "合法语料引用",
+            "corpus_ref": "  golden-v1  ",
+            "payload": valid_payload,
+        },
+    ).json()
+    assert ok_resp["code"] == 0
+    saved = next(r for r in db._rows[EvalDataset] if r.id == "ds-canonical")
+    assert saved.validation_stats["corpus_ref"] == "golden-v1"
+
+
+def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
+    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+) -> None:
+    """hard-distractor-v1 触发 Suite R 时按 suite_r_hard.json 的 20 题（而非 120 题）预估预算与初始化进度总数。"""
+    client, _db, dispatched = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    est = client.post(
+        "/console/eval/runs/estimate",
+        json={
+            "dataset_id": "hard-distractor-v1",
+            "run_type": "suite_r",
+            "conditions": ["A", "B", "C"],
+        },
+    ).json()
+    assert est["code"] == 0
+    assert est["data"]["question_count"] == 20
+    assert est["data"]["total_llm_calls"] == 60
+    assert est["data"]["requires_confirmation"] is False
+
+    trig = client.post(
+        "/console/eval/runs",
+        json={
+            "dataset_id": "hard-distractor-v1",
+            "run_type": "suite_r",
+            "conditions": ["A", "B", "C"],
+            "dry_run": True,
+        },
+    ).json()
+    assert trig["code"] == 0
+    assert trig["data"]["budget_estimate"]["question_count"] == 20
+    assert trig["data"]["progress"]["total"] == 60
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_load_builtin_dataset_spec_handles_app_error_and_concurrent_seed_integrity_error(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_load_builtin_dataset_spec 捕获 AppError 不崩溃；并发插入触发 IntegrityError 时通过 savepoint 回滚并重读。"""
+    from contextlib import asynccontextmanager
+    from pathlib import Path
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.api.routes import console_eval
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.registry import BuiltinDatasetSpec
+
+    corpus_dir = Path(tmp_path) / "c"
+    corpus_dir.mkdir()
+    (corpus_dir / "doc1.md").write_text("# 标题\n正文\n", encoding="utf-8")
+    q_path = Path(tmp_path) / "q.json"
+    q_path.write_text('{"k": 5, "questions": []}', encoding="utf-8")
+
+    bad_spec = BuiltinDatasetSpec(
+        dataset_id="bad-parse-v1",
+        name="解析失败集",
+        version="v1",
+        corpus_dir=corpus_dir,
+        questions_path=q_path,
+        kb_name="KB",
+        kb_description="Desc",
+    )
+
+    def _raise_app_error(_spec: BuiltinDatasetSpec) -> dict[str, str]:
+        raise AppError(ErrorCode.PARAM_ERROR, "模拟文档解析 AppError")
+
+    monkeypatch.setattr(console_eval, "_load_corpus_for_spec", _raise_app_error)
+    assert console_eval._load_builtin_dataset_spec(bad_spec) is None
+
+    # 并发 PK 冲突场景：第一次 flush 抛 IntegrityError，子事务回滚后重读出并发写入方已落库的行
+    winner_row = EvalDataset(
+        id="golden-v1",
+        name="并发获胜行",
+        version="v1",
+        k=5,
+        question_count=201,
+        corpus_hash="winnerhash",
+        payload_json={"k": 5, "questions": []},
+        source="builtin",
+    )
+
+    class _RacingAsyncSession:
+        def __init__(self) -> None:
+            self.nested_entered = 0
+            self.nested_rolled_back = 0
+            self.stored: dict[str, EvalDataset] = {}
+
+        @asynccontextmanager
+        async def begin_nested(self):
+            self.nested_entered += 1
+            try:
+                yield self
+            except Exception:
+                self.nested_rolled_back += 1
+                raise
+
+        async def get(self, _model: Any, pk: str) -> Any:
+            return self.stored.get(pk)
+
+        def add(self, _obj: Any) -> None:
+            return None
+
+        async def flush(self) -> None:
+            self.stored["golden-v1"] = winner_row
+            raise IntegrityError("INSERT INTO eval_datasets ...", {}, Exception("duplicate key"))
+
+        async def commit(self) -> None:
+            return None
+
+    monkeypatch.undo()
+    racing_db = _RacingAsyncSession()
+    ensured = await console_eval._ensure_builtin_dataset(racing_db, "golden-v1", commit=False)  # type: ignore[arg-type]
+    assert ensured is winner_row
+    assert racing_db.nested_entered == 1
+    assert racing_db.nested_rolled_back == 1
+
+    racing_db2 = _RacingAsyncSession()
+    synced = await console_eval.sync_builtin_dataset(racing_db2, "golden-v1", commit=False)  # type: ignore[arg-type]
+    assert synced is winner_row
+    assert racing_db2.nested_entered == 1
+    assert racing_db2.nested_rolled_back == 1

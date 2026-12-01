@@ -58,6 +58,9 @@ def _publish_native_runtime_settings() -> None:
 
 
 class PdfParser(DocumentParser):
+    def __init__(self, *, ocr_mode: _OcrMode | None = None) -> None:
+        self._ocr_mode = ocr_mode
+
     def supports(self, filename: str, mime: str = "") -> bool:
         return filename.lower().endswith(".pdf") or mime == "application/pdf"
 
@@ -65,9 +68,12 @@ class PdfParser(DocumentParser):
         _publish_native_runtime_settings()
         # 字节入参必须是 process_pdf_with_ocr_bytes；process_pdf_with_ocr 收的是路径。
         # 不 try/except：ValueError 就是部署/执行问题，见模块 docstring。
+        effective_mode: _OcrMode = (
+            self._ocr_mode if self._ocr_mode is not None else cast(_OcrMode, settings.OCR_MODE)
+        )
         result = pdf_inspector.process_pdf_with_ocr_bytes(
             file_bytes,
-            mode=cast(_OcrMode, settings.OCR_MODE),
+            mode=effective_mode,
             offline=settings.OCR_OFFLINE,
             model_directory=settings.OCR_MODEL_DIRECTORY or None,
         )

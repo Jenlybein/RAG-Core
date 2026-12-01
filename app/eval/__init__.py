@@ -34,6 +34,14 @@ from app.eval.dataset import (
     load_dataset,
     validate_dataset,
 )
+from app.eval.integrity import (
+    HARD_ASSETS_MANIFEST_REL,
+    AssetIntegrityCheck,
+    check_hard_assets,
+    collect_hard_assets,
+    compute_asset_sha256,
+    render_hard_assets_manifest,
+)
 from app.eval.isolation import (
     EvalIsolationBackend,
     EvalIsolationScope,
@@ -55,6 +63,15 @@ from app.eval.ladder import (
     render_ladder_report,
     run_ladder,
 )
+from app.eval.registry import (
+    BUILTIN_DATASETS,
+    DEFAULT_BUILTIN_DATASET_ID,
+    BuiltinDatasetSpec,
+    get_builtin_dataset,
+    list_builtin_datasets,
+    resolve_corpus_dir,
+    resolve_kb_profile,
+)
 from app.eval.runner import (
     STAGE_SPECS,
     DecomposeCallable,
@@ -68,6 +85,7 @@ from app.eval.runner import (
 )
 from app.eval.scoring import (
     EXCLUDED_QUESTION_TYPES,
+    INTENT_GATE_ERROR_CODE,
     STANDARD_SLICES,
     AnswerUnit,
     CaseScore,
@@ -102,21 +120,31 @@ from app.eval.suite_r import (
 
 __all__ = [
     "ALL_STAGES",
+    "BUILTIN_DATASETS",
+    "DEFAULT_BUILTIN_DATASET_ID",
     "EXCLUDED_QUESTION_TYPES",
+    "HARD_ASSETS_MANIFEST_REL",
+    "INTENT_GATE_ERROR_CODE",
     "STANDARD_SLICES",
     "STAGE_SPECS",
     "AnswerUnit",
+    "AssetIntegrityCheck",
+    "BuiltinDatasetSpec",
     "BudgetEstimate",
     "BudgetExceededError",
     "BudgetThresholds",
     "ComparabilityResult",
     "RunCompareResult",
     "check_comparability",
+    "check_hard_assets",
+    "collect_hard_assets",
     "compare_runs",
+    "compute_asset_sha256",
     "compute_paired_significance",
     "exact_mcnemar_pvalue",
     "paired_bootstrap_ci",
     "render_compare_report",
+    "render_hard_assets_manifest",
     "render_run_report",
     "CaseScore",
     "CharSpan",
@@ -151,7 +179,9 @@ __all__ = [
     "eval_document_id",
     "eval_index_name",
     "eval_kb_id",
+    "get_builtin_dataset",
     "get_stage_spec",
+    "list_builtin_datasets",
     "load_corpus",
     "load_dataset",
     "parse_stage_selection",
@@ -159,6 +189,8 @@ __all__ = [
     "prepare_eval_scope",
     "render_ladder_report",
     "render_stage_report",
+    "resolve_corpus_dir",
+    "resolve_kb_profile",
     "run_ladder",
     "run_stage",
     "CitationTraceabilitySummary",

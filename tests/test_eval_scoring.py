@@ -529,3 +529,118 @@ def test_ndcg_at_k_truth_table_and_token_efficiency() -> None:
     empty_summary = score_cases([c_empty], k=5, token_counter=len)
     assert empty_summary.full_hit_per_1k_tokens is None
     assert empty_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] is None
+
+
+def test_no_content_exclusion_sequential_multihop_slice_intent_gate_and_trap_cases() -> None:
+    """no_content 排除主平均并归入 negative_guard；sequential_multihop 稳定排在 decompose_target 之后；intent_gate_report 与 trap_cases 准确统计。"""
+    from app.core.exceptions import ErrorCode
+    from app.eval.scoring import (
+        EXCLUDED_QUESTION_TYPES,
+        STANDARD_SLICES,
+        order_slices,
+        resolve_question_slice,
+    )
+
+    assert "no_content" in EXCLUDED_QUESTION_TYPES
+    assert STANDARD_SLICES == (
+        "core_regression",
+        "rewrite_target",
+        "decompose_target",
+        "sequential_multihop",
+        "negative_guard",
+    )
+    assert resolve_question_slice("no_content") == "negative_guard"
+    assert resolve_question_slice("sequential_multihop") == "sequential_multihop"
+    assert order_slices(["negative_guard", "sequential_multihop", "decompose_target"]) == [
+        "decompose_target",
+        "sequential_multihop",
+        "negative_guard",
+    ]
+
+    u1 = AnswerUnit(document="d1", start=0, end=100)
+    u2 = AnswerUnit(document="d2", start=0, end=100)
+    trap1 = AnswerUnit(document="d1", start=200, end=300)
+
+    cases = [
+        # 有效题 1（core_regression + trap@1 命中）
+        EvalCase(
+            id="q_trap",
+            type="exact_code",
+            relevant=(u1,),
+            trap=(trap1,),
+            returned=(
+                RetrievedChunk(chunk_id="t1", document="d1", text="trap", start=200, end=300),
+                RetrievedChunk(chunk_id="g1", document="d1", text="gold", start=0, end=100),
+            ),
+        ),
+        # 有效题 2（sequential_multihop）
+        EvalCase(
+            id="q_seq",
+            type="sequential_multihop",
+            relevant=(u1, u2),
+            returned=(
+                RetrievedChunk(chunk_id="g1", document="d1", text="gold", start=0, end=100),
+                RetrievedChunk(chunk_id="g2", document="d2", text="gold2", start=0, end=100),
+            ),
+        ),
+        # 有效题 3（decompose_target，被 20033 误杀）
+        EvalCase(
+            id="q_false_refusal",
+            type="cross_doc_compound",
+            relevant=(u1,),
+            returned=(),
+            error_code=int(ErrorCode.QUERY_HAS_NO_CONTENT),
+        ),
+        # no_content 题 1（被 20033 正确拦截）
+        EvalCase(
+            id="q_nc_blocked",
+            type="no_content",
+            relevant=(),
+            returned=(),
+            error_code=int(ErrorCode.QUERY_HAS_NO_CONTENT),
+        ),
+        # no_content 题 2（未被拦截，漏放行）
+        EvalCase(
+            id="q_nc_leaked",
+            type="no_content",
+            relevant=(),
+            returned=(RetrievedChunk(chunk_id="n1", document="d1", text="noise", start=0, end=50),),
+        ),
+    ]
+
+    summary = score_cases(cases, k=5, token_counter=len)
+    assert summary.count == 3
+    assert summary.total_cases == 5
+    assert summary.excluded_counts == {"no_content": 2}
+    assert list(summary.by_slice.keys()) == [
+        "core_regression",
+        "decompose_target",
+        "sequential_multihop",
+        "negative_guard",
+    ]
+    assert summary.by_slice["sequential_multihop"]["count"] == 1
+    assert summary.by_slice["sequential_multihop"]["full_hit_at_k"] == pytest.approx(1.0)
+    assert summary.by_slice["negative_guard"]["count"] == 2
+    assert summary.by_slice["negative_guard"]["hit_at_1"] is None
+
+    # intent_gate_report 手算真值
+    ig = summary.intent_gate_report
+    assert ig["no_content_total"] == 2
+    assert ig["no_content_blocked"] == 1
+    assert ig["no_content_block_rate"] == pytest.approx(0.5)
+    assert ig["valid_total"] == 3
+    assert ig["valid_false_refusal"] == 1
+    assert ig["valid_false_refusal_rate"] == pytest.approx(1.0 / 3.0)
+
+    # trap_report 含 trap_cases
+    assert summary.trap_report["total"] == 1
+    assert summary.trap_report["trap_at_1_count"] == 1
+    assert summary.trap_report["trap_in_top_k_count"] == 1
+    assert summary.trap_report["trap_at_1_rate"] == pytest.approx(1.0)
+    assert summary.trap_report["trap_cases"] == [
+        {"id": "q_trap", "type": "exact_code", "trap_at_1": True, "trap_in_top_k": True}
+    ]
+
+    as_dict = summary.to_dict()
+    assert as_dict["intent_gate_report"] == ig
+    assert as_dict["trap_report"]["trap_cases"] == summary.trap_report["trap_cases"]

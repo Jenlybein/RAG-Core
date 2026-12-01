@@ -8,16 +8,21 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.core.exceptions import ErrorCode
 from app.utils.tokenizer import token_count
 
-#: 不进主平均的题型（与 scripts/eval_gate.py 保持同一口径）。
-EXCLUDED_QUESTION_TYPES: frozenset[str] = frozenset({"absent", "false_premise"})
+#: 意图门禁拦截（无检索内容）错误码（20033）。
+INTENT_GATE_ERROR_CODE: int = int(ErrorCode.QUERY_HAS_NO_CONTENT)
+
+#: 不进主平均的题型（与 scripts/eval_gate.py 保持同一口径，额外纳入 no_content）。
+EXCLUDED_QUESTION_TYPES: frozenset[str] = frozenset({"absent", "false_premise", "no_content"})
 
 #: 标准能力分层顺序（用于矩阵报告与汇总稳定排序；与检索返回单元「切片 Chunk」正交）。
 STANDARD_SLICES: tuple[str, ...] = (
     "core_regression",
     "rewrite_target",
     "decompose_target",
+    "sequential_multihop",
     "negative_guard",
 )
 
@@ -26,6 +31,7 @@ SLICE_BY_QUESTION_TYPE: dict[str, str] = {
     # negative_guard
     "absent": "negative_guard",
     "false_premise": "negative_guard",
+    "no_content": "negative_guard",
     # rewrite_target
     "colloquial": "rewrite_target",
     "noisy_context": "rewrite_target",
@@ -37,11 +43,13 @@ SLICE_BY_QUESTION_TYPE: dict[str, str] = {
     "cross_doc_compound": "decompose_target",
     "multi_symptom_triage": "decompose_target",
     "cross_doc_policy_chain": "decompose_target",
+    # sequential_multihop
+    "sequential_multihop": "sequential_multihop",
 }
 
 
 def resolve_question_slice(q_type: str, explicit_slice: str = "") -> str:
-    """确定性解析题目所属能力分层：显式非空 ``explicit_slice`` 优先，缺省按题型映射至 4 个标准分层。"""
+    """确定性解析题目所属能力分层：显式非空 ``explicit_slice`` 优先，缺省按题型映射至 5 个标准分层。"""
     cleaned = explicit_slice.strip() if isinstance(explicit_slice, str) else ""
     if cleaned:
         return cleaned
@@ -121,6 +129,7 @@ class EvalCase:
     returned: tuple[RetrievedChunk, ...]
     trap: tuple[AnswerUnit, ...] = ()
     slice: str = ""
+    error_code: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +155,7 @@ class CaseScore:
     trap_in_top_k: bool = False
     slice: str = ""
     ndcg_at_k: float = 0.0
+    error_code: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +183,7 @@ class ScoreSummary:
     by_slice: dict[str, dict[str, Any]] = field(default_factory=dict)
     absent_report: dict[str, Any] = field(default_factory=dict)
     trap_report: dict[str, Any] = field(default_factory=dict)
+    intent_gate_report: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -203,6 +214,7 @@ class ScoreSummary:
             "by_slice": self.by_slice,
             "absent_report": self.absent_report,
             "trap_report": self.trap_report,
+            "intent_gate_report": self.intent_gate_report,
         }
 
 
@@ -331,6 +343,7 @@ def score_case(
         trap_in_top_k=trap_in_top_k,
         slice=resolve_question_slice(case.type, case.slice),
         ndcg_at_k=ndcg_at_k,
+        error_code=case.error_code,
     )
 
 
@@ -447,11 +460,42 @@ def _summarize_scores(
     trap_total = len(trap_candidates)
     trap_1 = sum(1 for s in trap_candidates if s.trap_at_1)
     trap_k = sum(1 for s in trap_candidates if s.trap_in_top_k)
+    trap_cases = [
+        {
+            "id": s.id,
+            "type": s.type,
+            "trap_at_1": s.trap_at_1,
+            "trap_in_top_k": s.trap_in_top_k,
+        }
+        for s in trap_candidates
+        if s.trap_in_top_k
+    ]
     trap_report = {
         "total": trap_total,
         "trap_at_1_count": trap_1,
         "trap_in_top_k_count": trap_k,
         "trap_at_1_rate": (trap_1 / trap_total) if trap_total else None,
+        "trap_cases": trap_cases,
+    }
+
+    no_content_scores = [s for s in all_scores if s.type == "no_content"]
+    no_content_total = len(no_content_scores)
+    no_content_blocked = sum(
+        1 for s in no_content_scores if s.error_code == INTENT_GATE_ERROR_CODE
+    )
+    valid_total = len(main_scores)
+    valid_false_refusal = sum(1 for s in main_scores if s.error_code == INTENT_GATE_ERROR_CODE)
+    intent_gate_report = {
+        "no_content_total": no_content_total,
+        "no_content_blocked": no_content_blocked,
+        "no_content_block_rate": (
+            (no_content_blocked / no_content_total) if no_content_total else None
+        ),
+        "valid_total": valid_total,
+        "valid_false_refusal": valid_false_refusal,
+        "valid_false_refusal_rate": (
+            (valid_false_refusal / valid_total) if valid_total else None
+        ),
     }
 
     full_hit_val = main_agg["full_hit_at_k"]
@@ -484,6 +528,7 @@ def _summarize_scores(
         by_slice=by_slice,
         absent_report=absent_report,
         trap_report=trap_report,
+        intent_gate_report=intent_gate_report,
     )
     return summary, main_scores
 

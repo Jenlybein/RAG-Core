@@ -26,7 +26,9 @@ from app.eval.runner import (
     get_stage_spec,
     render_by_type_section,
     render_delivered_comparison_section,
+    render_intent_gate_section,
     render_slice_matrix_section,
+    render_trap_report_section,
     run_stage,
     stage_result_to_detail_dict,
 )
@@ -198,6 +200,21 @@ def render_ladder_report(
     if stage_slice_pairs:
         lines.append("")
         lines.extend(render_slice_matrix_section(stage_slice_pairs, k=k))
+
+    trap_lines = render_trap_report_section([(r.stage, r.summary.trap_report) for r in stage_results])
+    if trap_lines:
+        lines.append("")
+        lines.extend(trap_lines)
+
+    gate_lines = render_intent_gate_section(
+        [
+            (r.stage, r.summary.intent_gate_report or r.operational.get("intent_gate_report") or {})
+            for r in stage_results
+        ]
+    )
+    if gate_lines:
+        lines.append("")
+        lines.extend(gate_lines)
 
     for r in stage_results:
         if r.delivered_summary is not None:

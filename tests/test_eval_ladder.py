@@ -336,3 +336,79 @@ def test_cli_estimate_and_run_ladder(
     assert rc_ok == 0
     assert captured["confirm_budget"] is True
     assert json.loads(capsys.readouterr().out)["stages"] == ["stage5"]
+
+
+@pytest.mark.asyncio
+async def test_run_ladder_renders_trap_report_and_intent_gate_report(tmp_path: Path) -> None:
+    """阶梯 Markdown 报告显式渲染 trap_report 与 intent_gate_report。"""
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 新规\n新规生效。\n\n## 旧规\n旧规废止。\n"
+    corpus = {"handbook": doc_text}
+    s_new = doc_text.index("## 新规")
+    e_new = doc_text.index("## 旧规")
+    s_old = doc_text.index("## 旧规")
+    e_old = len(doc_text.rstrip())
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_adv",
+                type="adversarial_trap",
+                slice="core_regression",
+                query="现行规定是什么？",
+                relevant=(AnswerUnit(document="handbook", start=s_new, end=e_new),),
+                trap=(AnswerUnit(document="handbook", start=s_old, end=e_old),),
+            ),
+            EvalQuestion(
+                id="q_nc",
+                type="no_content",
+                slice="negative_guard",
+                query="！！！",
+                relevant=(),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+
+    async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
+        if kwargs["query"] == "！！！":
+            if kwargs["query_variant"] == "rewrite":
+                raise AppError(ErrorCode.QUERY_HAS_NO_CONTENT, "无检索意图")
+            return {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
+        return {
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c-old",
+                    "document_id": doc_id,
+                    "content": "旧规废止。",
+                    "heading_path": "手册 > 旧规",
+                    "chunk_type": "text",
+                }
+            ],
+            "metadata": {"retrieval": {"degraded": False}},
+        }
+
+    out_dir = tmp_path / "ladder_trap_gate"
+    res = await run_ladder(
+        dataset,
+        corpus,
+        select="stage4,stage5",
+        dataset_id="hard-demo",
+        output_dir=out_dir,
+        confirm_budget=True,
+        isolation_backend=backend,
+        retrieve_fn=fake_retrieve,
+    )
+    report = res.report_markdown
+    for token in (
+        "trap_at_1_rate",
+        "trap_in_top_k_count",
+        "q_adv",
+        "no_content_block_rate",
+        "valid_false_refusal_rate",
+    ):
+        assert token in report

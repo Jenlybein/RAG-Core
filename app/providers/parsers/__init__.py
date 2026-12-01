@@ -7,6 +7,8 @@
 ``DOCUMENT_PARSE_FAILED``，无需兜底对象。
 """
 
+from typing import Literal
+
 from app.providers.parsers.base import DocumentParser, ParsedDocument
 from app.providers.parsers.docx import DocxParser
 from app.providers.parsers.html import HtmlParser
@@ -17,8 +19,19 @@ from app.providers.parsers.registry import ParserRegistry
 from app.providers.parsers.text import TextParser
 
 
-def get_parser_registry() -> ParserRegistry:
-    return ParserRegistry([DocxParser(), PdfParser(), HtmlParser(), TextParser(), MarkdownParser()])
+def get_parser_registry(
+    *,
+    pdf_ocr_mode: Literal["off", "auto", "force"] | None = None,
+) -> ParserRegistry:
+    return ParserRegistry(
+        [
+            DocxParser(),
+            PdfParser(ocr_mode=pdf_ocr_mode),
+            HtmlParser(),
+            TextParser(),
+            MarkdownParser(),
+        ]
+    )
 
 
 __all__ = [

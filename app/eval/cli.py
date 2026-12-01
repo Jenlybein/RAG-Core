@@ -22,15 +22,50 @@ from app.eval.dataset import (
     load_dataset,
     validate_dataset,
 )
+from app.eval.integrity import (
+    HARD_ASSETS_MANIFEST_REL,
+    check_hard_assets,
+    render_hard_assets_manifest,
+)
 from app.eval.ladder import ALL_STAGES, parse_stage_selection, run_ladder
+from app.eval.registry import get_builtin_dataset
 from app.eval.runner import run_stage
 from app.eval.scoring import EvalCase, RetrievedChunk, score_cases
 from app.eval.suite_r import load_suite_r_cases, run_suite_r
+from app.services.eval_manifest import REPO_ROOT
 
 DEFAULT_QUESTIONS_PATH = Path("eval/questions.json")
 DEFAULT_CORPUS_DIR = Path("eval/corpus")
 DEFAULT_REFS_QUESTIONS_PATH = Path("eval/refs-questions.json")
 DEFAULT_REFS_CORPUS_DIR = Path("eval/corpus-refs")
+
+
+def _resolve_cli_paths(
+    dataset_id: str | None,
+    questions: str | None,
+    corpus: str | None,
+    *,
+    suite_r: bool = False,
+) -> tuple[Path, Path]:
+    """按 ``--dataset-id`` 优先从只读内置注册表解析题库与语料路径，显式参数始终覆盖默认值。"""
+    spec = get_builtin_dataset(dataset_id) if dataset_id else None
+    use_refs_fallback = suite_r and (spec is None or spec.suite_r_cases_path is None)
+
+    if questions is not None:
+        q_path = Path(questions)
+    elif spec is not None and not use_refs_fallback:
+        q_path = spec.suite_r_cases_path if suite_r else spec.questions_path  # type: ignore[assignment]
+    else:
+        q_path = DEFAULT_REFS_QUESTIONS_PATH if suite_r else DEFAULT_QUESTIONS_PATH
+
+    if corpus is not None:
+        c_dir = Path(corpus)
+    elif spec is not None and not use_refs_fallback:
+        c_dir = spec.corpus_dir
+    else:
+        c_dir = DEFAULT_REFS_CORPUS_DIR if suite_r else DEFAULT_CORPUS_DIR
+
+    return q_path, c_dir
 
 
 def _parse_chunk(raw: dict[str, Any]) -> RetrievedChunk:
@@ -53,17 +88,18 @@ def _parse_chunk(raw: dict[str, Any]) -> RetrievedChunk:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    payload = json.loads(Path(args.questions).read_text(encoding="utf-8"))
-    corpus = load_corpus(Path(args.corpus))
+    questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
+    payload = json.loads(questions_path.read_text(encoding="utf-8"))
+    corpus = load_corpus(corpus_dir)
     report = validate_dataset(payload, corpus)
     print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     return 0 if report.ok else 1
 
 
 def _cmd_calibrate(args: argparse.Namespace) -> int:
-    questions_path = Path(args.questions)
+    questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
     payload = json.loads(questions_path.read_text(encoding="utf-8"))
-    corpus = load_corpus(Path(args.corpus))
+    corpus = load_corpus(corpus_dir)
     calibrated = calibrate_questions_payload(payload, corpus)
     report = validate_dataset(calibrated, corpus)
     if args.write:
@@ -76,7 +112,8 @@ def _cmd_calibrate(args: argparse.Namespace) -> int:
 
 
 def _cmd_score(args: argparse.Namespace) -> int:
-    dataset = load_dataset(Path(args.questions), Path(args.corpus))
+    questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
+    dataset = load_dataset(questions_path, corpus_dir)
     raw_results = json.loads(Path(args.input).read_text(encoding="utf-8"))
     by_qid: dict[str, list[dict[str, Any]]] = (
         raw_results["cases"]
@@ -114,10 +151,9 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
 
     _wire_eval_runtime()
 
-    questions_path = Path(args.questions)
-    corpus_dir = Path(args.corpus)
-    dataset = load_dataset(questions_path, corpus_dir)
+    questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
     corpus = load_corpus(corpus_dir)
+    dataset = load_dataset(questions_path, corpus=corpus)
     if args.output_dir:
         out_dir = Path(args.output_dir)
     else:
@@ -182,7 +218,10 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
     if args.question_count is not None:
         question_count = args.question_count
     else:
-        dataset = load_dataset(Path(args.questions), Path(args.corpus))
+        questions_path, corpus_dir = _resolve_cli_paths(
+            args.dataset_id, args.questions, args.corpus
+        )
+        dataset = load_dataset(questions_path, corpus_dir)
         question_count = len(dataset.questions)
     estimate = estimate_ladder_budget(
         stages,
@@ -199,10 +238,9 @@ async def _run_ladder_async(args: argparse.Namespace) -> int:
 
     _wire_eval_runtime()
 
-    questions_path = Path(args.questions)
-    corpus_dir = Path(args.corpus)
-    dataset = load_dataset(questions_path, corpus_dir)
+    questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
     corpus = load_corpus(corpus_dir)
+    dataset = load_dataset(questions_path, corpus=corpus)
     if args.output_dir:
         out_dir = Path(args.output_dir)
     else:
@@ -263,10 +301,15 @@ def _cmd_run_ladder(args: argparse.Namespace) -> int:
 
 
 async def _run_suite_r_async(args: argparse.Namespace) -> int:
+    if not args.dry_run:
+        _wire_eval_runtime()
     conditions = tuple(c.strip().upper() for c in str(args.conditions).split(",") if c.strip())
+    questions_path, corpus_dir = _resolve_cli_paths(
+        args.dataset_id, args.questions, args.corpus, suite_r=True
+    )
     cases, corpus = load_suite_r_cases(
-        Path(args.questions),
-        Path(args.corpus),
+        questions_path,
+        corpus_dir,
         conditions=conditions,
     )
     if args.output_dir:
@@ -304,24 +347,59 @@ def _cmd_run_suite_r(args: argparse.Namespace) -> int:
     return int(asyncio.run(_run_suite_r_async(args)))
 
 
+def _cmd_check_hard_assets(args: argparse.Namespace) -> int:
+    root = Path(args.root) if args.root else None
+    manifest = Path(args.manifest) if args.manifest else None
+    result = check_hard_assets(root=root, manifest_path=manifest)
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
+def _cmd_freeze_hard_assets(args: argparse.Namespace) -> int:
+    root = Path(args.root) if args.root else None
+    manifest_payload = render_hard_assets_manifest(root=root)
+    text = json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n"
+    if not args.write:
+        print(text)
+        return 0
+    target = (
+        Path(args.manifest)
+        if args.manifest
+        else ((root or REPO_ROOT) / HARD_ASSETS_MANIFEST_REL)
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    print(
+        json.dumps(
+            {"written": str(target), "files": len(manifest_payload["files"])},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.eval", description="RAG-Core 离线评测工具")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_val = sub.add_parser("validate", help="校验评测集结构与原文字符区间")
-    p_val.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_val.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_val.add_argument("--dataset-id", default=None)
+    p_val.add_argument("--questions", default=None)
+    p_val.add_argument("--corpus", default=None)
     p_val.set_defaults(func=_cmd_validate)
 
     p_cal = sub.add_parser("calibrate", help="从 (document, heading_path) 自动派生并补齐字符区间")
-    p_cal.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_cal.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_cal.add_argument("--dataset-id", default=None)
+    p_cal.add_argument("--questions", default=None)
+    p_cal.add_argument("--corpus", default=None)
     p_cal.add_argument("--write", action="store_true", help="写回 questions.json")
     p_cal.set_defaults(func=_cmd_calibrate)
 
     p_score = sub.add_parser("score", help="基于离线检索返回 JSON 计算跨粒度指标")
-    p_score.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_score.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_score.add_argument("--dataset-id", default=None)
+    p_score.add_argument("--questions", default=None)
+    p_score.add_argument("--corpus", default=None)
     p_score.add_argument("--input", required=True, help="检索返回结果 JSON 路径")
     p_score.add_argument("--k", type=int, default=None)
     p_score.add_argument("--min-overlap", type=float, default=0.3)
@@ -330,8 +408,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run-stage", help="执行单阶段真实端到端评测（stage0 ~ stage6）")
     p_run.add_argument("--stage", required=True, choices=list(ALL_STAGES))
     p_run.add_argument("--dataset-id", default="default")
-    p_run.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_run.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_run.add_argument("--questions", default=None)
+    p_run.add_argument("--corpus", default=None)
     p_run.add_argument("--output-dir", default=None)
     p_run.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
     p_run.add_argument("--top-k", type=int, default=None)
@@ -340,8 +418,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_est = sub.add_parser("estimate", help="跑前预估阶梯模型调用次数与费用")
     p_est.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
-    p_est.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_est.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_est.add_argument("--dataset-id", default=None)
+    p_est.add_argument("--questions", default=None)
+    p_est.add_argument("--corpus", default=None)
     p_est.add_argument("--question-count", type=int, default=None)
     p_est.add_argument("--avg-sub-queries", type=int, default=3)
     p_est.add_argument("--max-calls", type=int, default=None)
@@ -352,8 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ladder = sub.add_parser("run-ladder", help="执行渐进式阶段阶梯（Stage 0 ~ Stage 6）")
     p_ladder.add_argument("--select", default="all", help="阶段选择（如 all、stage0,stage3,stage4、0-6）")
     p_ladder.add_argument("--dataset-id", default="default")
-    p_ladder.add_argument("--questions", default=str(DEFAULT_QUESTIONS_PATH))
-    p_ladder.add_argument("--corpus", default=str(DEFAULT_CORPUS_DIR))
+    p_ladder.add_argument("--questions", default=None)
+    p_ladder.add_argument("--corpus", default=None)
     p_ladder.add_argument("--output-dir", default=None)
     p_ladder.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
     p_ladder.add_argument("--top-k", type=int, default=None)
@@ -367,12 +446,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_suite_r = sub.add_parser("run-suite-r", help="执行受控 Research 缺口评测套件（Suite R）")
     p_suite_r.add_argument("--dataset-id", default="suite_r")
-    p_suite_r.add_argument("--questions", default=str(DEFAULT_REFS_QUESTIONS_PATH))
-    p_suite_r.add_argument("--corpus", default=str(DEFAULT_REFS_CORPUS_DIR))
+    p_suite_r.add_argument("--questions", default=None)
+    p_suite_r.add_argument("--corpus", default=None)
     p_suite_r.add_argument("--conditions", default="A,B,C", help="评测条件（如 A,B,C）")
     p_suite_r.add_argument("--output-dir", default=None)
     p_suite_r.add_argument("--dry-run", action="store_true", help="离线空跑（零 LLM 调用）")
     p_suite_r.set_defaults(func=_cmd_run_suite_r)
+
+    p_check_hard = sub.add_parser(
+        "check-hard-assets", help="校验 hard-distractor-v1 语料与题库独立 SHA-256 资产清单"
+    )
+    p_check_hard.add_argument("--root", default=None)
+    p_check_hard.add_argument("--manifest", default=None)
+    p_check_hard.set_defaults(func=_cmd_check_hard_assets)
+
+    p_freeze_hard = sub.add_parser(
+        "freeze-hard-assets", help="生成/写入 hard-distractor-v1 独立 SHA-256 资产清单"
+    )
+    p_freeze_hard.add_argument("--root", default=None)
+    p_freeze_hard.add_argument("--manifest", default=None)
+    p_freeze_hard.add_argument(
+        "--write", action="store_true", help="写入 eval/hard-assets.sha256.json"
+    )
+    p_freeze_hard.set_defaults(func=_cmd_freeze_hard_assets)
 
     return parser
 

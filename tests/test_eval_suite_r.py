@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -225,3 +226,152 @@ def test_cli_run_suite_r_and_reexports(tmp_path: Path, capsys: pytest.CaptureFix
     assert captured["suite"] == "suite_r"
     assert captured["summary"]["false_gap_rate"] == 0.0
     assert (out_dir / "report.md").exists()
+
+
+def test_build_suite_r_cases_preserves_all_relevant_hops_titles_and_condition_b_binding() -> None:
+    """build_suite_r_cases_from_payload 保留全部多跳 relevant、写入 title/heading_path、按显式绑定生成 Condition B 并轮换干扰项。"""
+    from app.eval.suite_r import build_suite_r_cases_from_payload
+
+    doc_hop1 = "# 故障一\n\n## 摘要\n告警 ALM-1 关联文档 hop2。\n\n## 细节\n次要背景。\n\n## 附录\n更多背景。\n"
+    doc_hop2 = "# 决议二\n\n## 阈值\n阈值 45 ms，冷却 30 分钟。\n"
+    doc_dist1 = "# 故障二\n\n## 摘要\n无关故障二。\n"
+    doc_dist2 = "# 故障三\n\n## 摘要\n无关故障三。\n"
+    doc_dist3 = "# 故障四\n\n## 摘要\n无关故障四。\n"
+    doc_dist4 = "# 故障五\n\n## 摘要\n无关故障五。\n"
+    corpus = {
+        "inc_01": doc_hop1,
+        "min_01": doc_hop2,
+        "inc_02": doc_dist1,
+        "inc_03": doc_dist2,
+        "inc_04": doc_dist3,
+        "inc_05": doc_dist4,
+    }
+    s1 = doc_hop1.index("## 摘要")
+    e1 = doc_hop1.index("## 细节")
+    s2 = doc_hop2.index("## 阈值")
+    e2 = len(doc_hop2.rstrip())
+
+    payload = {
+        "questions": [
+            {
+                "id": "sr_multi",
+                "query": "多跳问题",
+                "expected_documents": ["inc_01", "min_01"],
+                "relevant": [
+                    {"document": "inc_01", "heading_path": "故障一 > 摘要", "start": s1, "end": e1},
+                    {"document": "min_01", "heading_path": "决议二 > 阈值", "start": s2, "end": e2},
+                ],
+                "answer_points": [
+                    {"text": "ALM-1 关联 hop2", "relevant_index": 0},
+                    {"text": "阈值 45 ms", "relevant_index": 1},
+                    {"text": "冷却 30 分钟", "relevant_index": 1},
+                ],
+            },
+            {
+                "id": "sr_legacy",
+                "query": "旧版兼容问题",
+                "expected_documents": ["inc_01", "min_01"],
+                "relevant": [
+                    {"document": "inc_01", "heading_path": "故障一 > 摘要", "start": s1, "end": e1},
+                    {"document": "min_01", "heading_path": "决议二 > 阈值", "start": s2, "end": e2},
+                ],
+                "answer_points": ["要点一", "要点二"],
+            },
+        ]
+    }
+
+    cases = build_suite_r_cases_from_payload(payload, corpus, conditions=("A", "B", "C"))
+    by_key = {(c.case_id, c.condition): c for c in cases}
+
+    # Condition A 完整保留跳 1 与跳 2，并带上 title 与 heading_path
+    case_a = by_key[("sr_multi", "A")]
+    assert [row["document"] for row in case_a.pool] == ["inc_01", "min_01"]
+    for row in case_a.pool:
+        assert row["title"] == row["document"]
+        assert row["heading_path"] == row["section"]
+        assert row["heading_path"]
+
+    # Condition B 丢弃跳 2（索引 1），所有依赖索引 1 的要点（AP[1] 与 AP[2]）均标为 none，AP[0] 为 supported
+    case_b = by_key[("sr_multi", "B")]
+    assert [row["document"] for row in case_b.pool] == ["inc_01"]
+    assert [e.expected for e in case_b.expectations] == ["supported", "none", "none"]
+
+    # Legacy 题不带 relevant_index 保持向后兼容：最后一个要点为 none
+    legacy_b = by_key[("sr_legacy", "B")]
+    assert [e.expected for e in legacy_b.expectations] == ["supported", "none"]
+
+    # Condition C 干扰项带 title/heading_path，且不同用例间干扰文档集合存在差异
+    case_c1 = by_key[("sr_multi", "C")]
+    case_c2 = by_key[("sr_legacy", "C")]
+    dist_c1 = tuple(r["document"] for r in case_c1.pool[len(case_a.pool) :])
+    dist_c2 = tuple(r["document"] for r in case_c2.pool[len(case_a.pool) :])
+    assert len(dist_c1) == 3
+    assert dist_c1 != dist_c2
+    for row in case_c1.pool:
+        assert row["title"] and row["heading_path"]
+
+
+@pytest.mark.asyncio
+async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_citations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_default_live_judge 捕获 AppError 记为作废用例，成功时按 verdict.evidence_ids 回溯真实引用材料。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.suite_r import _default_live_judge
+    from app.services import research
+
+    case = SuiteRCase(
+        case_id="sr_live",
+        query="测试实时裁判",
+        condition="A",
+        pool=(
+            {
+                "document": "doc_a",
+                "title": "doc_a",
+                "section": "标题 > 节一",
+                "heading_path": "标题 > 节一",
+                "content": "A" * 100,
+            },
+            {
+                "document": "doc_b",
+                "title": "doc_b",
+                "section": "标题 > 节二",
+                "heading_path": "标题 > 节二",
+                "content": "B" * 100,
+            },
+        ),
+        expectations=(
+            SuiteRPointExpectation(index=0, text="要点1", expected="supported"),
+            SuiteRPointExpectation(index=1, text="要点2", expected="supported"),
+        ),
+    )
+
+    async def _fail_judge(self: Any) -> Any:
+        self.model_calls = 1
+        raise AppError(ErrorCode.MODEL_CALL_FAILED, "裁判模型返回非法 JSON")
+
+    monkeypatch.setattr(research._Run, "_judge", _fail_judge)
+    failed = await _default_live_judge(case)
+    assert failed.statuses is None
+    assert failed.invalid_reason is not None
+    assert str(int(ErrorCode.MODEL_CALL_FAILED)) in failed.invalid_reason
+    assert failed.model_calls == 1
+    assert failed.latency_ms >= 0.0
+
+    async def _ok_judge(self: Any) -> Any:
+        self.model_calls = 1
+        return (
+            [
+                research.PointVerdict(point_id="A1", status="supported", evidence_ids=("E2",)),
+                research.PointVerdict(point_id="A2", status="supported", evidence_ids=("E2", "E1")),
+            ],
+            [],
+        )
+
+    monkeypatch.setattr(research._Run, "_judge", _ok_judge)
+    ok_verdict = await _default_live_judge(case)
+    assert ok_verdict.statuses == ("supported", "supported")
+    assert ok_verdict.invalid_reason is None
+    assert [c["document"] for c in ok_verdict.citations] == ["doc_b", "doc_a"]
+    assert ok_verdict.citations[0]["snippet"] == "B" * 80
+    assert ok_verdict.citations[1]["snippet"] == "A" * 80
