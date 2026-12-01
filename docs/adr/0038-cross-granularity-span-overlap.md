@@ -53,3 +53,12 @@
 1. **全要点覆盖率（`full_hit@k`）**：在 `CaseScore` 与 `ScoreSummary` 中新增 `full_hit_at_k`——单题仅当 `len(matched_units) == len(relevant)` 时计 `1.0`，部分命中计 `0.0`；同步进入 `ranking`、`by_type` 与阶段报告，弥补 `hit@k` 无法区分「命中 1/3 单元」与「3/3 全命中」的盲区。
 2. **完整交付口径（`@delivered`）与体积配对**：针对 Stage 6（`/rag/decompose`）在 `@k=5` 主阶梯公平预算之外额外对完整去重 `retrieved_chunks` 计算 `R@delivered`、`full_hit@delivered`、`avg_delivered_chunks` 与 `avg_delivered_tokens`，强制将召回增量与交付体积代价并列展示。
 
+## 后续修订（#249 / #251，2026-12-01）：能力切片矩阵、`NDCG@k`、Token 效率与配对显著性检验
+
+为避免单一总均分掩盖不同检索能力的正交分工与小切片随机抖动，补充四项零第三方统计依赖的确定性规范：
+
+1. **能力切片分类与矩阵（Stage × Slice）**：评测题支持可选 `slice` 字段，缺省由 `resolve_question_slice(q_type, explicit_slice)` 确定性映射到 4 个标准切片——`negative_guard`（`absent`、`false_premise`）、`rewrite_target`（`colloquial`、`noisy_context`、`symptom_to_term`、`jargon_cross_lang`、`implicit_constraint`）、`decompose_target`（`multi_entity_compare`、`cross_doc_compound`、`multi_symptom_triage`、`cross_doc_policy_chain`）与 `core_regression`（其余可答题）。`ScoreSummary.by_slice` 聚合各可答切片指标，单阶段与阶梯 Markdown 报告同步渲染「能力切片矩阵（Stage × Slice）」。
+2. **去重二元相关性 `NDCG@k`**：按名次 `rank = 1..len(prefix)` 遍历去重 Top-k 切片，单条切片仅对其**首次命中**的金标答案单元累加工分 `new_hits / log2(rank + 1)`（同一金标被后续重复/重叠切片再次命中时增益为 `0`），以 `IDCG@k = sum_{i=1}^{min(rel_count, k)} 1 / log2(i + 1)` 归一化并上界收敛至 `1.0`（`NDCG@k = min(1.0, DCG@k / IDCG@k)`；无金标或零命中为 `0.0`），兼顾多金标靠前奖励、折叠单切片同时覆盖多单元与防重复刷分。
+3. **Token 效率指标 `full_hit_per_1k_tokens`**：当 `full_hit_at_k > 0` 且 `avg_delivered_tokens > 0` 时计算 `round(full_hit_at_k / (avg_delivered_tokens / 1000.0), 4)`（否则 `None`），随 `delivered_volume` 同步归档。
+4. **双 Run 配对统计显著性检验**：可比双 Run 均具逐题明细时按 `question_id` 内连接对齐共同有效题（排除 `absent` / `false_premise`）：二元指标（`hit@1`、`hit@k`、`full_hit@k`）采用基于 `math.comb` 的双侧精确 McNemar 检验 `p = min(1.0, 2 * sum_{i=0}^{min(b, c)} C(b+c, i) / 2^(b+c))`；连续指标（`MRR`、`R@k`、`NDCG@k`）采用固定种子 `random.Random(42)`、2000 次重采样的 Paired Bootstrap 95% 置信区间与双侧 `p-value`，并在对比报告中标注 `*`（`p < 0.05`）或 `ns`；缺少逐题明细或有效配对为 0 时诚实留空不报错。
+

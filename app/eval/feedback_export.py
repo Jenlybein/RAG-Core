@@ -155,6 +155,7 @@ async def export_low_score_feedback_draft(
             {
                 "id": f"fb-{item['log_id']}",
                 "type": "candidate",
+                "slice": "",
                 "query": raw_query,
                 "relevant": [],
                 "trap": [],

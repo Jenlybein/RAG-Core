@@ -26,6 +26,7 @@ from app.eval.runner import (
     get_stage_spec,
     render_by_type_section,
     render_delivered_comparison_section,
+    render_slice_matrix_section,
     run_stage,
     stage_result_to_detail_dict,
 )
@@ -133,6 +134,7 @@ def compute_small2big_delta(stage_results: Sequence[StageRunResult]) -> dict[str
         "full_hit_at_k_delta": _metric_delta(s4.summary.full_hit_at_k, s3.summary.full_hit_at_k),
         "mrr_delta": _metric_delta(s4.summary.mrr, s3.summary.mrr),
         "recall_at_k_delta": _metric_delta(s4.summary.recall_at_k, s3.summary.recall_at_k),
+        "ndcg_at_k_delta": _metric_delta(s4.summary.ndcg_at_k, s3.summary.ndcg_at_k),
         "cp_at_k_delta": _metric_delta(s4.summary.cp_at_k, s3.summary.cp_at_k),
         "cr_at_k_delta": _metric_delta(s4.summary.cr_at_k, s3.summary.cr_at_k),
         "avg_delivered_chars_stage3": c3,
@@ -173,8 +175,8 @@ def render_ladder_report(
         "",
         "## 阶段对照总表",
         "",
-        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     for r in stage_results:
@@ -185,11 +187,16 @@ def render_ladder_report(
         lines.append(
             f"| `{r.stage}` | `{r.split_strategy}` | {format_metric(s.hit_at_1)} | {format_metric(s.hit_at_k)} | "
             f"{format_metric(s.full_hit_at_k)} | {format_metric(s.mrr)} | {format_metric(s.recall_at_k)} | "
-            f"{format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
+            f"{format_metric(s.ndcg_at_k)} | {format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
             f"{format_metric(s.avg_delivered_chars, digits=1)} | {format_metric(s.avg_delivered_tokens, digits=1)} | "
             f"{format_metric(op.get('p50_ms'), digits=1)} | {format_metric(op.get('p95_ms'), digits=1)} | "
             f"{format_metric(op.get('degraded_rate'))} | `{call_str}` | `${format_metric(op.get('estimated_cost_usd'), digits=6)}` |"
         )
+
+    stage_slice_pairs = [(r.stage, r.summary.by_slice) for r in stage_results if r.summary.by_slice]
+    if stage_slice_pairs:
+        lines.append("")
+        lines.extend(render_slice_matrix_section(stage_slice_pairs, k=k))
 
     for r in stage_results:
         if r.delivered_summary is not None:
@@ -226,6 +233,7 @@ def render_ladder_report(
                 f"| `full_hit@{k}` | `{format_delta(small2big_delta.get('full_hit_at_k_delta'))}` | 全要点覆盖变化 |",
                 f"| `MRR` | `{format_delta(small2big_delta.get('mrr_delta'))}` | 排序倒数变化 |",
                 f"| `R@{k}` | `{format_delta(small2big_delta.get('recall_at_k_delta'))}` | 答案单元召回变化 |",
+                f"| `NDCG@{k}` | `{format_delta(small2big_delta.get('ndcg_at_k_delta'))}` | 排序折损增益变化 |",
                 f"| `avg_delivered_chars` | `{format_delta(small2big_delta.get('avg_delivered_chars_delta'), digits=1)}` | 膨胀倍数 `{format_metric(small2big_delta.get('avg_delivered_chars_ratio'), digits=2)}x` |",
                 f"| `avg_delivered_tokens` | `{format_delta(small2big_delta.get('avg_delivered_tokens_delta'), digits=1)}` | 膨胀倍数 `{format_metric(small2big_delta.get('avg_delivered_tokens_ratio'), digits=2)}x` |",
             ]

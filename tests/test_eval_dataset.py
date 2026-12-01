@@ -199,3 +199,59 @@ def test_offline_cli_validate_and_score(tmp_path) -> None:
         )
         == 0
     )
+
+
+def test_dataset_optional_slice_loads_and_validates(tmp_path) -> None:
+    """EvalQuestion 支持可选 slice 字段；校验器接受空/字符串 slice 并拒绝非字符串。"""
+    import json
+
+    from app.eval.dataset import load_dataset
+
+    corpus = {"doc1": "# 标题\n\n## 第一节\n核心答案内容。\n"}
+    payload = {
+        "k": 5,
+        "questions": [
+            {
+                "id": "q1",
+                "type": "exact_code",
+                "slice": "rewrite_target",
+                "query": "显式切片题",
+                "relevant": [{"document": "doc1", "start": 5, "end": 18}],
+            },
+            {
+                "id": "q2",
+                "type": "colloquial",
+                "slice": "",
+                "query": "缺省切片题",
+                "relevant": [{"document": "doc1", "start": 5, "end": 18}],
+            },
+        ],
+    }
+    report = validate_dataset(payload, corpus)
+    assert report.ok is True
+
+    corpus_dir = tmp_path / "corpus"
+    corpus_dir.mkdir()
+    (corpus_dir / "doc1.md").write_text(corpus["doc1"], encoding="utf-8")
+    q_path = tmp_path / "questions.json"
+    q_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    ds = load_dataset(q_path, corpus_dir)
+    assert ds.questions[0].slice == "rewrite_target"
+    assert ds.questions[1].slice == ""
+
+    bad_payload = {
+        "k": 5,
+        "questions": [
+            {
+                "id": "q_bad",
+                "type": "exact_code",
+                "slice": 123,
+                "query": "非法切片类型",
+                "relevant": [{"document": "doc1", "start": 5, "end": 18}],
+            }
+        ],
+    }
+    bad_report = validate_dataset(bad_payload, corpus)
+    assert bad_report.ok is False
+    assert any("slice" in p for p in bad_report.problems)

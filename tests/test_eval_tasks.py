@@ -203,3 +203,59 @@ async def test_execute_eval_run_supports_suite_r(tmp_path: Path) -> None:
     assert "false_gap_rate" in run_row.summary_metrics["summary"]
     assert (tmp_path / "run-sr-1" / "results.json").is_file()
     assert (tmp_path / "run-sr-1" / "report.md").is_file()
+
+
+def test_score_summary_from_dict_reads_new_fields_and_keeps_legacy_compatibility() -> None:
+    """_score_summary_from_dict 完整读取 ndcg_at_k、by_slice、full_hit_per_1k_tokens，同时兼容旧版 JSON。"""
+    from app.tasks.eval_tasks import _score_summary_from_dict
+
+    new_payload = {
+        "count": 10,
+        "total_cases": 12,
+        "k": 5,
+        "ranking": {
+            "hit_at_1": 0.7,
+            "hit_at_5": 0.9,
+            "full_hit_at_5": 0.8,
+            "mrr": 0.78,
+            "recall_at_5": 0.85,
+            "ndcg_at_5": 0.82,
+        },
+        "set_gate": {
+            "cp_at_5": 0.25,
+            "cr_at_5": 0.85,
+        },
+        "delivered_volume": {
+            "avg_delivered_chars": 1500.0,
+            "avg_delivered_tokens": 500.0,
+            "full_hit_per_1k_tokens": 1.6,
+        },
+        "by_type": {"exact_code": {"count": 5, "ndcg_at_k": 0.9}},
+        "by_slice": {"core_regression": {"count": 5, "ndcg_at_k": 0.9}},
+    }
+    parsed = _score_summary_from_dict(new_payload)
+    assert parsed.ndcg_at_k == pytest.approx(0.82)
+    assert parsed.full_hit_per_1k_tokens == pytest.approx(1.6)
+    assert parsed.by_slice == {"core_regression": {"count": 5, "ndcg_at_k": 0.9}}
+
+    legacy_payload = {
+        "count": 10,
+        "total_cases": 10,
+        "k": 5,
+        "ranking": {
+            "hit_at_1": 0.6,
+            "hit_at_5": 0.8,
+            "mrr": 0.7,
+            "recall_at_5": 0.75,
+        },
+        "set_gate": {"cp_at_5": 0.2, "cr_at_5": 0.75},
+        "delivered_volume": {
+            "avg_delivered_chars": 1200.0,
+            "avg_delivered_tokens": 400.0,
+        },
+        "by_type": {},
+    }
+    legacy = _score_summary_from_dict(legacy_payload)
+    assert legacy.ndcg_at_k is None
+    assert legacy.full_hit_per_1k_tokens is None
+    assert legacy.by_slice == {}

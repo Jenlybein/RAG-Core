@@ -69,6 +69,7 @@ def _dataset_from_model(row: EvalDatasetModel) -> EvalDataset:
                 relevant=relevant,
                 trap=trap,
                 note=str(item.get("note") or ""),
+                slice=str(item.get("slice") or ""),
             )
         )
     return EvalDataset(
@@ -86,6 +87,10 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
     full_hit_raw = ranking.get("full_hit_at_k")
     if full_hit_raw is None:
         full_hit_raw = ranking.get(f"full_hit_at_{k_val}")
+    ndcg_raw = ranking.get("ndcg_at_k")
+    if ndcg_raw is None:
+        ndcg_raw = ranking.get(f"ndcg_at_{k_val}")
+    full_hit_per_1k_raw = volume.get("full_hit_per_1k_tokens")
     return ScoreSummary(
         count=int(summary_raw.get("count") or 0),
         total_cases=int(summary_raw.get("total_cases") or 0),
@@ -95,6 +100,7 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         full_hit_at_k=float(full_hit_raw) if full_hit_raw is not None else None,
         mrr=float(ranking.get("mrr") or 0.0),
         recall_at_k=float(ranking.get("recall_at_k") or ranking.get(f"recall_at_{k_val}") or 0.0),
+        ndcg_at_k=float(ndcg_raw) if ndcg_raw is not None else None,
         cp_at_k=float(set_gate.get("cp_at_k") or set_gate.get(f"cp_at_{k_val}") or 0.0),
         cr_at_k=float(set_gate.get("cr_at_k") or set_gate.get(f"cr_at_{k_val}") or 0.0),
         cp_denominator_note=str(
@@ -105,8 +111,12 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         ),
         avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
         avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
+        full_hit_per_1k_tokens=(
+            float(full_hit_per_1k_raw) if full_hit_per_1k_raw is not None else None
+        ),
         excluded_counts=dict(summary_raw.get("excluded_counts") or {}),
         by_type=dict(summary_raw.get("by_type") or {}),
+        by_slice=dict(summary_raw.get("by_slice") or {}),
         absent_report=dict(summary_raw.get("absent_report") or {}),
         trap_report=dict(summary_raw.get("trap_report") or {}),
     )
