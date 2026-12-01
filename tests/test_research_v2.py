@@ -968,16 +968,17 @@ async def test_priority_material_renderer_never_clips_latest_followup_materials(
     assert "9. 《技术手册》" in rejudge_prompt
     assert "补证新材料关键结论：冷却窗口 45 秒。" in rejudge_prompt
     assert rejudge_prompt.index("9. 《技术手册》") < rejudge_prompt.index("1. 《技术手册》")
-    # 交付前支撑优先重排把第 1 条和第 9 条提至 Tier 1 (E1, E2)
-    assert outcome.materials[0]["chunk_id"] == "chunk-big1"
-    assert outcome.materials[1]["chunk_id"] == "chunk-fresh9"
-    assert outcome.coverage[1].evidence_ids == ("E2",)
+    # 交付前支撑优先重排把第 9 条(0.99)和第 1 条(0.89)按同层置信分提至 Tier 1 (E1, E2)
+    assert outcome.materials[0]["chunk_id"] == "chunk-fresh9"
+    assert outcome.materials[1]["chunk_id"] == "chunk-big1"
+    assert outcome.coverage[0].evidence_ids == ("E2",)
+    assert outcome.coverage[1].evidence_ids == ("E1",)
     assert outcome.citations[0]["evidence_ids"] == ["E1", "E2"]
 
 
 @pytest.mark.asyncio
 async def test_support_priority_compaction_reorders_tier1_before_finalizer_and_remaps_ids() -> None:
-    """Finalizer 之前按 Tier 1（已支撑证据，按 A1..Ak 顺序与重排分）→ Tier 2 重排材料并同步重映射 E1..En。"""
+    """Finalizer 之前按 Tier 1（跨要点轮转 + 同层重排分降序）→ Tier 2 重排材料并同步重映射 E1..En。"""
 
     # 池中原始顺序：m1(噪声), m2(A2支撑), m3(噪声), m4(A1支撑低分), m5(A1支撑高分)
     rows = [
@@ -1003,11 +1004,11 @@ async def test_support_priority_compaction_reorders_tier1_before_finalizer_and_r
             ],
             "queries": [],
         },
-        # Compaction 后：E1=m5, E2=m4, E3=m2, E4=m1, E5=m3
+        # Compaction 跨要点轮转后：第 1 层 E1=m5(A1, 0.92), E2=m2(A2, 0.80)；第 2 层 E3=m4(A1, 0.60)；Tier 2: E4=m1, E5=m3
         {
             "blocks": [
-                {"text": "A1 由 E1/E2 支撑。", "kind": "supported", "primary": [1, 2]},
-                {"text": "A2 由 E3 支撑。", "kind": "supported", "primary": [3]},
+                {"text": "A1 由 E1/E3 支撑。", "kind": "supported", "primary": [1, 3]},
+                {"text": "A2 由 E2 支撑。", "kind": "supported", "primary": [2]},
             ]
         },
     )
@@ -1022,18 +1023,61 @@ async def test_support_priority_compaction_reorders_tier1_before_finalizer_and_r
 
     assert [m["chunk_id"] for m in outcome.materials] == [
         "chunk-m5",
-        "chunk-m4",
         "chunk-m2",
+        "chunk-m4",
         "chunk-m1",
         "chunk-m3",
     ]
     assert [(v.point_id, v.evidence_ids) for v in outcome.coverage] == [
-        ("A1", ("E1", "E2")),
-        ("A2", ("E3",)),
+        ("A1", ("E1", "E3")),
+        ("A2", ("E2",)),
     ]
-    assert [c["evidence_ids"] for c in outcome.citations] == [["E1", "E2"], ["E3"]]
-    # Finalizer 提示词看到的序号 1/2/3 就是重排后的 m5/m4/m2
+    assert [c["evidence_ids"] for c in outcome.citations] == [["E1", "E3"], ["E2"]]
+    # Finalizer 提示词看到的序号 1/2/3 就是重排后的 m5/m2/m4
     finalizer_prompt = llm.prompts[2]
     assert "1. 《技术手册》 · 目录 > m5" in finalizer_prompt
-    assert "2. 《技术手册》 · 目录 > m4" in finalizer_prompt
-    assert "3. 《技术手册》 · 目录 > m2" in finalizer_prompt
+    assert "2. 《技术手册》 · 目录 > m2" in finalizer_prompt
+    assert "3. 《技术手册》 · 目录 > m4" in finalizer_prompt
+
+
+def test_support_compaction_round_robin_keeps_all_four_points_inside_top_five() -> None:
+    """即使 A1 挂载 3 条支撑材料，跨要点轮转仍保证 A1..A4 的核心证据全部进入 Top-4（不挤出 Top-5）。"""
+
+    from app.services.research.evidence import compact_materials_by_support
+
+    materials = [
+        _row("a1_1", content="A1-1", rerank_score=0.90),
+        _row("a1_2", content="A1-2", rerank_score=0.88),
+        _row("a1_3", content="A1-3", rerank_score=0.85),
+        _row("a2_1", content="A2-1", rerank_score=0.95),
+        _row("a3_1", content="A3-1", rerank_score=0.82),
+        _row("a4_1", content="A4-1", rerank_score=0.91),
+        _row("noise", content="噪声", rerank_score=0.99),
+    ]
+    coverage = [
+        research.PointVerdict("A1", research.SUPPORT_SUPPORTED, ("E1", "E2", "E3")),
+        research.PointVerdict("A2", research.SUPPORT_SUPPORTED, ("E4",)),
+        research.PointVerdict("A3", research.SUPPORT_SUPPORTED, ("E5",)),
+        research.PointVerdict("A4", research.SUPPORT_SUPPORTED, ("E6",)),
+    ]
+
+    reordered, _rounds, remapped, tier1_count = compact_materials_by_support(
+        materials=materials,
+        material_rounds=[1] * len(materials),
+        coverage=coverage,
+    )
+
+    assert tier1_count == 6
+    # 第 1 层按置信分降序覆盖全部 4 个要点：a2_1(0.95), a4_1(0.91), a1_1(0.90), a3_1(0.82)
+    assert [m["chunk_id"] for m in reordered[:4]] == [
+        "chunk-a2_1",
+        "chunk-a4_1",
+        "chunk-a1_1",
+        "chunk-a3_1",
+    ]
+    assert reordered[6]["chunk_id"] == "chunk-noise"
+    remapped_by_pid = {v.point_id: v.evidence_ids for v in remapped}
+    assert remapped_by_pid["A2"] == ("E1",)
+    assert remapped_by_pid["A4"] == ("E2",)
+    assert remapped_by_pid["A1"] == ("E3", "E5", "E6")
+    assert remapped_by_pid["A3"] == ("E4",)

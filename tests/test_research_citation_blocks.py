@@ -314,6 +314,24 @@ def test_a_cited_number_inside_the_text_is_allowed() -> None:
     assert out.answer == "见 E1：超期退款需人工审核。（E1）"
 
 
+def test_domain_error_codes_with_hyphen_or_underscore_are_not_misread_as_evidence_marks() -> None:
+    """硬件/系统故障码（如 ``NG-E4202``、``NG-E5103``、``ERR_E104``）不是证据编号，不许误杀。"""
+
+    materials = [_material("a", content="NG-E4202 表示 PoE 输入欠压，ERR_E104 表示校验异常。")]
+    out = finalize_answer(
+        _output(
+            _block(
+                "橙灯慢闪对应硬件故障码 NG-E4202（另有 NG-E5103 与 ERR_E104）。",
+                primary=(1,),
+            )
+        ),
+        materials=materials,
+    )
+
+    assert "NG-E4202" in out.answer
+    assert out.citations[0].evidence_ids == ("E1",)
+
+
 # ─────────────────────── 校验四：文档冲突时分别保留来源、不替用户裁决
 
 
