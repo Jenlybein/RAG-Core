@@ -110,7 +110,7 @@ MAX_FOLLOWUP_ROUNDS: Final[int] = 1
 MAX_MODEL_CALLS: Final[int] = 4
 
 #: 生成阶段**单次调用**的硬超时（秒）。它是状态机里唯一的硬超时。
-FINALIZER_TIMEOUT_SECONDS: Final[float] = 30.0
+FINALIZER_TIMEOUT_SECONDS: Final[float] = 45.0
 
 #: 整次调用的阶段预算（秒）。**阶段间检查**，不中断已发出的单次请求。
 STAGE_BUDGET_SECONDS: Final[int] = 90

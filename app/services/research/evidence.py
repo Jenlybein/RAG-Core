@@ -646,18 +646,23 @@ def compact_materials_by_support(
     material_rounds: Sequence[int],
     coverage: Sequence[PointVerdict],
 ) -> tuple[list[dict[str, Any]], list[int], list[PointVerdict], int]:
-    """支撑优先材料重排（Tier 1 → Tier 2），并同步重映射 ``coverage[].evidence_ids``。"""
+    """支撑优先材料重排（Tier 1 跨要点轮转 → Tier 2），并同步重映射 ``coverage[].evidence_ids``。
 
-    tier1_indices: list[int] = []
-    tier1_seen: set[int] = set()
+    Tier 1 采用「跨要点轮转 + 同层置信分降序」：第 1 层每个已支撑要点各取 1 条最高置信核心证据，
+    第 2 层再补各要点次优证据……避免单个要点关联 3~4 条材料时把后排要点的核心证据挤出 Top-5。
+    """
+
+    per_point_candidates: list[list[int]] = []
     for verdict in coverage:
         if verdict.status != SUPPORT_SUPPORTED:
             continue
         point_indices: list[int] = []
+        seen_in_point: set[int] = set()
         for eid in verdict.evidence_ids:
             if eid.startswith("E") and eid[1:].isdigit():
                 old_idx = int(eid[1:]) - 1
-                if 0 <= old_idx < len(materials) and old_idx not in tier1_seen:
+                if 0 <= old_idx < len(materials) and old_idx not in seen_in_point:
+                    seen_in_point.add(old_idx)
                     point_indices.append(old_idx)
         point_indices.sort(
             key=lambda i: (
@@ -666,9 +671,39 @@ def compact_materials_by_support(
                 i,
             )
         )
-        for old_idx in point_indices:
-            tier1_seen.add(old_idx)
-            tier1_indices.append(old_idx)
+        if point_indices:
+            per_point_candidates.append(point_indices)
+
+    tier1_indices: list[int] = []
+    tier1_seen: set[int] = set()
+    cursors = [0 for _ in per_point_candidates]
+    while True:
+        layer: list[tuple[int, int]] = []
+        layer_seen: set[int] = set()
+        for point_order, candidates in enumerate(per_point_candidates):
+            cursor = cursors[point_order]
+            while cursor < len(candidates) and candidates[cursor] in tier1_seen:
+                cursor += 1
+            if cursor < len(candidates):
+                idx = candidates[cursor]
+                cursor += 1
+                if idx not in layer_seen:
+                    layer_seen.add(idx)
+                    layer.append((point_order, idx))
+            cursors[point_order] = cursor
+        if not layer:
+            break
+        layer.sort(
+            key=lambda item: (
+                -_confidence_score(materials[item[1]])[0],
+                -_confidence_score(materials[item[1]])[1],
+                item[0],
+                item[1],
+            )
+        )
+        for _point_order, idx in layer:
+            tier1_seen.add(idx)
+            tier1_indices.append(idx)
 
     tier2_indices = [idx for idx in range(len(materials)) if idx not in tier1_seen]
     new_order = tier1_indices + tier2_indices
