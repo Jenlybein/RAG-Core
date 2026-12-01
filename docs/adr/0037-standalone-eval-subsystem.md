@@ -25,7 +25,7 @@
 
 将全链路能力拆解为单变量递进的标准阶梯（Stage 0 ~ Stage 6）与独立套件（Suite R）：
 
-- **Stage 0**：固定切块（`size 800/100`）+ 单向量（`vector`）
+- **Stage 0**：固定切块（`size 512/50`，与 Stage 1 严格等窗，单一变量为切块策略）+ 单向量（`vector`）
 - **Stage 1**：结构化切块（`structure 512/50`）+ 单向量（`vector`）
 - **Stage 2**：结构化切块 + 双路混合检索（`hybrid`，`vector + bm25 + RRF k=60`）
 - **Stage 3**：Stage 2 + 重排（`rerank`）

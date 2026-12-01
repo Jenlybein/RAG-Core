@@ -71,8 +71,8 @@ STAGE_SPECS: dict[str, StageSpec] = {
         stage="stage0",
         name="Stage 0: 固定切块 + 单向量",
         split_strategy=SPLIT_SIZE,
-        chunk_size=800,
-        chunk_overlap=100,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
         mode=MODE_VECTOR,
         fold_to_sections=False,
         expand_table_rows=False,
@@ -191,7 +191,9 @@ class StageRunResult:
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
 
 
-def _find_table_spans(text: str, region_start: int = 0, region_end: int | None = None) -> list[tuple[int, int]]:
+def _find_table_spans(
+    text: str, region_start: int = 0, region_end: int | None = None
+) -> list[tuple[int, int]]:
     """在指定文本区间内找出所有 Markdown 表格块的绝对字符区间 ``[start, end)``。"""
     end_limit = len(text) if region_end is None else region_end
     sub = text[region_start:end_limit]
@@ -203,7 +205,9 @@ def _find_table_spans(text: str, region_start: int = 0, region_end: int | None =
 
     for line in lines:
         stripped = line.strip()
-        is_table_line = stripped.startswith("|") and ("|" in stripped[1:] or _TABLE_SEP_RE.match(stripped) is not None)
+        is_table_line = stripped.startswith("|") and (
+            "|" in stripped[1:] or _TABLE_SEP_RE.match(stripped) is not None
+        )
         if is_table_line:
             if block_start is None:
                 block_start = pos
@@ -233,7 +237,9 @@ def _pick_table_span_for_row(
         return None
     if len(tables) == 1:
         return tables[0]
-    tokens = [part.split("=", 1)[-1].strip() for part in row_text.split("|") if part.strip()]
+    tokens = [
+        part.split("=", 1)[-1].strip() for part in re.split(r"[|，,;；]", row_text) if part.strip()
+    ]
     best_span = tables[0]
     best_hits = -1
     for s, e in tables:
@@ -307,6 +313,19 @@ def _locate_text_span(
     if not needle:
         return None
 
+    # 1) 若切片含前置父引言且能识别叶子节标题行，优先精确定位叶子节正文，
+    #    避免当父引言紧邻首个叶子节时，全文 find 把 [parent_start, leaf_end) 整体纳入，
+    #    稀释叶子节 overlap 导致真实命中被误判为 0。
+    leaf_slice = _extract_leaf_slice(needle, heading_path)
+    if leaf_slice is not None:
+        if region is not None:
+            idx = doc_text.find(leaf_slice, region.start, region.end)
+            if idx >= 0:
+                return (idx, idx + len(leaf_slice))
+        idx = doc_text.find(leaf_slice)
+        if idx >= 0:
+            return (idx, idx + len(leaf_slice))
+
     if region is not None:
         idx = doc_text.find(needle, region.start, region.end)
         if idx >= 0:
@@ -316,17 +335,7 @@ def _locate_text_span(
     if idx >= 0:
         return (idx, idx + len(needle))
 
-    # 1) 若切片含前置父引言且能识别叶子节标题行，优先精确定位叶子节正文
-    leaf_slice = _extract_leaf_slice(needle, heading_path)
     target = leaf_slice or needle
-    if leaf_slice is not None:
-        if region is not None:
-            idx = doc_text.find(leaf_slice, region.start, region.end)
-            if idx >= 0:
-                return (idx, idx + len(leaf_slice))
-        idx = doc_text.find(leaf_slice)
-        if idx >= 0:
-            return (idx, idx + len(leaf_slice))
 
     # 2) 按 \n\n 块在章节区间或全文内定位（跳过不相邻的前置父引言块，只锚定叶子节连续块）
     blocks = [blk.strip() for blk in target.split("\n\n") if blk.strip()]
@@ -764,6 +773,75 @@ def _archive_run_artifacts(
     (output_dir / "report.md").write_text(report_markdown, encoding="utf-8")
 
 
+async def _enrich_non_folded_chunk_meta(
+    db: Any,
+    *,
+    tenant_id: str,
+    kb_ids: list[str],
+    chunks: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """为未开启父节折叠（Stage 0~3）的检索结果补齐 ``chunk_type`` 与 ``heading_path``。
+
+    ``collapse.py`` 在 ``fold_to_sections=False`` 时为了保持生产响应契约不变，不会向
+    切片字典写入 ``chunk_type`` 与 ``heading_path``。评测侧算分需要这两项元数据把
+    ``table_row`` 锚定回所属整表区间、并按章节范围消歧重复段落，因此仅在评测
+    ``_default_retrieve`` 内做一次按 ``chunk_id`` 的批量回查，零侵入生产响应体。
+    """
+    if not chunks or db is None or not hasattr(db, "execute"):
+        return [dict(item) for item in chunks]
+
+    missing_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for raw in chunks:
+        raw_meta = raw.get("meta")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        has_type = bool(raw.get("chunk_type") or meta.get("chunk_type"))
+        has_heading = bool(raw.get("heading_path") or meta.get("heading_path"))
+        cid = str(raw.get("chunk_id") or "")
+        if cid and (not has_type or not has_heading) and cid not in seen_ids:
+            seen_ids.add(cid)
+            missing_ids.append(cid)
+
+    if not missing_ids:
+        return [dict(item) for item in chunks]
+
+    from app.repositories import chunk_repository
+
+    fetched = await chunk_repository.fetch_meta_by_chunk_ids(
+        db,
+        tenant_id=tenant_id,
+        kb_ids=kb_ids,
+        chunk_ids=missing_ids,
+    )
+    if not fetched:
+        return [dict(item) for item in chunks]
+
+    by_chunk_id: dict[str, dict[str, Any]] = {}
+    for (_kb_id, cid), meta_dict in fetched.items():
+        by_chunk_id.setdefault(cid, meta_dict)
+
+    default_kb_id = kb_ids[0] if len(kb_ids) == 1 else ""
+    enriched: list[dict[str, Any]] = []
+    for raw in chunks:
+        item = dict(raw)
+        raw_meta = item.get("meta")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        cid = str(item.get("chunk_id") or "")
+        kid = str(item.get("kb_id") or default_kb_id)
+        db_meta = fetched.get((kid, cid)) or by_chunk_id.get(cid)
+        if db_meta:
+            if not item.get("chunk_type") and not meta.get("chunk_type"):
+                chunk_type = db_meta.get("chunk_type")
+                if isinstance(chunk_type, str) and chunk_type:
+                    item["chunk_type"] = chunk_type
+            if not item.get("heading_path") and not meta.get("heading_path"):
+                heading_path = db_meta.get("heading_path")
+                if isinstance(heading_path, str) and heading_path:
+                    item["heading_path"] = heading_path
+        enriched.append(item)
+    return enriched
+
+
 async def run_stage(
     stage: str,
     dataset: EvalDataset,
@@ -847,7 +925,7 @@ async def run_stage(
                 if query_variant == "rewrite":
                     ensure_query_has_content(query)
                 with pinned_eval_index(index_name):
-                    return await rag_service.retrieve(
+                    resp = await rag_service.retrieve(
                         db,
                         tenant_id=tenant_id,
                         kb_ids=kb_ids,
@@ -856,6 +934,15 @@ async def run_stage(
                         query_variant=query_variant,  # type: ignore[arg-type]
                         write_trace=False,
                     )
+                if not options.fold_to_sections and resp.get("retrieved_chunks"):
+                    enriched_chunks = await _enrich_non_folded_chunk_meta(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_ids=kb_ids,
+                        chunks=resp["retrieved_chunks"],
+                    )
+                    resp = {**resp, "retrieved_chunks": enriched_chunks}
+                return resp
 
             active_retrieve: RetrieveCallable = _default_retrieve
         else:
@@ -932,8 +1019,8 @@ async def run_stage(
         if is_degraded:
             degraded_count += 1
 
-        pre_llm_gate_blocked = (
-            case_error_code == INTENT_GATE_ERROR_CODE and has_no_content(question.query)
+        pre_llm_gate_blocked = case_error_code == INTENT_GATE_ERROR_CODE and has_no_content(
+            question.query
         )
         if spec.decompose:
             if case_error_code is None:
@@ -1062,9 +1149,7 @@ async def run_stage(
             (sum(main_top_k_chunks) / len(main_top_k_chunks)) if main_top_k_chunks else None
         )
     total_q = len(dataset.questions)
-    estimated_cost = round(
-        estimate_cost_from_calls(embedding_calls, rerank_calls, llm_calls), 6
-    )
+    estimated_cost = round(estimate_cost_from_calls(embedding_calls, rerank_calls, llm_calls), 6)
     operational: dict[str, Any] = {
         "p50_ms": _percentile(latencies_ms, 0.50),
         "p95_ms": _percentile(latencies_ms, 0.95),

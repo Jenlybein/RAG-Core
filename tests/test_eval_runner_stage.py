@@ -330,8 +330,18 @@ def test_stage_specs_cover_stage_0_through_6_single_variable_progression() -> No
     s5 = get_stage_spec("stage5")
     s6 = get_stage_spec("stage6")
 
-    assert (s0.split_strategy, s0.chunk_size, s0.mode) == ("size", 800, "vector")
-    assert (s1.split_strategy, s1.chunk_size, s1.mode) == ("structure", 512, "vector")
+    assert (s0.split_strategy, s0.chunk_size, s0.chunk_overlap, s0.mode) == (
+        "size",
+        512,
+        50,
+        "vector",
+    )
+    assert (s1.split_strategy, s1.chunk_size, s1.chunk_overlap, s1.mode) == (
+        "structure",
+        512,
+        50,
+        "vector",
+    )
     assert (s2.mode, s2.rerank, s2.fold_to_sections) == ("hybrid", False, False)
     assert (s3.mode, s3.rerank, s3.fold_to_sections) == ("hybrid", True, False)
     assert (s4.mode, s4.rerank, s4.fold_to_sections, s4.expand_table_rows) == (
@@ -1492,3 +1502,139 @@ async def test_stage5_and_stage6_default_paths_trigger_pre_llm_intent_gate_witho
     assert res6.operational["error_count"] == 0
     assert res6.operational["model_calls"]["llm"] == 1
     assert res6.summary.intent_gate_report["no_content_blocked"] == 3
+
+
+@pytest.mark.asyncio
+async def test_stage1_to_3_default_retrieve_enriches_missing_table_row_meta_for_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage 1~3 关闭父节折叠时，默认检索路径应补齐缺失的 chunk_type 与 heading_path，使 table_row 正确锚定整表区间。"""
+    from app.eval.isolation import build_eval_scope, eval_document_id
+    from app.repositories import chunk_repository
+    from app.services import rag_service
+
+    doc_text = (
+        "# 产品计费手册\n\n"
+        "## 版本费率\n"
+        "| 档位 | 月费 | 配额 |\n"
+        "| --- | --- | --- |\n"
+        "| 标准版 | 199元 | 50GB |\n"
+        "| 企业版 | 899元 | 500GB |\n"
+    )
+    corpus = {"billing_manual": doc_text}
+    table_start = doc_text.index("| 档位 |")
+    table_end = len(doc_text.rstrip())
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_table",
+                type="single_fact",
+                slice="table_lookup",
+                query="企业版月费是多少？",
+                relevant=(
+                    AnswerUnit(
+                        document="billing_manual",
+                        start=table_start,
+                        end=table_end,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    backend = _FakeIsolationBackend()
+    scope = build_eval_scope("meta-enrich", "structure", tenant_id="dev-eval-tenant")
+    doc_id = eval_document_id("meta-enrich", "structure", "billing_manual")
+
+    async def _fake_rag_retrieve(_db: Any, **_kwargs: Any) -> dict[str, Any]:
+        # 模拟 collapse.py fold_to_sections=False 真实响应：缺少 chunk_type 与 heading_path
+        return {
+            "query": "企业版月费是多少？",
+            "kb_ids": [scope.kb_id],
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "row-chunk-2",
+                    "kb_id": scope.kb_id,
+                    "document_id": doc_id,
+                    "content": "档位=企业版，月费=899元，配额=500GB",
+                    "score": 0.91,
+                }
+            ],
+            "metadata": {"retrieval": {"mode": "vector", "degraded": False}},
+        }
+
+    async def _fake_fetch_meta(
+        _db: Any, *, tenant_id: str, kb_ids: list[str], chunk_ids: list[str]
+    ) -> dict[tuple[str, str], dict[str, Any]]:
+        assert tenant_id == "dev-eval-tenant"
+        assert kb_ids == [scope.kb_id]
+        assert chunk_ids == ["row-chunk-2"]
+        return {
+            (scope.kb_id, "row-chunk-2"): {
+                "chunk_type": "table_row",
+                "heading_path": "产品计费手册 > 版本费率",
+                "doc_version": 1,
+            }
+        }
+
+    class _FakeExecDB:
+        async def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("应命中 monkeypatched fetch_meta_by_chunk_ids")
+
+    monkeypatch.setattr(rag_service, "retrieve", _fake_rag_retrieve)
+    monkeypatch.setattr(chunk_repository, "fetch_meta_by_chunk_ids", _fake_fetch_meta)
+
+    res = await run_stage(
+        "stage1",
+        dataset,
+        corpus,
+        dataset_id="meta-enrich",
+        tenant_id="dev-eval-tenant",
+        db=_FakeExecDB(),
+        isolation_backend=backend,
+    )
+
+    assert res.summary.hit_at_1 == pytest.approx(1.0)
+    assert res.summary.full_hit_at_k == pytest.approx(1.0)
+    assert len(res.case_scores) == 1
+    assert res.case_scores[0].hit_at_1 == pytest.approx(1.0)
+
+
+def test_locate_text_span_prefers_leaf_slice_when_prepended_parent_intro_is_adjacent() -> None:
+    """Stage 4 折叠将紧邻的父节引言前置到叶子节之前时，应只定位叶子节区间，避免稀释 overlap。"""
+    doc_text = (
+        "# 架构规范\n\n"
+        "### 2.1 接口限流总览\n"
+        + ("这是较长的父节引言背景说明，包含配额设计动机、演进历史与全局约束条件。" * 8)
+        + "\n\n"
+        "#### 2.1.1 突发流量阈值\n"
+        "突发令牌桶上限为 240 QPS，超限返回 429。\n"
+    )
+    corpus = {"arch_spec": doc_text}
+    leaf_start = doc_text.index("#### 2.1.1 突发流量阈值")
+    leaf_end = len(doc_text.rstrip())
+
+    # 父引言紧邻首个叶子节：整段 folded_text 在 doc_text 中能被全文 find 直接命中，
+    # 但若定位到 [parent_start, leaf_end)，长度远大于叶子节，会把 overlap 稀释到 0.5 以下。
+    folded_text = doc_text[doc_text.index("### 2.1 接口限流总览") : leaf_end]
+    assert folded_text in doc_text
+
+    converted = convert_retrieved_chunks(
+        [
+            {
+                "chunk_id": "folded-1",
+                "document": "arch_spec",
+                "content": folded_text,
+                "chunk_type": "text",
+                "heading_path": "架构规范 > 2.1 接口限流总览 > 2.1.1 突发流量阈值",
+            }
+        ],
+        corpus=corpus,
+        doc_id_to_stem={},
+    )
+    assert len(converted) == 1
+    chunk = converted[0]
+    assert (chunk.start, chunk.end) == (leaf_start, leaf_end)
