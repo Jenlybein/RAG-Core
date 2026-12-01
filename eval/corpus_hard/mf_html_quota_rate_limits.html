@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>租户 API 频控配额、突发桶与超限降级说明</title>
+</head>
+<body>
+  <h1>租户 API 频控配额、突发桶与超限降级说明</h1>
+  <p>为保障多租户共享与专属集群在高并发突发场景下的稳定性，星穹云控平台 OpenAPI 网关（nebula-apigw）与边缘采集层（nebula-ingest）采用「全局 WAF → 租户令牌桶 → API Key 并发槽 → 下游模块熔断」四层频控架构。本说明列出各订阅版本配额基线、突发桶（Burst）规则及超限降级指引。</p>
+
+  <h2>一、多层令牌桶限流架构</h2>
+  <ol>
+    <li><strong>第一层（全局边缘 WAF）</strong>：按源 IP 与 TLS 指纹拦截恶意扫描与超额 DDoS 流量，单 IP 默认硬上限 2,000 QPS。</li>
+    <li><strong>第二层（租户级分布式令牌桶）</strong>：基于 Redis Lua 原子脚本维护稳态速率（QPS）与突发容量（Burst），允许短时毛刺平滑吸收而不立刻报 429。</li>
+    <li><strong>第三层（API Key 并发槽）</strong>：单个 API Key 默认最多占用所属租户总配额的 60%，防止单一自动化脚本饿死同租户下其他核心业务。</li>
+    <li><strong>第四层（下游服务保护）</strong>：当 PostgreSQL 连接池使用率超过 85% 或 ES 检索队列积压超 500 时，按租户 SLA 等级优先保障金融政企版与专属版核心写链路。</li>
+  </ol>
+
+  <h2>二、订阅等级频控配额与突发桶基线表</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>接口分类与订阅版本</th>
+        <th>稳态速率(QPS)</th>
+        <th>突发桶(Burst)</th>
+        <th>日调用上限</th>
+        <th>并发连接槽</th>
+        <th>超限处理行为</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>标准企业版-控制面写接口</td><td>30</td><td>90</td><td>500,000</td><td>20</td><td>返回42901+Retry-After</td></tr>
+      <tr><td>金融政企版-控制面写接口</td><td>120</td><td>360</td><td>3,000,000</td><td>80</td><td>返回42901+优先排队2s</td></tr>
+      <tr><td>两地三中心版-控制面写接口</td><td>300</td><td>900</td><td>10,000,000</td><td>200</td><td>独立配额池不共享争抢</td></tr>
+      <tr><td>标准企业版-混合检索查询</td><td>20</td><td>60</td><td>300,000</td><td>15</td><td>返回42901并建议缓存热查询</td></tr>
+      <tr><td>金融政企版-混合检索查询</td><td>80</td><td>240</td><td>2,000,000</td><td>60</td><td>自动降级关闭重排保留BM25+向量</td></tr>
+      <tr><td>两地三中心版-混合检索查询</td><td>200</td><td>600</td><td>6,000,000</td><td>150</td><td>专属检索节点隔离执行</td></tr>
+      <tr><td>边缘遥测批量上报(单批次500条)</td><td>150</td><td>450</td><td>8,000,000</td><td>120</td><td>网关本地NVMe/eMMC缓存续传</td></tr>
+      <tr><td>OTA固件批次下发任务</td><td>5</td><td>15</td><td>2,000</td><td>5</td><td>按网关分组串行编排防带宽打满</td></tr>
+      <tr><td>管理台异步报表导出</td><td>2</td><td>4</td><td>200</td><td>2</td><td>超限进入异步队列排队执行</td></tr>
+      <tr><td>审计日志SIEM批量拉取</td><td>10</td><td>30</td><td>100,000</td><td>10</td><td>推荐使用Syslog/Kafka主动推流</td></tr>
+    </tbody>
+  </table>
+
+  <h2>三、超限响应头与客户端优雅降级规范</h2>
+  <h3>3.1 标准频控响应头与 429 报文</h3>
+  <p>每次 API 响应（含正常 200 与超限 429）均透传四个频控观测头：<code>X-RateLimit-Limit</code>（当前窗口稳态上限）、<code>X-RateLimit-Remaining</code>（桶内剩余令牌）、<code>X-RateLimit-Reset</code>（桶回满的 Unix 秒级时间戳）以及超限时必带的 <code>Retry-After</code>（建议等待秒数）。</p>
+  <pre><code class="language-json">{
+  "code": 42901,
+  "message": "Tenant rate limit exceeded for route /v4/search/hybrid",
+  "request_id": "req_01J9Y2A9F0",
+  "retryable": true,
+  "retry_after_seconds": 3,
+  "quota_scope": "tenant:ent-mfg-0042"
+}
+</code></pre>
+
+  <h3>3.2 推荐客户端降级策略</h3>
+  <ul>
+    <li><strong>批量合并写入</strong>：单条遥测上报改为每 5 秒或每 500 条打包一次 <code>/v4/ingest/batch</code>，可将控制面 QPS 消耗降低 95% 以上。</li>
+    <li><strong>边缘本地降采样</strong>：NG-420 Pro 与 NG-510 在收到 <code>42901</code> 持续超过 60 秒时，自动启用边缘规则引擎将非告警类高频传感器采样从 1Hz 降至 0.2Hz，并将明细暂存本地缓存。</li>
+    <li><strong>临时配额扩容</strong>：大促或迁移割接前 24 小时可申请最长 72 小时的 2 倍临时突发配额包，审批通过后无需重启客户端即时生效。</li>
+  </ul>
+</body>
+</html>
