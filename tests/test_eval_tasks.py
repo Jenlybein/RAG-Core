@@ -414,14 +414,14 @@ async def test_execute_eval_run_routes_corpus_by_registry_dataset_id_and_preserv
 async def test_execute_eval_run_suite_r_initializes_progress_total_from_suite_r_cases_and_conditions(
     tmp_path: Path,
 ) -> None:
-    """execute_eval_run 执行 hard-distractor-v1 Suite R 时，初始 RUNNING 进度总步数为 20 × len(conditions) = 60。"""
+    """execute_eval_run 执行 hard-distractor-v1 Suite R 时，初始 RUNNING 进度总步数为 25 × len(conditions) = 75。"""
     dataset_row = EvalDatasetModel(
         id="hard-distractor-v1",
         name="高干扰多格式评测集 (hard-distractor-v1)",
-        version="v1",
+        version="v2",
         k=5,
-        question_count=120,
-        corpus_hash="da2bef4d076a",
+        question_count=130,
+        corpus_hash="7b882d708525",
         payload_json={"k": 5, "questions": []},
         source="builtin",
     )
@@ -434,7 +434,7 @@ async def test_execute_eval_run_suite_r_initializes_progress_total_from_suite_r_
         config_snapshot={"conditions": ["A", "B", "C"], "dry_run": True},
         comparability_key={
             "dataset_id": "hard-distractor-v1",
-            "corpus_hash": "da2bef4d076a",
+            "corpus_hash": "7b882d708525",
             "scoring_criterion": "suite_r",
         },
     )
@@ -460,6 +460,6 @@ async def test_execute_eval_run_suite_r_initializes_progress_total_from_suite_r_
         output_root=tmp_path / "sr_runs",
     )
     assert result["status"] == "ok"
-    assert observed_progress[0]["total"] == 60
-    assert observed_progress[-1]["done"] == 60
-    assert observed_progress[-1]["total"] == 60
+    assert observed_progress[0]["total"] == 75
+    assert observed_progress[-1]["done"] == 75
+    assert observed_progress[-1]["total"] == 75

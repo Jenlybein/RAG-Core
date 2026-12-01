@@ -876,7 +876,7 @@ def test_import_eval_dataset_strictly_validates_corpus_ref(
 def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
 ) -> None:
-    """hard-distractor-v1 触发 Suite R 时按 suite_r_hard.json 的 20 题（而非 120 题）预估预算与初始化进度总数。"""
+    """hard-distractor-v1 触发 Suite R 时按 suite_r_hard.json 的 25 题（而非 130 题）预估预算与初始化进度总数。"""
     client, _db, dispatched = console_env
     _login(client, "admin", "AdminPass123!")
 
@@ -889,8 +889,8 @@ def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
         },
     ).json()
     assert est["code"] == 0
-    assert est["data"]["question_count"] == 20
-    assert est["data"]["total_llm_calls"] == 60
+    assert est["data"]["question_count"] == 25
+    assert est["data"]["total_llm_calls"] == 75
     assert est["data"]["requires_confirmation"] is False
 
     trig = client.post(
@@ -903,8 +903,8 @@ def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
         },
     ).json()
     assert trig["code"] == 0
-    assert trig["data"]["budget_estimate"]["question_count"] == 20
-    assert trig["data"]["progress"]["total"] == 60
+    assert trig["data"]["budget_estimate"]["question_count"] == 25
+    assert trig["data"]["progress"]["total"] == 75
     assert len(dispatched) == 1
 
 

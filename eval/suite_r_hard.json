@@ -1,12 +1,12 @@
 {
   "_readme": [
-    "hard-distractor-v1 配套串行多跳受控 Suite R / Research 验证用例集（#258）。",
-    "与 eval/questions_hard.json 中 hq101..hq120 共 20 道 sequential_multihop 真题一一衔接，",
-    "支持 Condition A（满池假缺口率）、Condition B（缺跳 2 缺口检出率）与 Condition C（加干扰抗干扰率），",
-    "并附带逐跳精确对齐 eval/corpus_hard 归一化正文的 gold_citations 供引用回溯率机械核验。"
+    "hard-distractor-v1 Suite R 强化压测多跳用例集（v2）：25 道盲桥接多跳基础题（17 盲 2 跳 + 8 盲 3 跳），",
+    "按 A（满池）/ B（缺最后一块）/ C（加 3 条同域跨文档干扰）三条件自动展开为 75 条受控评测用例。",
+    "全部 answer_points 均显式绑定 relevant_index 且全部数字/标识经原文 span 校验，gold_citations 100% 可机械回溯。"
   ],
   "dataset_id": "hard-distractor-v1",
-  "corpus_hash": "da2bef4d076a",
+  "version": "v2",
+  "corpus_hash": "7b882d708525",
   "conditions": [
     "A",
     "B",
@@ -17,7 +17,7 @@
       "id": "sr001",
       "source_question_id": "hq101",
       "mechanism": "sequential_multihop",
-      "query": "华东制造基地触发 ALM-NET-3102 告警并引发回程路由黑洞的故障复盘后，后续架构委员会决议规定每次 BGP 翻滚累加多少罚分，存量园区模拟拔纤倒换验收截止到哪一天，以及今后放宽该参数的变更评审级别是什么？",
+      "query": "2025 年 1 月 19 日华东制造基地发生 INC-2025-01 故障并触发 ALM-NET-3102 告警后，事后评审委员会拍板的强制检测参数、核心量化阈值、存量改造验收截止日期以及今后放宽该标准的变更审批级别分别是什么？",
       "expected_documents": [
         "inc_2025_01",
         "min_cab_01"
@@ -44,15 +44,15 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-NET-3102 对应事件 INC-2025-01，后续固化决议为 CAB-2025-01",
+          "text": "INC-2025-01 触发告警 ALM-NET-3102，后续固化决议为 CAB-2025-01",
           "relevant_index": 0
         },
         {
-          "text": "BGP 路由震荡阻尼每次翻滚累加罚分 1,000，半衰期 15 分钟、抑制阈值 2,000",
+          "text": "BFD 强制 300 ms 间隔乘 3 次丢失（900 ms），BGP 阻尼半衰期 15 分钟、每次翻滚累加罚分 1,000、抑制阈值 2,000、复用阈值 750",
           "relevant_index": 1
         },
         {
-          "text": "存量 NG-510/NG-520 改造与模拟拔纤验收截止 2025 年 3 月 15 日，后续调参属 L3 高风险变更须提前 5 工作日上 CAB",
+          "text": "存量 NG-510/NG-520 改造验收截止 2025 年 3 月 15 日，今后放宽参数属 L3 高风险核心变更须提前 5 个工作日提交 CAB",
           "relevant_index": 2
         }
       ],
@@ -81,7 +81,7 @@
       "id": "sr002",
       "source_question_id": "hq102",
       "mechanism": "sequential_multihop",
-      "query": "2025 年 2 月触发 ALM-SEC-4208 造成 640 台边缘网关脱管的事故之后，对应架构决议要求新证书写入备用槽位后必须依次通过哪几步校验与预握手、旧槽位证书保留几天用于回退，以及续签失败后的指数退避重试周期是多少？",
+      "query": "2025 年 2 月 8 日发生 INC-2025-02 事故并触发 ALM-SEC-4208 后，事后评审委员会确立的新架构方案、周期上限、预警与升级时间窗口，以及写入切换前的校验步骤和回退保留时长分别是什么？",
       "expected_documents": [
         "inc_2025_02",
         "min_cab_02"
@@ -108,15 +108,15 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-SEC-4208 对应边缘节点 mTLS 客户端证书轮换静默失败事件 INC-2025-02，固化决议为 CAB-2025-02",
+          "text": "INC-2025-02 触发告警 ALM-SEC-4208，后续固化决议为 CAB-2025-02",
           "relevant_index": 0
         },
         {
-          "text": "边缘证书轮换采用双槽位原子切换且续签失败每 6 小时指数退避重试",
+          "text": "采用 Slot-A / Slot-B 双槽位原子切换，有效期最长不超过 365 天，到期前 21 天首轮预轮换、前 7 天未愈升级 P1",
           "relevant_index": 1
         },
         {
-          "text": "新证书写入备用槽位后须依次通过 SHA-256 完整性校验、私钥匹配验证并向 9443 端口发起独立试探性 TLS 握手，旧槽位证书保留 14 天用于异常回退",
+          "text": "新证书须经 SHA-256 完整性校验、私钥匹配并向 9443 端口预握手通过后切换，旧槽位证书保留 14 天用于回退",
           "relevant_index": 2
         }
       ],
@@ -131,7 +131,7 @@
           "question": "sr002",
           "document": "min_cab_02",
           "section": "架构与变更评审委员会纪要 CAB-2025-02：边缘设备 mTLS 证书双槽位预轮换标准 > 最终批准技术标准与量化阈值",
-          "snippet": "每 6 小时指数退避重试"
+          "snippet": "到期前 `21 天`"
         },
         {
           "question": "sr002",
@@ -145,7 +145,7 @@
       "id": "sr003",
       "source_question_id": "hq103",
       "mechanism": "sequential_multihop",
-      "query": "2025 年 3 月华东遥测检索集群因标签爆炸触发 ALM-OBS-5109 宕机后，对应架构委员会决议针对大型企业租户制定的「吞吐自动分舱」硬门槛（日均写入量与纳管网关数）是多少，以及新分层方案让热层堆内存水位下降了多少？",
+      "query": "2025 年 3 月 4 日华东大区发生 INC-2025-03 事故并触发 ALM-OBS-5109 告警后，事后评审委员会锁死的容量硬上限、数据分层保留周期、免费配额与超额计费标准，以及大客户专属隔离触发门槛是什么？",
       "expected_documents": [
         "inc_2025_03",
         "min_cab_03"
@@ -172,16 +172,16 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-OBS-5109 对应华东遥测集群 OOM 事件 INC-2025-03，固化决议为 CAB-2025-03",
+          "text": "INC-2025-03 触发告警 ALM-OBS-5109，后续固化决议为 CAB-2025-03",
           "relevant_index": 0
         },
         {
-          "text": "日均遥测写入量超过 50 GB 或纳管网关超过 2,000 台的大型租户自动分配独立物理索引前缀与专属分片池",
-          "relevant_index": 2
+          "text": "单主分片硬上限 32 GB，热层 7 天、温层 30 天、冷层 180 天，免费标签基础配额 5,000 个，超额按 180 元 / 千个 / 月计费",
+          "relevant_index": 1
         },
         {
-          "text": "ILM 热温冷分级落地后热层堆内存水位下降 62%",
-          "relevant_index": 1
+          "text": "日均遥测写入量超过 50 GB 或纳管网关超过 2,000 台的大型企业租户自动分配独立索引前缀与专属分片池",
+          "relevant_index": 2
         }
       ],
       "gold_citations": [
@@ -195,7 +195,7 @@
           "question": "sr003",
           "document": "min_cab_03",
           "section": "架构与变更评审委员会纪要 CAB-2025-03：遥测索引热温冷分层与单分片 32GB 硬上限 > 最终批准技术标准与量化阈值",
-          "snippet": "热层堆内存水位下降 62%"
+          "snippet": "单主分片硬上限 `32 GB`"
         },
         {
           "question": "sr003",
@@ -209,7 +209,7 @@
       "id": "sr004",
       "source_question_id": "hq104",
       "mechanism": "sequential_multihop",
-      "query": "东北露天矿区极寒复电触发 ALM-PWR-2405 导致 164 台摄像头断电后，后续架构决议对 NG-420 Pro 两个 60 W 高功率口允许显式配置什么参数将单口浪涌门限放宽到多少，以及新微码在恒温箱准出验收需连续通过多少次瞬断复电循环？",
+      "query": "2025 年 3 月 27 日东北露天矿区发生 INC-2025-04 事故并触发 ALM-PWR-2405 后，事后拍板的硬件微码强制时序、单口保护门限、极寒触发温度以及实验室准出验证条件分别是什么？",
       "expected_documents": [
         "inc_2025_04",
         "min_cab_04"
@@ -223,9 +223,9 @@
         },
         {
           "document": "min_cab_04",
-          "heading_path": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数 > 802.3bt Type 3（60 W）专用端口例外说明",
-          "start": 1218,
-          "end": 1471
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数",
+          "start": 658,
+          "end": 1216
         },
         {
           "document": "min_cab_04",
@@ -236,15 +236,15 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-PWR-2405 对应室外摄像头冷启动浪涌触发 PoE 总线过流跳闸事件 INC-2025-04，固化决议为 CAB-2025-04",
+          "text": "INC-2025-04 触发告警 ALM-PWR-2405，后续固化决议为 CAB-2025-04",
           "relevant_index": 0
         },
         {
-          "text": "NG-420 Pro 的 ETH1/ETH2 可显式配置 poe_class = bt_type3_60w，将单口浪涌门限放宽至 68 W / 120 ms",
+          "text": "按 ETH1 至 ETH6 错峰间隔 400 ms 上电，单口浪涌限流门限 45 W、持续超 120 ms 仅关断故障单口，温感低于 -20 ℃ 自动激活斜坡软启动",
           "relevant_index": 1
         },
         {
-          "text": "准出验收须在 -35 ℃ 恒温箱内连续完成 50 次市电瞬断复电循环且 0 次触发 NG-E4304",
+          "text": "须在 -35 ℃ 恒温箱内接入 6 台加热红外摄像头连续完成 50 次市电瞬断复电循环且 0 次触发 NG-E4304 跳闸",
           "relevant_index": 2
         }
       ],
@@ -258,14 +258,14 @@
         {
           "question": "sr004",
           "document": "min_cab_04",
-          "section": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数 > 802.3bt Type 3（60 W）专用端口例外说明",
-          "snippet": "poe_class = bt_type3_60w"
+          "section": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数",
+          "snippet": "相邻端口间隔 `400 ms`"
         },
         {
           "question": "sr004",
           "document": "min_cab_04",
           "section": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 验证交付与手册同步",
-          "snippet": "连续完成 50 次市电瞬断复电循环"
+          "snippet": "-35 ℃ 恒温箱内接入 6 台真实加热红外摄像头连续完成 50 次"
         }
       ]
     },
@@ -273,7 +273,7 @@
       "id": "sr005",
       "source_question_id": "hq105",
       "mechanism": "sequential_multihop",
-      "query": "华北与华东跨省专线丢包触发 ALM-CACHE-6301 双主脑裂故障后，后续架构委员会决议对三地仲裁全互联双路由专线的 RTT 上限要求是多少，上线替换前影子集群须连续通过多少轮混沌演练？",
+      "query": "2025 年 4 月 18 日华北与华东之间发生 INC-2025-05 故障并触发 ALM-CACHE-6301 后，事后拍板的共识架构、法定写入人数、隔离保护窗口、专线时延要求以及上线前的演练验收轮次是什么？",
       "expected_documents": [
         "inc_2025_05",
         "min_cab_05"
@@ -300,15 +300,15 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-CACHE-6301 对应跨机房双活网关会话缓存 Redis 脑裂事件 INC-2025-05，固化决议为 CAB-2025-05",
+          "text": "INC-2025-05 触发告警 ALM-CACHE-6301，后续固化决议为 CAB-2025-05",
           "relevant_index": 0
         },
         {
-          "text": "华北/华东/华中（武汉 Witness）全互联双路由跨机房仲裁专线要求 RTT ≤ 45 ms",
+          "text": "采用三机房三节点 Raft 强一致仲裁，强制 min-replicas-to-write = 2、fencing_lease_ms = 1500，三地全互联双路由 RTT 不超过 45 ms",
           "relevant_index": 1
         },
         {
-          "text": "迁移替换前影子集群须连续通过 10 轮主动注入 25% 丢包与单边断纤混沌演练",
+          "text": "须在生产影子集群连续通过 10 轮主动注入 25% 丢包与单边断纤混沌演练，验证 1.5 秒内精准 Fencing 且 0 条双写分叉",
           "relevant_index": 2
         }
       ],
@@ -323,7 +323,7 @@
           "question": "sr005",
           "document": "min_cab_05",
           "section": "架构与变更评审委员会纪要 CAB-2025-05：双活网关切换三节点 Raft 仲裁与脑裂 Fencing 策略 > 最终批准架构标准与量化参数",
-          "snippet": "RTT ≤ 45 ms"
+          "snippet": "fencing_lease_ms = 1500"
         },
         {
           "question": "sr005",
@@ -337,7 +337,7 @@
       "id": "sr006",
       "source_question_id": "hq106",
       "mechanism": "sequential_multihop",
-      "query": "2025 年 5 月某客户自建 MES 超时触发 ALM-INT-7104 耗尽通知线程池后，对应架构委员会决议为单租户设定的并发在途请求上限是多少，以及拆分后的高危生命线告警通道独立预留了多大比例的算力？",
+      "query": "2025 年 5 月 11 日发生 INC-2025-06 事故并触发 ALM-INT-7104 后，事后评审决议对超时上限、退避重试阶梯、自动熔断与隔离留存时长，以及通道分池预留算力比例是怎么规定的？",
       "expected_documents": [
         "inc_2025_06",
         "min_cab_06"
@@ -364,11 +364,11 @@
       ],
       "answer_points": [
         {
-          "text": "ALM-INT-7104 对应第三方 MES 超时引发线程池饱和事件 INC-2025-06，固化决议为 CAB-2025-06",
+          "text": "INC-2025-06 触发告警 ALM-INT-7104，后续固化决议为 CAB-2025-06",
           "relevant_index": 0
         },
         {
-          "text": "新版异步事件驱动架构限制单租户并发在途上限 32 个请求",
+          "text": "连接超时硬限 3 秒、读取超时 5 秒，指数退避 10 s、30 s、90 s、300 s（上限 4 次），连续失败 15 次自动熔断 10 分钟，死信队列保留 72 小时",
           "relevant_index": 1
         },
         {
@@ -387,7 +387,7 @@
           "question": "sr006",
           "document": "min_cab_06",
           "section": "架构与变更评审委员会纪要 CAB-2025-06：外部 Webhook 指数退避熔断与死信队列规范 > 最终批准技术标准与量化阈值",
-          "snippet": "单租户并发在途上限 **32 个请求**"
+          "snippet": "单端点连续失败 **`15 次`** 自动熔断 **`10 分钟`**"
         },
         {
           "question": "sr006",
@@ -401,7 +401,7 @@
       "id": "sr007",
       "source_question_id": "hq107",
       "mechanism": "sequential_multihop",
-      "query": "华北石化园区因单点时钟源跳变触发 ALM-TIME-1803 导致千余台网关令牌拒连后，对应架构委员会决议为无法直连公网的物理隔离封闭园区设计了哪三路异构内网授时架构，且新版本升级向导检测到授时源不足时会如何阻断？",
+      "query": "2025 年 6 月 9 日华北石化园区发生 INC-2025-07 事故并触发 ALM-TIME-1803 后，事后拍板的源端最低数量、防跳变阈值、鉴权新基线以及封闭内网园区的替代落地方案分别是什么？",
       "expected_documents": [
         "inc_2025_07",
         "min_cab_07"
@@ -415,28 +415,28 @@
         },
         {
           "document": "min_cab_07",
-          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值 > 物理隔离内网（Air-Gap）多源授时落地方案",
-          "start": 1127,
-          "end": 1313
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值",
+          "start": 610,
+          "end": 1125
         },
         {
           "document": "min_cab_07",
-          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 交付协同与版本绑定",
-          "start": 1315,
-          "end": 1551
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值 > 物理隔离内网（Air-Gap）多源授时落地方案",
+          "start": 1127,
+          "end": 1313
         }
       ],
       "answer_points": [
         {
-          "text": "ALM-TIME-1803 对应上游内网 NTP 时钟源异常引发大规模令牌验签失效事件 INC-2025-07，固化决议为 CAB-2025-07",
+          "text": "INC-2025-07 触发告警 ALM-TIME-1803，后续固化决议为 CAB-2025-07",
           "relevant_index": 0
         },
         {
-          "text": "物理隔离封闭园区须部署北斗原子钟主源 + GPS 独立授时备源 + 集团内网二级 Stratum-2 三路异构认证授时架构",
+          "text": "强制不少于 3 路独立 NTS/PTP 授时源，偏移大于 5 秒严禁硬跳变改为平滑步进，设备访问令牌 TTL 收紧至 2 小时、JWT 时钟偏移容忍收紧至 ±30 秒",
           "relevant_index": 1
         },
         {
-          "text": "v4.3 升级向导预检若可用独立授时源少于 3 路将直接阻断升级",
+          "text": "封闭园区部署北斗原子钟主源、GPS 独立备源与集团内网二级 Stratum-2 三路异构内网授时架构",
           "relevant_index": 2
         }
       ],
@@ -450,14 +450,14 @@
         {
           "question": "sr007",
           "document": "min_cab_07",
-          "section": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值 > 物理隔离内网（Air-Gap）多源授时落地方案",
-          "snippet": "北斗原子钟主源 + GPS 独立授时备源 + 集团内网二级 Stratum-2 时钟服务器"
+          "section": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值",
+          "snippet": "收紧至 `±30 秒`"
         },
         {
           "question": "sr007",
           "document": "min_cab_07",
-          "section": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 交付协同与版本绑定",
-          "snippet": "若可用独立授时源少于 3 路，预检将直接阻断升级"
+          "section": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值 > 物理隔离内网（Air-Gap）多源授时落地方案",
+          "snippet": "北斗原子钟主源 + GPS 独立授时备源 + 集团内网二级 Stratum-2 时钟服务器"
         }
       ]
     },
@@ -465,10 +465,10 @@
       "id": "sr008",
       "source_question_id": "hq108",
       "mechanism": "sequential_multihop",
-      "query": "华南精细化工园区批量升级触发 ALM-FW-9012 双分区回滚死锁后，对应签发的 OTA 修订通知对总台数不足 50 台时的第一阶段金丝雀推送台数，以及第二、第三阶段的最短强制观察冷却期分别是怎么锁死的？",
+      "query": "2025 年 7 月 22 日华南精细化工园区发生 INC-2025-08 故障并触发 ALM-FW-9012 后，事后决议对底层隔离保护、健康确认超时、分批推进节奏、首批观察时长与自动熔断门限分别锁死了哪些硬指标？",
       "expected_documents": [
         "inc_2025_08",
-        "pol_change_amendment_2025"
+        "min_cab_08"
       ],
       "relevant": [
         {
@@ -478,23 +478,19 @@
           "end": 416
         },
         {
-          "document": "pol_change_amendment_2025",
-          "heading_path": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 一、四阶段金丝雀分批比例与观察冷却硬约束",
-          "start": 531,
-          "end": 1092
+          "document": "min_cab_08",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-08：防死锁金丝雀 OTA 与 180 秒硬件看门狗原子回退 > 最终批准技术标准与发布红线",
+          "start": 717,
+          "end": 1328
         }
       ],
       "answer_points": [
         {
-          "text": "ALM-FW-9012 对应灰度升级中断引发 A/B 双分区固件回滚死锁事件 INC-2025-08，关联修订 POL-CHG-2025-A1",
+          "text": "INC-2025-08 触发告警 ALM-FW-9012，后续固化决议为 CAB-2025-08",
           "relevant_index": 0
         },
         {
-          "text": "Stage 1 比例为 2%，总台数不足 50 台时严格为 1 台，最短观察不少于 45 分钟",
-          "relevant_index": 1
-        },
-        {
-          "text": "Stage 2（10%）和 Stage 3（30%）的最短强制观察冷却期均不少于 30 分钟",
+          "text": "升级前冻结旧分区独立配置快照，Bootloader v2.4 看门狗超时 180 秒，锁死 2% 到 10% 到 30% 到 100% 四阶段灰度，首批观察不少于 45 分钟，失败率超 0.5% 自动熔断",
           "relevant_index": 1
         }
       ],
@@ -507,9 +503,9 @@
         },
         {
           "question": "sr008",
-          "document": "pol_change_amendment_2025",
-          "section": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 一、四阶段金丝雀分批比例与观察冷却硬约束",
-          "snippet": "总台数不足 50 台时严格为 **1 台**"
+          "document": "min_cab_08",
+          "section": "架构与变更评审委员会纪要 CAB-2025-08：防死锁金丝雀 OTA 与 180 秒硬件看门狗原子回退 > 最终批准技术标准与发布红线",
+          "snippet": "首批 2% 节点观察期不少于 `45 分钟`"
         }
       ]
     },
@@ -517,620 +513,10 @@
       "id": "sr009",
       "source_question_id": "hq109",
       "mechanism": "sequential_multihop",
-      "query": "2025 年 8 月因批量注销网关触发 ALM-TEN-8207 配额泄漏及多计费事件后，配套生效的极速退款补充通知是否允许先退回多扣本金再后补发票红冲，后补红冲时限是几个工作日，且补偿代金券有效期多少天？",
+      "query": "2025 年 8 月 15 日发生 INC-2025-09 事故并触发 ALM-TEN-8207 后，事后评审委员会确立的新资源计数模型、自动巡检对账周期、误差自动核销门槛以及客户多扣款退还与补偿标准分别是什么？",
       "expected_documents": [
         "inc_2025_09",
-        "pol_refund_amendment_2025"
-      ],
-      "relevant": [
-        {
-          "document": "inc_2025_09",
-          "heading_path": "故障复盘报告 INC-2025-09：租户注销配额未原子回收导致新建隧道额度泄漏",
-          "start": 0,
-          "end": 374
-        },
-        {
-          "document": "pol_refund_amendment_2025",
-          "heading_path": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 极速退款时限与 15% 差错补偿标准",
-          "start": 702,
-          "end": 1047
-        },
-        {
-          "document": "pol_refund_amendment_2025",
-          "heading_path": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 发票冲红绿色通道与对账回执",
-          "start": 1049,
-          "end": 1275
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "ALM-TEN-8207 对应多租户配额泄漏事件 INC-2025-09，关联极速退款修订 POL-REF-2025-A1",
-          "relevant_index": 0
-        },
-        {
-          "text": "平台缺陷多扣款允许先行退回多扣本金并在 10 个工作日内后补完成发票红冲",
-          "relevant_index": 2
-        },
-        {
-          "text": "额外发放误扣实付金额 15% 的平台补偿代金券，有效期 180 天",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr009",
-          "document": "inc_2025_09",
-          "section": "故障复盘报告 INC-2025-09：租户注销配额未原子回收导致新建隧道额度泄漏",
-          "snippet": "ALM-TEN-8207"
-        },
-        {
-          "question": "sr009",
-          "document": "pol_refund_amendment_2025",
-          "section": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 极速退款时限与 15% 差错补偿标准",
-          "snippet": "有效期 **`180 天`**"
-        },
-        {
-          "question": "sr009",
-          "document": "pol_refund_amendment_2025",
-          "section": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 发票冲红绿色通道与对账回执",
-          "snippet": "允许先行退回多扣本金并在 10 个工作日内后补完成发票红冲"
-        }
-      ]
-    },
-    {
-      "id": "sr010",
-      "source_question_id": "hq110",
-      "mechanism": "sequential_multihop",
-      "query": "汽车焊装车间升级试点触发 ALM-SEC-4415 老旧 PLC 代理握手拒连之后，配套生效的安全修订通知规定老旧终端临时兼容豁免（含展期）的累计绝对封顶天数是多少，且期满零点系统会执行什么强制动作？",
-      "expected_documents": [
-        "inc_2025_10",
-        "pol_security_amendment_2025"
-      ],
-      "relevant": [
-        {
-          "document": "inc_2025_10",
-          "heading_path": "故障复盘报告 INC-2025-10：强制禁用 CBC 套件引发老旧 PLC 代理 TLS 握手失败",
-          "start": 0,
-          "end": 347
-        },
-        {
-          "document": "pol_security_amendment_2025",
-          "heading_path": "关于全面禁用 CBC 加密套件及老旧工控临时豁免审批的安全修订通知（2025 修订版） > 二、老旧 PLC / SCADA 终端 CBC 临时兼容豁免四条硬性红线",
-          "start": 765,
-          "end": 1426
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "ALM-SEC-4415 对应禁用 CBC 套件引发老旧 PLC 代理 TLS 握手失败事件 INC-2025-10，关联安全修订 POL-SEC-2025-A1",
-          "relevant_index": 0
-        },
-        {
-          "text": "老旧终端 CBC 临时豁免单次最长 45 天，最多展期 1 次且不超过 30 天，累计绝对封顶 75 天",
-          "relevant_index": 1
-        },
-        {
-          "text": "期满零点由云控策略引擎自动强制关闭兼容代理端口",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr010",
-          "document": "inc_2025_10",
-          "section": "故障复盘报告 INC-2025-10：强制禁用 CBC 套件引发老旧 PLC 代理 TLS 握手失败",
-          "snippet": "ALM-SEC-4415"
-        },
-        {
-          "question": "sr010",
-          "document": "pol_security_amendment_2025",
-          "section": "关于全面禁用 CBC 加密套件及老旧工控临时豁免审批的安全修订通知（2025 修订版） > 二、老旧 PLC / SCADA 终端 CBC 临时兼容豁免四条硬性红线",
-          "snippet": "累计绝对封顶 75 天"
-        }
-      ]
-    },
-    {
-      "id": "sr011",
-      "source_question_id": "hq111",
-      "mechanism": "sequential_multihop",
-      "query": "跨机房脑裂事件暴露只读降级理赔盲区之后，配套生效的 SLA 补充通知规定客户申领只读折算赔付时可以直接引用控制台时间轴中的哪两个事件时间戳字段、几个工作日自动核验，以及加密后的 P1 故障通告必须包含哪三项要素？",
-      "expected_documents": [
-        "inc_2025_05",
-        "pol_sla_amendment_2025"
-      ],
-      "relevant": [
-        {
-          "document": "inc_2025_05",
-          "heading_path": "故障复盘报告 INC-2025-05：跨机房链路抖动导致双活网关会话缓存 Redis 脑裂",
-          "start": 0,
-          "end": 413
-        },
-        {
-          "document": "pol_sla_amendment_2025",
-          "heading_path": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款二：P1 致命故障客户通告频率加密",
-          "start": 963,
-          "end": 1170
-        },
-        {
-          "document": "pol_sla_amendment_2025",
-          "heading_path": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款三：折算核验数据口径与争议处理",
-          "start": 1172,
-          "end": 1376
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "跨机房脑裂事件 INC-2025-05 推动签发 SLA 补充通知 POL-SLA-2025-A1",
-          "relevant_index": 0
-        },
-        {
-          "text": "客户申领只读降级折算赔付可直接引用控制台时间轴中的 fencing_enter_ts 与 fencing_exit_ts，3 个工作日内完成自动化核验",
-          "relevant_index": 2
-        },
-        {
-          "text": "P1 故障每 30 分钟通告须包含受影响区域与实例面、已执行止血动作与实测效果、下一步操作计划及 ETA 三项要素",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr011",
-          "document": "inc_2025_05",
-          "section": "故障复盘报告 INC-2025-05：跨机房链路抖动导致双活网关会话缓存 Redis 脑裂",
-          "snippet": "POL-SLA-2025-A1"
-        },
-        {
-          "question": "sr011",
-          "document": "pol_sla_amendment_2025",
-          "section": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款二：P1 致命故障客户通告频率加密",
-          "snippet": "预计恢复时间（ETA）"
-        },
-        {
-          "question": "sr011",
-          "document": "pol_sla_amendment_2025",
-          "section": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款三：折算核验数据口径与争议处理",
-          "snippet": "fencing_enter_ts"
-        }
-      ]
-    },
-    {
-      "id": "sr012",
-      "source_question_id": "hq112",
-      "mechanism": "sequential_multihop",
-      "query": "存量 NG-410 因年底 v3.4 停止安全补丁且无法升级 v4.3，按该机型维护手册指引申请老旧硬件以旧换新时，服役满 24 个月与不满 24 个月的残值折抵比例分别是多少、专项置换有效期到哪天、免费赠送几天双机过渡期？",
-      "expected_documents": [
-        "hw_ng410_manual",
-        "pol_refund_exceptions"
-      ],
-      "relevant": [
-        {
-          "document": "hw_ng410_manual",
-          "heading_path": "星穹工业网关 NG-410 硬件规格与维护手册 > 维护与替换限制",
-          "start": 3114,
-          "end": 3579
-        },
-        {
-          "document": "pol_refund_exceptions",
-          "heading_path": "星穹硬件与云控服务退货退款例外及特殊置换条款 > 二、NG-410 停服升级以旧换新专项置换计划",
-          "start": 660,
-          "end": 1178
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "NG-410 维护手册指引因 v3.4 停服需按退换货例外政策申请老旧硬件以旧换新",
-          "relevant_index": 0
-        },
-        {
-          "text": "服役不满 24 个月按最高 35% 折抵，满 24 个月以上按 25% 折抵换购 NG-420 或 NG-420 Pro",
-          "relevant_index": 1
-        },
-        {
-          "text": "该专项置换计划有效期至 2026 年 6 月 30 日，并免费赠送 90 天双机迁移过渡期",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr012",
-          "document": "hw_ng410_manual",
-          "section": "星穹工业网关 NG-410 硬件规格与维护手册 > 维护与替换限制",
-          "snippet": "pol_refund_exceptions"
-        },
-        {
-          "question": "sr012",
-          "document": "pol_refund_exceptions",
-          "section": "星穹硬件与云控服务退货退款例外及特殊置换条款 > 二、NG-410 停服升级以旧换新专项置换计划",
-          "snippet": "有效期至 2026 年 6 月 30 日"
-        }
-      ]
-    },
-    {
-      "id": "sr013",
-      "source_question_id": "hq113",
-      "mechanism": "sequential_multihop",
-      "query": "客户在 NG-420 Pro 的 10G 光口插了未认证第三方模块触发 NG-E4306 断连，按硬件手册指向的 SLA 免责例外文件核查，除了非认证配件外，网关并发会话超过标称上限百分之多少拒不扩容等客户侧行为也属于免责？",
-      "expected_documents": [
-        "hw_ng420pro_manual",
-        "pol_sla_exceptions"
-      ],
-      "relevant": [
-        {
-          "document": "hw_ng420pro_manual",
-          "heading_path": "星穹工业网关 NG-420 Pro 硬件规格与维护手册 > 硬件规格与接口 > 万兆光口与认证模块限制",
-          "start": 982,
-          "end": 1239
-        },
-        {
-          "document": "pol_sla_exceptions",
-          "heading_path": "星穹云控平台 SLA 服务等级协议免责与例外条款 > 二、客户侧硬件改装、违规操作与配件不兼容免责",
-          "start": 490,
-          "end": 1120
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "NG-420 Pro 插入未认证 10G 模块触发 NG-E4306，手册指明其不在标准 SLA 赔付范围内并指向 SLA 免责条款",
-          "relevant_index": 0
-        },
-        {
-          "text": "客户侧并发会话或隧道持续超过硬件手册标称上限 120% 且预警 7 天后拒不扩容属于 SLA 免责",
-          "relevant_index": 1
-        },
-        {
-          "text": "私自禁用 180 秒硬件看门狗或将 IP20 机架机型放于无空调粉尘车间亦属免责",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr013",
-          "document": "hw_ng420pro_manual",
-          "section": "星穹工业网关 NG-420 Pro 硬件规格与维护手册 > 硬件规格与接口 > 万兆光口与认证模块限制",
-          "snippet": "NG-E4306"
-        },
-        {
-          "question": "sr013",
-          "document": "pol_sla_exceptions",
-          "section": "星穹云控平台 SLA 服务等级协议免责与例外条款 > 二、客户侧硬件改装、违规操作与配件不兼容免责",
-          "snippet": "超过对应型号硬件手册标称上限的 **`120%`**"
-        }
-      ]
-    },
-    {
-      "id": "sr014",
-      "source_question_id": "hq114",
-      "mechanism": "sequential_multihop",
-      "query": "旗舰网关 NG-520 支撑政务与金融专享高可用集群时，该专享 SLA 强绑的合规审计细则对三员分立互斥校验提出了什么身份绑定约束，且云端不可篡改冷存留存周期与哈希防篡改算法是什么？",
-      "expected_documents": [
-        "hw_ng520_manual",
-        "pol_sla_gov_edition",
-        "pol_security_audit_addendum"
-      ],
-      "relevant": [
-        {
-          "document": "hw_ng520_manual",
-          "heading_path": "星穹工业网关 NG-520 硬件规格与维护手册 > 固件与协议支持",
-          "start": 1671,
-          "end": 2268
-        },
-        {
-          "document": "pol_sla_gov_edition",
-          "heading_path": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 二、专享架构前置强绑要求",
-          "start": 858,
-          "end": 1338
-        },
-        {
-          "document": "pol_security_audit_addendum",
-          "heading_path": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 一、三员分立权限隔离强制规范",
-          "start": 260,
-          "end": 742
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "NG-520 硬件手册指出其国密加密卡与三节点 Raft 架构衔接政务金融专享 SLA 与等保三级审计细则",
-          "relevant_index": 0
-        },
-        {
-          "text": "政务专享 SLA 前置强绑三机房 Raft、等保三级合规审计与专属物理隔离池",
-          "relevant_index": 1
-        },
-        {
-          "text": "三员分立要求三个角色绑定的自然人身份证/工号与 MFA 硬件令牌必须完全互斥，严禁一人兼任两岗",
-          "relevant_index": 2
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr014",
-          "document": "hw_ng520_manual",
-          "section": "星穹工业网关 NG-520 硬件规格与维护手册 > 固件与协议支持",
-          "snippet": "pol_sla_gov_edition"
-        },
-        {
-          "question": "sr014",
-          "document": "pol_sla_gov_edition",
-          "section": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 二、专享架构前置强绑要求",
-          "snippet": "强制开启等保三级合规审计基线"
-        },
-        {
-          "question": "sr014",
-          "document": "pol_security_audit_addendum",
-          "section": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 一、三员分立权限隔离强制规范",
-          "snippet": "自然人身份证/工号与 MFA 硬件令牌必须完全互斥"
-        }
-      ]
-    },
-    {
-      "id": "sr015",
-      "source_question_id": "hq115",
-      "mechanism": "sequential_multihop",
-      "query": "现行计费规范注明连续 12 个月零逾期的年度签约客户可延长限流宽限期至 10 天；请追查对应计费补充通知，系统每月几号自动评估并授予什么信用标签，以及若延长后仍发生正式停机该资格会怎样处理？",
-      "expected_documents": [
-        "pol_billing_current",
-        "pol_billing_amendment_2025"
-      ],
-      "relevant": [
-        {
-          "document": "pol_billing_current",
-          "heading_path": "星穹云控平台现行计费与账务管理规范（2025 现行版） > 出账周期、付款宽限与停机释放规则",
-          "start": 621,
-          "end": 1286
-        },
-        {
-          "document": "pol_billing_amendment_2025",
-          "heading_path": "关于修订《星穹云控平台现行计费与账务管理规范》的补充通知（2025 修订版） > 修订条款一：优质年度签约客户限流宽限期延长（修正 POL-BILL-2025 第 4.2 条）",
-          "start": 433,
-          "end": 883
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "现行计费规范指出连续 12 个月零逾期年度客户经 POL-BILL-2025-A1 延长宽限期至 10 天",
-          "relevant_index": 0
-        },
-        {
-          "text": "系统每月 1 日自动评估并授予 Credit-Tier-A 标签",
-          "relevant_index": 1
-        },
-        {
-          "text": "若享受延长宽限后仍发生正式停机，次月起自动降回标准 5 天宽限期，须重新累计连续 12 个月按期履约方可恢复",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr015",
-          "document": "pol_billing_current",
-          "section": "星穹云控平台现行计费与账务管理规范（2025 现行版） > 出账周期、付款宽限与停机释放规则",
-          "snippet": "POL-BILL-2025-A1"
-        },
-        {
-          "question": "sr015",
-          "document": "pol_billing_amendment_2025",
-          "section": "关于修订《星穹云控平台现行计费与账务管理规范》的补充通知（2025 修订版） > 修订条款一：优质年度签约客户限流宽限期延长（修正 POL-BILL-2025 第 4.2 条）",
-          "snippet": "授予 `Credit-Tier-A` 标签"
-        }
-      ]
-    },
-    {
-      "id": "sr016",
-      "source_question_id": "hq116",
-      "mechanism": "sequential_multihop",
-      "query": "现行信息安全规范允许 CVSS 9.0 及以上的零日严重漏洞补丁走封网特批通道；顺着对应封网例外条款，签发一次性电子特批令的最高层级审批人是谁、特批令标识与有效期多久，以及执行后几小时内要提交影响评估报告？",
-      "expected_documents": [
-        "pol_security_current",
-        "pol_change_exceptions"
-      ],
-      "relevant": [
-        {
-          "document": "pol_security_current",
-          "heading_path": "星穹工业网关与云控平台现行信息安全与合规规范（2025 现行版） > 四、安全漏洞分级响应与修复 SLA",
-          "start": 1652,
-          "end": 2112
-        },
-        {
-          "document": "pol_change_exceptions",
-          "heading_path": "星穹生产变更封网期特批与特殊行业窗口例外条款 > 一、重大重保期「一级封网」与特批签发机制",
-          "start": 171,
-          "end": 647
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "现行安全规范规定 CVSS 9.0–10.0 严重零日漏洞 72 小时内发布正式补丁并允许走封网特批通道",
-          "relevant_index": 0
-        },
-        {
-          "text": "一级封网破例须由 CTO 或分管技术副总裁（VP）签发一次性电子特批令 FREEZE-OVERRIDE-TOKEN，有效期仅限 4 小时",
-          "relevant_index": 1
-        },
-        {
-          "text": "执行结束后 24 小时内向安全审计与客户代表同步《特批执行影响评估报告》",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr016",
-          "document": "pol_security_current",
-          "section": "星穹工业网关与云控平台现行信息安全与合规规范（2025 现行版） > 四、安全漏洞分级响应与修复 SLA",
-          "snippet": "pol_change_exceptions"
-        },
-        {
-          "question": "sr016",
-          "document": "pol_change_exceptions",
-          "section": "星穹生产变更封网期特批与特殊行业窗口例外条款 > 一、重大重保期「一级封网」与特批签发机制",
-          "snippet": "FREEZE-OVERRIDE-TOKEN"
-        }
-      ]
-    },
-    {
-      "id": "sr017",
-      "source_question_id": "hq117",
-      "mechanism": "sequential_multihop",
-      "query": "化工园区批量升级死锁复盘后的架构决议已将防死锁看门狗机制合入现行长期支持固件版本；请顺着该版本发布说明的升级前置自检清单，核对存量 v3.x 设备跨代升级必须先经过哪个桥接版本、防火墙要放通哪两个端口及几路授时源？",
-      "expected_documents": [
-        "min_cab_08",
-        "rel_v4_3"
-      ],
-      "relevant": [
-        {
-          "document": "min_cab_08",
-          "heading_path": "架构与变更评审委员会纪要 CAB-2025-08：防死锁金丝雀 OTA 与 180 秒硬件看门狗原子回退",
-          "start": 0,
-          "end": 390
-        },
-        {
-          "document": "rel_v4_3",
-          "heading_path": "NebulaOS v4.3 LTS 版本发布说明（当前现行推荐版本） > 升级前置自检清单",
-          "start": 2796,
-          "end": 3041
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "CAB-2025-08 确立防死锁金丝雀 OTA 与 180 秒硬件看门狗原子回退，并关联发布说明 rel_v4_3",
-          "relevant_index": 0
-        },
-        {
-          "text": "存量 v3.x 设备升级至 v4.3 LTS 前必须先升级至 v3.4 LTS 完成分区重构（且先移出 NG-410）",
-          "relevant_index": 1
-        },
-        {
-          "text": "升级前须放通出向 TCP 9443 与 8883 端口并配置不少于 3 路独立授时源",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr017",
-          "document": "min_cab_08",
-          "section": "架构与变更评审委员会纪要 CAB-2025-08：防死锁金丝雀 OTA 与 180 秒硬件看门狗原子回退",
-          "snippet": "rel_v4_3"
-        },
-        {
-          "question": "sr017",
-          "document": "rel_v4_3",
-          "section": "NebulaOS v4.3 LTS 版本发布说明（当前现行推荐版本） > 升级前置自检清单",
-          "snippet": "必须先升级至 v3.4 LTS 完成分区重构"
-        }
-      ]
-    },
-    {
-      "id": "sr018",
-      "source_question_id": "hq118",
-      "mechanism": "sequential_multihop",
-      "query": "政务与金融专享客户每年享有 2 次重大时期护航并实施一级封网；按其关联的变更例外政策规定，这类例外窗口变更关闭后多少小时内必须完成审计归档，且归档材料须包含哪三项记录？",
-      "expected_documents": [
-        "pol_sla_gov_edition",
-        "pol_change_exceptions"
-      ],
-      "relevant": [
-        {
-          "document": "pol_sla_gov_edition",
-          "heading_path": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 三、重大保电/两会/财年关账期间重保承诺",
-          "start": 1340,
-          "end": 1524
-        },
-        {
-          "document": "pol_change_exceptions",
-          "heading_path": "星穹生产变更封网期特批与特殊行业窗口例外条款 > 四、例外窗口变更审计留痕要求",
-          "start": 1174,
-          "end": 1351
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "政务与金融专享 SLA 规定每年 2 次重保护航期间实施全网一级封网，关联变更例外条款",
-          "relevant_index": 0
-        },
-        {
-          "text": "例外窗口变更必须在关闭后 48 小时内归档至 NebulaCloud 变更审计中心",
-          "relevant_index": 1
-        },
-        {
-          "text": "归档记录需包含完整操作命令流水、黄金指标前后对比截图及回滚预案核验记录三项",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr018",
-          "document": "pol_sla_gov_edition",
-          "section": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 三、重大保电/两会/财年关账期间重保承诺",
-          "snippet": "pol_change_exceptions"
-        },
-        {
-          "question": "sr018",
-          "document": "pol_change_exceptions",
-          "section": "星穹生产变更封网期特批与特殊行业窗口例外条款 > 四、例外窗口变更审计留痕要求",
-          "snippet": "均必须在变更关闭后 **48 小时内**"
-        }
-      ]
-    },
-    {
-      "id": "sr019",
-      "source_question_id": "hq119",
-      "mechanism": "sequential_multihop",
-      "query": "现行计费规范提到等保三级租户超出标准冷存周期后按 0.09 元/GB/月计费；请顺着对应等保审计细则查清，该合规模式下设备本地和云端各强制留存多少天，且每小时日志打包时依托什么硬件生成哪种国密摘要链？",
-      "expected_documents": [
-        "pol_billing_current",
-        "pol_security_audit_addendum"
-      ],
-      "relevant": [
-        {
-          "document": "pol_billing_current",
-          "heading_path": "星穹云控平台现行计费与账务管理规范（2025 现行版） > 核心计量项与阶梯定价标准 > 遥测自定义标签基数与云端留存计费",
-          "start": 1537,
-          "end": 1845
-        },
-        {
-          "document": "pol_security_audit_addendum",
-          "heading_path": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 二、365 天防篡改审计日志留存与国密摘要校验",
-          "start": 744,
-          "end": 1099
-        }
-      ],
-      "answer_points": [
-        {
-          "text": "现行计费规范指明等保三级 365 天云端审计日志冷存超期部分按 0.09 元/GB/月计费并指向等保审计附加细则",
-          "relevant_index": 0
-        },
-        {
-          "text": "等保三级合规模式下设备本地留存 90 天或 512 MB、云端不可篡改冷存不少于 365 天",
-          "relevant_index": 1
-        },
-        {
-          "text": "每小时打包封装时依托 NG-520 或云控硬件密码机（HSM）生成 SM3 密码杂凑摘要链并写入第三方时间戳存证库",
-          "relevant_index": 1
-        }
-      ],
-      "gold_citations": [
-        {
-          "question": "sr019",
-          "document": "pol_billing_current",
-          "section": "星穹云控平台现行计费与账务管理规范（2025 现行版） > 核心计量项与阶梯定价标准 > 遥测自定义标签基数与云端留存计费",
-          "snippet": "pol_security_audit_addendum"
-        },
-        {
-          "question": "sr019",
-          "document": "pol_security_audit_addendum",
-          "section": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 二、365 天防篡改审计日志留存与国密摘要校验",
-          "snippet": "生成 **SM3 密码杂凑摘要链**"
-        }
-      ]
-    },
-    {
-      "id": "sr020",
-      "source_question_id": "hq120",
-      "mechanism": "sequential_multihop",
-      "query": "2025 年 8 月因批量注销网关引发多租户隧道配额泄漏并产生多余扣费的事故复盘后，对应双项联合架构评审决议确立了什么新配额模型，且配套计费补充通知规定平台误差超标后多少小时内自动生成负数调整账单？",
-      "expected_documents": [
-        "inc_2025_09",
-        "min_cab_09",
-        "pol_billing_amendment_2025"
+        "min_cab_09"
       ],
       "relevant": [
         {
@@ -1144,46 +530,998 @@
           "heading_path": "架构与变更评审委员会纪要 CAB-2025-09：多租户配额分布式租约对账与 TLS 1.3 豁免审批流 > 议题一：多租户配额分布式租约与计费差错极速闭环（对应 INC-2025-09）",
           "start": 784,
           "end": 1294
-        },
-        {
-          "document": "pol_billing_amendment_2025",
-          "heading_path": "关于修订《星穹云控平台现行计费与账务管理规范》的补充通知（2025 修订版） > 修订条款二：多租户配额对账与平台计量误差自动核销机制（新增 POL-BILL-2025 第 6.1 条）",
-          "start": 885,
-          "end": 1451
         }
       ],
       "answer_points": [
         {
-          "text": "2025-08-15 租户注销配额泄漏事件 INC-2025-09 关联决议 CAB-2025-09 与计费修订 POL-BILL-2025-A1",
+          "text": "INC-2025-09 触发告警 ALM-TEN-8207，后续固化决议为 CAB-2025-09",
           "relevant_index": 0
         },
         {
-          "text": "CAB-2025-09 废除纯异步增量加减，确立分布式租约绑定模型（以实时活跃资源表为唯一真相源）",
+          "text": "采用分布式租约绑定模型与每 6 小时全量对账自愈，误差超 0.5% 自动生成负向调整账单，平台缺陷多扣款 3 个工作日内免手续费原路退回并补发 15% 代金券",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr009",
+          "document": "inc_2025_09",
+          "section": "故障复盘报告 INC-2025-09：租户注销配额未原子回收导致新建隧道额度泄漏",
+          "snippet": "ALM-TEN-8207"
+        },
+        {
+          "question": "sr009",
+          "document": "min_cab_09",
+          "section": "架构与变更评审委员会纪要 CAB-2025-09：多租户配额分布式租约对账与 TLS 1.3 豁免审批流 > 议题一：多租户配额分布式租约与计费差错极速闭环（对应 INC-2025-09）",
+          "snippet": "每 `6 小时` 全量资产-配额自动对账自愈"
+        }
+      ]
+    },
+    {
+      "id": "sr010",
+      "source_question_id": "hq110",
+      "mechanism": "sequential_multihop",
+      "query": "2025 年 9 月 19 日汽车焊装车间发生 INC-2025-10 事故并触发 ALM-SEC-4415 后，事后联合终审决议为存量老旧终端设立了哪四条受控过渡硬性红线（含隔离前提、最长时限与展期、审批角色及升级前扫描工具）？",
+      "expected_documents": [
+        "inc_2025_10",
+        "min_cab_09"
+      ],
+      "relevant": [
+        {
+          "document": "inc_2025_10",
+          "heading_path": "故障复盘报告 INC-2025-10：强制禁用 CBC 套件引发老旧 PLC 代理 TLS 握手失败",
+          "start": 0,
+          "end": 347
+        },
+        {
+          "document": "min_cab_09",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-09：多租户配额分布式租约对账与 TLS 1.3 豁免审批流 > 议题二：v4.3 全面禁用 CBC 套件与老旧工控临时豁免红线（对应 INC-2025-10）",
+          "start": 1296,
+          "end": 1934
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "INC-2025-10 触发告警 ALM-SEC-4415，后续固化决议为 CAB-2025-09",
+          "relevant_index": 0
+        },
+        {
+          "text": "老旧终端须入独立内网隔离 VLAN 前置协议代理，单次豁免最长 45 天、最多展期 1 次不超过 30 天，须 CISO 与 SecOps 双人联签，且内置 tls-compat-probe 提前 72 小时扫描",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr010",
+          "document": "inc_2025_10",
+          "section": "故障复盘报告 INC-2025-10：强制禁用 CBC 套件引发老旧 PLC 代理 TLS 握手失败",
+          "snippet": "ALM-SEC-4415"
+        },
+        {
+          "question": "sr010",
+          "document": "min_cab_09",
+          "section": "架构与变更评审委员会纪要 CAB-2025-09：多租户配额分布式租约对账与 TLS 1.3 豁免审批流 > 议题二：v4.3 全面禁用 CBC 套件与老旧工控临时豁免红线（对应 INC-2025-10）",
+          "snippet": "单次豁免有效期最长不得超过 **`45 天`**"
+        }
+      ]
+    },
+    {
+      "id": "sr011",
+      "source_question_id": "hq114",
+      "mechanism": "sequential_multihop",
+      "query": "现场查得某批工业网关出厂批次号为 BATCH-2025Q1-HW43，若核验出现硬件芯片失效，按其指向的质保文件，对应主力机型享受的标准质保期、延保上限、备件先行时效，以及旧件寄回期限和逾期补扣比例分别是多少？",
+      "expected_documents": [
+        "dist_bridge_batch_recall_2025",
+        "mf_pdf_hardware_warranty"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.1 批次 `BATCH-2025Q1-HW43`（`NG-420 Pro` 供电与回滚专项）",
+          "start": 1165,
+          "end": 1605
+        },
+        {
+          "document": "mf_pdf_hardware_warranty",
+          "heading_path": "机型质保与备件先行对照表",
+          "start": 700,
+          "end": 1226
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "BATCH-2025Q1-HW43 对应 NG-420 Pro 批次，硬件芯片失效优先适用 mf_pdf_hardware_warranty",
+          "relevant_index": 0
+        },
+        {
+          "text": "NG-420 Pro 标准质保 36 个月、延保上限 60 个月、金牌 48h 备件先行，备件签收后 15 个自然日内须寄回旧件，逾期第 20 个自然日按挂牌价 85% 补扣",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr011",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.1 批次 `BATCH-2025Q1-HW43`（`NG-420 Pro` 供电与回滚专项）",
+          "snippet": "BATCH-2025Q1-HW43"
+        },
+        {
+          "question": "sr011",
+          "document": "mf_pdf_hardware_warranty",
+          "section": "机型质保与备件先行对照表",
+          "snippet": "按该型号官方挂牌价的 85% 自动生成补扣账单"
+        }
+      ]
+    },
+    {
+      "id": "sr012",
+      "source_question_id": "hq115",
+      "mechanism": "sequential_multihop",
+      "query": "现场上架核对到硬件出厂批次号为 BATCH-2025Q2-PRO 时，按照台账指向的交付验收文件，对应主力机型的必测吞吐基线、连续拷机时长，以及配套两种光口模块实测收光功率合格区间分别是什么？",
+      "expected_documents": [
+        "dist_bridge_batch_recall_2025",
+        "mf_pdf_datacenter_acceptance"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.2 批次 `BATCH-2025Q2-PRO`（`NG-510` 首批万兆光模块专项）",
+          "start": 1607,
+          "end": 1955
+        },
+        {
+          "document": "mf_pdf_datacenter_acceptance",
+          "heading_path": "各机型交付验收量化指标表",
+          "start": 673,
+          "end": 1275
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "BATCH-2025Q2-PRO 对应 NG-510 万兆汇聚批次，上架验收遵循 mf_pdf_datacenter_acceptance",
+          "relevant_index": 0
+        },
+        {
+          "text": "NG-510 必测吞吐基线 11.2 Gbps、连续拷机 48 小时，10G-SR 收光功率须在 -1.0 dBm 至 -9.0 dBm，10G-LR 须在 -3.0 dBm 至 -11.0 dBm",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr012",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.2 批次 `BATCH-2025Q2-PRO`（`NG-510` 首批万兆光模块专项）",
+          "snippet": "BATCH-2025Q2-PRO"
+        },
+        {
+          "question": "sr012",
+          "document": "mf_pdf_datacenter_acceptance",
+          "section": "各机型交付验收量化指标表",
+          "snippet": "收光功率须位于 -3.0 dBm 至 -11.0 dBm 区间"
+        }
+      ]
+    },
+    {
+      "id": "sr013",
+      "source_question_id": "hq116",
+      "mechanism": "sequential_multihop",
+      "query": "客户现网排查出大批出厂批次号为 BATCH-2022Q4-410 的存量设备准备整体退网换代，顺着台账指向的专项置换条款，服役满 24 个月与不满 24 个月的残值折抵比例、计划有效期以及免费赠送的迁移并行期分别是多少？",
+      "expected_documents": [
+        "dist_bridge_batch_recall_2025",
+        "pol_refund_exceptions"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.3 批次 `BATCH-2022Q4-410`（`NG-410` 停服过渡专项）",
+          "start": 1957,
+          "end": 2343
+        },
+        {
+          "document": "pol_refund_exceptions",
+          "heading_path": "星穹硬件与云控服务退货退款例外及特殊置换条款 > 二、NG-410 停服升级以旧换新专项置换计划",
+          "start": 660,
+          "end": 1178
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "BATCH-2022Q4-410 为 NG-410 停服过渡批次，退网置换适用 pol_refund_exceptions",
+          "relevant_index": 0
+        },
+        {
+          "text": "专项置换有效期至 2026 年 6 月 30 日，服役不满 24 个月按 35% 折抵、满 24 个月按 25% 折抵，并免费赠送 90 天双机迁移过渡期",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr013",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.3 批次 `BATCH-2022Q4-410`（`NG-410` 停服过渡专项）",
+          "snippet": "BATCH-2022Q4-410"
+        },
+        {
+          "question": "sr013",
+          "document": "pol_refund_exceptions",
+          "section": "星穹硬件与云控服务退货退款例外及特殊置换条款 > 二、NG-410 停服升级以旧换新专项置换计划",
+          "snippet": "服役不满 24 个月的按最高 **`35%`** 折抵，满 24 个月以上的按 **`25%`** 折抵"
+        }
+      ]
+    },
+    {
+      "id": "sr014",
+      "source_question_id": "hq117",
+      "mechanism": "sequential_multihop",
+      "query": "资产台账标注为 BATCH-2025Q3-CORE 的核心批次节点，当因网络分区触发少数派自动只读降级时，顺着批次台账指向的商务修订文件，持续超过几分钟开始折算、按百分之多少计入不可用时长？",
+      "expected_documents": [
+        "dist_bridge_batch_recall_2025",
+        "pol_sla_amendment_2025"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.4 批次 `BATCH-2025Q3-CORE`（`NG-520` 双主控核心专项）",
+          "start": 2345,
+          "end": 2686
+        },
+        {
+          "document": "pol_sla_amendment_2025",
+          "heading_path": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款一：双活只读降级（Fencing Read-Only）折算规则",
+          "start": 502,
+          "end": 961
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "BATCH-2025Q3-CORE 为 NG-520 双主控核心批次，只读降级折算纳入 pol_sla_amendment_2025",
+          "relevant_index": 0
+        },
+        {
+          "text": "因跨机房隔离触发 Fencing 只读降级连续超过 10 分钟认定为部分不可用，按实际持续总分钟数的 50% 折算计入当月 SLA 不可用分钟数",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr014",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.4 批次 `BATCH-2025Q3-CORE`（`NG-520` 双主控核心专项）",
+          "snippet": "BATCH-2025Q3-CORE"
+        },
+        {
+          "question": "sr014",
+          "document": "pol_sla_amendment_2025",
+          "section": "关于修订《星穹云控平台现行服务等级协议》的补充通知（2025 修订版） > 修订条款一：双活只读降级（Fencing Read-Only）折算规则",
+          "snippet": "按实际持续总分钟数的 **`50%`** 折算计入当月 SLA 不可用分钟数"
+        }
+      ]
+    },
+    {
+      "id": "sr015",
+      "source_question_id": "hq118",
+      "mechanism": "sequential_multihop",
+      "query": "接到项目代号为 PRJ-EAST-GRID-07 的大客户履约核查工单，按其签约合同包对应的服务协议原件，该项目的月度可用性承诺、起赔门槛、赔付封顶与兑现形态，以及每年免费专项护航次数和单次最长天数分别是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "pol_sla_gov_edition"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.1 华东智能电网示范区（`PRJ-EAST-GRID-07`）",
+          "start": 1417,
+          "end": 1758
+        },
+        {
+          "document": "pol_sla_gov_edition",
+          "heading_path": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 一、核心升级指标对照表",
+          "start": 245,
+          "end": 856
+        },
+        {
+          "document": "pol_sla_gov_edition",
+          "heading_path": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 三、重大保电/两会/财年关账期间重保承诺",
+          "start": 1340,
+          "end": 1524
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "PRJ-EAST-GRID-07 签署合同包 CONTRACT-GOV-SLA-2025，指向 pol_sla_gov_edition",
+          "relevant_index": 0
+        },
+        {
+          "text": "月度可用性承诺 99.995%，起算门槛 3 分钟，赔付按 1.5 倍核算、最高封顶 80%，可选择直接现金折抵下期对公账单",
           "relevant_index": 1
         },
         {
-          "text": "计费修订条款二（新增 POL-BILL-2025 第 6.1 条）规定平台计量误差超 0.5% 时在 24 小时内免客户举证自动生成负数金额《系统差错负向调整账单》",
+          "text": "每个自然年享有 2 次免费重大时期专项护航服务，单次最长 10 天",
           "relevant_index": 2
         }
       ],
       "gold_citations": [
         {
+          "question": "sr015",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.1 华东智能电网示范区（`PRJ-EAST-GRID-07`）",
+          "snippet": "PRJ-EAST-GRID-07"
+        },
+        {
+          "question": "sr015",
+          "document": "pol_sla_gov_edition",
+          "section": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 一、核心升级指标对照表",
+          "snippet": "提升至当月对应专享集群实付服务费的 **`80%`**"
+        },
+        {
+          "question": "sr015",
+          "document": "pol_sla_gov_edition",
+          "section": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 三、重大保电/两会/财年关账期间重保承诺",
+          "snippet": "每个自然年享有 **2 次** 免费重大时期专项护航服务（单次最长 10 天"
+        }
+      ]
+    },
+    {
+      "id": "sr016",
+      "source_question_id": "hq119",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号为 PRJ-AUTO-MES-09 的客户正在排查其开放平台异步事件推送集成，按台账指向的技术规范原件，验签密钥轮换双签宽限期多久、推送失败最多投递几次、连续失败多少次触发熔断及失败事件在队列保留几天？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "mf_html_webhook_retry_spec"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "start": 2438,
+          "end": 2985
+        },
+        {
+          "document": "mf_html_webhook_retry_spec",
+          "heading_path": "Webhook 事件推送签名验签与死信重试规范 > 二、HMAC-SHA256 验签规范与双密钥平滑轮换 > 2.2 双密钥 48 小时零停机轮换",
+          "start": 1266,
+          "end": 1444
+        },
+        {
+          "document": "mf_html_webhook_retry_spec",
+          "heading_path": "Webhook 事件推送签名验签与死信重试规范 > 三、重试退避阶梯与死信队列（DLQ）策略",
+          "start": 1446,
+          "end": 2044
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "PRJ-AUTO-MES-09 深度集成开放平台告警推送，技术标准指向 mf_html_webhook_retry_spec",
+          "relevant_index": 0
+        },
+        {
+          "text": "触发密钥轮换后旧密钥进入 48 小时双签宽限期，第 48 小时自动失效销毁",
+          "relevant_index": 1
+        },
+        {
+          "text": "推送失败总计 8 次投递跨越 10 小时 21 分钟，连续 50 次失败触发熔断暂停 15 分钟，失败事件转入死信队列保留 14 天",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr016",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "snippet": "PRJ-AUTO-MES-09"
+        },
+        {
+          "question": "sr016",
+          "document": "mf_html_webhook_retry_spec",
+          "section": "Webhook 事件推送签名验签与死信重试规范 > 二、HMAC-SHA256 验签规范与双密钥平滑轮换 > 2.2 双密钥 48 小时零停机轮换",
+          "snippet": "旧密钥自动进入 **48 小时双签宽限期**"
+        },
+        {
+          "question": "sr016",
+          "document": "mf_html_webhook_retry_spec",
+          "section": "Webhook 事件推送签名验签与死信重试规范 > 三、重试退避阶梯与死信队列（DLQ）策略",
+          "snippet": "转入死信队列(DLQ)保留14天"
+        }
+      ]
+    },
+    {
+      "id": "sr017",
+      "source_question_id": "hq120",
+      "mechanism": "sequential_multihop",
+      "query": "归属强制治理轨道 TRK-FIN-01 的租户开展年度外部安全测试时，按该轨道映射的操作规程原件，危急与高危级别漏洞的确认时限、临时缓解时限以及彻底修复上线时限分别是多少？",
+      "expected_documents": [
+        "dist_bridge_region_compliance_matrix",
+        "mf_docx_security_penetration_sop"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_region_compliance_matrix",
+          "heading_path": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.1 金融等保强监管轨道（`TRK-FIN-01`）",
+          "start": 1238,
+          "end": 1653
+        },
+        {
+          "document": "mf_docx_security_penetration_sop",
+          "heading_path": "年度渗透测试授权、漏洞定级与修复时限规范 > 二、CVSS v3.1 漏洞定级与修复 SLA 矩阵",
+          "start": 561,
+          "end": 1283
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "TRK-FIN-01 金融等保强监管轨道映射年度渗透测试规程 mf_docx_security_penetration_sop",
+          "relevant_index": 0
+        },
+        {
+          "text": "危急漏洞（9.0 至 10.0）须 2 小时内确认、4 小时内临时缓解、24 小时内彻底修复；高危漏洞（7.0 至 8.9）须 8 小时内确认、24 小时内缓解、7 自然日内彻底修复",
+          "relevant_index": 1
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr017",
+          "document": "dist_bridge_region_compliance_matrix",
+          "section": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.1 金融等保强监管轨道（`TRK-FIN-01`）",
+          "snippet": "TRK-FIN-01"
+        },
+        {
+          "question": "sr017",
+          "document": "mf_docx_security_penetration_sop",
+          "section": "年度渗透测试授权、漏洞定级与修复时限规范 > 二、CVSS v3.1 漏洞定级与修复 SLA 矩阵",
+          "snippet": "| 危急 Critical | 9.0 - 10.0 | 2小时内 | 4小时内生效 | 24小时内热修 |"
+        }
+      ]
+    },
+    {
+      "id": "sr018",
+      "source_question_id": "hq123",
+      "mechanism": "sequential_multihop",
+      "query": "大客户项目代号 PRJ-EAST-GRID-07 准备做骨干站点巡检与网络割接，请顺着该项目绑定的硬件出厂批次追踪其关联的架构整改决议，最终拍板的快速检测间隔与切换耗时、路由抑制阈值与复用阈值分别是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_batch_recall_2025",
+        "min_cab_01"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.1 华东智能电网示范区（`PRJ-EAST-GRID-07`）",
+          "start": 1417,
+          "end": 1758
+        },
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.2 批次 `BATCH-2025Q2-PRO`（`NG-510` 首批万兆光模块专项）",
+          "start": 1607,
+          "end": 1955
+        },
+        {
+          "document": "min_cab_01",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-01：BGP 防抖阻尼与 BFD 毫秒级检测强制标准 > 最终批准技术标准与量化阈值",
+          "start": 629,
+          "end": 1294
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-EAST-GRID-07 绑定硬件出厂批次 BATCH-2025Q2-PRO",
+          "relevant_index": 0
+        },
+        {
+          "text": "批次 BATCH-2025Q2-PRO 网络割接强制套用 CAB-2025-01 标准",
+          "relevant_index": 1
+        },
+        {
+          "text": "CAB-2025-01 强制 BFD 300 ms 间隔乘 3 次（900 ms 切换），BGP 路由抑制阈值 2,000、复用阈值 750",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr018",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.1 华东智能电网示范区（`PRJ-EAST-GRID-07`）",
+          "snippet": "BATCH-2025Q2-PRO"
+        },
+        {
+          "question": "sr018",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.2 批次 `BATCH-2025Q2-PRO`（`NG-510` 首批万兆光模块专项）",
+          "snippet": "CAB-2025-01"
+        },
+        {
+          "question": "sr018",
+          "document": "min_cab_01",
+          "section": "架构与变更评审委员会纪要 CAB-2025-01：BGP 防抖阻尼与 BFD 毫秒级检测强制标准 > 最终批准技术标准与量化阈值",
+          "snippet": "强制开启：`300 ms` 间隔 × `3 次` 丢失（900 ms 切换）"
+        }
+      ]
+    },
+    {
+      "id": "sr019",
+      "source_question_id": "hq124",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 即将执行现场冷启动供电复检，请顺着该项目绑定的硬件批次反查对应的硬件微码治理决议，最终锁定的多端口错峰间隔、单口瞬态限流门限与独立关断持续时长分别是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_batch_recall_2025",
+        "min_cab_04"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "start": 1760,
+          "end": 2067
+        },
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.1 批次 `BATCH-2025Q1-HW43`（`NG-420 Pro` 供电与回滚专项）",
+          "start": 1165,
+          "end": 1605
+        },
+        {
+          "document": "min_cab_04",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数",
+          "start": 658,
+          "end": 1216
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-SOUTH-CHEM-12 绑定硬件批次 BATCH-2025Q1-HW43",
+          "relevant_index": 0
+        },
+        {
+          "text": "批次 BATCH-2025Q1-HW43 供电过流问题并入 CAB-2025-04 专项治理",
+          "relevant_index": 1
+        },
+        {
+          "text": "CAB-2025-04 锁定 ETH1 至 ETH6 错峰间隔 400 ms，单口浪涌限流门限 45 W，持续超 120 ms 仅关断故障单口",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr019",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "snippet": "BATCH-2025Q1-HW43"
+        },
+        {
+          "question": "sr019",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.1 批次 `BATCH-2025Q1-HW43`（`NG-420 Pro` 供电与回滚专项）",
+          "snippet": "CAB-2025-04"
+        },
+        {
+          "question": "sr019",
+          "document": "min_cab_04",
+          "section": "架构与变更评审委员会纪要 CAB-2025-04：工业网关 PoE 阶梯上电与单口浪涌限流标准 > 最终批准硬件微码与固件参数",
+          "snippet": "单口超 45 W 持续超 **`120 ms`** 时**仅关断故障单口**"
+        }
+      ]
+    },
+    {
+      "id": "sr020",
+      "source_question_id": "hq125",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 计划实施园区规模化网关固件升级，请沿其归属的强制治理轨道追溯最终生效的编排修订文件，其硬编码锁死的四阶段分批比例、首批最短观察时间及自动熔断失败率红线分别是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_region_compliance_matrix",
+        "pol_change_amendment_2025"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "start": 1760,
+          "end": 2067
+        },
+        {
+          "document": "dist_bridge_region_compliance_matrix",
+          "heading_path": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.3 工业边缘零中断轨道（`TRK-IND-03`）",
+          "start": 2027,
+          "end": 2388
+        },
+        {
+          "document": "pol_change_amendment_2025",
+          "heading_path": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 一、四阶段金丝雀分批比例与观察冷却硬约束",
+          "start": 531,
+          "end": 1092
+        },
+        {
+          "document": "pol_change_amendment_2025",
+          "heading_path": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 二、0.5% 失败率自动熔断与 180 秒看门狗预检门禁",
+          "start": 1094,
+          "end": 1542
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-SOUTH-CHEM-12 归口工业边缘零中断治理轨道 TRK-IND-03",
+          "relevant_index": 0
+        },
+        {
+          "text": "轨道 TRK-IND-03 批量固件升级强制启用 POL-CHG-2025-A1（pol_change_amendment_2025）",
+          "relevant_index": 1
+        },
+        {
+          "text": "四阶段金丝雀硬编码锁死 2%、10%、30%、100%，第一阶段最短观察冷却期不少于 45 分钟",
+          "relevant_index": 2
+        },
+        {
+          "text": "任意阶段当前批次或累计失败率突破 0.5% 立即自动熔断切断后续待下发任务",
+          "relevant_index": 3
+        }
+      ],
+      "gold_citations": [
+        {
           "question": "sr020",
-          "document": "inc_2025_09",
-          "section": "故障复盘报告 INC-2025-09：租户注销配额未原子回收导致新建隧道额度泄漏",
-          "snippet": "CAB-2025-09"
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "snippet": "TRK-IND-03"
         },
         {
           "question": "sr020",
-          "document": "min_cab_09",
-          "section": "架构与变更评审委员会纪要 CAB-2025-09：多租户配额分布式租约对账与 TLS 1.3 豁免审批流 > 议题一：多租户配额分布式租约与计费差错极速闭环（对应 INC-2025-09）",
-          "snippet": "分布式租约绑定模型"
+          "document": "dist_bridge_region_compliance_matrix",
+          "section": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.3 工业边缘零中断轨道（`TRK-IND-03`）",
+          "snippet": "POL-CHG-2025-A1"
         },
         {
           "question": "sr020",
-          "document": "pol_billing_amendment_2025",
-          "section": "关于修订《星穹云控平台现行计费与账务管理规范》的补充通知（2025 修订版） > 修订条款二：多租户配额对账与平台计量误差自动核销机制（新增 POL-BILL-2025 第 6.1 条）",
-          "snippet": "将在 24 小时内自动生成负数金额的《系统差错负向调整账单》"
+          "document": "pol_change_amendment_2025",
+          "section": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 一、四阶段金丝雀分批比例与观察冷却硬约束",
+          "snippet": "不少于 **`45 分钟`**"
+        },
+        {
+          "question": "sr020",
+          "document": "pol_change_amendment_2025",
+          "section": "关于强化工业网关批量 OTA 金丝雀发布与自动熔断纪律的修订通知（2025 修订版） > 二、0.5% 失败率自动熔断与 180 秒看门狗预检门禁",
+          "snippet": "突破 **`0.5%`**，OTA 引擎立即自动切断后续全部待下发任务"
+        }
+      ]
+    },
+    {
+      "id": "sr021",
+      "source_question_id": "hq126",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-NORTH-FIN-03 开展双活核心集群稳定性审计，请沿其绑定的硬件批次追溯对应整改决议原件，最终强制执行的仲裁拓扑、最小写入法定人数以及失联降级只读的保护租约时长分别是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_batch_recall_2025",
+        "min_cab_05"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.3 华北城商行灾备核心网（`PRJ-NORTH-FIN-03`）",
+          "start": 2069,
+          "end": 2436
+        },
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.4 批次 `BATCH-2025Q3-CORE`（`NG-520` 双主控核心专项）",
+          "start": 2345,
+          "end": 2686
+        },
+        {
+          "document": "min_cab_05",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-05：双活网关切换三节点 Raft 仲裁与脑裂 Fencing 策略 > 最终批准架构标准与量化参数",
+          "start": 656,
+          "end": 1231
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-NORTH-FIN-03 绑定旗舰双活硬件批次 BATCH-2025Q3-CORE",
+          "relevant_index": 0
+        },
+        {
+          "text": "批次 BATCH-2025Q3-CORE 全部纳入 CAB-2025-05 整改清单",
+          "relevant_index": 1
+        },
+        {
+          "text": "CAB-2025-05 强制三机房三节点 Raft 仲裁、min-replicas-to-write = 2 及 fencing_lease_ms = 1500（失联超 1.5 秒自动降级只读）",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr021",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.3 华北城商行灾备核心网（`PRJ-NORTH-FIN-03`）",
+          "snippet": "BATCH-2025Q3-CORE"
+        },
+        {
+          "question": "sr021",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.4 批次 `BATCH-2025Q3-CORE`（`NG-520` 双主控核心专项）",
+          "snippet": "CAB-2025-05"
+        },
+        {
+          "question": "sr021",
+          "document": "min_cab_05",
+          "section": "架构与变更评审委员会纪要 CAB-2025-05：双活网关切换三节点 Raft 仲裁与脑裂 Fencing 策略 > 最终批准架构标准与量化参数",
+          "snippet": "强制 **`min-replicas-to-write = 2`**"
+        }
+      ]
+    },
+    {
+      "id": "sr022",
+      "source_question_id": "hq127",
+      "mechanism": "sequential_multihop",
+      "query": "针对项目代号 PRJ-NORTH-FIN-03 的年度合规迎检，请沿其归属的强制治理轨道查证最终附加细则原件，该租户必须启用的角色互斥权限模式包含哪三个角色，以及云端不可篡改留存周期和校验算法分别是什么？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_region_compliance_matrix",
+        "pol_security_audit_addendum"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.3 华北城商行灾备核心网（`PRJ-NORTH-FIN-03`）",
+          "start": 2069,
+          "end": 2436
+        },
+        {
+          "document": "dist_bridge_region_compliance_matrix",
+          "heading_path": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.1 金融等保强监管轨道（`TRK-FIN-01`）",
+          "start": 1238,
+          "end": 1653
+        },
+        {
+          "document": "pol_security_audit_addendum",
+          "heading_path": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 一、三员分立权限隔离强制规范",
+          "start": 260,
+          "end": 742
+        },
+        {
+          "document": "pol_security_audit_addendum",
+          "heading_path": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 二、365 天防篡改审计日志留存与国密摘要校验",
+          "start": 744,
+          "end": 1099
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-NORTH-FIN-03 归口金融等保强监管轨道 TRK-FIN-01",
+          "relevant_index": 0
+        },
+        {
+          "text": "轨道 TRK-FIN-01 强制遵循 pol_security_audit_addendum 等保三级附加细则",
+          "relevant_index": 1
+        },
+        {
+          "text": "须启用三员分立模式，包含系统管理员、安全保密员与安全审计员三个严格互斥角色",
+          "relevant_index": 2
+        },
+        {
+          "text": "云控不可篡改冷存留存周期强制提升至不少于 365 天，并生成国密 SM3 密码杂凑摘要链防篡改",
+          "relevant_index": 3
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr022",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.3 华北城商行灾备核心网（`PRJ-NORTH-FIN-03`）",
+          "snippet": "TRK-FIN-01"
+        },
+        {
+          "question": "sr022",
+          "document": "dist_bridge_region_compliance_matrix",
+          "section": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.1 金融等保强监管轨道（`TRK-FIN-01`）",
+          "snippet": "pol_security_audit_addendum"
+        },
+        {
+          "question": "sr022",
+          "document": "pol_security_audit_addendum",
+          "section": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 一、三员分立权限隔离强制规范",
+          "snippet": "系统管理员（SysAdmin）"
+        },
+        {
+          "question": "sr022",
+          "document": "pol_security_audit_addendum",
+          "section": "星穹等保三级与年度渗透审计附加细则（2025 现行版） > 二、365 天防篡改审计日志留存与国密摘要校验",
+          "snippet": "强制提升至不少于 **`365 天`**"
+        }
+      ]
+    },
+    {
+      "id": "sr023",
+      "source_question_id": "hq128",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-WEST-MINE-19 的存量过渡期网关即将开展安全巡检，请沿该项目绑定的硬件批次追溯对应的架构治理决议，最终批准的最低授时源数量、禁止硬跳变的偏差阈值、令牌有效期以及时钟偏移容忍窗口分别是什么？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_batch_recall_2025",
+        "min_cab_07"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "start": 2438,
+          "end": 2985
+        },
+        {
+          "document": "dist_bridge_batch_recall_2025",
+          "heading_path": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.3 批次 `BATCH-2022Q4-410`（`NG-410` 停服过渡专项）",
+          "start": 1957,
+          "end": 2343
+        },
+        {
+          "document": "min_cab_07",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值",
+          "start": 610,
+          "end": 1125
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-WEST-MINE-19 绑定存量硬件批次 BATCH-2022Q4-410",
+          "relevant_index": 0
+        },
+        {
+          "text": "批次 BATCH-2022Q4-410 须按 CAB-2025-07 完成多源授时与令牌安全整改",
+          "relevant_index": 1
+        },
+        {
+          "text": "CAB-2025-07 强制不少于 3 路独立 NTS/PTP 授时源，偏移大于 5 秒严禁硬跳变，访问令牌 TTL 收紧至 2 小时、JWT 时钟偏移容忍收紧至 ±30 秒",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr023",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "snippet": "BATCH-2022Q4-410"
+        },
+        {
+          "question": "sr023",
+          "document": "dist_bridge_batch_recall_2025",
+          "section": "2025 年度工业网关硬件批次专项治理与召回联动台账 > 二、分批次技术处置链路与关联文档说明 > 2.3 批次 `BATCH-2022Q4-410`（`NG-410` 停服过渡专项）",
+          "snippet": "CAB-2025-07"
+        },
+        {
+          "question": "sr023",
+          "document": "min_cab_07",
+          "section": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值",
+          "snippet": "强制不少于 `3 路` 独立 NTS / PTP 加密授时源"
+        }
+      ]
+    },
+    {
+      "id": "sr024",
+      "source_question_id": "hq129",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-AUTO-MES-09 怀疑本月账单出现平台系统多扣款，请沿其纳入的强制治理轨道追溯最终生效的退款补充通道，审核与原路打款压缩至几个工作日、是否免手续费以及额外补偿代金券的比例和有效期是多少？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_region_compliance_matrix",
+        "pol_refund_amendment_2025"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "start": 2438,
+          "end": 2985
+        },
+        {
+          "document": "dist_bridge_region_compliance_matrix",
+          "heading_path": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.4 多租户账务防泄漏轨道（`TRK-TEN-04`）",
+          "start": 2390,
+          "end": 2740
+        },
+        {
+          "document": "pol_refund_amendment_2025",
+          "heading_path": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 极速退款时限与 15% 差错补偿标准",
+          "start": 702,
+          "end": 1047
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-AUTO-MES-09 纳入多租户账务防泄漏治理轨道 TRK-TEN-04",
+          "relevant_index": 0
+        },
+        {
+          "text": "轨道 TRK-TEN-04 账务售后自动联动 pol_refund_amendment_2025 极速退款通道",
+          "relevant_index": 1
+        },
+        {
+          "text": "审核与原路打款压缩至 3 个工作日内完成，零手续费全额退回多扣本金，并额外发放误扣实付金额 15% 的补偿代金券（有效期 180 天）",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr024",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.4 西北煤炭矿区老旧改造（`PRJ-WEST-MINE-19`）与华中整车厂（`PRJ-AUTO-MES-09`）",
+          "snippet": "TRK-TEN-04"
+        },
+        {
+          "question": "sr024",
+          "document": "dist_bridge_region_compliance_matrix",
+          "section": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.4 多租户账务防泄漏轨道（`TRK-TEN-04`）",
+          "snippet": "pol_refund_amendment_2025"
+        },
+        {
+          "question": "sr024",
+          "document": "pol_refund_amendment_2025",
+          "section": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 极速退款时限与 15% 差错补偿标准",
+          "snippet": "压缩至 **`3 个工作日`内完成审批并原路打款到账**"
+        }
+      ]
+    },
+    {
+      "id": "sr025",
+      "source_question_id": "hq130",
+      "mechanism": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 开展边缘节点防失联安全复核，请沿其归口治理轨道追溯对应的证书架构决议原件，最终强制执行的存储槽位架构、单张证书最长有效期、首轮预轮换提前天数及升级 P1 紧急告警的时间红线分别是什么？",
+      "expected_documents": [
+        "dist_bridge_customer_tier_map",
+        "dist_bridge_region_compliance_matrix",
+        "min_cab_02"
+      ],
+      "relevant": [
+        {
+          "document": "dist_bridge_customer_tier_map",
+          "heading_path": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "start": 1760,
+          "end": 2067
+        },
+        {
+          "document": "dist_bridge_region_compliance_matrix",
+          "heading_path": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.3 工业边缘零中断轨道（`TRK-IND-03`）",
+          "start": 2027,
+          "end": 2388
+        },
+        {
+          "document": "min_cab_02",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-02：边缘设备 mTLS 证书双槽位预轮换标准 > 最终批准技术标准与量化阈值",
+          "start": 613,
+          "end": 1146
+        }
+      ],
+      "answer_points": [
+        {
+          "text": "项目 PRJ-SOUTH-CHEM-12 归口工业边缘零中断轨道 TRK-IND-03",
+          "relevant_index": 0
+        },
+        {
+          "text": "轨道 TRK-IND-03 强制落实 CAB-2025-02 边缘设备 mTLS 证书防失联标准",
+          "relevant_index": 1
+        },
+        {
+          "text": "CAB-2025-02 强制 Slot-A / Slot-B 双槽位原子切换，单张证书最长不超过 365 天，到期前 21 天首轮预轮换、到期前 7 天未愈立即升级 P1 紧急告警",
+          "relevant_index": 2
+        }
+      ],
+      "gold_citations": [
+        {
+          "question": "sr025",
+          "document": "dist_bridge_customer_tier_map",
+          "section": "重点客户项目代号、部署画像与治理映射台账 > 二、各重点项目部署画像与跨文档追溯指引 > 2.2 华南精细化工园区（`PRJ-SOUTH-CHEM-12`）",
+          "snippet": "TRK-IND-03"
+        },
+        {
+          "question": "sr025",
+          "document": "dist_bridge_region_compliance_matrix",
+          "section": "行业与区域强制治理轨道及合规政策映射矩阵 > 二、各治理轨道强制控制链路详解 > 2.3 工业边缘零中断轨道（`TRK-IND-03`）",
+          "snippet": "CAB-2025-02"
+        },
+        {
+          "question": "sr025",
+          "document": "min_cab_02",
+          "section": "架构与变更评审委员会纪要 CAB-2025-02：边缘设备 mTLS 证书双槽位预轮换标准 > 最终批准技术标准与量化阈值",
+          "snippet": "到期前 **`7 天`** 仍未轮换成功立即升级 **P1 紧急告警**"
         }
       ]
     }
