@@ -109,6 +109,7 @@ from app.services.citation_blocks import (
     finalize_answer,
 )
 from app.services.research_limits import (
+    DEFAULT_RESEARCH_LIMITS,
     FINALIZER_TIMEOUT_SECONDS,
     MAX_FOLLOWUP_QUERIES,
     MAX_FOLLOWUP_ROUNDS,
@@ -1055,32 +1056,43 @@ class _Run:
             reason = gate
         else:
             await self._finalize()
-            if self._is_direct_fast_path and self.answer is not None and self.points:
-                supported_eids: list[str] = []
-                seen_eids: set[str] = set()
-                for citation in self.citations:
-                    if citation.get("status") == STATUS_SUPPORTED:
-                        for eid in citation.get("evidence_ids") or ():
-                            if eid not in seen_eids:
-                                seen_eids.add(eid)
-                                supported_eids.append(eid)
-                if supported_eids:
-                    supported_eids.sort(
-                        key=lambda item: (
-                            int(item[1:]) if item.startswith("E") and item[1:].isdigit() else 0
+            if self._is_direct_fast_path and self.points:
+                if self.answer is not None:
+                    supported_eids: list[str] = []
+                    seen_eids: set[str] = set()
+                    for citation in self.citations:
+                        if citation.get("status") == STATUS_SUPPORTED:
+                            for eid in citation.get("evidence_ids") or ():
+                                if eid not in seen_eids:
+                                    seen_eids.add(eid)
+                                    supported_eids.append(eid)
+                    if supported_eids:
+                        supported_eids.sort(
+                            key=lambda item: (
+                                int(item[1:]) if item.startswith("E") and item[1:].isdigit() else 0
+                            )
                         )
-                    )
+                        self.coverage = [
+                            PointVerdict(
+                                point_id=self.points[0].point_id,
+                                status=SUPPORT_SUPPORTED,
+                                evidence_ids=tuple(supported_eids),
+                            )
+                        ]
+                        self._judged = True
+                    else:
+                        self.coverage = [
+                            PointVerdict(point_id=self.points[0].point_id, status=SUPPORT_NONE)
+                        ]
+                        self._judged = True
+                        if reason is StopReason.EVIDENCE_COMPLETE:
+                            reason = StopReason.NO_NEW_EVIDENCE
+                elif not self._judged:
+                    # direct 快路径跳过独立覆盖判定、由 Finalizer 反推支撑；
+                    # 若 Finalizer 触发 AnswerRejected（answer=None），则要点支撑状态未获核验（unknown），
+                    # 且绝不可继续报告 EVIDENCE_COMPLETE。
                     self.coverage = [
-                        PointVerdict(
-                            point_id=self.points[0].point_id,
-                            status=SUPPORT_SUPPORTED,
-                            evidence_ids=tuple(supported_eids),
-                        )
-                    ]
-                    self._judged = True
-                else:
-                    self.coverage = [
-                        PointVerdict(point_id=self.points[0].point_id, status=SUPPORT_NONE)
+                        PointVerdict(point_id=self.points[0].point_id, status=SUPPORT_UNKNOWN)
                     ]
                     self._judged = True
                     if reason is StopReason.EVIDENCE_COMPLETE:
@@ -1152,9 +1164,7 @@ class _Run:
             proposed = list(self._next_proposed)
 
             if not self._gap_verdicts():
-                if self.followup_rounds < self.limits.max_followup_rounds:
-                    return StopReason.EVIDENCE_COMPLETE
-                return StopReason.MAX_ROUNDS
+                return StopReason.EVIDENCE_COMPLETE
 
         return StopReason.MAX_ROUNDS
 
@@ -1808,7 +1818,100 @@ async def run_research(
     return await run.execute()
 
 
+@dataclass(frozen=True)
+class ControlledJudgeResult:
+    """静态受控材料池的单次覆盖判定结果（供 Suite R 等评测复用生产判定契约）。"""
+
+    verdicts: tuple[PointVerdict, ...]
+    gaps: tuple[str, ...]
+    proposed_queries: tuple[PlanQuery, ...]
+    model_calls: int
+
+
+@dataclass(frozen=True)
+class ControlledFinalizeResult:
+    """静态受控材料池的单次引用块合成结果（供 Suite R 缺口闸复用生产合成契约）。"""
+
+    answer: str | None
+    citations: tuple[dict[str, Any], ...]
+    evidence_state: str
+    answer_rejected_reason: str | None
+    model_calls: int
+
+
+async def _noop_controlled_search(_query: str) -> list[dict[str, Any]]:
+    return []
+
+
+async def judge_controlled_pool(
+    *,
+    query: str,
+    tenant_id: str,
+    points: Sequence[PlanPoint],
+    materials: Sequence[Mapping[str, Any]],
+    llm_factory: LLMFactory | None = None,
+    limits: ResearchLimits | None = None,
+) -> ControlledJudgeResult:
+    """在静态受控材料池上执行一次生产路径覆盖判定（复用同一套提示词、校验与缺口推导）。"""
+
+    run = _Run(
+        query=query,
+        tenant_id=tenant_id,
+        search=_noop_controlled_search,
+        llm_factory=llm_factory,
+        sub_search_degraded=(),
+        clock=time.monotonic,
+        limits=limits or DEFAULT_RESEARCH_LIMITS,
+    )
+    run.points = list(points)
+    run.materials = [dict(row) for row in materials]
+    verdicts, proposed = await run._judge()
+    return ControlledJudgeResult(
+        verdicts=tuple(verdicts),
+        gaps=_gap_point_ids(verdicts),
+        proposed_queries=tuple(proposed),
+        model_calls=run.model_calls,
+    )
+
+
+async def finalize_controlled_pool(
+    *,
+    query: str,
+    tenant_id: str,
+    points: Sequence[PlanPoint],
+    materials: Sequence[Mapping[str, Any]],
+    coverage: Sequence[PointVerdict],
+    llm_factory: LLMFactory | None = None,
+    limits: ResearchLimits | None = None,
+) -> ControlledFinalizeResult:
+    """在静态受控材料池与给定覆盖判定上执行一次生产路径引用块合成与缺口闸校验。"""
+
+    run = _Run(
+        query=query,
+        tenant_id=tenant_id,
+        search=_noop_controlled_search,
+        llm_factory=llm_factory,
+        sub_search_degraded=(),
+        clock=time.monotonic,
+        limits=limits or DEFAULT_RESEARCH_LIMITS,
+    )
+    run.points = list(points)
+    run.materials = [dict(row) for row in materials]
+    run.coverage = list(coverage)
+    run._judged = True
+    await run._finalize()
+    return ControlledFinalizeResult(
+        answer=run.answer,
+        citations=run.citations,
+        evidence_state=run.evidence_state,
+        answer_rejected_reason=run.answer_rejected_reason,
+        model_calls=run.model_calls,
+    )
+
+
 __all__ = [
+    "ControlledFinalizeResult",
+    "ControlledJudgeResult",
     "CoverageJudgement",
     "MAX_DECIDER_ITEM_CHARS",
     "MAX_DECIDER_MATERIAL_CHARS",
@@ -1828,6 +1931,8 @@ __all__ = [
     "SUPPORT_UNKNOWN",
     "build_judge_prompt",
     "build_planner_prompt",
+    "finalize_controlled_pool",
+    "judge_controlled_pool",
     "material_key",
     "run_research",
 ]

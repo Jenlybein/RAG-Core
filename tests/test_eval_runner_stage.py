@@ -1925,6 +1925,318 @@ async def test_run_stage_does_not_abort_on_retryable_upstream_transient_errors()
     assert res.operational["error_count"] == 1
 
 
+@pytest.mark.asyncio
+async def test_hybrid_degraded_dashscope_embedding_and_rerank_fatal_errors_abort_eval_stage(
+    tmp_path: Path,
+) -> None:
+    """混合检索优雅降级时若向量嵌入或重排命中 DashScope 401/403 致命错，生产仍降级且 metadata.retrieval 透传 fatal_upstream_error 触发评测熔断。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.services.retrieval.pipeline import REASON_VECTOR_FAILED, hybrid_retrieve
+    from app.services.retrieval.rerank import REASON_RERANK_FAILED
+
+    emb_fatal = AppError(
+        ErrorCode.EMBEDDING_FAILED,
+        data={
+            "upstream": {
+                "provider": "dashscope",
+                "capability": "embedding",
+                "status_code": 401,
+                "upstream_code": "InvalidApiKey",
+                "retryable": False,
+                "category": "auth",
+            }
+        },
+    )
+    rerank_fatal = AppError(
+        ErrorCode.RETRIEVAL_FAILED,
+        data={
+            "upstream": {
+                "provider": "dashscope",
+                "capability": "rerank",
+                "status_code": 403,
+                "upstream_code": "Arrearage",
+                "retryable": False,
+                "category": "billing",
+            }
+        },
+    )
+
+    class _BadEmbed:
+        async def embed_query(self, _text: str) -> list[float]:
+            raise emb_fatal
+
+    class _GoodEmbed:
+        async def embed_query(self, _text: str) -> list[float]:
+            return [0.1, 0.2]
+
+    class _GoodVector:
+        async def similarity_search_scope(
+            self, *_args: Any, **_kwargs: Any
+        ) -> list[dict[str, Any]]:
+            return [
+                {
+                    "chunk_id": "c1",
+                    "document_id": "d1",
+                    "kb_id": "kb1",
+                    "title": "手册",
+                    "content": "退款七日内提交。",
+                    "score": 0.9,
+                }
+            ]
+
+    class _GoodKeyword:
+        available = True
+
+        async def keyword_search(self, *_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+            return [
+                {
+                    "chunk_id": "c1",
+                    "document_id": "d1",
+                    "kb_id": "kb1",
+                    "title": "手册",
+                    "content": "退款七日内提交。",
+                    "score": 1.2,
+                }
+            ]
+
+    class _BadRerank:
+        available = True
+        provider_name = "qwen3"
+        model_name = "qwen3-rerank"
+
+        async def rerank(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            raise rerank_fatal
+
+    # 1) Embedding 401: 生产优雅降级（保留关键词结果），同时透出 fatal_upstream_error
+    emb_outcome = await hybrid_retrieve(
+        db=None,  # type: ignore[arg-type]
+        tenant_id="t1",
+        kb_ids=["kb1"],
+        recall_queries=["退款"],
+        rerank_query="退款",
+        top_k=5,
+        embedding_factory=lambda: _BadEmbed(),
+        vector_factory=lambda: _GoodVector(),
+        keyword_factory=lambda: _GoodKeyword(),
+        rerank_enabled=False,
+    )
+    assert emb_outcome.degraded is True
+    assert emb_outcome.degraded_reason == REASON_VECTOR_FAILED
+    assert len(emb_outcome.chunks) == 1
+    assert emb_outcome.fatal_upstream_error is not None
+    assert emb_outcome.fatal_upstream_error["provider"] == "dashscope"
+    assert emb_outcome.fatal_upstream_error["capability"] == "embedding"
+    assert emb_outcome.fatal_upstream_error["upstream_code"] == "InvalidApiKey"
+
+    # 2) Rerank 403 Arrearage: 生产优雅降级（保留融合序），同时透出 fatal_upstream_error
+    async def _bad_rerank_factory() -> _BadRerank:
+        return _BadRerank()
+
+    rr_outcome = await hybrid_retrieve(
+        db=None,  # type: ignore[arg-type]
+        tenant_id="t1",
+        kb_ids=["kb1"],
+        recall_queries=["退款"],
+        rerank_query="退款",
+        top_k=5,
+        embedding_factory=lambda: _GoodEmbed(),
+        vector_factory=lambda: _GoodVector(),
+        keyword_factory=lambda: _GoodKeyword(),
+        rerank_enabled=True,
+        rerank_factory=_bad_rerank_factory,
+    )
+    assert rr_outcome.degraded is True
+    assert rr_outcome.degraded_reason == REASON_RERANK_FAILED
+    assert len(rr_outcome.chunks) == 1
+    assert rr_outcome.fatal_upstream_error is not None
+    assert rr_outcome.fatal_upstream_error["provider"] == "dashscope"
+    assert rr_outcome.fatal_upstream_error["capability"] == "rerank"
+    assert rr_outcome.fatal_upstream_error["upstream_code"] == "Arrearage"
+
+    # 3) run_stage 检查 metadata.retrieval.fatal_upstream_error 并立即熔断后续题目
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=tuple(
+            EvalQuestion(id=f"q{i}", type="concept", query=f"问题{i}", relevant=(unit,))
+            for i in range(1, 5)
+        ),
+    )
+
+    calls: list[str] = []
+
+    async def _degraded_fatal_retrieve(**kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs["query"])
+        return {
+            "retrieved_chunks": [],
+            "metadata": {
+                "retrieval": {
+                    "degraded": True,
+                    "degraded_reason": REASON_RERANK_FAILED,
+                    "fatal_upstream_error": rr_outcome.fatal_upstream_error,
+                }
+            },
+        }
+
+    res = await run_stage(
+        "stage3",
+        dataset,
+        corpus,
+        dataset_id="circuit-rerank",
+        tenant_id="dev-eval-tenant",
+        output_dir=tmp_path / "stage3_rerank_abort",
+        isolation_backend=_FakeIsolationBackend(),
+        retrieve_fn=_degraded_fatal_retrieve,
+    )
+
+    assert len(calls) == 1
+    assert res.operational["aborted"] is True
+    assert res.operational["fault_provider"] == "dashscope"
+    assert res.operational["fault_capability"] == "rerank"
+    assert res.operational["upstream_code"] == "Arrearage"
+    assert res.summary.count == 0
+
+
+@pytest.mark.asyncio
+async def test_rag_decompose_and_research_propagate_degraded_fatal_upstream_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """rag_service / decompose_gate / research_gate 在子检索降级命中致命上游错时透传 fatal_upstream_error，供 Stage 5/6/7 熔断。"""
+    from types import SimpleNamespace
+
+    from app.services import decompose_gate, rag_service, research_gate
+    from app.services.query.decompose import DecomposePlan
+    from app.services.retrieval.kernel import KernelOutcome
+    from app.services.retrieval_options import RetrievalOptions
+
+    fatal_dict = {
+        "provider": "dashscope",
+        "capability": "rerank",
+        "status_code": 403,
+        "upstream_code": "Arrearage",
+        "retryable": False,
+        "category": "billing",
+    }
+
+    async def _fake_visible(_db: Any, *, tenant_id: str, kb_id: str) -> Any:
+        return SimpleNamespace(
+            id=kb_id, tenant_id=tenant_id, name="测试库", description="", settings={}
+        )
+
+    async def _fake_kernel(*_args: Any, **_kwargs: Any) -> KernelOutcome:
+        return KernelOutcome(
+            chunks=[
+                {
+                    "chunk_id": "c1",
+                    "document_id": "d1",
+                    "kb_id": "kb1",
+                    "title": "手册",
+                    "content": "退款规则正文。",
+                    "score": 0.9,
+                    "section_id": "s1",
+                    "heading_path": "手册 > 退款",
+                }
+            ],
+            degraded_reason="rerank failed",
+            rerank={"applied": False, "calls": 0},
+            fatal_upstream_error=fatal_dict,
+        )
+
+    async def _fake_empty(*_args: Any, **_kwargs: Any) -> str | None:
+        return None
+
+    async def _noop_trace(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(rag_service, "ensure_visible", _fake_visible)
+    monkeypatch.setattr(rag_service, "retrieve_kernel", _fake_kernel)
+    monkeypatch.setattr(rag_service, "_empty_reason", _fake_empty)
+    monkeypatch.setattr(rag_service, "emit_retrieval_trace_off_loop", _noop_trace)
+
+    opts = RetrievalOptions(
+        mode="hybrid",
+        top_k=5,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        max_unit_chars=2000,
+        rerank=True,
+    )
+
+    rag_resp = await rag_service.retrieve(
+        None,  # type: ignore[arg-type]
+        tenant_id="t1",
+        kb_ids=["kb1"],
+        query="退款规则",
+        options=opts,
+        write_trace=False,
+    )
+    assert rag_resp["metadata"]["retrieval"]["fatal_upstream_error"] == fatal_dict
+
+    monkeypatch.setattr(decompose_gate, "ensure_visible", _fake_visible)
+    monkeypatch.setattr(research_gate, "retrieve_kernel", _fake_kernel)
+
+    class _StubDecomposeLLM:
+        async def chat_structured(self, *_args: Any, **_kwargs: Any) -> DecomposePlan:
+            return DecomposePlan(intent="search", action="direct", sub_queries=[])
+
+    async def _decomp_factory() -> _StubDecomposeLLM:
+        return _StubDecomposeLLM()
+
+    decomp_resp = await decompose_gate.decompose_retrieve(
+        None,  # type: ignore[arg-type]
+        tenant_id="t1",
+        kb_ids=["kb1"],
+        query="退款规则",
+        options=opts,
+        llm_factory=_decomp_factory,
+        write_trace=False,
+    )
+    assert decomp_resp["metadata"]["retrieval"]["fatal_upstream_error"] == fatal_dict
+
+    monkeypatch.setattr(research_gate, "ensure_visible", _fake_visible)
+    captured_research_fatal: list[dict[str, Any]] = []
+
+    class _StubResearchLLM:
+        def __init__(self) -> None:
+            self._step = 0
+
+        async def chat_structured(self, *_args: Any, **_kwargs: Any) -> Any:
+            self._step += 1
+            if self._step == 1:
+                return {
+                    "intent": "search",
+                    "route": "direct",
+                    "points": ["退款规则"],
+                    "queries": [{"point": 1, "query": "退款规则"}],
+                }
+            return {"blocks": [{"text": "退款规则见 E1。", "kind": "supported", "primary": [1]}]}
+
+    stub_res_llm = _StubResearchLLM()
+
+    async def _res_factory() -> _StubResearchLLM:
+        return stub_res_llm
+
+    await research_gate.research_retrieve(
+        None,  # type: ignore[arg-type]
+        tenant_id="t1",
+        kb_ids=["kb1"],
+        query="退款规则",
+        options=opts,
+        llm_factory=_res_factory,
+        on_fatal_upstream=captured_research_fatal.append,
+        write_trace=False,
+    )
+    assert captured_research_fatal == [fatal_dict]
+
+
 # ─────────────────────────── Stage 7 受控 Research 评测（Ticket #270）
 
 

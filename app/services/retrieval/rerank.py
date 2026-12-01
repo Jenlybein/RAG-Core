@@ -66,6 +66,7 @@ class RerankOutcome:
     provider: str | None = None
     model: str | None = None
     calls: int = 0
+    fatal_upstream_error: dict[str, Any] | None = None
 
     def as_metadata(self) -> dict[str, object]:
         """给响应 ``metadata.retrieval.rerank`` 用：只放可观测的事实，不放内容。"""
@@ -228,6 +229,9 @@ async def _rerank_single(
             calls=0,
             attempted_calls=1,
         )
+        fatal_upstream = (
+            upstream.to_dict() if (upstream is not None and upstream.is_fatal) else None
+        )
         return RerankOutcome(
             list(chunks)[:top_n],
             REASON_RERANK_FAILED,
@@ -238,6 +242,7 @@ async def _rerank_single(
             provider=provider.provider_name,
             model=provider.model_name,
             calls=0,
+            fatal_upstream_error=fatal_upstream,
         )
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -315,9 +320,12 @@ async def _rerank_parallel(
             raise result
 
     succeeded: list[tuple[int, list[dict]]] = []
+    first_fatal: dict[str, Any] | None = None
     for branch_index, result in enumerate(results):
         if isinstance(result, Exception):
             upstream = extract_upstream_error(result)
+            if first_fatal is None and upstream is not None and upstream.is_fatal:
+                first_fatal = upstream.to_dict()
             upstream_log = upstream.log_fields() if upstream is not None else {}
             logger.warning(
                 "rerank branch failed",
@@ -364,6 +372,7 @@ async def _rerank_parallel(
             provider=provider.provider_name,
             model=provider.model_name,
             calls=0,
+            fatal_upstream_error=first_fatal,
         )
 
     if len(succeeded) == 1:
@@ -394,6 +403,7 @@ async def _rerank_parallel(
         provider=provider.provider_name,
         model=provider.model_name,
         calls=effective_calls,
+        fatal_upstream_error=first_fatal,
     )
 
 

@@ -10,7 +10,7 @@
 | ``max_first_round_queries`` | 1 | 4 | 5 | 首轮并行子检索条数上限 |
 | ``max_followup_rounds`` | 0 | 2 | 3 | 最多补证轮数（0 = 关闭补证） |
 | ``max_followup_queries`` | 1 | 2 | 4 | 每轮定向补证子检索条数上限 |
-| ``max_model_calls`` | 2 | 5 | 7 | 整次调用的模型调用次数上限（且 ≥ ``max_followup_rounds + 2``） |
+| ``max_model_calls`` | 2 | 5 | 7 | 整次调用的模型调用次数上限（0 轮补证 ≥ 2；R ≥ 1 轮 ≥ ``R + 3``） |
 | ``stage_budget_seconds`` | 15 | 90 | 180 | 整次调用的阶段间时间预算（秒） |
 
 **阶段预算是「阶段间检查」，不是硬超时**：它在进入新阶段之前判一次，绝不强制中断
@@ -150,44 +150,12 @@ class ResearchLimits:
 DEFAULT_RESEARCH_LIMITS: Final[ResearchLimits] = ResearchLimits()
 
 
-_LIMIT_FIELD_BOUNDS: Final[tuple[tuple[str, str, int, int], ...]] = (
-    (
-        "max_points",
-        "research_max_points",
-        RESEARCH_MAX_POINTS_MIN,
-        RESEARCH_MAX_POINTS_MAX,
-    ),
-    (
-        "max_first_round_queries",
-        "research_max_first_round_queries",
-        RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
-        RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
-    ),
-    (
-        "max_followup_rounds",
-        "research_max_followup_rounds",
-        RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
-        RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
-    ),
-    (
-        "max_followup_queries",
-        "research_max_followup_queries",
-        RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
-        RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
-    ),
-    (
-        "max_model_calls",
-        "research_max_model_calls",
-        RESEARCH_MAX_MODEL_CALLS_MIN,
-        RESEARCH_MAX_MODEL_CALLS_MAX,
-    ),
-    (
-        "stage_budget_seconds",
-        "research_stage_budget_seconds",
-        RESEARCH_STAGE_BUDGET_SECONDS_MIN,
-        RESEARCH_STAGE_BUDGET_SECONDS_MAX,
-    ),
-)
+def min_model_calls_for_rounds(max_followup_rounds: int) -> int:
+    """给定补证轮数所需的最少模型调用次数（0 轮至少 2 次；R ≥ 1 轮需 Plan + Judge + R×Rejudge + Finalizer = R + 3）。"""
+
+    if max_followup_rounds <= 0:
+        return RESEARCH_MAX_MODEL_CALLS_MIN
+    return max_followup_rounds + 3
 
 
 def _check_int_in_range(value: Any, *, field_name: str, low: int, high: int) -> int:
@@ -210,8 +178,8 @@ def validate_research_limits(
 
     规则：
     1. 六项参数均为严格整数（拒绝 ``bool`` / ``float`` / ``str``）且落在各自 ``[MIN, MAX]`` 闭区间；
-    2. 模型调用上限至少满足 ``max_model_calls >= max_followup_rounds + 2``（0 轮补证最低 2 次，
-       满足快路径规划+合成；每增加 1 轮补证至少多需 1 次覆盖判定/复判调用）。
+    2. 模型调用上限至少满足 :func:`min_model_calls_for_rounds`：0 轮补证最低 2 次（快路径规划+合成），
+       ``R >= 1`` 轮补证最低 ``R + 3`` 次（Plan + Judge + R 次 Rejudge + Finalizer）。
     """
 
     base = limits if limits is not None else DEFAULT_RESEARCH_LIMITS
@@ -235,7 +203,8 @@ def validate_research_limits(
     }
 
     checked: dict[str, int] = {}
-    for attr, policy_field, low, high in _LIMIT_FIELD_BOUNDS:
+    for policy_field, (low, high, _default) in RESEARCH_LIMIT_BOUNDS.items():
+        attr = policy_field.removeprefix("research_")
         checked[attr] = _check_int_in_range(
             raw_values[attr],
             field_name=policy_field,
@@ -243,7 +212,7 @@ def validate_research_limits(
             high=high,
         )
 
-    min_required_calls = checked["max_followup_rounds"] + 2
+    min_required_calls = min_model_calls_for_rounds(checked["max_followup_rounds"])
     if checked["max_model_calls"] < min_required_calls:
         raise ValueError(
             "research_max_model_calls "
@@ -296,5 +265,6 @@ __all__ = [
     "ResearchLimits",
     "STAGE_BUDGET_SECONDS",
     "StopReason",
+    "min_model_calls_for_rounds",
     "validate_research_limits",
 ]

@@ -975,6 +975,14 @@ def _normalize_research_response(raw: Any) -> dict[str, Any]:
 
     degraded_reasons = meta.get("sub_search_degraded_reasons") or []
     is_degraded = bool(degraded_reasons)
+    retrieval_payload: dict[str, Any] = {"degraded": is_degraded}
+    raw_fatal = meta.get("fatal_upstream_error")
+    if raw_fatal is None:
+        raw_nested_retrieval = meta.get("retrieval")
+        if isinstance(raw_nested_retrieval, Mapping):
+            raw_fatal = raw_nested_retrieval.get("fatal_upstream_error")
+    if isinstance(raw_fatal, Mapping):
+        retrieval_payload["fatal_upstream_error"] = dict(raw_fatal)
 
     return {
         "retrieved_chunks": materials,
@@ -984,7 +992,7 @@ def _normalize_research_response(raw: Any) -> dict[str, Any]:
         "rounds": rounds,
         "coverage": coverage,
         "research_metadata": meta,
-        "metadata": {"retrieval": {"degraded": is_degraded}},
+        "metadata": {"retrieval": retrieval_payload},
     }
 
 
@@ -1112,8 +1120,9 @@ async def run_stage(
                 on_rerank: Callable[[], None] | None = None,
             ) -> Any:
                 ensure_query_has_content(query)
+                captured_fatal: list[dict[str, Any]] = []
                 with pinned_eval_index(index_name):
-                    return await research_gate.research_retrieve(
+                    data = await research_gate.research_retrieve(
                         db,
                         tenant_id=tenant_id,
                         kb_ids=kb_ids,
@@ -1121,8 +1130,14 @@ async def run_stage(
                         options=options,
                         limits=DEFAULT_RESEARCH_LIMITS,
                         on_rerank=on_rerank,
+                        on_fatal_upstream=captured_fatal.append,
                         write_trace=False,
                     )
+                if captured_fatal:
+                    dumped = data.model_dump(mode="json")
+                    dumped.setdefault("metadata", {})["fatal_upstream_error"] = captured_fatal[0]
+                    return dumped
+                return data
 
             active_research: ResearchCallable = _default_research
         else:
@@ -1336,6 +1351,49 @@ async def run_stage(
         is_degraded = bool(retrieval_meta.get("degraded"))
         if is_degraded:
             degraded_count += 1
+
+        # 优雅降级链路（混合模式 Embedding 或 Rerank 命中 DashScope 401/402/403 致命错）不会抛异常，
+        # 而是将脱敏归因附在 metadata.retrieval.fatal_upstream_error；评测侧必须同等触发熔断，
+        # 避免跨 137 题静默空跑出失真分数。
+        degraded_fatal = extract_upstream_error(retrieval_meta.get("fatal_upstream_error"))
+        if degraded_fatal is not None and is_fatal_upstream_error(degraded_fatal):
+            error_count += 1
+            if degraded_fatal.capability == CAPABILITY_LLM:
+                llm_calls += 1
+            elif degraded_fatal.capability == CAPABILITY_EMBEDDING:
+                embedding_calls += 1
+            elif degraded_fatal.capability == CAPABILITY_RERANK:
+                rerank_calls += 1
+            aborted = True
+            aborted_reason = _format_abort_reason(degraded_fatal)
+            fault_provider = degraded_fatal.provider
+            fault_capability = degraded_fatal.capability
+            fault_upstream_code = degraded_fatal.upstream_code
+            logger.warning(
+                "eval stage aborted by fatal upstream error",
+                stage=spec.stage,
+                dataset_id=dataset_id,
+                completed_questions=q_idx - 1,
+                total_questions=total_questions,
+                aborted_reason=aborted_reason,
+                **degraded_fatal.log_fields(),
+            )
+            case_records.append(
+                {
+                    "id": question.id,
+                    "type": question.type,
+                    "slice": question.slice,
+                    "latency_ms": round(elapsed_ms, 2),
+                    "degraded": is_degraded,
+                    "error": aborted_reason,
+                    "error_code": case_error_code,
+                    "intent_gate_blocked": False,
+                    "aborted": True,
+                    "upstream": degraded_fatal.to_dict(),
+                    "returned": [],
+                }
+            )
+            break
 
         pre_llm_gate_blocked = case_error_code == INTENT_GATE_ERROR_CODE and has_no_content(
             question.query

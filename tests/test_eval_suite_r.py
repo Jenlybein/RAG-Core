@@ -346,11 +346,10 @@ async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_c
         ),
     )
 
-    async def _fail_judge(self: Any) -> Any:
-        self.model_calls = 1
+    async def _fail_judge(**_kwargs: Any) -> Any:
         raise AppError(ErrorCode.MODEL_CALL_FAILED, "裁判模型返回非法 JSON")
 
-    monkeypatch.setattr(research._Run, "_judge", _fail_judge)
+    monkeypatch.setattr(research, "judge_controlled_pool", _fail_judge)
     failed = await _default_live_judge(case)
     assert failed.statuses is None
     assert failed.invalid_reason is not None
@@ -358,17 +357,18 @@ async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_c
     assert failed.model_calls == 1
     assert failed.latency_ms >= 0.0
 
-    async def _ok_judge(self: Any) -> Any:
-        self.model_calls = 1
-        return (
-            [
+    async def _ok_judge(**_kwargs: Any) -> Any:
+        return research.ControlledJudgeResult(
+            verdicts=(
                 research.PointVerdict(point_id="A1", status="supported", evidence_ids=("E2",)),
                 research.PointVerdict(point_id="A2", status="supported", evidence_ids=("E2", "E1")),
-            ],
-            [],
+            ),
+            gaps=(),
+            proposed_queries=(),
+            model_calls=1,
         )
 
-    monkeypatch.setattr(research._Run, "_judge", _ok_judge)
+    monkeypatch.setattr(research, "judge_controlled_pool", _ok_judge)
     ok_verdict = await _default_live_judge(case)
     assert ok_verdict.statuses == ("supported", "supported")
     assert ok_verdict.invalid_reason is None
@@ -505,3 +505,74 @@ async def test_default_live_judge_reuses_research_v2_controller_and_calibrated_f
     assert accepted.model_calls == 2
     assert any(schema is CoverageJudgement for schema, _ in seen_calls)
     assert any(schema is AnswerOut for schema, _ in seen_calls)
+
+
+@pytest.mark.asyncio
+async def test_run_suite_r_aborts_immediately_on_fatal_upstream_error(tmp_path: Path) -> None:
+    """Suite R 命中上游账务/鉴权致命错时立即熔断剩余用例，并在 operational 与报告中落盘归因。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.suite_r import _default_live_judge, run_suite_r
+
+    corpus = {"doc1": "# 文档一\n\n## 1. 概述\n\n这里是核心内容说明。\n"}
+    cases = [
+        SuiteRCase(
+            case_id=f"r{idx}",
+            query=f"第{idx}题",
+            condition="A",
+            pool=({"document": "doc1", "section": "1. 概述", "content": "这里是核心内容说明。"},),
+            expectations=(SuiteRPointExpectation(index=0, text="核心内容", expected="supported"),),
+        )
+        for idx in range(1, 5)
+    ]
+
+    llm_invocations = 0
+
+    class _FatalLLM:
+        async def chat_structured(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal llm_invocations
+            llm_invocations += 1
+            raise AppError(
+                ErrorCode.LLM_FAILED,
+                data={
+                    "upstream": {
+                        "provider": "ark",
+                        "capability": "llm",
+                        "status_code": 403,
+                        "upstream_code": "AccountOverdueError",
+                        "retryable": False,
+                        "category": "billing",
+                    }
+                },
+            )
+
+    async def _fatal_factory() -> _FatalLLM:
+        return _FatalLLM()
+
+    async def _judge(case: SuiteRCase) -> SuiteRVerdict:
+        return await _default_live_judge(case, llm_factory=_fatal_factory)
+
+    out_dir = tmp_path / "suite_r_aborted"
+    res = await run_suite_r(
+        cases,
+        corpus,
+        dataset_id="sr_abort",
+        conditions=("A",),
+        output_dir=out_dir,
+        judge_fn=_judge,
+        dry_run=False,
+    )
+
+    assert llm_invocations == 1
+    assert res.operational["aborted"] is True
+    assert res.operational["aborted_reason"]
+    assert res.operational["fault_provider"] == "ark"
+    assert res.operational["fault_capability"] == "llm"
+    assert res.operational["upstream_code"] == "AccountOverdueError"
+    assert "熔断" in res.report_markdown
+    assert "ark" in res.report_markdown
+    assert "AccountOverdueError" in res.report_markdown
+
+    saved = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert saved["aborted"] is True
+    assert saved["operational"]["aborted"] is True
+    assert saved["operational"]["fault_provider"] == "ark"

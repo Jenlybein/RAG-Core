@@ -417,7 +417,7 @@ def test_a_point_that_the_followup_recovered_is_rejudged() -> None:
         ("A2", "supported"),
     ]
     assert outcome.gaps == ()
-    assert outcome.stop_reason is StopReason.MAX_ROUNDS
+    assert outcome.stop_reason is StopReason.EVIDENCE_COMPLETE
 
 
 def test_the_coverage_block_reaches_the_response() -> None:

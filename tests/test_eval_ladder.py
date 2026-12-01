@@ -497,3 +497,83 @@ async def test_run_ladder_renders_trap_report_and_intent_gate_report(tmp_path: P
         "valid_false_refusal_rate",
     ):
         assert token in report
+
+
+@pytest.mark.asyncio
+async def test_run_ladder_aborts_remaining_stages_on_fatal_upstream_error(tmp_path: Path) -> None:
+    """任一阶段触发上游账务/鉴权致命错熔断时，run_ladder 立刻中止后续阶段并透出归因与报告说明。"""
+    from app.core.exceptions import AppError, ErrorCode
+
+    doc_text = "# 手册\n\n## 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc": doc_text}
+    unit = AnswerUnit(
+        document="doc",
+        start=doc_text.index("退款需在七日内提交。"),
+        end=len(doc_text.rstrip()),
+        heading_path="手册 > 规则",
+    )
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(id="q1", type="concept", query="退款规则", relevant=(unit,)),
+            EvalQuestion(id="q2", type="concept", query="退款时限", relevant=(unit,)),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+    executed_stages: list[str] = []
+
+    async def _fatal_retrieve(**kwargs: Any) -> dict[str, Any]:
+        executed_stages.append(str(kwargs.get("query_variant")))
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data={
+                "upstream": {
+                    "provider": "ark",
+                    "capability": "llm",
+                    "status_code": 403,
+                    "upstream_code": "AccountOverdueError",
+                    "retryable": False,
+                    "category": "billing",
+                }
+            },
+        )
+
+    async def _never_decompose(**_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("stage5 熔断后绝不应继续执行 stage6")
+
+    out_dir = tmp_path / "ladder_aborted"
+    res = await run_ladder(
+        dataset,
+        corpus,
+        select="stage5,stage6",
+        dataset_id="ladder-abort",
+        output_dir=out_dir,
+        confirm_budget=True,
+        isolation_backend=backend,
+        retrieve_fn=_fatal_retrieve,
+        decompose_fn=_never_decompose,
+    )
+
+    assert len(executed_stages) == 1
+    assert len(res.stage_results) == 1
+    assert res.stage_results[0].stage == "stage5"
+    assert res.aborted is True
+    assert res.aborted_stage == "stage5"
+    assert res.aborted_reason
+    assert res.fault_provider == "ark"
+    assert res.fault_capability == "llm"
+    assert res.upstream_code == "AccountOverdueError"
+
+    summary_json = json.loads((out_dir / "ladder_summary.json").read_text(encoding="utf-8"))
+    assert summary_json["aborted"] is True
+    assert summary_json["aborted_stage"] == "stage5"
+    assert summary_json["fault_provider"] == "ark"
+    assert summary_json["fault_capability"] == "llm"
+    assert summary_json["upstream_code"] == "AccountOverdueError"
+
+    report = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "熔断" in report
+    assert "stage5" in report
+    assert "ark" in report
+    assert "AccountOverdueError" in report

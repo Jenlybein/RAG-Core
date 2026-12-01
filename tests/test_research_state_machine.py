@@ -363,8 +363,8 @@ def test_a_multi_point_question_gets_two_rounds_of_materials() -> None:
         ("超期退款要哪些材料", 2),
     }
     assert outcome.followup_rounds == MAX_FOLLOWUP_ROUNDS == 1
-    # 证据增加了，但轮次已经用尽：诚实的停止原因是「轮数用尽」而不是「齐了」。
-    assert outcome.stop_reason is StopReason.MAX_ROUNDS
+    # ⑤ 复查后所有缺口都已补齐（gaps 为空）：即便恰好落在最后一轮，停止原因仍是「证据齐了」。
+    assert outcome.stop_reason is StopReason.EVIDENCE_COMPLETE
     # 补证真的捞到了材料（上面 ``chunk-c``），所以**多了一次 ⑤ 复查**：
     # 规划 + 判断 + 复查 + 生成 = 4。这是 #165 的决定（ADR-0029 实施备注第 2 条），
     # 不是顺手把数字调大。
@@ -844,6 +844,7 @@ def test_a_point_whose_followup_found_nothing_stays_a_gap_after_the_rejudge() ->
     statuses = {item.point_id: item.status for item in outcome.coverage}
     assert statuses == {"A1": "supported", "A2": "none", "A3": "supported"}
     assert outcome.gaps == ("A2",)
+    assert outcome.stop_reason is StopReason.MAX_ROUNDS
 
 
 def test_the_gap_that_survives_the_rejudge_still_drives_the_gate() -> None:

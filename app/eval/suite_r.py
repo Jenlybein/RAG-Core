@@ -14,7 +14,8 @@ from typing import Any
 from app.eval._helpers import format_metric
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import compute_corpus_hash, derive_heading_spans, load_corpus
-from app.eval.runner import _archive_run_artifacts
+from app.eval.runner import _archive_run_artifacts, _format_abort_reason
+from app.providers.upstream_errors import extract_upstream_error, is_fatal_upstream_error
 from app.services.citation_blocks import REJECTED_GAP_NOT_DECLARED, STATUS_INSUFFICIENT
 
 SUPPORTED = "supported"
@@ -422,23 +423,40 @@ def render_suite_r_report(
         f"- **语料哈希**：`{comp.get('corpus_hash', environment.get('corpus_hash', ''))}`",
         f"- **评测条件**：`{','.join(environment.get('conditions', []))}`",
         f"- **生成时间（UTC）**：`{environment.get('timestamp', '')}`",
-        "",
-        "## 核心指标",
-        "",
-        "| 指标 | 读数 | 说明 |",
-        "| --- | --- | --- |",
-        f"| 假缺口率 (`false_gap_rate`) | `{format_metric(summary.false_gap_rate)}` | Condition A 满池误判缺口比例 |",
-        f"| 缺口检出率 (`gap_detection_rate`) | `{format_metric(summary.gap_detection_rate)}` | Condition B 缺一块检出 `none` 比例 |",
-        f"| 抗干扰率 (`noise_robustness_rate`) | `{format_metric(summary.noise_robustness_rate)}` | Condition C 加干扰保持 `supported` 比例 |",
-        f"| `unknown` 率 (`unknown_rate`) | `{format_metric(summary.unknown_rate)}` | 覆盖判定残留 `unknown` 比例 |",
-        f"| 判定作废率 (`invalid_rate`) | `{format_metric(summary.invalid_rate)}` | 输出不合规整份作废比例 |",
-        f"| 引用回溯率 (`citation_traceability_rate`) | `{format_metric(summary.citation_traceability_rate)}` | 引用还原到语料原文比例 |",
-        "",
-        "## 分条件明细",
-        "",
-        "| 条件 | 题数 | 要点数 | 假缺口 | 缺口检出 | 抗干扰 | `unknown` | 作废 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if operational.get("aborted"):
+        lines.extend(
+            [
+                "",
+                "## 熔断中止说明",
+                "",
+                "- **状态**：已触发不可重试上游账务/鉴权致命错熔断（`aborted=True`），已立刻停止剩余用例请求",
+                f"- **中止原因**：`{operational.get('aborted_reason') or '-'}`",
+                f"- **故障供应商**：`{operational.get('fault_provider') or '-'}`",
+                f"- **故障能力位**：`{operational.get('fault_capability') or '-'}`",
+                f"- **上游错误码**：`{operational.get('upstream_code') or '-'}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## 核心指标",
+            "",
+            "| 指标 | 读数 | 说明 |",
+            "| --- | --- | --- |",
+            f"| 假缺口率 (`false_gap_rate`) | `{format_metric(summary.false_gap_rate)}` | Condition A 满池误判缺口比例 |",
+            f"| 缺口检出率 (`gap_detection_rate`) | `{format_metric(summary.gap_detection_rate)}` | Condition B 缺一块检出 `none` 比例 |",
+            f"| 抗干扰率 (`noise_robustness_rate`) | `{format_metric(summary.noise_robustness_rate)}` | Condition C 加干扰保持 `supported` 比例 |",
+            f"| `unknown` 率 (`unknown_rate`) | `{format_metric(summary.unknown_rate)}` | 覆盖判定残留 `unknown` 比例 |",
+            f"| 判定作废率 (`invalid_rate`) | `{format_metric(summary.invalid_rate)}` | 输出不合规整份作废比例 |",
+            f"| 引用回溯率 (`citation_traceability_rate`) | `{format_metric(summary.citation_traceability_rate)}` | 引用还原到语料原文比例 |",
+            "",
+            "## 分条件明细",
+            "",
+            "| 条件 | 题数 | 要点数 | 假缺口 | 缺口检出 | 抗干扰 | `unknown` | 作废 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for cond, cs in summary.by_condition.items():
         lines.append(
             f"| `{cond}` | {cs.cases} | {cs.point_verdicts} | "
@@ -768,53 +786,61 @@ async def _default_live_judge(
     *,
     llm_factory: Callable[[], Awaitable[Any]] | None = None,
 ) -> SuiteRVerdict:
-    """生产路径覆盖判定器：复用受控 Research v2 的 ``_Run._judge`` 与 ``_Run._finalize``（零重复判定逻辑）。"""
+    """生产路径覆盖判定器：通过公开契约复用受控 Research v2 覆盖判定与引用块合成（零私有耦合）。"""
     from app.core.config import settings
     from app.core.exceptions import AppError
     from app.services import research
     from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
 
-    async def _noop_search(_query: str) -> list[dict[str, Any]]:
-        return []
-
     t0 = time.perf_counter()
-    run_obj = research._Run(
-        query=case.query,
-        tenant_id=settings.DEV_TENANT_ID,
-        search=_noop_search,
-        llm_factory=llm_factory,
-        sub_search_degraded=(),
-        clock=time.monotonic,
-        limits=DEFAULT_RESEARCH_LIMITS,
-    )
-    run_obj.points = [
+    points = [
         research.PlanPoint(point_id=f"A{idx}", text=exp.text)
         for idx, exp in enumerate(case.expectations, start=1)
     ]
-    run_obj.materials = [dict(row) for row in case.pool]
+    materials = [dict(row) for row in case.pool]
     try:
-        verdicts, _ = await run_obj._judge()
+        judged = await research.judge_controlled_pool(
+            query=case.query,
+            tenant_id=settings.DEV_TENANT_ID,
+            points=points,
+            materials=materials,
+            llm_factory=llm_factory,
+            limits=DEFAULT_RESEARCH_LIMITS,
+        )
     except AppError as exc:
+        if is_fatal_upstream_error(exc):
+            raise
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return SuiteRVerdict(
             case_id=case.case_id,
             condition=case.condition,
             statuses=None,
             invalid_reason=f"{exc.code}: {exc.msg}",
-            model_calls=max(1, run_obj.model_calls),
+            model_calls=1,
             latency_ms=elapsed_ms,
         )
 
-    gaps = research._gap_point_ids(verdicts)
+    verdicts = judged.verdicts
+    gaps = judged.gaps
+    total_model_calls = max(1, judged.model_calls)
     answer: str | None = None
     answer_rejected_reason: str | None = None
     insufficient_blocks = 0
+    finalized_citations: tuple[dict[str, Any], ...] = ()
     if case.case_type == "gap_gate" or case.condition == "gate":
-        run_obj.coverage = list(verdicts)
-        run_obj._judged = True
         try:
-            await run_obj._finalize()
+            finalized = await research.finalize_controlled_pool(
+                query=case.query,
+                tenant_id=settings.DEV_TENANT_ID,
+                points=points,
+                materials=materials,
+                coverage=verdicts,
+                llm_factory=llm_factory,
+                limits=DEFAULT_RESEARCH_LIMITS,
+            )
         except AppError as exc:
+            if is_fatal_upstream_error(exc):
+                raise
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return SuiteRVerdict(
                 case_id=case.case_id,
@@ -822,13 +848,15 @@ async def _default_live_judge(
                 statuses=tuple(str(v.status or UNKNOWN) for v in verdicts),
                 gaps=gaps,
                 invalid_reason=f"{exc.code}: {exc.msg}",
-                model_calls=max(1, run_obj.model_calls),
+                model_calls=total_model_calls + 1,
                 latency_ms=elapsed_ms,
             )
-        answer = run_obj.answer
-        answer_rejected_reason = run_obj.answer_rejected_reason
+        total_model_calls += max(0, finalized.model_calls)
+        answer = finalized.answer
+        answer_rejected_reason = finalized.answer_rejected_reason
+        finalized_citations = finalized.citations
         insufficient_blocks = sum(
-            1 for c in run_obj.citations if c.get("status") == STATUS_INSUFFICIENT
+            1 for c in finalized_citations if c.get("status") == STATUS_INSUFFICIENT
         )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -836,8 +864,8 @@ async def _default_live_judge(
     cited_indices: list[int] = []
     seen_indices: set[int] = set()
     evidence_sources: list[Sequence[str]] = (
-        [c.get("evidence_ids") or () for c in run_obj.citations]
-        if run_obj.citations
+        [c.get("evidence_ids") or () for c in finalized_citations]
+        if finalized_citations
         else [getattr(v, "evidence_ids", ()) or () for v in verdicts]
     )
     for ev_list in evidence_sources:
@@ -869,7 +897,7 @@ async def _default_live_judge(
         answer=answer,
         answer_rejected_reason=answer_rejected_reason,
         insufficient_blocks=insufficient_blocks,
-        model_calls=max(1, run_obj.model_calls),
+        model_calls=total_model_calls,
         latency_ms=elapsed_ms,
     )
 
@@ -889,10 +917,29 @@ async def run_suite_r(
     verdicts: list[SuiteRVerdict] = []
     latencies: list[float] = []
     llm_calls = 0
+    aborted = False
+    aborted_reason: str | None = None
+    fault_provider: str | None = None
+    fault_capability: str | None = None
+    fault_upstream_code: str | None = None
 
     for case in cases:
         t0 = time.perf_counter()
-        verdict = await active_judge(case)
+        try:
+            verdict = await active_judge(case)
+        except Exception as exc:  # noqa: BLE001
+            upstream = extract_upstream_error(exc)
+            if upstream is not None and is_fatal_upstream_error(upstream):
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                latencies.append(elapsed_ms)
+                llm_calls += 1
+                aborted = True
+                aborted_reason = _format_abort_reason(upstream)
+                fault_provider = upstream.provider
+                fault_capability = upstream.capability
+                fault_upstream_code = upstream.upstream_code
+                break
+            raise
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies.append(verdict.latency_ms if verdict.latency_ms > 0 else elapsed_ms)
         llm_calls += verdict.model_calls
@@ -904,6 +951,13 @@ async def run_suite_r(
     operational: dict[str, Any] = {
         "p50_ms": p50,
         "avg_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
+        "aborted": aborted,
+        "aborted_reason": aborted_reason,
+        "fault_provider": fault_provider,
+        "fault_capability": fault_capability,
+        "upstream_code": fault_upstream_code,
+        "completed_cases": len(verdicts),
+        "total_cases": len(cases),
         "model_calls": {"embedding": 0, "rerank": 0, "llm": llm_calls},
         "estimated_cost_usd": round(estimate_cost_from_calls(0, 0, llm_calls), 6),
     }
@@ -932,7 +986,7 @@ async def run_suite_r(
     )
 
     if output_dir is not None:
-        results_payload = {
+        results_payload: dict[str, Any] = {
             "suite": "suite_r",
             "dataset_id": dataset_id,
             "summary": summary.to_dict(),
@@ -949,6 +1003,12 @@ async def run_suite_r(
                 for v in verdicts
             ],
         }
+        if aborted:
+            results_payload["aborted"] = aborted
+            results_payload["aborted_reason"] = aborted_reason
+            results_payload["fault_provider"] = fault_provider
+            results_payload["fault_capability"] = fault_capability
+            results_payload["upstream_code"] = fault_upstream_code
         _archive_run_artifacts(
             output_dir,
             environment=environment,

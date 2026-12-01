@@ -47,6 +47,7 @@ from app.services.research_limits import (
     RESEARCH_STAGE_BUDGET_SECONDS_MAX,
     RESEARCH_STAGE_BUDGET_SECONDS_MIN,
     ResearchLimits,
+    min_model_calls_for_rounds,
 )
 
 # 这份 ``Literal`` 必须与 ``app.core.config.SUPPORTED_RETRIEVAL_MODES`` 保持一致；
@@ -260,6 +261,19 @@ def research_limits_of(policy: KeyPolicySnapshot) -> ResearchLimits:
     防御性夹紧，确保即使存量数据或测试直造快照越界，运行时也绝不突破代码级硬上限。
     """
 
+    clamped_rounds = _clamp(
+        policy.research_max_followup_rounds,
+        low=RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+        high=RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+    )
+    clamped_calls = _clamp(
+        policy.research_max_model_calls,
+        low=RESEARCH_MAX_MODEL_CALLS_MIN,
+        high=RESEARCH_MAX_MODEL_CALLS_MAX,
+    )
+    min_calls = min_model_calls_for_rounds(clamped_rounds)
+    effective_calls = min(RESEARCH_MAX_MODEL_CALLS_MAX, max(clamped_calls, min_calls))
+
     return ResearchLimits(
         max_points=_clamp(
             policy.research_max_points,
@@ -271,21 +285,13 @@ def research_limits_of(policy: KeyPolicySnapshot) -> ResearchLimits:
             low=RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
             high=RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
         ),
-        max_followup_rounds=_clamp(
-            policy.research_max_followup_rounds,
-            low=RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
-            high=RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
-        ),
+        max_followup_rounds=clamped_rounds,
         max_followup_queries=_clamp(
             policy.research_max_followup_queries,
             low=RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
             high=RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
         ),
-        max_model_calls=_clamp(
-            policy.research_max_model_calls,
-            low=RESEARCH_MAX_MODEL_CALLS_MIN,
-            high=RESEARCH_MAX_MODEL_CALLS_MAX,
-        ),
+        max_model_calls=effective_calls,
         stage_budget_seconds=_clamp(
             policy.research_stage_budget_seconds,
             low=RESEARCH_STAGE_BUDGET_SECONDS_MIN,

@@ -281,12 +281,13 @@ describe('KeyPolicyEditor 受控 Research 预算参数区（#267）', () => {
 
     expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(false)
 
-    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 3 }
+    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 4 }
     await wrapper.setProps({ modelValue: formRef.value })
     await nextTick()
     expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="research-params-error"]').text()).toContain('≥ 5 次')
 
-    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 4 }
+    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 5 }
     await wrapper.setProps({ modelValue: formRef.value })
     await nextTick()
     expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(false)

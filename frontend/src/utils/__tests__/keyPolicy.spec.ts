@@ -412,6 +412,20 @@ describe('researchParamsValid（与后端全局硬上下界与轮次调用自洽
     ).toBe(true)
     expect(
       researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 1,
+        research_max_model_calls: 4,
+      }),
+    ).toBe(true)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 3,
+        research_max_model_calls: 6,
+      }),
+    ).toBe(true)
+    expect(
+      researchParamsValid({
         research_max_points: 6,
         research_max_first_round_queries: 5,
         research_max_followup_rounds: 3,
@@ -435,8 +449,22 @@ describe('researchParamsValid（与后端全局硬上下界与轮次调用自洽
     expect(
       researchParamsValid({
         ...defaults,
-        research_max_followup_rounds: 2,
+        research_max_followup_rounds: 1,
         research_max_model_calls: 3,
+      }),
+    ).toBe(false)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 2,
+        research_max_model_calls: 4,
+      }),
+    ).toBe(false)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 3,
+        research_max_model_calls: 5,
       }),
     ).toBe(false)
   })

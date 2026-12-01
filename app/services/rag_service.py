@@ -313,6 +313,9 @@ async def retrieve(
         # 「重排」的定义是对**融合后**的候选重排，没有融合就没有这一步。
         "rerank": outcome.rerank,
     }
+    fatal_upstream = getattr(outcome, "fatal_upstream_error", None)
+    if fatal_upstream is not None:
+        retrieval_meta["fatal_upstream_error"] = fatal_upstream
     if optimized.rewrite_applied:
         # 查询加工的**实际用句**（#31 / #239）：不记录它，评测里就分不清「名次变了是因为
         # 检索不行，还是因为改写把问题改坏了」——q16 的退化当年正是因此无法归因。

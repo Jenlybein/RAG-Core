@@ -603,3 +603,214 @@ async def test_execute_eval_run_supports_stage7_with_research_fn_and_resume_cach
     assert cached is not None
     assert cached.research_metrics is not None
     assert cached.research_metrics["citation_traceability_rate"] == pytest.approx(1.0)
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_marks_failed_and_stops_stages_on_fatal_abort(
+    tmp_path: Path,
+) -> None:
+    """阶段触发上游致命错熔断时，execute_eval_run 立刻停止剩余阶段并落盘 EvalRunStatus.FAILED。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.isolation import eval_document_id
+    from app.models.eval_run import EvalRunStatus
+
+    doc_text = "# 规则\n\n退款需在七日内提交。\n"
+    corpus = {"doc1": doc_text}
+    dataset_row = EvalDatasetModel(
+        id="ds-abort",
+        name="熔断测试集",
+        version="v1",
+        k=5,
+        question_count=2,
+        corpus_hash="hash-abort",
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "q1",
+                    "type": "fact",
+                    "query": "机密问句-NEVER-IN-ERROR",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(doc_text)}],
+                },
+                {
+                    "id": "q2",
+                    "type": "fact",
+                    "query": "第二题不应执行",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(doc_text)}],
+                },
+            ],
+        },
+        source="custom",
+    )
+    run_row = EvalRun(
+        id="run-abort-ladder",
+        dataset_id="ds-abort",
+        run_type="ladder",
+        stages=["stage5", "stage6"],
+        status="queued",
+        config_snapshot={"top_k": 5, "min_overlap": 0.3, "rebuild": False},
+        comparability_key={"dataset_id": "ds-abort", "corpus_hash": "hash-abort", "k": 5},
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "ds-abort"): dataset_row,
+            (EvalRun, "run-abort-ladder"): run_row,
+        }
+    )
+
+    doc_id = eval_document_id("ds-abort", "structure", "doc1")
+
+    class _FakeIsolation:
+        async def get_kb(self, tenant_id: str, kb_id: str) -> dict[str, Any] | None:
+            return None
+
+        async def delete_scope_data(self, tenant_id: str, kb_id: str) -> dict[str, int]:
+            return {}
+
+        async def ensure_kb(self, **_kwargs: Any) -> None:
+            return None
+
+        async def list_ready_doc_ids(self, tenant_id: str, kb_id: str) -> set[str]:
+            return {doc_id}
+
+        async def upsert_queued_document(self, **_kwargs: Any) -> None:
+            return None
+
+        async def index_document(self, **_kwargs: Any) -> int:
+            return 1
+
+    calls = 0
+
+    async def _fatal_retrieve(**_kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data={
+                "upstream": {
+                    "provider": "ark",
+                    "capability": "llm",
+                    "status_code": 403,
+                    "upstream_code": "AccountOverdueError",
+                    "retryable": False,
+                    "category": "billing",
+                }
+            },
+        )
+
+    async def _never_decompose(**_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("stage5 熔断后绝不应继续执行 stage6")
+
+    result = await execute_eval_run(
+        "run-abort-ladder",
+        session_factory=lambda: session,
+        isolation_backend=_FakeIsolation(),
+        retrieve_fn=_fatal_retrieve,
+        decompose_fn=_never_decompose,
+        corpus=corpus,
+        output_root=tmp_path,
+    )
+
+    assert calls == 1
+    assert result["status"] == EvalRunStatus.FAILED
+    assert run_row.status == EvalRunStatus.FAILED
+    assert run_row.error is not None
+    assert "ark" in run_row.error
+    assert "AccountOverdueError" in run_row.error
+    assert "机密问句-NEVER-IN-ERROR" not in run_row.error
+    assert run_row.summary_metrics is not None
+    assert run_row.summary_metrics["aborted"] is True
+    assert run_row.summary_metrics["aborted_stage"] == "stage5"
+    assert len(run_row.summary_metrics["stages_detail"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_execute_eval_run_suite_r_marks_failed_on_fatal_abort(tmp_path: Path) -> None:
+    """Suite R 触发上游致命错熔断时，execute_eval_run 落盘 EvalRunStatus.FAILED 而非 OK。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.models.eval_run import EvalRunStatus
+
+    corpus = {"doc1": "# 标题\n\n## 1. 条款\n\n退款将在 3 个工作日内原路退回。\n"}
+    dataset_row = EvalDatasetModel(
+        id="ds-sr-abort",
+        name="Suite R 熔断集",
+        version="v1",
+        k=5,
+        question_count=2,
+        corpus_hash="sr-abort-hash",
+        payload_json={
+            "k": 5,
+            "questions": [
+                {
+                    "id": "sr-q1",
+                    "type": "coverage",
+                    "query": "退款规则1",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+                    "answer_points": ["3 个工作日退回"],
+                },
+                {
+                    "id": "sr-q2",
+                    "type": "coverage",
+                    "query": "退款规则2",
+                    "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+                    "answer_points": ["3 个工作日退回"],
+                },
+            ],
+        },
+        source="custom",
+    )
+    run_row = EvalRun(
+        id="run-sr-abort",
+        dataset_id="ds-sr-abort",
+        run_type="suite_r",
+        stages=["A"],
+        status="queued",
+        config_snapshot={"conditions": ["A"], "dry_run": False},
+        comparability_key={
+            "dataset_id": "ds-sr-abort",
+            "corpus_hash": "sr-abort-hash",
+            "scoring_criterion": "suite_r",
+        },
+    )
+    session = _FakeAsyncSession(
+        {
+            (EvalDatasetModel, "ds-sr-abort"): dataset_row,
+            (EvalRun, "run-sr-abort"): run_row,
+        }
+    )
+
+    judge_calls = 0
+
+    async def _fatal_judge(_case: Any) -> Any:
+        nonlocal judge_calls
+        judge_calls += 1
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data={
+                "upstream": {
+                    "provider": "dashscope",
+                    "capability": "llm",
+                    "status_code": 401,
+                    "upstream_code": "InvalidApiKey",
+                    "retryable": False,
+                    "category": "auth",
+                }
+            },
+        )
+
+    result = await execute_eval_run(
+        "run-sr-abort",
+        session_factory=lambda: session,
+        judge_fn=_fatal_judge,
+        corpus=corpus,
+        output_root=tmp_path,
+    )
+
+    assert judge_calls == 1
+    assert result["status"] == EvalRunStatus.FAILED
+    assert run_row.status == EvalRunStatus.FAILED
+    assert run_row.error is not None
+    assert "dashscope" in run_row.error
+    assert "InvalidApiKey" in run_row.error
+    assert run_row.summary_metrics is not None
+    assert run_row.summary_metrics["operational"]["aborted"] is True

@@ -61,6 +61,7 @@ import {
   fundLlmQuota,
   llmCapabilitiesOpen,
   llmQuotaUnfunded,
+  minResearchModelCalls,
   researchParamsValid,
 } from '../utils/keyPolicy'
 
@@ -242,8 +243,8 @@ const RESEARCH_INPUTS: readonly {
 
 const researchInvalid = computed<boolean>(() => !researchParamsValid(form.value))
 
-const researchMinModelCalls = computed<number>(
-  () => Math.max(RESEARCH_MAX_MODEL_CALLS_MIN, (form.value.research_max_followup_rounds || 0) + 2),
+const researchMinModelCalls = computed<number>(() =>
+  minResearchModelCalls(form.value.research_max_followup_rounds || 0),
 )
 
 const researchHint = computed<string>(() => {
@@ -475,7 +476,7 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
 
       <!--
         受控 Research 独立预算参数（#267）：仅在勾选 research_allowed 时展开，未勾选时保持界面简洁。
-        六项参数均受全局硬上下界约束，且最大模型调用数需 ≥ 最大补证轮数 + 2（与后端 20015 自洽校验对齐）。
+        六项参数均受全局硬上下界约束，且最大模型调用数需满足 0 轮 ≥ 2 / R ≥ 1 轮 ≥ R + 3（与后端 20015 自洽校验对齐）。
       -->
       <div
         v-if="form.research_allowed"

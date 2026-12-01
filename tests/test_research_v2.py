@@ -502,6 +502,48 @@ async def test_direct_route_insufficient_finalizer_marks_point_none() -> None:
 
 
 @pytest.mark.asyncio
+async def test_direct_route_rejected_answer_sets_unknown_coverage_and_non_complete_stop_reason() -> (
+    None
+):
+    """route="direct" 捞到材料但合成器触发 AnswerRejected 时，coverage 诚实记为 unknown 且不虚报 EVIDENCE_COMPLETE。"""
+
+    async def _search(_sub_query: str) -> list[dict[str, Any]]:
+        return [_row("sla", content="VIP 客户工单首响时限为 15 分钟。")]
+
+    llm = _ScriptedLLM(
+        {
+            "intent": "search",
+            "route": "direct",
+            "points": ["VIP 工单首响时限"],
+            "queries": [{"point": 1, "query": "VIP 工单首响时限"}],
+        },
+        # 合成器返回空 blocks 触发 AnswerRejected
+        {"blocks": []},
+    )
+
+    outcome = await research.run_research(
+        query="VIP 工单首响时限是多久",
+        tenant_id=TENANT,
+        search=_search,
+        llm_factory=_factory(llm),
+        limits=DEFAULT_RESEARCH_LIMITS,
+    )
+
+    assert llm.calls == ["ResearchPlan", "AnswerOut"]
+    assert outcome.model_calls == 2
+    assert outcome.answer is None
+    assert outcome.citations == ()
+    assert outcome.answer_rejected_reason == "no usable answer block"
+    assert outcome.evidence_state == "missing"
+    assert [m["chunk_id"] for m in outcome.materials] == ["chunk-sla"]
+    assert [(v.point_id, v.status, v.evidence_ids) for v in outcome.coverage] == [
+        ("A1", "unknown", ())
+    ]
+    assert outcome.gaps == ()
+    assert outcome.stop_reason is StopReason.NO_NEW_EVIDENCE
+
+
+@pytest.mark.asyncio
 async def test_parallel_plan_runs_four_root_queries_under_default_limits() -> None:
     """默认 v2 预算 max_first_round_queries=4 下，4 实体并行题首轮全部执行不被截断成 3 条。"""
 
@@ -793,6 +835,7 @@ async def test_three_hop_bridge_chain_runs_two_followup_rounds_within_five_llm_c
     assert outcome.model_calls == 5
     assert outcome.gaps == ()
     assert outcome.evidence_state == "complete"
+    assert outcome.stop_reason is StopReason.EVIDENCE_COMPLETE
     assert outcome.answer is not None and "120 秒" in outcome.answer
     # Rejudge 1 的提示词必须透出 A1 的桥接事实，Rejudge 2 的提示词必须透出 A2 的桥接事实
     assert "E-9001 归属 BillingCore" in llm.prompts[2]

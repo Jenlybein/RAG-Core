@@ -173,7 +173,9 @@ class _LockedAsyncSession:
         return getattr(self._session, name)
 
 
-def _wrap_locked_session(db: AsyncSession) -> AsyncSession:
+def wrap_locked_session(db: AsyncSession) -> AsyncSession:
+    """用共享异步读锁包裹 ``AsyncSession``（幂等），串行化并发子检索的 PG 回表读调用。"""
+
     if isinstance(db, _LockedAsyncSession):
         return db
     return cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
@@ -207,6 +209,7 @@ def build_kernel_search(
     options: RetrievalOptions,
     on_degraded: Callable[[str], None] | None = None,
     on_rerank: Callable[[], None] | None = None,
+    on_fatal_upstream: Callable[[dict[str, Any]], None] | None = None,
     stage_timer: StageTimer | None = None,
     recall_queries: Sequence[str] | None = None,
     rerank_queries: Sequence[str] | None = None,
@@ -279,6 +282,9 @@ def build_kernel_search(
         # （重排、耗时）由外层的观测负责（ADR-0028：子检索不单独发观测）。
         if outcome.degraded_reason and on_degraded is not None:
             on_degraded(outcome.degraded_reason)
+        fatal_upstream = getattr(outcome, "fatal_upstream_error", None)
+        if isinstance(fatal_upstream, Mapping) and on_fatal_upstream is not None:
+            on_fatal_upstream(dict(fatal_upstream))
         # 按实际生效的重排调用次数（0 / 1 / 2）逐次报给外层，外层据此如实记 rerank 账（ADR-0032）。
         # 内核不碰账本，它只交回事实——记账仍是外层那唯一一处。
         if on_rerank is not None:
@@ -302,6 +308,7 @@ async def research_retrieve(
     llm_factory: LLMFactory | None = None,
     clock: Clock | None = None,
     on_rerank: Callable[[], None] | None = None,
+    on_fatal_upstream: Callable[[dict[str, Any]], None] | None = None,
     write_trace: bool = False,
     kb_context: str | None = None,
     tenant_policy: Mapping[str, Any] | None = None,
@@ -334,7 +341,7 @@ async def research_retrieve(
         if on_rerank is not None:
             on_rerank()
 
-    locked_db = _wrap_locked_session(db)
+    locked_db = wrap_locked_session(db)
     outcome = await run_research(
         query=query,
         tenant_id=tenant_id,
@@ -346,6 +353,7 @@ async def research_retrieve(
             options=options,
             on_degraded=sub_search_degraded.append,
             on_rerank=_count_rerank,
+            on_fatal_upstream=on_fatal_upstream,
         ),
         llm_factory=llm_factory,
         sub_search_degraded=sub_search_degraded,
@@ -563,9 +571,9 @@ def _degraded_reason_of(outcome: Any) -> str | None:
 
 
 __all__ = [
-    "_LockedAsyncSession",
     "build_kernel_search",
     "ensure_research_allowed",
     "gated_research",
     "research_retrieve",
+    "wrap_locked_session",
 ]

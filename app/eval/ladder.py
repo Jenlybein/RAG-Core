@@ -60,6 +60,12 @@ class LadderRunResult:
     small2big_delta: dict[str, Any] | None
     report_markdown: str
     output_dir: Path | None = None
+    aborted: bool = False
+    aborted_stage: str | None = None
+    aborted_reason: str | None = None
+    fault_provider: str | None = None
+    fault_capability: str | None = None
+    upstream_code: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,6 +75,12 @@ class LadderRunResult:
             "comparability": self.comparability,
             "small2big_delta": self.small2big_delta,
             "budget_estimate": self.budget_estimate.to_dict(),
+            "aborted": self.aborted,
+            "aborted_stage": self.aborted_stage,
+            "aborted_reason": self.aborted_reason,
+            "fault_provider": self.fault_provider,
+            "fault_capability": self.fault_capability,
+            "upstream_code": self.upstream_code,
             "stages_detail": [stage_result_to_detail_dict(r) for r in self.stage_results],
         }
 
@@ -177,12 +189,32 @@ def render_ladder_report(
         f"- **统一判据**：跨粒度区间重叠（`k={k}`, `min_overlap={min_overlap}`）",
         f"- **执行阶段**：`{select_arg}`",
         f"- **生成时间（UTC）**：`{datetime.now(timezone.utc).isoformat()}`",
-        "",
-        "## 阶段对照总表",
-        "",
-        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | `full_hit_per_1k_tokens` | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    aborted_res = next((r for r in stage_results if r.operational.get("aborted")), None)
+    if aborted_res is not None:
+        ab_op = aborted_res.operational
+        lines.extend(
+            [
+                "",
+                "## 熔断中止说明",
+                "",
+                f"- **状态**：阶段 `{aborted_res.stage}` 触发不可重试上游账务/鉴权致命错熔断（`aborted=True`），已立刻停止后续阶段与剩余题目请求",
+                f"- **中止阶段**：`{aborted_res.stage}`",
+                f"- **中止原因**：`{ab_op.get('aborted_reason') or '-'}`",
+                f"- **故障供应商**：`{ab_op.get('fault_provider') or '-'}`",
+                f"- **故障能力位**：`{ab_op.get('fault_capability') or '-'}`",
+                f"- **上游错误码**：`{ab_op.get('upstream_code') or '-'}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## 阶段对照总表",
+            "",
+            f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | `full_hit_per_1k_tokens` | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
 
     for r in stage_results:
         s = r.summary
@@ -327,6 +359,13 @@ async def run_ladder(
     corpus_hash = dataset.corpus_hash or compute_corpus_hash(corpus)
 
     results: list[StageRunResult] = []
+    aborted = False
+    aborted_stage: str | None = None
+    aborted_reason: str | None = None
+    fault_provider: str | None = None
+    fault_capability: str | None = None
+    upstream_code: str | None = None
+
     for stage_key in stages:
         stage_out = (output_dir / stage_key) if output_dir is not None else None
         res = await run_stage(
@@ -346,6 +385,14 @@ async def run_ladder(
             research_fn=research_fn,
         )
         results.append(res)
+        if res.operational.get("aborted"):
+            aborted = True
+            aborted_stage = res.stage
+            aborted_reason = res.operational.get("aborted_reason")
+            fault_provider = res.operational.get("fault_provider")
+            fault_capability = res.operational.get("fault_capability")
+            upstream_code = res.operational.get("upstream_code")
+            break
 
     comparability: dict[str, Any] = {
         "dataset_id": dataset_id,
@@ -375,6 +422,12 @@ async def run_ladder(
         small2big_delta=small2big_delta,
         report_markdown=report_md,
         output_dir=output_dir,
+        aborted=aborted,
+        aborted_stage=aborted_stage,
+        aborted_reason=aborted_reason,
+        fault_provider=fault_provider,
+        fault_capability=fault_capability,
+        upstream_code=upstream_code,
     )
 
     if output_dir is not None:

@@ -240,9 +240,14 @@ export function decomposeParamsValid(
   )
 }
 
+/** 给定补证轮数所需的最低模型调用次数（0 轮至少 2 次；R ≥ 1 轮需 Plan + Judge + R×Rejudge + Finalizer = R + 3）。 */
+export function minResearchModelCalls(followupRounds: number): number {
+  return followupRounds <= 0 ? RESEARCH_MAX_MODEL_CALLS_MIN : followupRounds + 3
+}
+
 /**
  * 校验六项受控 Research 独立预算参数是否落在后端全局硬上下界内，且模型调用上限满足
- * `research_max_model_calls >= research_max_followup_rounds + 2`（#267）。
+ * `0 轮 ≥ 2` / `R ≥ 1 轮 ≥ R + 3`（#267）。
  */
 export function researchParamsValid(form: Pick<KeyPolicyInput, ResearchParamField>): boolean {
   const {
@@ -272,6 +277,6 @@ export function researchParamsValid(form: Pick<KeyPolicyInput, ResearchParamFiel
     Number.isInteger(budget) &&
     budget >= RESEARCH_STAGE_BUDGET_SECONDS_MIN &&
     budget <= RESEARCH_STAGE_BUDGET_SECONDS_MAX &&
-    calls >= rounds + 2
+    calls >= minResearchModelCalls(rounds)
   )
 }

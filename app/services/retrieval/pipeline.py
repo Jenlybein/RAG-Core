@@ -91,6 +91,7 @@ class HybridOutcome:
     degraded: bool
     degraded_reason: str | None
     rerank: dict[str, object] | None = None
+    fatal_upstream_error: dict[str, Any] | None = None
 
 
 async def hybrid_retrieve(
@@ -217,8 +218,11 @@ async def hybrid_retrieve(
     elif keyword_error is not None:
         degraded_reason = REASON_KEYWORD_FAILED
 
+    fatal_upstream: dict[str, Any] | None = None
     if degraded_reason is not None:
         upstream = extract_upstream_error(vector_error) if vector_error is not None else None
+        if upstream is not None and upstream.is_fatal:
+            fatal_upstream = upstream.to_dict()
         upstream_log = upstream.log_fields() if upstream is not None else {}
         logger.warning(
             "hybrid retrieval degraded",
@@ -254,12 +258,14 @@ async def hybrid_retrieve(
         timer.record(STAGE_RERANK, reranked.duration_ms)
     if reranked.reason is not None:
         degraded_reason = degraded_reason or reranked.reason
+    fatal_upstream = fatal_upstream or getattr(reranked, "fatal_upstream_error", None)
 
     return HybridOutcome(
         chunks=reranked.chunks,
         degraded=degraded_reason is not None,
         degraded_reason=degraded_reason,
         rerank=reranked.as_metadata(),
+        fatal_upstream_error=fatal_upstream,
     )
 
 

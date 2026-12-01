@@ -144,9 +144,17 @@ def test_research_limits_is_immutable() -> None:
         ResearchLimits(
             max_points=5,
             max_first_round_queries=4,
+            max_followup_rounds=1,
+            max_followup_queries=2,
+            max_model_calls=4,
+            stage_budget_seconds=90,
+        ),
+        ResearchLimits(
+            max_points=5,
+            max_first_round_queries=4,
             max_followup_rounds=3,
             max_followup_queries=2,
-            max_model_calls=5,
+            max_model_calls=6,
             stage_budget_seconds=90,
         ),
     ],
@@ -172,10 +180,13 @@ def test_validate_research_limits_accepts_valid_configurations(limits: ResearchL
         {"max_model_calls": 8},
         {"stage_budget_seconds": 14},
         {"stage_budget_seconds": 181},
-        # 模型调用上限低于补证轮数所需的最低轮次调用（max_followup_rounds + 2）
+        # 模型调用上限低于补证轮数所需的最低轮次调用（0 轮至少 2 次；R>=1 轮需 Plan+Judge+R×Rejudge+Finalizer = R+3）
         {"max_followup_rounds": 1, "max_model_calls": 2},
+        {"max_followup_rounds": 1, "max_model_calls": 3},
         {"max_followup_rounds": 2, "max_model_calls": 3},
+        {"max_followup_rounds": 2, "max_model_calls": 4},
         {"max_followup_rounds": 3, "max_model_calls": 4},
+        {"max_followup_rounds": 3, "max_model_calls": 5},
     ],
 )
 def test_validate_research_limits_rejects_out_of_bounds_or_inconsistent(
@@ -235,8 +246,11 @@ def test_ensure_policy_consistent_accepts_valid_research_limit_bounds() -> None:
         {"research_max_model_calls": 8},
         {"research_stage_budget_seconds": 14},
         {"research_stage_budget_seconds": 181},
+        {"research_max_followup_rounds": 1, "research_max_model_calls": 3},
         {"research_max_followup_rounds": 2, "research_max_model_calls": 3},
+        {"research_max_followup_rounds": 2, "research_max_model_calls": 4},
         {"research_max_followup_rounds": 3, "research_max_model_calls": 4},
+        {"research_max_followup_rounds": 3, "research_max_model_calls": 5},
     ],
 )
 def test_ensure_policy_consistent_rejects_invalid_research_limits_with_20015(
@@ -297,6 +311,25 @@ def test_research_limits_of_reads_snapshot_and_enforces_hard_ceiling() -> None:
         max_model_calls=7,
         stage_budget_seconds=180,
     )
+
+    # 防御性自洽夹紧：绕过写入校验构造了低模型调用上限时，按 R=0->2 / R>=1->R+3 自动抬升。
+    inconsistent_r2 = support_policy(
+        research_max_followup_rounds=2,
+        research_max_model_calls=2,
+    )
+    assert research_limits_of(inconsistent_r2).max_model_calls == 5
+
+    inconsistent_r3 = support_policy(
+        research_max_followup_rounds=3,
+        research_max_model_calls=4,
+    )
+    assert research_limits_of(inconsistent_r3).max_model_calls == 6
+
+    inconsistent_r0 = support_policy(
+        research_max_followup_rounds=0,
+        research_max_model_calls=0,
+    )
+    assert research_limits_of(inconsistent_r0).max_model_calls == 2
 
 
 # ─────────────────────────── 状态机消费自定义 ResearchLimits（run_research）
