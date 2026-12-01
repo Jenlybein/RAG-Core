@@ -496,7 +496,7 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
             EvalQuestion(
                 id="q1",
                 type="noisy_context",
-                query="背景噪音很多，单库上限是多少？",
+                query="口语问法，单库上限是多少？",
                 relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
             ),
             EvalQuestion(
@@ -517,6 +517,12 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
                 query="旧响应口径不带 calls 字段",
                 relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
             ),
+            EvalQuestion(
+                id="q5",
+                type="noisy_context",
+                query="不要看旧版单库限额，只查新版单库上限是多少？",
+                relevant=(AnswerUnit(document="manual", start=span_start, end=span_end),),
+            ),
         ),
     )
     backend = _FakeIsolationBackend()
@@ -525,15 +531,25 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
     async def fake_retrieve(**kwargs: Any) -> dict[str, Any]:
         doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kwargs["kb_ids"][0])
         query = kwargs["query"]
-        if "背景噪音" in query:
+        if "口语问法" in query:
             q_opt: dict[str, Any] = {
                 "rewrite_applied": True,
-                "action": "rewrite",
+                "action": "expand",
                 "effective_query": "单库文档数量上限",
                 "recall_queries": [query, "单库文档数量上限"],
                 "rerank_queries": [query, "单库文档数量上限"],
             }
             rerank_meta: dict[str, Any] = {"applied": True, "calls": 2, "candidates": 10}
+            degraded = False
+        elif "不要看旧版" in query:
+            q_opt = {
+                "rewrite_applied": True,
+                "action": "denoise",
+                "effective_query": "新版单库文档数量上限",
+                "recall_queries": ["新版单库文档数量上限"],
+                "rerank_queries": ["新版单库文档数量上限"],
+            }
+            rerank_meta = {"applied": True, "calls": 1, "candidates": 10}
             degraded = False
         elif query == "单库上限":
             q_opt = {
@@ -600,10 +616,10 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
         retrieve_fn=fake_retrieve,
     )
 
-    # rerank_calls: q1(2) + q2(1) + q3(0) + q4(fallback 1) = 4
-    # embedding_calls: q1(2) + q2(1) + q3(1) + q4(1) = 5
-    # llm_calls: 4
-    assert res.operational["model_calls"] == {"embedding": 5, "rerank": 4, "llm": 4}
+    # rerank_calls: q1(2) + q2(1) + q3(0) + q4(fallback 1) + q5(denoise 1) = 5
+    # embedding_calls: q1(2) + q2(1) + q3(1) + q4(1) + q5(denoise 1) = 6
+    # llm_calls: 5
+    assert res.operational["model_calls"] == {"embedding": 6, "rerank": 5, "llm": 5}
     assert res.operational["degraded_count"] == 1
 
     # 事后修改响应里的原 dict 不应影响已归档快照
@@ -613,14 +629,21 @@ async def test_run_stage_5_records_query_optimization_snapshot_and_actual_rerank
     by_id = {c["id"]: c for c in archived["cases"]}
     assert by_id["q1"]["query_optimization"] == {
         "rewrite_applied": True,
-        "action": "rewrite",
+        "action": "expand",
         "effective_query": "单库文档数量上限",
-        "recall_queries": ["背景噪音很多，单库上限是多少？", "单库文档数量上限"],
-        "rerank_queries": ["背景噪音很多，单库上限是多少？", "单库文档数量上限"],
+        "recall_queries": ["口语问法，单库上限是多少？", "单库文档数量上限"],
+        "rerank_queries": ["口语问法，单库上限是多少？", "单库文档数量上限"],
     }
     assert by_id["q2"]["query_optimization"]["action"] == "keep"
     assert by_id["q3"]["query_optimization"]["action"] == "keep"
     assert by_id["q4"]["query_optimization"]["action"] == "keep"
+    assert by_id["q5"]["query_optimization"] == {
+        "rewrite_applied": True,
+        "action": "denoise",
+        "effective_query": "新版单库文档数量上限",
+        "recall_queries": ["新版单库文档数量上限"],
+        "rerank_queries": ["新版单库文档数量上限"],
+    }
 
 
 def test_cli_run_stage_and_run_ladder_wire_eval_runtime_before_execution(
