@@ -108,6 +108,12 @@ DEV_KEY_POLICY: Final[KeyPolicySnapshot] = KeyPolicySnapshot(
     retrieval_rerank=rerank_capability(),
     decompose_max_sub_queries=4,
     decompose_per_sub_top_k=3,
+    research_max_points=5,
+    research_max_first_round_queries=4,
+    research_max_followup_rounds=2,
+    research_max_followup_queries=2,
+    research_max_model_calls=5,
+    research_stage_budget_seconds=90,
     include_parent=True,
     max_unit_chars=2000,
     expand_table_rows=True,
@@ -163,8 +169,7 @@ MSG_KEY_DISABLED = "这把 API Key 已被停用：去 Key 管理页把它启用�
 #: 查一条其实好好活着的记录，而这句话直接指出「凭证换了」。它只在**密钥确实匹配过旧哈希**
 #: 时才出现——对不匹配的串仍然回「不存在」，不泄露任何内部状态。
 MSG_KEY_ROTATED = (
-    "这把 Key 的密钥已重新生成，请使用新 Key："
-    "在 Key 管理页拿到当前 Key 后把业务里的那一份换掉"
+    "这把 Key 的密钥已重新生成，请使用新 Key：在 Key 管理页拿到当前 Key 后把业务里的那一份换掉"
 )
 MSG_TENANT_DISABLED = "这把 Key 所属的租户已被停用：联系管理员恢复租户后再用"
 #: 开发身份模式下收到了一把**真实 Key**。它与「Key 不存在」是两件事，必须分开说。

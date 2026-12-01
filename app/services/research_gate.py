@@ -103,7 +103,11 @@ from app.services.rerank_gate import degrade_rerank_if_exhausted
 from app.services.research import Clock, LLMFactory, SearchCallable, run_research
 from app.services.research_limits import PLAN_NAME
 from app.services.retrieval.kernel import retrieve_kernel
-from app.services.retrieval_options import RetrievalOptions
+from app.services.retrieval_options import (
+    RetrievalOptions,
+    research_limits_of,
+    tenant_policy_echo,
+)
 from app.services.retrieval_trace import (
     delivered_generations,
     missing_generation_count,
@@ -199,7 +203,9 @@ def build_kernel_search(
             kb_ids=list(kb_ids),
             query=sub_query,
             mode=options.mode,
-            recall_queries=fixed_recall_queries if fixed_recall_queries is not None else [sub_query],
+            recall_queries=fixed_recall_queries
+            if fixed_recall_queries is not None
+            else [sub_query],
             rerank_query=sub_query,
             rerank_queries=fixed_rerank_queries,
             top_k=options.top_k,
@@ -347,6 +353,7 @@ async def _gated_research(
 
     # 第 8 步：状态机。检索内核按「一次子查询一次」注入，两个模型角色同理；子检索的降级
     # 原因经由同一个列表回到这里（它既要进响应，也要进那唯一一行归属索引）。
+    limits = research_limits_of(key.policy)
     sub_search_degraded: list[str] = []
     rerank_count = 0
 
@@ -369,6 +376,7 @@ async def _gated_research(
         llm_factory=llm_factory,
         sub_search_degraded=sub_search_degraded,
         clock=clock,
+        limits=limits,
     )
 
     # 第 9 步：归属索引——**一次 Research 一行**。放在这里而不是更早，是因为它要记「这一
@@ -378,9 +386,7 @@ async def _gated_research(
     # 映射取自**最终证据**那一批交付单元（三列严格同源）：代从 ``documents`` 的当前代指针
     # 读（关键词路没有代这一维，两路形状必须一致）；子检索各自命中的代不在这里记——
     # 它们不单独成行。Research 不产出 ``empty_reason``，所以「结果不足」只看材料条数。
-    generations = await delivered_generations(
-        db, outcome.materials, tenant_id=key.tenant_id
-    )
+    generations = await delivered_generations(db, outcome.materials, tenant_id=key.tenant_id)
     missing_generation_documents = await missing_generation_count(
         db,
         tenant_id=key.tenant_id,
@@ -416,6 +422,12 @@ async def _gated_research(
 
     # 第 10 步：响应成形。材料按交付单元的契约校验（形状与 ``/rag/retrieve`` 同一个值对象），
     # 校验不过就不是一次成功调用——与检索侧「响应不成立就不算成功」同一条。
+    base_tenant_policy = tenant_policy_echo(options, kb_count=len(kb_ids))
+    research_tenant_policy = (
+        {**base_tenant_policy, "research_limits": limits.as_dict()}
+        if base_tenant_policy is not None
+        else {"research_limits": limits.as_dict()}
+    )
     data = ResearchData.model_validate(
         payload_of(
             query=query,
@@ -423,6 +435,7 @@ async def _gated_research(
             outcome=outcome,
             plan_name=PLAN_NAME,
             trace_id=trace_id,
+            tenant_policy=research_tenant_policy,
         )
     )
     # 第 11 步：成功之后才记账，两级各一次。这是整次调用**唯一**的记账点：第 8 步那条

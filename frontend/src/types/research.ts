@@ -10,7 +10,7 @@
  * 所以「材料」与「检索结果」的字段不可能漂移。
  */
 
-import type { RetrievedChunk } from './retrieval'
+import type { RetrievedChunk, TenantPolicy } from './retrieval'
 
 /** 一条引用块的两种状态：有证据 / 材料不足（后者下标恒为空）。 */
 export type ResearchCitationStatus = 'supported' | 'insufficient'
@@ -57,6 +57,20 @@ export interface ResearchCoverage {
   gaps: string[]
 }
 
+/** `metadata.tenant_policy.research_limits`：本次受控 Research 实际生效的预算上限（#267）。 */
+export interface ResearchLimitsEcho {
+  max_points: number
+  max_first_round_queries: number
+  max_followup_rounds: number
+  max_followup_queries: number
+  max_model_calls: number
+  stage_budget_seconds: number
+}
+
+export interface ResearchTenantPolicy extends TenantPolicy {
+  research_limits?: ResearchLimitsEcho
+}
+
 export interface ResearchMetadata {
   /** 这次调用的身份，与归属索引那一行同一个值。 */
   trace_id: string
@@ -66,6 +80,8 @@ export interface ResearchMetadata {
   evidence_state: string
   /** 子检索自身的降级原因（一因一码的固定串，去重）。 */
   sub_search_degraded_reasons: string[]
+  /** 本次调用生效的租户策略与受控 Research 预算回显（#267）。 */
+  tenant_policy?: ResearchTenantPolicy | null
 }
 
 export interface ResearchData {

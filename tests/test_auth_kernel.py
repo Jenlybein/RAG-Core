@@ -84,6 +84,12 @@ def _policy_row(
         retrieval_rerank=False,
         decompose_max_sub_queries=4,
         decompose_per_sub_top_k=3,
+        research_max_points=5,
+        research_max_first_round_queries=4,
+        research_max_followup_rounds=2,
+        research_max_followup_queries=2,
+        research_max_model_calls=5,
+        research_stage_budget_seconds=90,
         # 内存假行不经过 INSERT，列的 default= 不会生效：其余位与账逐列显式写，
         # 与迁移 server_default 回填后的真实行同值。
         retrieve_allowed=True,
@@ -183,6 +189,12 @@ def test_development_snapshot_is_a_full_pro_policy_following_the_deployment() ->
     assert DEV_KEY_POLICY.retrieval_top_k == settings.TOP_K
     assert DEV_KEY_POLICY.decompose_max_sub_queries == 4
     assert DEV_KEY_POLICY.decompose_per_sub_top_k == 3
+    assert DEV_KEY_POLICY.research_max_points == 5
+    assert DEV_KEY_POLICY.research_max_first_round_queries == 4
+    assert DEV_KEY_POLICY.research_max_followup_rounds == 2
+    assert DEV_KEY_POLICY.research_max_followup_queries == 2
+    assert DEV_KEY_POLICY.research_max_model_calls == 5
+    assert DEV_KEY_POLICY.research_stage_budget_seconds == 90
     assert (
         DEV_KEY_POLICY.retrieve_allowed,
         DEV_KEY_POLICY.rewrite_allowed,
@@ -515,6 +527,12 @@ async def test_an_active_key_resolves_to_its_tenant_policy_and_plan() -> None:
         retrieval_rerank=False,
         decompose_max_sub_queries=4,
         decompose_per_sub_top_k=3,
+        research_max_points=5,
+        research_max_first_round_queries=4,
+        research_max_followup_rounds=2,
+        research_max_followup_queries=2,
+        research_max_model_calls=5,
+        research_stage_budget_seconds=90,
         # 授权位与三本账：假行没显式配，按迁移的 server_default 回填读出的值。
         retrieve_allowed=True,
         rewrite_allowed=False,
