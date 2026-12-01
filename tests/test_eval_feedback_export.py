@@ -85,8 +85,24 @@ async def test_export_low_score_feedback_draft_filters_and_dedups() -> None:
     q = draft["questions"][0]
     assert q["id"] == "fb-log-1"
     assert q["type"] == "candidate"
+    assert q["slice"] == ""
     assert q["query"] == "退款多久到账"
     assert q["relevant"] == []
     assert q["trap"] == []
     assert "tr-1" in q["note"]
     assert draft["meta"]["exported_count"] == 1
+
+    # 补齐金标区间后草稿直接通过 validate_dataset
+    from app.eval.dataset import validate_dataset
+
+    corpus = {"doc1": "# 政策\n\n退款将在 3 个工作日内原路退回。\n"}
+    annotated = {
+        "k": draft["k"],
+        "questions": [
+            {
+                **q,
+                "relevant": [{"document": "doc1", "start": 0, "end": len(corpus["doc1"])}],
+            }
+        ],
+    }
+    assert validate_dataset(annotated, corpus).ok is True

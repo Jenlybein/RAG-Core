@@ -274,3 +274,174 @@ def test_render_run_report_reuses_delivered_comparison_section_for_stage6() -> N
         "480.0",
     ):
         assert token in md
+
+
+def test_exact_mcnemar_pvalue_and_paired_bootstrap_ci_determinism() -> None:
+    """精确 McNemar 检验与固定种子 Paired Bootstrap 95% CI 确定且符合理论真值。"""
+    import pytest
+
+    from app.eval.compare import exact_mcnemar_pvalue, paired_bootstrap_ci
+
+    # 精确 McNemar 真值表（二项双侧精确检验）
+    assert exact_mcnemar_pvalue(0, 0) == pytest.approx(1.0)
+    assert exact_mcnemar_pvalue(3, 3) == pytest.approx(1.0)
+    assert exact_mcnemar_pvalue(0, 5) == pytest.approx(2.0 / 32.0)  # 0.0625 -> ns
+    assert exact_mcnemar_pvalue(0, 6) == pytest.approx(2.0 / 64.0)  # 0.03125 -> *
+    assert exact_mcnemar_pvalue(6, 0) == pytest.approx(2.0 / 64.0)
+    assert exact_mcnemar_pvalue(2, 10) == pytest.approx(158.0 / 4096.0)
+
+    with pytest.raises(ValueError):
+        exact_mcnemar_pvalue(-1, 2)
+
+    # Paired Bootstrap：零差异
+    zero = paired_bootstrap_ci([0.5, 0.8, 0.2], [0.5, 0.8, 0.2], seed=42, resamples=2000)
+    assert zero["delta"] == 0.0
+    assert zero["ci_low"] == 0.0
+    assert zero["ci_high"] == 0.0
+    assert zero["p_value"] == 1.0
+    assert zero["significant"] is False
+    assert zero["n_pairs"] == 3
+
+    # Paired Bootstrap：强正向提升（显著，且同 seed 两次运行逐字节一致）
+    base_strong = [0.2] * 20
+    target_strong = [0.8] * 18 + [0.2, 0.2]
+    s1 = paired_bootstrap_ci(base_strong, target_strong, seed=42, resamples=2000)
+    s2 = paired_bootstrap_ci(base_strong, target_strong, seed=42, resamples=2000)
+    assert s1 == s2
+    assert s1["delta"] > 0.5
+    assert s1["ci_low"] > 0.0
+    assert s1["ci_high"] >= s1["ci_low"]
+    assert s1["p_value"] < 0.05
+    assert s1["significant"] is True
+    assert s1["n_pairs"] == 20
+
+    # Paired Bootstrap：弱抖动差异（不显著 ns）
+    weak = paired_bootstrap_ci(
+        [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+        [0.6, 0.4, 0.55, 0.45, 0.52, 0.49],
+        seed=42,
+        resamples=2000,
+    )
+    assert weak["significant"] is False
+    assert weak["p_value"] >= 0.05
+    assert weak["ci_low"] <= 0.0 <= weak["ci_high"]
+
+    # 空配对诚实降级
+    empty = paired_bootstrap_ci([], [], seed=42, resamples=2000)
+    assert empty == {
+        "delta": None,
+        "ci_low": None,
+        "ci_high": None,
+        "p_value": None,
+        "significant": False,
+        "n_pairs": 0,
+    }
+
+
+def test_compare_runs_paired_significance_and_markdown_report(tmp_path) -> None:
+    """双 Run 对比按 question_id 对齐共同有效题计算 McNemar 与 Bootstrap 显著性，缺失明细时诚实留空。"""
+    import json
+
+    from app.eval.compare import render_compare_report
+
+    base = _make_run("run-s5", stage="stage5")
+    target = _make_run("run-s6", stage="stage6")
+    base["summary_metrics"]["stages_detail"][0]["summary"]["ranking"]["full_hit_at_5"] = 0.2
+    base["summary_metrics"]["stages_detail"][0]["summary"]["ranking"]["ndcg_at_5"] = 0.4
+    target["summary_metrics"]["stages_detail"][0]["summary"]["ranking"]["full_hit_at_5"] = 0.9
+    target["summary_metrics"]["stages_detail"][0]["summary"]["ranking"]["ndcg_at_5"] = 0.9
+
+    # 1. 无逐题明细时：significance 诚实留空，报告不报错且不出现伪造 p-value
+    res_no_cases = compare_runs(base, target)
+    assert res_no_cases.comparable is True
+    assert res_no_cases.significance == {}
+    md_no_cases = render_compare_report(res_no_cases)
+    assert "run-s5" in md_no_cases and "run-s6" in md_no_cases
+    assert "p=" not in md_no_cases
+
+    # 2. 提供 10 道有效配对题 + 1 道 absent 题（应排除）：target 在 full_hit/ndcg 上显著优于 base，hit_at_1 仅微弱变化 (ns)
+    base_cases = []
+    target_cases = []
+    for i in range(10):
+        base_cases.append(
+            {
+                "id": f"q{i}",
+                "type": "cross_doc_compound",
+                "k": 5,
+                "hit_at_1": 1.0 if i < 6 else 0.0,
+                "hit_at_k": 1.0 if i < 8 else 0.0,
+                "full_hit_at_k": 1.0 if i < 2 else 0.0,
+                "reciprocal_rank": 1.0 if i < 6 else 0.25,
+                "recall_at_k": 0.5 if i < 8 else 0.0,
+                "ndcg_at_k": 0.4,
+                "cr_denominator": 2,
+            }
+        )
+        target_cases.append(
+            {
+                "id": f"q{i}",
+                "type": "cross_doc_compound",
+                "k": 5,
+                "hit_at_1": 1.0 if i < 7 else 0.0,  # 仅 +1 (b=0, c=1 -> p=1.0 -> ns)
+                "hit_at_k": 1.0,  # +2 (b=0, c=2 -> p=0.5 -> ns)
+                "full_hit_at_k": 1.0 if i < 9 else 0.0,  # +7 (b=0, c=7 -> p=0.015625 -> *)
+                "reciprocal_rank": 1.0 if i < 7 else 0.5,
+                "recall_at_k": 1.0 if i < 9 else 0.5,
+                "ndcg_at_k": 0.9,
+                "cr_denominator": 2,
+            }
+        )
+    # 加入 absent 题与仅一侧存在的题，均不进入有效配对
+    base_cases.append({"id": "q_abs", "type": "absent", "hit_at_1": 0.0, "cr_denominator": 0})
+    target_cases.append({"id": "q_abs", "type": "absent", "hit_at_1": 0.0, "cr_denominator": 0})
+    base_cases.append({"id": "q_only_base", "type": "fact", "hit_at_1": 1.0, "cr_denominator": 1})
+
+    res_sig = compare_runs(base, target, base_cases=base_cases, target_cases=target_cases)
+    assert res_sig.comparable is True
+    sig = res_sig.significance
+    assert sig["hit_at_1"]["test"] == "mcnemar_exact"
+    assert sig["hit_at_1"]["n_pairs"] == 10
+    assert sig["hit_at_1"]["significant"] is False
+    assert sig["hit_at_1"]["marker"] == "ns"
+
+    assert sig["full_hit_at_5"]["test"] == "mcnemar_exact"
+    assert sig["full_hit_at_5"]["b"] == 0
+    assert sig["full_hit_at_5"]["c"] == 7
+    assert sig["full_hit_at_5"]["significant"] is True
+    assert sig["full_hit_at_5"]["marker"] == "*"
+
+    assert sig["ndcg_at_5"]["test"] == "paired_bootstrap"
+    assert sig["ndcg_at_5"]["n_pairs"] == 10
+    assert sig["ndcg_at_5"]["significant"] is True
+    assert sig["ndcg_at_5"]["marker"] == "*"
+    assert "ci_low" in sig["ndcg_at_5"] and "ci_high" in sig["ndcg_at_5"]
+
+    md_sig = render_compare_report(res_sig)
+    assert "*" in md_sig
+    assert "ns" in md_sig
+    assert "ndcg_at_5" in md_sig or "NDCG@5" in md_sig
+
+    # 3. 支持从磁盘 artifact_path/<stage>/results.json 自动读取逐题明细
+    base_dir = tmp_path / "run-s5" / "stage5"
+    target_dir = tmp_path / "run-s6" / "stage6"
+    base_dir.mkdir(parents=True)
+    target_dir.mkdir(parents=True)
+    (base_dir / "results.json").write_text(
+        json.dumps({"cases": base_cases}, ensure_ascii=False), encoding="utf-8"
+    )
+    (target_dir / "results.json").write_text(
+        json.dumps({"cases": target_cases}, ensure_ascii=False), encoding="utf-8"
+    )
+    base_disk = {**base, "artifact_path": str(tmp_path / "run-s5")}
+    target_disk = {**target, "artifact_path": str(tmp_path / "run-s6")}
+    res_disk = compare_runs(base_disk, target_disk)
+    assert res_disk.significance == res_sig.significance
+
+    # 4. 有效配对数为 0 时诚实留空
+    res_disjoint = compare_runs(
+        base,
+        target,
+        base_cases=[{"id": "qa", "type": "fact", "hit_at_1": 1.0, "cr_denominator": 1}],
+        target_cases=[{"id": "qb", "type": "fact", "hit_at_1": 1.0, "cr_denominator": 1}],
+    )
+    assert res_disjoint.significance == {}

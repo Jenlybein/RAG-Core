@@ -90,6 +90,7 @@ def _cmd_score(args: argparse.Namespace) -> int:
             relevant=q.relevant,
             trap=q.trap,
             returned=tuple(_parse_chunk(c) for c in by_qid.get(q.id, [])),
+            slice=q.slice,
         )
         for q in dataset.questions
     ]

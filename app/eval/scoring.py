@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -11,6 +12,40 @@ from app.utils.tokenizer import token_count
 
 #: 不进主平均的题型（与 scripts/eval_gate.py 保持同一口径）。
 EXCLUDED_QUESTION_TYPES: frozenset[str] = frozenset({"absent", "false_premise"})
+
+#: 标准能力切片顺序（用于矩阵报告与汇总稳定排序）。
+STANDARD_SLICES: tuple[str, ...] = (
+    "core_regression",
+    "rewrite_target",
+    "decompose_target",
+    "negative_guard",
+)
+
+#: 按题型的确定性默认能力切片映射；未显式列出的可答题统一落入 ``core_regression``。
+SLICE_BY_QUESTION_TYPE: dict[str, str] = {
+    # negative_guard
+    "absent": "negative_guard",
+    "false_premise": "negative_guard",
+    # rewrite_target
+    "colloquial": "rewrite_target",
+    "noisy_context": "rewrite_target",
+    "symptom_to_term": "rewrite_target",
+    "jargon_cross_lang": "rewrite_target",
+    "implicit_constraint": "rewrite_target",
+    # decompose_target
+    "multi_entity_compare": "decompose_target",
+    "cross_doc_compound": "decompose_target",
+    "multi_symptom_triage": "decompose_target",
+    "cross_doc_policy_chain": "decompose_target",
+}
+
+
+def resolve_question_slice(q_type: str, explicit_slice: str = "") -> str:
+    """确定性解析题目所属能力切片：显式非空 ``explicit_slice`` 优先，缺省按题型映射至 4 个标准切片。"""
+    cleaned = explicit_slice.strip() if isinstance(explicit_slice, str) else ""
+    if cleaned:
+        return cleaned
+    return SLICE_BY_QUESTION_TYPE.get(q_type.strip(), "core_regression")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +111,7 @@ class EvalCase:
     relevant: tuple[AnswerUnit, ...]
     returned: tuple[RetrievedChunk, ...]
     trap: tuple[AnswerUnit, ...] = ()
+    slice: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,6 +135,8 @@ class CaseScore:
     matched_unit_indices: tuple[int, ...] = ()
     trap_at_1: bool = False
     trap_in_top_k: bool = False
+    slice: str = ""
+    ndcg_at_k: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,8 +157,11 @@ class ScoreSummary:
     avg_delivered_chars: float | None
     avg_delivered_tokens: float | None
     full_hit_at_k: float | None = None
+    ndcg_at_k: float | None = None
+    full_hit_per_1k_tokens: float | None = None
     excluded_counts: dict[str, int] = field(default_factory=dict)
     by_type: dict[str, dict[str, Any]] = field(default_factory=dict)
+    by_slice: dict[str, dict[str, Any]] = field(default_factory=dict)
     absent_report: dict[str, Any] = field(default_factory=dict)
     trap_report: dict[str, Any] = field(default_factory=dict)
 
@@ -135,6 +176,7 @@ class ScoreSummary:
                 f"full_hit_at_{self.k}": self.full_hit_at_k,
                 "mrr": self.mrr,
                 f"recall_at_{self.k}": self.recall_at_k,
+                f"ndcg_at_{self.k}": self.ndcg_at_k,
             },
             "set_gate": {
                 f"cp_at_{self.k}": self.cp_at_k,
@@ -145,9 +187,11 @@ class ScoreSummary:
             "delivered_volume": {
                 "avg_delivered_chars": self.avg_delivered_chars,
                 "avg_delivered_tokens": self.avg_delivered_tokens,
+                "full_hit_per_1k_tokens": self.full_hit_per_1k_tokens,
             },
             "excluded_counts": self.excluded_counts,
             "by_type": self.by_type,
+            "by_slice": self.by_slice,
             "absent_report": self.absent_report,
             "trap_report": self.trap_report,
         }
@@ -195,7 +239,15 @@ def score_case(
     min_overlap: float = 0.3,
     token_counter: Callable[[str], int] = token_count,
 ) -> CaseScore:
-    """对单道题按跨粒度区间重叠算分。"""
+    """对单道题按跨粒度区间重叠算分。
+
+    ``ndcg_at_k`` 采用去重二元相关性定义（严格落在 ``[0, 1]``）：
+    - 顺序遍历去重 Top-k 切片 ``rank = 1..len(prefix)``，每条切片仅对**首次命中**的金标答案单元
+      计入增益 ``new_hits / log2(rank + 1)``，同一金标被后续重复/重叠切片再次命中时增益为 0；
+    - 理想折损累计增益 ``IDCG@k = sum_{i=1}^{min(rel_count, k)} 1 / log2(i + 1)``；
+    - ``NDCG@k = min(1.0, DCG@k / IDCG@k)``（折叠大切片在首位一次覆盖多单元时上界收敛为 ``1.0``，
+      无金标或零命中时为 ``0.0``）。
+    """
     if k < 1:
         raise ValueError("k 必须大于等于 1")
 
@@ -206,13 +258,19 @@ def score_case(
     matched_units: set[int] = set()
     hit_chunks = 0
     first_hit_rank: int | None = None
+    dcg = 0.0
 
     for rank, chunk in enumerate(prefix, start=1):
         chunk_matched_any = False
+        new_hits = 0
         for idx, unit in enumerate(case.relevant):
             if chunk_matches_unit(chunk, unit, min_overlap=min_overlap):
-                matched_units.add(idx)
                 chunk_matched_any = True
+                if idx not in matched_units:
+                    matched_units.add(idx)
+                    new_hits += 1
+        if new_hits > 0:
+            dcg += new_hits / math.log2(rank + 1)
         if chunk_matched_any:
             hit_chunks += 1
             if first_hit_rank is None:
@@ -238,6 +296,9 @@ def score_case(
     full_hit_at_k = 1.0 if (rel_count > 0 and len(matched_units) == rel_count) else 0.0
     mrr = 0.0 if first_hit_rank is None else 1.0 / first_hit_rank
     recall_at_k = (len(matched_units) / rel_count) if rel_count else 0.0
+    ideal_hits = min(rel_count, k)
+    idcg = sum(1.0 / math.log2(i + 1) for i in range(1, ideal_hits + 1)) if ideal_hits else 0.0
+    ndcg_at_k = min(1.0, dcg / idcg) if idcg > 0.0 else 0.0
     cp_at_k = (hit_chunks / ret_count) if (rel_count and ret_count) else (None if not ret_count else 0.0)
     cr_at_k = (len(matched_units) / rel_count) if rel_count else None
 
@@ -259,6 +320,8 @@ def score_case(
         matched_unit_indices=tuple(sorted(matched_units)),
         trap_at_1=trap_at_1,
         trap_in_top_k=trap_in_top_k,
+        slice=resolve_question_slice(case.type, case.slice),
+        ndcg_at_k=ndcg_at_k,
     )
 
 
@@ -276,6 +339,7 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
             "full_hit_at_k": None,
             "mrr": None,
             "recall_at_k": None,
+            "ndcg_at_k": None,
             "cp_at_k": None,
             "cr_at_k": None,
             "avg_delivered_chars": None,
@@ -288,6 +352,7 @@ def _aggregate_group(scores: Sequence[CaseScore]) -> dict[str, Any]:
         "full_hit_at_k": _mean(s.full_hit_at_k for s in scores),
         "mrr": _mean(s.reciprocal_rank for s in scores),
         "recall_at_k": _mean(s.recall_at_k for s in scores),
+        "ndcg_at_k": _mean(s.ndcg_at_k for s in scores),
         "cp_at_k": _mean(s.cp_at_k for s in scores),
         "cr_at_k": _mean(s.cr_at_k for s in scores),
         "avg_delivered_chars": _mean(s.delivered_chars for s in scores),
@@ -320,9 +385,17 @@ def _summarize_scores(
 
     main_agg = _aggregate_group(main_scores)
     grouped: dict[str, list[CaseScore]] = {}
+    grouped_slices: dict[str, list[CaseScore]] = {}
     for s in main_scores:
         grouped.setdefault(s.type, []).append(s)
+        slice_name = resolve_question_slice(s.type, s.slice or case_by_id[s.id].slice)
+        grouped_slices.setdefault(slice_name, []).append(s)
     by_type = {t: _aggregate_group(grouped[t]) for t in sorted(grouped)}
+    ordered_slice_keys = [
+        *[sl for sl in STANDARD_SLICES if sl in grouped_slices],
+        *sorted(sl for sl in grouped_slices if sl not in STANDARD_SLICES),
+    ]
+    by_slice = {sl: _aggregate_group(grouped_slices[sl]) for sl in ordered_slice_keys}
 
     absent_total = len(absent_scores)
     fp_count = sum(1 for s in absent_scores if s.cp_denominator > 0)
@@ -343,23 +416,39 @@ def _summarize_scores(
         "trap_at_1_rate": (trap_1 / trap_total) if trap_total else None,
     }
 
+    full_hit_val = main_agg["full_hit_at_k"]
+    avg_tokens_val = main_agg["avg_delivered_tokens"]
+    full_hit_per_1k_tokens = (
+        round(full_hit_val / (avg_tokens_val / 1000.0), 4)
+        if (
+            full_hit_val is not None
+            and avg_tokens_val is not None
+            and full_hit_val > 0
+            and avg_tokens_val > 0
+        )
+        else None
+    )
+
     summary = ScoreSummary(
         count=int(main_agg["count"]),
         total_cases=len(cases),
         k=k,
         hit_at_1=main_agg["hit_at_1"],
         hit_at_k=main_agg["hit_at_k"],
-        full_hit_at_k=main_agg["full_hit_at_k"],
+        full_hit_at_k=full_hit_val,
         mrr=main_agg["mrr"],
         recall_at_k=main_agg["recall_at_k"],
+        ndcg_at_k=main_agg["ndcg_at_k"],
         cp_at_k=main_agg["cp_at_k"],
         cr_at_k=main_agg["cr_at_k"],
         cp_denominator_note=cp_denominator_note,
         cr_denominator_note="golden_answer_units_count",
         avg_delivered_chars=main_agg["avg_delivered_chars"],
-        avg_delivered_tokens=main_agg["avg_delivered_tokens"],
+        avg_delivered_tokens=avg_tokens_val,
+        full_hit_per_1k_tokens=full_hit_per_1k_tokens,
         excluded_counts=dict(sorted(excluded_counts.items())),
         by_type=by_type,
+        by_slice=by_slice,
         absent_report=absent_report,
         trap_report=trap_report,
     )

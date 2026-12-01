@@ -173,6 +173,10 @@ async def test_run_ladder_full_0_to_6_captures_small2big_delta_and_report(tmp_pa
     assert "Stage 3 vs Stage 4" in report
     assert "small2big" in report
     assert "full_hit@5" in report
+    assert "NDCG@5" in report
+    assert "能力切片矩阵（Stage × Slice）" in report
+    assert "`core_regression`" in report
+    assert "ndcg_at_k_delta" in res.small2big_delta
     assert "@delivered" in report
     assert "R@delivered" in report
     assert "full_hit@delivered" in report
