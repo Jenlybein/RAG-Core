@@ -316,11 +316,11 @@ _Avoid_: 保留期（那是观测栈的配置）, 过期策略, 归档策略
 _Avoid_: 预处理, query 处理
 
 **召回用句（recall queries）**：
-一次检索**两路召回都去搜**的那一组句子。`/rag/retrieve` 只有原句；`/rag/rewrite` 在 `action="keep"`（含改写与原句一致的归一结果）时走单句快路径 `(原句,)`，在 `action="rewrite"` 时为 `(原句, 改写句)`（原句在前），两路对称逐句召回并按池内 RRF（`k=60`）合并，消除 BM25 跨查询分值尺度偏置。两路必须用**同一组**——第 15 步之前字面那一路只拿「改写句 + 同义词扩展」，于是改写把口语换成文档说法之后，只含原句词面的切片就再也搜不到了。重排侧在 `direct` / `keep` 下只看原句单次重排，在 `action="rewrite"` 下对同一完整融合池以 `(原句, 改写句)` 并发双路重排并按 `max(score)` 融合。
+一次检索**两路召回都去搜**的那一组句子。`/rag/retrieve` 只有原句；`/rag/rewrite` 按三态分流：`action="keep"`（含改写与原句一致的归一结果）走单句原句快路径 `(原句,)`，`action="expand"`（无毒口语/术语/中英缩写扩展）走双句对称路径 `(原句, 改写句)`（原句在前，两路逐句召回并按池内 RRF `k=60` 合并以消除 BM25 跨查询分值尺度偏置），`action="denoise"`（含否定排除实体或高密度噪音背景的有毒长句）走去噪替换单句路径 `(改写句,)`（彻底隔离有毒原句）。两路必须用**同一组**——第 15 步之前字面那一路只拿「改写句 + 同义词扩展」，于是改写把口语换成文档说法之后，只含原句词面的切片就再也搜不到了。重排侧在 `direct` / `keep` 下只看原句单次重排（`meter_rr=1`），在 `action="denoise"` 下仅以去噪改写句单次重排（`meter_rr=1`），在 `action="expand"` 下对同一完整融合池以 `(原句, 改写句)` 并发双路重排并按 `max(score)` 融合（`meter_rr=2`）。
 _Avoid_: 搜索词, 查询串（指单句时）, vector_queries（第 15 步前的旧名）, keyword_query（同上）
 
 **改写（rewrite）**：
-`/rag/rewrite` 端点上由单次 `default` 模型调用完成意图判定、去留分流（`keep` / `rewrite`）与精炼书面短句生成的步骤。清晰精确句走 `keep` 快路径（原句单次召回、单次重排、`rerank` 计量账记 1）；需要去噪或术语化的问句走 `rewrite` 双句路径：召回侧由原句与改写句对称双路并池（池内按名次 RRF `k=60`），重排侧对同一融合池并发执行原句重排与改写句重排并按同尺度最高分 `max(score_raw, score_rewritten)` 取优（零正则防改坏），且按实际发生的重排次数如实记入 `rerank` 计量账与归属索引 `meter_rr`（双路重排记 2，跳过/失败不扣账）。改写失败仍是整单失败（`50003`），不静默回退原句（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md) 后续修订）。
+`/rag/rewrite` 端点上由单次 `default` 模型调用完成意图判定、三态分流（`keep` / `expand` / `denoise`）与精炼书面短句生成的步骤。清晰精确句走 `keep` 快路径（原句单次召回、单次原句重排、`rerank` 计量账与 `meter_rr` 记 1）；无毒口语/现象/缩写问句走 `expand` 双句路径：召回侧由原句与改写句对称双路并池（池内按名次 RRF `k=60`），重排侧对同一融合池并发执行原句重排与改写句重排并按同尺度最高分 `max(score_raw, score_rewritten)` 取优（`meter_rr` 记 2）；含显式否定/排除实体或高密度无关噪音的长工单问句走 `denoise` 单句替换路径：召回与重排均仅使用剥离噪音与被排除实体后的改写句（单次召回、单次重排、`meter_rr` 记 1），彻底阻断有毒原句污染召回池与重排排序（零正则防改坏）。重排跳过或全路失败均不扣账（`meter_rr=0`）。改写失败仍是整单失败（`50003`），不静默回退原句（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md) 后续修订）。
 _Avoid_: 同义改写, 查询扩展（那是两回事）, 富化
 
 **召回（Recall）**：
@@ -485,7 +485,7 @@ _Avoid_: 轻量图谱（那是已撤销的节级关系边）, 结构图, 章节�
 _Avoid_: 证据编排, Evidence Pack, evidence_pack（对外文案里）
 
 **受控 Research**：
-叠加在检索内核之上的延伸能力：把一次查询拆成多跳、逐步补证，有三个角色（Planner / Decider / Finalizer）。它是能力叠加，不是与索引链路、检索链路并列的第三条主链路。它跑的是**检索内核**（召回 → 融合 → 重排 → TopK → 折叠；改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)），生成边界见「引用块」。
+叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)、[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md)），生成边界见「引用块」。
 _Avoid_: Agentic RAG, 多跳检索, 深度研究
 
 **引用指针（reference pointer，历史片型）**：
@@ -497,7 +497,7 @@ _Avoid_: Agentic RAG, 多跳检索, 深度研究
 _Avoid_: 路标片, 指针片（口语）
 
 **引用块（citation block）**：
-受控 Research 生成的**唯一**产物：一段文本 + 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源）任一不过就 `answer = null`，材料照给（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。编号按要点顺序分配、同一次调用内稳定，调用方可以直接在自己的答复里引用「E3」。
+受控 Research 生成的**唯一**产物：一段文本（单块 ≤200 字，支持多条件汇总与基于材料原文的数值推导）+ 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源且不单边裁决）与缺口闸任一不过或结构拒答时均干净落回 `answer = null`，材料照给（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。编号按支撑优先重排后的最终材料顺序分配、同一次调用内与 `coverage` 严格一致，调用方可以直接在自己的答复里引用「E3」。
 _Avoid_: 证据块, 答案片段, 引用片段, Evidence Pack
 
 **停止原因（stop_reason）**：
@@ -510,7 +510,7 @@ Research 响应 `metadata.evidence_state` 里的三态完整度：`complete`（�
 _Avoid_: completeness（旧编排块的字段名，已随撤销消失）, 覆盖度（那是 `coverage` 的事，与这里的三态完整度不是同一个词）, 置信度, 自评得分
 
 **覆盖判定（coverage）**：
-Research 响应 `coverage` 里的**逐要点**结论（票 #164，落地 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策三）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到了材料但状态机不回头复判，所以「它支不支持」没有人回答过）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（分解那次调用的输入里只有问题），所以「材料里没有的东西」在这里有位置；`evidence_state` 的基准是材料侧的核心片。两者答的不是同一个问题：一个说「材料里到底有没有」，一个说「这次答得够不够」。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
+Research 响应 `coverage` 里的**逐要点**结论（票 #164 / #269，落地 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策三及其 v2 修订）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号，内部另提炼精简 `extracted_fact` 供下游多跳桥接）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到新材料后尚未完成复查）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（规划输入只含问题与可选中性知识库语境，不含任何检索材料），补证捞回新材料后会重评全部未支撑要点（对已 `supported` 保持单调）；`evidence_state` 的基准是材料侧的核心片。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
 _Avoid_: 完整度自评, 覆盖率（评测侧的口径）, confidence
 
 **sub_search_degraded_reasons**：
@@ -565,11 +565,11 @@ _Avoid_: 引用准确率, 引用命中率, citation accuracy（会与「引用�
 _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
 
 **渐进式阶段阶梯（stage ladder）**：
-在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）；另有独立题集的 Suite R（受控 Research 缺口检出）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）→ Stage 7（+ 受控 Research 多跳补证，同步输出 `@k=5` / `@delivered` 双口径、引用回溯率、答案通过率与缺口诚实度）；另有受控静态池回归套件 Suite R（覆盖判定与缺口闸单元测试，复用同一套覆盖控制器与引用块校验逻辑）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
 _Avoid_: 跑批列表, 消融脚本集合
 
 **直观排序指标（ranking metrics）**：
-按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 与 Stage 7 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
 _Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
 
 **能力分层（Capability Slice）**：

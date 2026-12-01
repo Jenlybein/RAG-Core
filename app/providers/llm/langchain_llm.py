@@ -33,6 +33,13 @@ from pydantic import BaseModel
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.langchain_runtime import apply_framework_telemetry_switches
 from app.providers.llm.base import LLMProvider
+from app.providers.upstream_errors import (
+    CAPABILITY_LLM,
+    classify_upstream_error,
+    format_sanitized_upstream_message,
+    infer_provider_name,
+    upstream_error_data,
+)
 
 __all__ = ["LangChainLLMProvider", "apply_framework_telemetry_switches"]
 
@@ -73,12 +80,36 @@ class LangChainLLMProvider(LLMProvider):
         chat_model: BaseChatModel | None = None,
         model_name: str,
         chat_model_factory: Callable[[], BaseChatModel] | None = None,
+        provider_name: str | None = None,
+        base_url: str | None = None,
     ) -> None:
         if chat_model is None and chat_model_factory is None:
             raise ValueError("LangChainLLMProvider 需要 chat_model 或 chat_model_factory 之一")
         self._chat_model = chat_model
         self._chat_model_factory = chat_model_factory
         self.model_name = model_name
+        resolved_base_url = base_url
+        if not resolved_base_url and chat_model is not None:
+            candidate = getattr(chat_model, "openai_api_base", None) or getattr(
+                chat_model, "base_url", None
+            )
+            if isinstance(candidate, str) and candidate.strip():
+                resolved_base_url = candidate
+        self._base_url = resolved_base_url
+        self.provider_name = infer_provider_name(provider=provider_name, base_url=resolved_base_url)
+
+    def _wrap_upstream_error(self, exc: Exception) -> AppError:
+        info = classify_upstream_error(
+            exc,
+            provider=self.provider_name,
+            capability=CAPABILITY_LLM,
+            base_url=self._base_url,
+        )
+        return AppError(
+            ErrorCode.LLM_FAILED,
+            format_sanitized_upstream_message(info),
+            data=upstream_error_data(info),
+        )
 
     def _model(self) -> BaseChatModel:
         """这一次调用该用的模型：注入的那个原样返回，否则现装一个。
@@ -119,7 +150,7 @@ class LangChainLLMProvider(LLMProvider):
         except AppError:
             raise
         except Exception as exc:  # noqa: BLE001 - 各家异常都要收敛成一个业务码
-            raise AppError(ErrorCode.LLM_FAILED, f"结构化输出调用失败：{exc}") from exc
+            raise self._wrap_upstream_error(exc) from exc
 
         if result is None:
             raise AppError(ErrorCode.LLM_FAILED, "模型没有返回结构化结果")
@@ -143,7 +174,7 @@ class LangChainLLMProvider(LLMProvider):
         except AppError:
             raise
         except Exception as exc:  # noqa: BLE001
-            raise AppError(ErrorCode.LLM_FAILED, f"JSON 调用失败：{exc}") from exc
+            raise self._wrap_upstream_error(exc) from exc
 
         try:
             payload = parse_json_markdown(_text_of(message))

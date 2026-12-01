@@ -60,6 +60,7 @@ class KernelOutcome:
     chunks: list[dict]
     degraded_reason: str | None = None
     rerank: dict[str, object] | None = None
+    fatal_upstream_error: dict[str, Any] | None = None
 
 
 async def retrieve_kernel(
@@ -122,6 +123,7 @@ async def retrieve_kernel(
 
     degraded_reason: str | None = None
     rerank_info: dict[str, object] | None = None
+    fatal_upstream_error: dict[str, Any] | None = None
 
     # 未知模式到不了这里：组合根在可见性校验与改写之前就把它拒了（拒绝先于召回，
     # 被拒的请求不该白烧一次改写）。这里因此只有三条分支，不重复一遍词表校验——
@@ -151,6 +153,7 @@ async def retrieve_kernel(
         chunks = outcome.chunks
         degraded_reason = outcome.degraded_reason
         rerank_info = outcome.rerank
+        fatal_upstream_error = getattr(outcome, "fatal_upstream_error", None)
     elif mode == MODE_BM25:
         # 单模式不降级：关键词引擎没配或调用失败一律 50002，绝不偷偷退回向量——
         # 调用方选 bm25 往往就是在评测单路效果。
@@ -186,7 +189,12 @@ async def retrieve_kernel(
             max_unit_chars=max_unit_chars,
         )
 
-    return KernelOutcome(chunks=collapsed, degraded_reason=degraded_reason, rerank=rerank_info)
+    return KernelOutcome(
+        chunks=collapsed,
+        degraded_reason=degraded_reason,
+        rerank=rerank_info,
+        fatal_upstream_error=fatal_upstream_error,
+    )
 
 
 async def _retrieve_by_vector(

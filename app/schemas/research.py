@@ -18,6 +18,7 @@
 那是模型拿自己的知识把缺口补上了。
 """
 
+from collections.abc import Mapping
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
@@ -147,6 +148,9 @@ class ResearchMetadata(BaseModel):
     #: OpenAPI 里也是一份穷举清单（不是让第三个词冒出来）。
     evidence_state: Literal["complete", "partial", "missing"] = "missing"
     sub_search_degraded_reasons: list[str] = Field(default_factory=list)
+    #: 本次调用实际生效的租户配置与受控 Research 预算上限回显（#267）。
+    #: 仅经套餐门禁解析的调用填充；内部/静态评测直调时为 ``None``。
+    tenant_policy: dict[str, Any] | None = None
 
 
 class ResearchCitation(BaseModel):
@@ -192,6 +196,7 @@ def payload_of(
     outcome: Any,
     plan_name: str,
     trace_id: str,
+    tenant_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """把状态机的产物装成响应形状（唯一一处装填，HTTP 与 MCP 两个入口共用）。
 
@@ -246,6 +251,7 @@ def payload_of(
             "trace_id": trace_id,
             "evidence_state": outcome.evidence_state,
             "sub_search_degraded_reasons": list(outcome.sub_search_degraded),
+            **({"tenant_policy": dict(tenant_policy)} if tenant_policy is not None else {}),
         },
     }
 

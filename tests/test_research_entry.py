@@ -323,7 +323,7 @@ def test_the_response_has_the_plan_rounds_materials_and_metadata(entry: _Entry) 
         "gaps": [],
     }
 
-    # 元数据：身份 + 计划名 + 耗时 + 模型调用次数 + 停止原因 + 两条不丢信息的字段。
+    # 元数据：身份 + 计划名 + 耗时 + 模型调用次数 + 停止原因 + 两条不丢信息的字段 + tenant_policy。
     # 第 13 步删掉 ``strong_model_fallback``（平台不再分强弱模型）。
     assert set(data["metadata"]) == {
         "plan_name",
@@ -333,6 +333,15 @@ def test_the_response_has_the_plan_rounds_materials_and_metadata(entry: _Entry) 
         "trace_id",
         "evidence_state",
         "sub_search_degraded_reasons",
+        "tenant_policy",
+    }
+    assert data["metadata"]["tenant_policy"]["research_limits"] == {
+        "max_points": 5,
+        "max_first_round_queries": 4,
+        "max_followup_rounds": 2,
+        "max_followup_queries": 2,
+        "max_model_calls": 5,
+        "stage_budget_seconds": 90,
     }
     assert data["metadata"]["plan_name"] == "research_fixed"
     # 规划 / 判断 / 生成各一次（票 #149 起第 ⑤ 步会真的花掉第三次调用）。
@@ -666,3 +675,41 @@ def test_a_failed_decider_is_a_model_call_failure(entry: _Entry) -> None:
     body = entry.post()
 
     assert body["code"] == ErrorCode.MODEL_CALL_FAILED
+
+
+def test_research_gate_applies_and_echoes_custom_key_policy_limits(entry: _Entry) -> None:
+    """密钥配置自定义 Research 预算 → 运行时真实生效并在 metadata.tenant_policy 回显。"""
+
+    custom_policy = dataclasses.replace(
+        _policy(),
+        research_max_points=3,
+        research_max_first_round_queries=1,
+        research_max_followup_rounds=0,
+        research_max_followup_queries=1,
+        research_max_model_calls=3,
+        research_stage_budget_seconds=45,
+    )
+    entry.use(policy=custom_policy, plan=_plan())
+    entry.llm = _ScriptedLLM(
+        _plan_output(),
+        _covered(material=1),
+        _answer_output(
+            {"text": "超期退款需人工审核。", "kind": "supported", "primary": [1], "supporting": []}
+        ),
+    )
+
+    body = entry.post()
+    assert body["code"] == 0
+    data = body["data"]
+
+    # 首轮并行查询上限设为 1 → 只执行第 1 条查询，不发第 2 条。
+    assert data["rounds"] == {"searches": 1, "followup": 0}
+    assert entry.embedding.queries == ["退款多久到账"]
+    assert data["metadata"]["tenant_policy"]["research_limits"] == {
+        "max_points": 3,
+        "max_first_round_queries": 1,
+        "max_followup_rounds": 0,
+        "max_followup_queries": 1,
+        "max_model_calls": 3,
+        "stage_budget_seconds": 45,
+    }

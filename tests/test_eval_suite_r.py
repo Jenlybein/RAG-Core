@@ -346,11 +346,10 @@ async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_c
         ),
     )
 
-    async def _fail_judge(self: Any) -> Any:
-        self.model_calls = 1
+    async def _fail_judge(**_kwargs: Any) -> Any:
         raise AppError(ErrorCode.MODEL_CALL_FAILED, "裁判模型返回非法 JSON")
 
-    monkeypatch.setattr(research._Run, "_judge", _fail_judge)
+    monkeypatch.setattr(research, "judge_controlled_pool", _fail_judge)
     failed = await _default_live_judge(case)
     assert failed.statuses is None
     assert failed.invalid_reason is not None
@@ -358,20 +357,222 @@ async def test_default_live_judge_handles_app_error_and_extracts_real_evidence_c
     assert failed.model_calls == 1
     assert failed.latency_ms >= 0.0
 
-    async def _ok_judge(self: Any) -> Any:
-        self.model_calls = 1
-        return (
-            [
+    async def _ok_judge(**_kwargs: Any) -> Any:
+        return research.ControlledJudgeResult(
+            verdicts=(
                 research.PointVerdict(point_id="A1", status="supported", evidence_ids=("E2",)),
                 research.PointVerdict(point_id="A2", status="supported", evidence_ids=("E2", "E1")),
-            ],
-            [],
+            ),
+            gaps=(),
+            proposed_queries=(),
+            model_calls=1,
         )
 
-    monkeypatch.setattr(research._Run, "_judge", _ok_judge)
+    monkeypatch.setattr(research, "judge_controlled_pool", _ok_judge)
     ok_verdict = await _default_live_judge(case)
     assert ok_verdict.statuses == ("supported", "supported")
     assert ok_verdict.invalid_reason is None
     assert [c["document"] for c in ok_verdict.citations] == ["doc_b", "doc_a"]
     assert ok_verdict.citations[0]["snippet"] == "B" * 80
     assert ok_verdict.citations[1]["snippet"] == "A" * 80
+
+
+@pytest.mark.asyncio
+async def test_default_live_judge_reuses_research_v2_controller_and_calibrated_finalizer() -> None:
+    """_default_live_judge 复用受控 Research v2 覆盖控制器（兼容 extracted_fact 与 DEFAULT_RESEARCH_LIMITS）及校准后 Finalizer 缺口闸。"""
+    from app.eval.suite_r import _default_live_judge
+    from app.services.citation_blocks import (
+        FINALIZER_SYSTEM,
+        REJECTED_GAP_NOT_DECLARED,
+        AnswerOut,
+    )
+    from app.services.research import CoverageJudgement
+
+    seen_calls: list[tuple[type[Any], str]] = []
+
+    class _FakeGapGateProvider:
+        def __init__(self, *, declare_gap: bool) -> None:
+            self._declare_gap = declare_gap
+
+        async def chat_structured(self, schema: type[Any], *, system: str, user: str) -> Any:
+            seen_calls.append((schema, system))
+            if schema is CoverageJudgement:
+                return {
+                    "points": [
+                        {
+                            "point": 1,
+                            "status": "supported",
+                            "materials": [1],
+                            "extracted_fact": "退款以银行实际到账时间为准",
+                        },
+                        {
+                            "point": 2,
+                            "status": "none",
+                            "materials": [],
+                            "extracted_fact": None,
+                        },
+                    ],
+                    "queries": [],
+                }
+            if schema is AnswerOut:
+                assert system == FINALIZER_SYSTEM
+                if self._declare_gap:
+                    return {
+                        "blocks": [
+                            {
+                                "text": "退款周期以银行实际到账时间为准，需等待清算完成。",
+                                "kind": "supported",
+                                "primary": [1],
+                                "supporting": [2],
+                            },
+                            {
+                                "text": "未找到跨境外汇通道手续费说明，材料不足。",
+                                "kind": "insufficient",
+                                "primary": [],
+                                "supporting": [],
+                            },
+                        ]
+                    }
+                # 故意遗漏缺口声明以触发缺口闸拦截
+                return {
+                    "blocks": [
+                        {
+                            "text": "退款将在 3 个工作日内完成。",
+                            "kind": "supported",
+                            "primary": [1],
+                            "supporting": [],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected schema: {schema}")
+
+    pool = (
+        {
+            "document": "refund_a",
+            "document_id": "doc-a",
+            "title": "refund_a",
+            "section": "1. 到账说明",
+            "heading_path": "1. 到账说明",
+            "content": "银行卡退款以银行实际到账时间为准。",
+        },
+        {
+            "document": "refund_b",
+            "document_id": "doc-b",
+            "title": "refund_b",
+            "section": "2. 清算备注",
+            "heading_path": "2. 清算备注",
+            "content": "清算完成后通知用户。",
+        },
+    )
+    gate_case = SuiteRCase(
+        case_id="sr_gate_1",
+        query="退款到账规则与跨境手续费是什么？",
+        condition="gate",
+        case_type="gap_gate",
+        pool=pool,
+        expectations=(
+            SuiteRPointExpectation(index=0, text="退款到账规则", expected="supported"),
+            SuiteRPointExpectation(index=1, text="跨境手续费", expected="none"),
+        ),
+    )
+
+    # 1) 模型隐瞒缺口 -> 触发 citation_blocks.REJECTED_GAP_NOT_DECLARED 并被 score_suite_r_verdicts 计为有效拦截
+    async def _factory_unhonest() -> Any:
+        return _FakeGapGateProvider(declare_gap=False)
+
+    intercepted = await _default_live_judge(gate_case, llm_factory=_factory_unhonest)
+    assert intercepted.statuses == ("supported", "none")
+    assert intercepted.gaps == ("A2",)
+    assert intercepted.answer is None
+    assert intercepted.answer_rejected_reason == REJECTED_GAP_NOT_DECLARED
+    assert intercepted.model_calls == 2
+
+    summary = score_suite_r_verdicts([gate_case], [intercepted])
+    assert summary.gap_appearance_rate == pytest.approx(1.0)
+    assert summary.intercept_rate == pytest.approx(1.0)
+
+    # 2) 模型诚实声明缺口且含正常原文表述「以银行实际到账时间为准」 -> 校准后引用块校验放行，不被误杀
+    async def _factory_honest() -> Any:
+        return _FakeGapGateProvider(declare_gap=True)
+
+    accepted = await _default_live_judge(gate_case, llm_factory=_factory_honest)
+    assert accepted.statuses == ("supported", "none")
+    assert accepted.gaps == ("A2",)
+    assert accepted.answer is not None
+    assert "材料不足" in accepted.answer
+    assert accepted.answer_rejected_reason is None
+    assert accepted.insufficient_blocks == 1
+    assert accepted.model_calls == 2
+    assert any(schema is CoverageJudgement for schema, _ in seen_calls)
+    assert any(schema is AnswerOut for schema, _ in seen_calls)
+
+
+@pytest.mark.asyncio
+async def test_run_suite_r_aborts_immediately_on_fatal_upstream_error(tmp_path: Path) -> None:
+    """Suite R 命中上游账务/鉴权致命错时立即熔断剩余用例，并在 operational 与报告中落盘归因。"""
+    from app.core.exceptions import AppError, ErrorCode
+    from app.eval.suite_r import _default_live_judge, run_suite_r
+
+    corpus = {"doc1": "# 文档一\n\n## 1. 概述\n\n这里是核心内容说明。\n"}
+    cases = [
+        SuiteRCase(
+            case_id=f"r{idx}",
+            query=f"第{idx}题",
+            condition="A",
+            pool=({"document": "doc1", "section": "1. 概述", "content": "这里是核心内容说明。"},),
+            expectations=(SuiteRPointExpectation(index=0, text="核心内容", expected="supported"),),
+        )
+        for idx in range(1, 5)
+    ]
+
+    llm_invocations = 0
+
+    class _FatalLLM:
+        async def chat_structured(self, *_args: Any, **_kwargs: Any) -> Any:
+            nonlocal llm_invocations
+            llm_invocations += 1
+            raise AppError(
+                ErrorCode.LLM_FAILED,
+                data={
+                    "upstream": {
+                        "provider": "ark",
+                        "capability": "llm",
+                        "status_code": 403,
+                        "upstream_code": "AccountOverdueError",
+                        "retryable": False,
+                        "category": "billing",
+                    }
+                },
+            )
+
+    async def _fatal_factory() -> _FatalLLM:
+        return _FatalLLM()
+
+    async def _judge(case: SuiteRCase) -> SuiteRVerdict:
+        return await _default_live_judge(case, llm_factory=_fatal_factory)
+
+    out_dir = tmp_path / "suite_r_aborted"
+    res = await run_suite_r(
+        cases,
+        corpus,
+        dataset_id="sr_abort",
+        conditions=("A",),
+        output_dir=out_dir,
+        judge_fn=_judge,
+        dry_run=False,
+    )
+
+    assert llm_invocations == 1
+    assert res.operational["aborted"] is True
+    assert res.operational["aborted_reason"]
+    assert res.operational["fault_provider"] == "ark"
+    assert res.operational["fault_capability"] == "llm"
+    assert res.operational["upstream_code"] == "AccountOverdueError"
+    assert "熔断" in res.report_markdown
+    assert "ark" in res.report_markdown
+    assert "AccountOverdueError" in res.report_markdown
+
+    saved = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    assert saved["aborted"] is True
+    assert saved["operational"]["aborted"] is True
+    assert saved["operational"]["fault_provider"] == "ark"

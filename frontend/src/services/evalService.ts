@@ -80,6 +80,35 @@ export interface BudgetEstimate {
   requires_confirmation: boolean
 }
 
+export const EVAL_STAGE_OPTIONS = [
+  { value: 'all', label: '全阶梯 (Stage 0 ~ Stage 7)' },
+  { value: 'stage0', label: 'Stage 0: 固定切块 + 单向量' },
+  { value: 'stage1', label: 'Stage 1: 结构化切块 + 单向量' },
+  { value: 'stage2', label: 'Stage 2: 结构化切块 + 混合检索 (RRF)' },
+  { value: 'stage3', label: 'Stage 3: 混合检索 + 重排' },
+  { value: 'stage4', label: 'Stage 4: 混合检索 + 重排 + small2big' },
+  { value: 'stage5', label: 'Stage 5: small2big + 查询改写' },
+  { value: 'stage6', label: 'Stage 6: small2big + 子问题分解' },
+  { value: 'stage7', label: 'Stage 7: 受控 Research 多跳补证' },
+  { value: 'suite_r', label: 'Suite R: 受控 Research 缺口与引用回溯评测' },
+] as const
+
+export interface StageResearchMetrics {
+  citation_traceability_rate: number | null
+  total_citations?: number
+  traceable_citations?: number
+  answer_accepted_rate: number | null
+  answer_accepted_count?: number
+  answerable_count?: number
+  absent_gap_honesty_rate: number | null
+  absent_gap_honest_count?: number
+  absent_gap_total?: number
+  stop_reason_counts: Record<string, number>
+  avg_searches: number | null
+  avg_followup_rounds: number | null
+  avg_model_calls: number | null
+}
+
 export interface StageSummaryDetail {
   stage: string
   stage_name: string
@@ -93,6 +122,7 @@ export interface StageSummaryDetail {
     delivered_volume: {
       avg_delivered_chars: number | null
       avg_delivered_tokens: number | null
+      full_hit_per_1k_tokens?: number | null
     }
   }
   operational: {
@@ -107,7 +137,11 @@ export interface StageSummaryDetail {
       llm: number
     }
     estimated_cost_usd: number
+    research_metrics?: StageResearchMetrics | null
   }
+  delivered_summary?: StageSummaryDetail['summary'] | null
+  delivered_metrics?: Record<string, number | null> | null
+  research_metrics?: StageResearchMetrics | null
 }
 
 export interface EvalRunItem {

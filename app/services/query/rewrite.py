@@ -29,6 +29,7 @@ from pydantic import BaseModel, field_validator
 
 from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.services.query_intent import (
     INTENT_NO_CONTENT,
     INTENT_SEARCH,
@@ -38,46 +39,59 @@ from app.services.query_intent import (
 
 logger = structlog.get_logger(__name__)
 
-#: 改写去留判定：``keep`` 表示原句已清晰精确走单句快路径，``rewrite`` 表示采用去噪改写句。
-RewriteAction = Literal["rewrite", "keep"]
-ACTION_REWRITE: RewriteAction = "rewrite"
+#: 改写三态策略：``keep`` 原句直通单句快路径，``expand`` 扩展并集（原句 + 改写句），
+#: ``denoise`` 去噪替换（剔除无关噪音与被否定/排除实体后以改写句主导召回与重排）。
+RewriteAction = Literal["keep", "expand", "denoise"]
 ACTION_KEEP: RewriteAction = "keep"
+ACTION_EXPAND: RewriteAction = "expand"
+ACTION_DENOISE: RewriteAction = "denoise"
+#: 向后兼容别名（旧二态 ``rewrite`` 语义现归口到 ``expand``）。
+ACTION_REWRITE: RewriteAction = ACTION_EXPAND
 
-# 通用无语料泄露系统提示词：只描述意图判定、去留判定与通用语言改写规范，绝不写入任何特定
-# 语料的文档名、章节名或术语对照表；绝不给模型答题角色，避免把编造答案写进检索句。
+# 通用无语料泄露系统提示词：只描述意图判定、三态策略（keep / expand / denoise）与通用语言
+# 改写规范，绝不写入任何特定语料的文档名、产品型号、专有错误码或术语对照表；绝不给模型答题角色，
+# 避免把编造答案写进检索句。
 _SYSTEM_PROMPT = (
-    "你是检索查询改写器：根据用户提问与可选知识库范围，做一次极简单句意图判定、去留判定与书面短句改写。\n"
+    "你是检索查询改写器：根据用户提问与可选知识库范围，做一次极简单句意图判定、三态改写策略判定与书面短句改写。\n"
     "1. 先判意图（intent）：\n"
     "- 若输入没有任何想查的内容（仅标点、符号、感叹词、复读字符或纯情绪发泄而无具体信息需求），"
     '设 intent="no_content"、action="keep"、query=""，并在 reason 中简述原因。\n'
     '- 只要包含具体信息需求，设 intent="search"，且 reason 必须为 null（不得输出任何解释文本）。\n'
-    '2. 再判去留（action，仅 intent="search" 时）：\n'
-    "- 若原句已经清晰、简洁、精确（如明确指向特定对象、专有名词、型号、编号、版本、错误码或参数，且无明显口语废话、噪音或歧义），"
-    '设 action="keep"，query 原样保留原句。\n'
-    "- 若原句包含长工单背景/寒暄/情绪噪音、口语化表达或现象描述（需转为规范书面检索术语）、"
-    '中英混杂或研发缩写（需规范化或补全常见书面术语），或采用隐含限定/绕弯提问，设 action="rewrite"。\n'
-    '3. 改写规范（仅 action="rewrite" 时）：\n'
-    "- 将原句去噪提炼为一条 10~25 字的规范书面中文检索短句，聚焦 3~5 个核心实词，避免堆砌冗长同义词。\n"
-    "- 必须完整保留原句中的关键实体、型号、版本、编号、错误码、时间/数值范围以及否定、排除或免责等限定条件，严禁丢失约束。\n"
+    '2. 再判三态策略（action，仅 intent="search" 时）：\n'
+    "- keep：若原句已经清晰、简洁、精确（明确指向特定对象、专有名词、型号、编号、版本、错误码或参数，"
+    '且无明显口语废话、噪音背景或否定排除干扰），设 action="keep"，query 原样保留原句。\n'
+    "- expand：若原句为口语化表达、纯现象描述、俗称或中英混写/研发缩写，且不含误导性长背景噪音或显式否定/排除实体，"
+    '需要规范化或补充通用书面检索术语以便与原句并集召回时，设 action="expand"。\n'
+    '- denoise：若原句包含以下任一会污染召回与重排的情形，必须设 action="denoise"：\n'
+    "  (a) 显式否定、排除或反向划界约束（如「不要看 X / 不是 Y / 排除 Z / 别查旧版只看新版」等），"
+    "原句里的被排除对象会把无关干扰文档顶进前排；\n"
+    "  (b) 长工单、聊天记录、寒暄吐槽或大段跨主题无关背景，导致真正想查的核心问题被高密度噪音淹没。\n"
+    '3. 改写规范（仅 action="expand" 或 action="denoise" 时）：\n'
+    "- 产出一条 10~25 字的规范书面中文检索短句，聚焦 3~5 个核心实词，避免堆砌冗长同义词。\n"
+    '- action="expand" 时：将口语现象、俗称或中英缩写转为规范书面工程/业务检索术语，'
+    "完整保留原句的关键实体、型号、版本、编号、错误码与时间/数值范围等限定条件。\n"
+    '- action="denoise" 时：彻底剔除无关背景叙述、寒暄吐槽以及所有被明确否定或排除的实体/对象，'
+    "仅保留正向、真正需要检索的核心目标对象与核心约束，严禁在改写句中出现被否定或排除的对象。\n"
     "- 知识库名称与描述仅作领域语境参考，切勿将其中的泛化大类词机械拼接到改写句中。\n"
     "- 只做改写，不回答用户的问题、不解释、不扩展无关话题、不编造用户未提供的信息。"
 )
 
 
 class QueryRewrite(BaseModel):
-    """结构化输出的形状：意图判定 + 去留判定 + 极简书面短句 + 拒识理由。
+    """结构化输出的形状：意图判定 + 三态动作判定 + 极简书面短句 + 拒识理由。
 
     用 schema 而不是自由文本，是为了让「模型说了什么」有可校验的形状——各家在结构化
-    输出上的差异由大模型层消化。``rewrite`` 产出的空串由本模块判为失败（那是「模型什么
-    都没改出来」，不是「用户问了个空问题」）。
+    输出上的差异由大模型层消化。``expand`` / ``denoise`` 产出的空串由本模块判为失败
+    （那是「模型什么都没改出来」，不是「用户问了个空问题」）。
 
-    ``intent`` 缺省 ``search``、``action`` 缺省 ``rewrite``：模型没给或给了不认识的值，
-    一律宽容回落而不触发结构校验失败（50003）。``reason`` 仅在 ``intent="no_content"``
-    时由模型填写并进日志/错误提示，正常检索意图要求为 ``null`` 以节省输出 token。
+    ``intent`` 缺省 ``search``、``action`` 缺省 ``expand``：模型没给、给了历史取值
+    ``rewrite`` 或给了不认识的值，一律宽容回落为 ``expand`` 而不触发结构校验失败（50003）。
+    ``reason`` 仅在 ``intent="no_content"`` 时由模型填写并进日志/错误提示，正常检索意图
+    要求为 ``null`` 以节省输出 token。
     """
 
     intent: QueryIntent = INTENT_SEARCH
-    action: RewriteAction = ACTION_REWRITE
+    action: RewriteAction = ACTION_EXPAND
     query: str = ""
     reason: str | None = None
 
@@ -104,17 +118,21 @@ class QueryRewrite(BaseModel):
 
     @field_validator("action", mode="before")
     @classmethod
-    def _unknown_action_means_rewrite(cls, value: Any) -> RewriteAction:
-        """不认识的 ``action`` 取值宽容回落为 ``rewrite``，避免误触发 ``50003``。"""
+    def _unknown_action_means_expand(cls, value: Any) -> RewriteAction:
+        """兼容三态与历史取值：``keep`` / ``denoise`` 原样识别，历史 ``rewrite`` 或未知值宽容回落 ``expand``。"""
 
-        if isinstance(value, str) and value.strip().lower() == ACTION_KEEP:
-            return ACTION_KEEP
-        return ACTION_REWRITE
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized == ACTION_KEEP:
+                return ACTION_KEEP
+            if normalized == ACTION_DENOISE:
+                return ACTION_DENOISE
+        return ACTION_EXPAND
 
 
 @dataclass(frozen=True)
 class RewriteOutcome:
-    """一次改写的**成功**结果：最终用哪句、耗时、归一化后的动作（``keep`` / ``rewrite``）。
+    """一次改写的**成功**结果：最终用哪句、耗时、归一化后的动作（``keep`` / ``expand`` / ``denoise``）。
 
     失败不产出一个 outcome——它抛 ``50003``。所以这里没有 ``reason`` / ``applied``
     这类「其实降级过」的字段：调用方拿到 outcome 就意味着改写判定真的完成了。
@@ -122,7 +140,7 @@ class RewriteOutcome:
 
     query: str
     duration_ms: float
-    action: RewriteAction = ACTION_REWRITE
+    action: RewriteAction = ACTION_EXPAND
 
 
 def _build_user_prompt(query: str, hint: str | None) -> str:
@@ -131,7 +149,7 @@ def _build_user_prompt(query: str, hint: str | None) -> str:
     lines = [f"用户原话：{query}"]
     if hint:
         lines.append(f"知识库：{hint}")
-    lines.append("请按规则判定意图与去留，并输出结构化检索语句。")
+    lines.append("请按规则判定意图与改写策略（keep / expand / denoise），并输出结构化检索语句。")
     return "\n".join(lines)
 
 
@@ -173,13 +191,18 @@ async def rewrite_query(
         result = _coerce(raw)
     except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        upstream = extract_upstream_error(exc)
         logger.warning(
             "query rewrite model call failed",
             duration_ms=duration_ms,
-            # 只记异常类型，不记原文：异常文案可能夹带用户提问或提示词。
+            # 只记异常类型与脱敏归因，不记原文：异常文案可能夹带用户提问或提示词。
             error=type(exc).__name__,
+            **(upstream.log_fields() if upstream is not None else {}),
         )
-        raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            data=upstream_error_data(upstream) if upstream is not None else None,
+        ) from exc
 
     duration_ms = round((time.perf_counter() - started) * 1000, 2)
 
@@ -207,11 +230,13 @@ async def rewrite_query(
         )
         return RewriteOutcome(query=query, duration_ms=duration_ms, action=ACTION_KEEP)
 
-    logger.info("query rewrite applied", duration_ms=duration_ms, action=ACTION_REWRITE)
-    return RewriteOutcome(query=rewritten, duration_ms=duration_ms, action=ACTION_REWRITE)
+    logger.info("query rewrite applied", duration_ms=duration_ms, action=result.action)
+    return RewriteOutcome(query=rewritten, duration_ms=duration_ms, action=result.action)
 
 
 __all__ = [
+    "ACTION_DENOISE",
+    "ACTION_EXPAND",
     "ACTION_KEEP",
     "ACTION_REWRITE",
     "QueryRewrite",

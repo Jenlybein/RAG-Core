@@ -23,7 +23,7 @@
 
 ### 2. 渐进式阶段阶梯（Stage Ladder）作为标准对照协议
 
-将全链路能力拆解为单变量递进的标准阶梯（Stage 0 ~ Stage 6）与独立套件（Suite R）：
+将全链路能力拆解为单变量递进的标准阶梯（Stage 0 ~ Stage 7）与独立套件（Suite R）：
 
 - **Stage 0**：固定切块（`size 512/50`，与 Stage 1 严格等窗，单一变量为切块策略）+ 单向量（`vector`）
 - **Stage 1**：结构化切块（`structure 512/50`）+ 单向量（`vector`）
@@ -32,7 +32,8 @@
 - **Stage 4**：Stage 3 + 父节折叠（`collapse` / small2big）
 - **Stage 5**：Stage 4 + 查询改写（`rewrite`）
 - **Stage 6**：Stage 5 + 子问题分解（`decompose`）
-- **Suite R**：受控 Research 缺口检出独立套件（`gap_detection` / `false_gap` / 抗干扰）
+- **Stage 7**：Stage 4 + 受控 Research 多跳补证（`research`，有界证据图谱状态机与引用块合成）
+- **Suite R**：受控 Research 受控静态池覆盖判定与缺口检出独立回归套件（`gap_detection` / `false_gap` / 抗干扰 / 缺口闸）
 
 每阶段同步输出：直观排序指标（`hit@1` / `hit@5` / `MRR` / `R@5`）、集合门禁指标（`CP` / `CR`）、性能与成本读数（`P50` / `P95` 延迟、降级率、模型调用次数与预估费用）以及交付上下文体积（平均字符数 / token 数）。
 
@@ -77,4 +78,10 @@
 1. **只读多内置评测集注册表（`app/eval/registry.py`）**：将硬编码的单一内置集升级为只读注册表 `BUILTIN_DATASETS`，并行登记 `golden-v1`（回归基线，21 篇冻结语料与 201 题及 `corpus_hash` 逐字节不变）与 `hard-distractor-v1`（高干扰多格式压测集，`eval/corpus_hard`、`eval/questions_hard.json`、可选 Suite R 用例 `eval/suite_r_hard.json` 及独立中性企业知识库描述）。磁盘资产尚未就绪时静默不暴露，就绪后自动在管理台、异步任务（`execute_eval_run`）与 CLI（`python -m app.eval`）按 `dataset_id` 路由语料目录与独立隔离空间；自定义数据集按 `config_snapshot` / `validation_stats` 的 `corpus_ref` 路由并平稳回落至 `golden-v1`。
 2. **严格遵守 ADR-0024 读路径只读红线**：`GET /console/eval/datasets` 保持绝对只读（不写库，且对未落库的就绪内置集经 `asyncio.to_thread` 合成只读视图）；显式播种/更新内置集统一收口于受异步事务保护的 `POST /console/eval/datasets/sync` 或写路径触发与运维脚本。
 3. **原生多格式语料加载（`app/eval/dataset.py`）**：`load_corpus` 扩展支持 `.md` / `.pdf` / `.docx` / `.html` / `.txt`：纯 `.md` 目录继续走零解析直读快路径；含非 `.md` 文件时经生产 `ParserRegistry`（PDF 固定走原生文本层抽取 `ocr_mode="off"`，无需 OCR 依赖）输出归一化 LF Markdown，拒绝同目录同 stem 多格式冲突（`ValueError`），并产出跨环境确定性的 `corpus_hash`。
+
+## 后续修订（#270，2026-12-01）：Stage 7 接入统一渐进式阶段阶梯（Stage 0 ~ Stage 7）与 `Suite R` 对齐
+
+1. **统一 Stage 0 ~ Stage 7 阶梯**：在 `STAGE_SPECS` 与 `ALL_STAGES` 中新增 `stage7`（`Stage 7: 受控 Research 多跳补证`），采用 `structure 512/50`、`hybrid`、`rerank=True`、`fold_to_sections=True`、`expand_table_rows=True`，经独立 `research_fn` 注入位调用 `research_gate.research_retrieve(..., write_trace=False)` 并在进入 LLM 前复用 `ensure_query_has_content` 意图硬闸与 `#265` 上游致命账务/鉴权错熔断。
+2. **双口径与受控 Research 质量读数**：Stage 7 与 Stage 6 同口径在跨粒度区间重叠尺子上并行产出主阶梯 `@k=5` 与完整去重材料池 `@delivered` 排序指标，同时聚合输出 `research_metrics`（`citation_traceability_rate`、`answer_accepted_rate`、`absent_gap_honesty_rate`、`stop_reason_counts`、`avg_searches`、`avg_followup_rounds`、`avg_model_calls` 与真实调用/费用）；预算估算器按 `DEFAULT_RESEARCH_LIMITS` 上界（`max_total_searches`、`max_model_calls`）估算 Stage 7 成本，同步透传至 CLI、Celery 任务、管理台 API 与前端评测中心。
+3. **`Suite R` 对齐**：保留 `Suite R` 作为受控静态池（A 满池 / B 缺一块 / C 加干扰 / 缺口闸）下的单元回归套件，直接复用受控 Research v2 的 `DEFAULT_RESEARCH_LIMITS`、覆盖判定控制器与校准后引用块合成/缺口闸逻辑，消除双套判定实现漂移。
 

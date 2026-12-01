@@ -128,7 +128,7 @@ class _SchemaAwareLLM(LLMProvider):
         self,
         *,
         rewritten: str | None = None,
-        action: str = "rewrite",
+        action: str = "expand",
         intent: str = "search",
         reason: str | None = None,
         error: Exception | None = None,
@@ -368,10 +368,155 @@ def test_hybrid_mode_feeds_both_channels_the_same_pair(
     # 实际检索用句也留档——没有它，「这题为什么变差」无法归因。
     optimization = _retrieval_metadata(body)["query_optimization"]
     assert optimization["rewrite_applied"] is True
-    assert optimization["action"] == "rewrite"
+    assert optimization["action"] == "expand"
     assert optimization["effective_query"] == "退款的处理流程"
     assert optimization["recall_queries"] == ["退钱怎么弄", "退款的处理流程"]
     assert optimization["rerank_queries"] == ["退钱怎么弄", "退款的处理流程"]
+
+
+def test_denoise_isolates_poisoned_raw_query_from_recall_and_rerank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`action="denoise"` 彻底隔离含否定/噪音的有毒原句，仅以去噪改写句执行两路召回与单次重排。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_ENABLED", True)
+    monkeypatch.setattr(settings, "RERANK_BASE_URL", "https://rerank.example/v1")
+    monkeypatch.setattr(settings, "RERANK_API_KEY", "test-rerank-key")
+
+    raw_q = "不要看旧版休假制度，也不是病假规定，查一下新版年假结转天数上限"
+    denoised_q = "新版年假结转天数上限规则"
+    llm = _SchemaAwareLLM(action="denoise", rewritten=denoised_q)
+    # 若有毒原句渗入双路重排，c_distractor 会拿到 0.99 压过正确答案 c_target(0.92)。
+    rerank = _DualStubRerank(
+        scores_by_query={
+            raw_q: {"c_distractor": 0.99, "c_target": 0.05},
+            denoised_q: {"c_target": 0.92, "c_distractor": 0.12},
+        }
+    )
+    keyword = _RecordingKeyword([_keyword_row("c_distractor"), _keyword_row("c_target")])
+
+    with _offline_client(
+        monkeypatch,
+        llm=llm,
+        keyword=keyword,
+        vector_rows=[_vector_row("c_distractor"), _vector_row("c_target")],
+        rerank_provider=rerank,
+    ) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, query=raw_q, top_k=2, include_parent=False)
+
+    assert body["code"] == 0
+    # 顶层仍回显调用方原始提问
+    assert body["data"]["query"] == raw_q
+    # 两路召回均只收去噪句，绝不向向量或关键词传入有毒原句
+    assert fake["embedding"].queries == [denoised_q]
+    assert fake["keyword"].queries == [denoised_q]
+    # 重排仅用去噪句跑单次，彻底避免有毒原句把干扰文档顶进第 1 名
+    assert [call["query"] for call in rerank.calls] == [denoised_q]
+    chunks = body["data"]["retrieved_chunks"]
+    assert [c["chunk_id"] for c in chunks] == ["c_target", "c_distractor"]
+    assert [c["score"] for c in chunks] == [pytest.approx(0.92), pytest.approx(0.12)]
+
+    meta = _retrieval_metadata(body)
+    assert meta["degraded"] is False
+    assert meta["rerank"]["applied"] is True
+    assert meta["rerank"]["calls"] == 1
+    assert meta["query_optimization"] == {
+        "rewrite_applied": True,
+        "action": "denoise",
+        "effective_query": denoised_q,
+        "recall_queries": [denoised_q],
+        "rerank_queries": [denoised_q],
+    }
+
+
+@pytest.mark.parametrize("mode", ["vector", "bm25"])
+def test_denoise_single_modes_use_denoised_query_only(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """单模式（vector / bm25）在 `denoise` 下同样仅发送去噪改写句，不发送有毒原句。"""
+
+    monkeypatch.setattr(settings, "QUERY_REWRITE_ENABLED", True)
+
+    raw_q = "别看旧流程，只查新报销审批节点"
+    denoised_q = "新版报销审批节点"
+    llm = _SchemaAwareLLM(action="denoise", rewritten=denoised_q)
+
+    with _offline_client(monkeypatch, llm=llm) as fake:
+        body = _post(fake["client"], path=REWRITE_PATH, query=raw_q, mode=mode)
+
+    assert body["code"] == 0
+    if mode == "vector":
+        assert fake["embedding"].queries == [denoised_q]
+        assert fake["keyword"].queries == []
+    else:
+        assert fake["keyword"].queries == [denoised_q]
+        assert fake["embedding"].queries == []
+    assert _retrieval_metadata(body)["query_optimization"]["action"] == "denoise"
+
+
+@pytest.mark.asyncio
+async def test_retrieve_rewrite_denoise_passes_denoised_primary_rerank_query_to_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`retrieve(..., query_variant="rewrite")` 在 `denoise` 动作下传给内核的 `rerank_query` 也是去噪句。"""
+
+    from app.services.retrieval.kernel import KernelOutcome
+    from app.services.retrieval_options import RetrievalOptions
+
+    service = importlib.import_module("app.services.rag_service")
+    kb_repo = importlib.import_module("app.repositories.knowledge_base_repository")
+
+    raw_q = "不要看旧版规则，只查新版年假结转上限"
+    denoised_q = "新版年假结转上限"
+    llm = _SchemaAwareLLM(action="denoise", rewritten=denoised_q)
+
+    async def _llm_factory(_role: str = "default") -> LLMProvider:
+        return llm
+
+    async def _kb_for_tenant(_db: Any, kb_id: str, *, tenant_id: str) -> Any:
+        return SimpleNamespace(
+            id=kb_id, tenant_id=tenant_id, settings={}, name="制度库", description=""
+        )
+
+    captured: dict[str, Any] = {}
+
+    async def _fake_kernel(_db: Any, **kwargs: Any) -> KernelOutcome:
+        captured.update(kwargs)
+        return KernelOutcome(chunks=[], degraded_reason=None, rerank={"applied": True, "calls": 1})
+
+    monkeypatch.setattr("app.providers.llm.get_llm_provider", _llm_factory)
+    monkeypatch.setattr(kb_repo, "get_by_id_for_tenant", _kb_for_tenant)
+    monkeypatch.setattr(service, "retrieve_kernel", _fake_kernel)
+
+    resp = await service.retrieve(
+        AsyncSessionAdapter(_FakeDb()),
+        tenant_id=TENANT_ID,
+        kb_ids=[KB_A],
+        query=raw_q,
+        options=RetrievalOptions(
+            mode="hybrid",
+            top_k=5,
+            fold_to_sections=False,
+            expand_table_rows=False,
+            max_unit_chars=2000,
+            rerank=True,
+        ),
+        query_variant="rewrite",
+        write_trace=False,
+    )
+
+    assert captured["recall_queries"] == (denoised_q,)
+    assert captured["rerank_queries"] == (denoised_q,)
+    assert captured["rerank_query"] == denoised_q
+    assert resp["metadata"]["retrieval"]["query_optimization"] == {
+        "rewrite_applied": True,
+        "action": "denoise",
+        "effective_query": denoised_q,
+        "recall_queries": [denoised_q],
+        "rerank_queries": [denoised_q],
+    }
 
 
 @pytest.mark.parametrize(
@@ -763,18 +908,20 @@ class _MemoryQuotaStore:
     [
         (RETRIEVE_PATH, "keep", "退钱怎么弄", True, "none", 1),
         (REWRITE_PATH, "keep", "退钱怎么弄", True, "none", 1),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "none", 2),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "single", 1),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", False, "none", 0),
-        (REWRITE_PATH, "rewrite", "退款的处理流程", True, "all", 0),
+        (REWRITE_PATH, "denoise", "退款的处理流程", True, "none", 1),
+        (REWRITE_PATH, "expand", "退款的处理流程", True, "none", 2),
+        (REWRITE_PATH, "expand", "退款的处理流程", True, "single", 1),
+        (REWRITE_PATH, "expand", "退款的处理流程", False, "none", 0),
+        (REWRITE_PATH, "expand", "退款的处理流程", True, "all", 0),
     ],
     ids=[
         "retrieve_single_rerank_1",
         "rewrite_keep_single_rerank_1",
-        "rewrite_dual_rerank_2",
-        "rewrite_dual_rerank_single_branch_failed_1",
+        "rewrite_denoise_single_rerank_1",
+        "rewrite_expand_dual_rerank_2",
+        "rewrite_expand_dual_rerank_single_branch_failed_1",
         "rewrite_rerank_disabled_0",
-        "rewrite_dual_rerank_all_failed_0",
+        "rewrite_expand_dual_rerank_all_failed_0",
     ],
 )
 def test_rerank_quota_and_usage_event_meter_rr_match_actual_calls(

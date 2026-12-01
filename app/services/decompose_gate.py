@@ -24,7 +24,7 @@ import asyncio
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,7 +41,7 @@ from app.services.query.decompose import (
     LLMFactory,
     plan_decompose,
 )
-from app.services.research_gate import build_kernel_search
+from app.services.research_gate import build_kernel_search, wrap_locked_session
 from app.services.retrieval_options import RetrievalOptions, tenant_policy_echo
 from app.services.retrieval_trace import (
     delivered_generations,
@@ -58,49 +58,6 @@ from app.services.usage_meter import current_key_id, current_meter_counts
 from app.utils.id_generator import new_retrieval_log_id
 
 logger = structlog.get_logger(__name__)
-
-
-class _LockedAsyncSession:
-    """串行化共享 ``AsyncSession`` 的并发读调用，避免 ``asyncio.gather`` 触发连接竞争。
-
-    仅锁住 ``execute`` / ``scalar`` / ``scalars`` / ``get`` 四个异步数据库读方法，
-    让 Embedding、Elasticsearch 与 Rerank 网络 I/O 完全在锁外并行执行，同时保留调用方
-    原有事务与测试替身会话的兼容性。
-
-    当底层会话处于真实事务且支持 ``begin_nested()``（PostgreSQL SAVEPOINT）时，每次受保护的
-    数据库调用包裹在独立 savepoint 内，防止单条子查询的 SQL 错误将共享事务置入中止态
-    （``InFailedSQLTransactionError``）而污染同批兄弟子查询。
-    """
-
-    def __init__(self, session: AsyncSession, lock: asyncio.Lock) -> None:
-        self._session = session
-        self._lock = lock
-
-    def _supports_savepoint(self) -> bool:
-        return callable(getattr(self._session, "begin_nested", None))
-
-    async def _run_guarded(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
-        async with self._lock:
-            method = getattr(self._session, method_name)
-            if self._supports_savepoint():
-                async with self._session.begin_nested():
-                    return await method(*args, **kwargs)
-            return await method(*args, **kwargs)
-
-    async def execute(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("execute", *args, **kwargs)
-
-    async def scalar(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("scalar", *args, **kwargs)
-
-    async def scalars(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("scalars", *args, **kwargs)
-
-    async def get(self, *args: Any, **kwargs: Any) -> Any:
-        return await self._run_guarded("get", *args, **kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._session, name)
 
 
 async def decompose_retrieve(
@@ -130,9 +87,7 @@ async def decompose_retrieve(
 
     visible_kbs = [await ensure_visible(db, tenant_id=tenant_id, kb_id=kb_id) for kb_id in kb_ids]
     resolved_kb_context = (
-        kb_context.strip() or None
-        if kb_context is not None
-        else format_kb_context(visible_kbs)
+        kb_context.strip() or None if kb_context is not None else format_kb_context(visible_kbs)
     )
 
     # ① 独立极简分解规划（与 ResearchPlan 彻底解耦）。
@@ -157,6 +112,7 @@ async def decompose_retrieve(
     # ② 内核执行：direct 单次直查（top_k=options.top_k）vs decompose N 路并行（top_k=decompose_per_sub_top_k）。
     sub_results: list[dict[str, Any]] = []
     executed_queries: list[str]
+    fatal_upstream_errors: list[dict[str, Any]] = []
 
     if action == ACTION_DIRECT:
         executed_queries = [query]
@@ -166,11 +122,7 @@ async def decompose_retrieve(
         )
         # 双句并发向量召回会同时执行两条 PG 读查询，借同一会话锁消除连接竞争，
         # 同时保持 Embedding / ES / 双路重排全程并发。
-        direct_db = (
-            cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
-            if direct_queries is not None
-            else db
-        )
+        direct_db = wrap_locked_session(db) if direct_queries is not None else db
         search = build_kernel_search(
             direct_db,
             tenant_id=tenant_id,
@@ -178,6 +130,7 @@ async def decompose_retrieve(
             options=options,
             on_degraded=sub_degraded.append,
             on_rerank=_count_rerank,
+            on_fatal_upstream=fatal_upstream_errors.append,
             stage_timer=timer,
             recall_queries=direct_queries,
             rerank_queries=direct_queries,
@@ -201,10 +154,13 @@ async def decompose_retrieve(
         internal_sub_top_k = max(per_sub_display_k, options.top_k)
         sub_options = replace(options, top_k=internal_sub_top_k)
         # 共享异步会话加锁：仅串行化 PG 读查询，Embedding / ES / Rerank 全程并发。
-        locked_db = cast(AsyncSession, _LockedAsyncSession(db, asyncio.Lock()))
+        locked_db = wrap_locked_session(db)
 
-        async def _run_sub_query(sub_query: str) -> tuple[str, list[dict[str, Any]], str | None]:
+        async def _run_sub_query(
+            sub_query: str,
+        ) -> tuple[str, list[dict[str, Any]], str | None, dict[str, Any] | None]:
             local_degraded: list[str] = []
+            local_fatal: list[dict[str, Any]] = []
             sub_search = build_kernel_search(
                 locked_db,
                 tenant_id=tenant_id,
@@ -212,18 +168,26 @@ async def decompose_retrieve(
                 options=sub_options,
                 on_degraded=local_degraded.append,
                 on_rerank=_count_rerank,
+                on_fatal_upstream=local_fatal.append,
                 stage_timer=timer,
             )
             sub_rows = [dict(row) for row in await sub_search(sub_query)]
-            return sub_query, sub_rows, (local_degraded[0] if local_degraded else None)
+            return (
+                sub_query,
+                sub_rows,
+                (local_degraded[0] if local_degraded else None),
+                (local_fatal[0] if local_fatal else None),
+            )
 
-        sub_outcomes: list[tuple[str, list[dict[str, Any]], str | None]] = list(
-            await asyncio.gather(*(_run_sub_query(sq) for sq in executed_queries))
+        sub_outcomes: list[tuple[str, list[dict[str, Any]], str | None, dict[str, Any] | None]] = (
+            list(await asyncio.gather(*(_run_sub_query(sq) for sq in executed_queries)))
         )
 
         rows_for_merge: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
         backfill_for_merge: list[tuple[str, Sequence[Mapping[str, Any]]]] = []
-        for sub_query, sub_rows, sub_reason in sub_outcomes:
+        for sub_query, sub_rows, sub_reason, sub_fatal in sub_outcomes:
+            if sub_fatal is not None:
+                fatal_upstream_errors.append(sub_fatal)
             primary_rows = sub_rows[:per_sub_display_k]
             overflow_rows = sub_rows[per_sub_display_k:]
             sub_results.append(
@@ -274,6 +238,8 @@ async def decompose_retrieve(
         },
         "decomposition": decomposition_meta,
     }
+    if fatal_upstream_errors:
+        retrieval_meta["fatal_upstream_error"] = fatal_upstream_errors[0]
 
     # ③ 观测与归属索引：仅在 write_trace=True 时写入（离线评测传 write_trace=False）。
     if write_trace:

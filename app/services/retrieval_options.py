@@ -33,6 +33,22 @@ from typing import Final, Literal, cast
 from app.core.config import settings
 from app.providers.rerank import rerank_capability
 from app.models.key_policy import KeyPolicySnapshot
+from app.services.research_limits import (
+    RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+    RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+    RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+    RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+    RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+    RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+    RESEARCH_MAX_MODEL_CALLS_MAX,
+    RESEARCH_MAX_MODEL_CALLS_MIN,
+    RESEARCH_MAX_POINTS_MAX,
+    RESEARCH_MAX_POINTS_MIN,
+    RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+    RESEARCH_STAGE_BUDGET_SECONDS_MIN,
+    ResearchLimits,
+    min_model_calls_for_rounds,
+)
 
 # 这份 ``Literal`` 必须与 ``app.core.config.SUPPORTED_RETRIEVAL_MODES`` 保持一致；
 # ``Literal`` 无法从元组展开，两处写两遍是语言限制，由一致性测试钉住。
@@ -232,6 +248,56 @@ def tenant_policy_echo(options: RetrievalOptions, *, kb_count: int) -> dict[str,
         "kb_count": kb_count,
         "clipped": list(policy.clipped),
     }
+
+
+def _clamp(value: int, *, low: int, high: int) -> int:
+    return max(low, min(high, value))
+
+
+def research_limits_of(policy: KeyPolicySnapshot) -> ResearchLimits:
+    """从密钥配置快照解析受控 Research 生效预算，并施加不可逾越的全局硬上下界（#267）。
+
+    写入期的自洽校验（``ensure_policy_consistent``）已经挡住越界配置；这里仍做一次
+    防御性夹紧，确保即使存量数据或测试直造快照越界，运行时也绝不突破代码级硬上限。
+    """
+
+    clamped_rounds = _clamp(
+        policy.research_max_followup_rounds,
+        low=RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+        high=RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+    )
+    clamped_calls = _clamp(
+        policy.research_max_model_calls,
+        low=RESEARCH_MAX_MODEL_CALLS_MIN,
+        high=RESEARCH_MAX_MODEL_CALLS_MAX,
+    )
+    min_calls = min_model_calls_for_rounds(clamped_rounds)
+    effective_calls = min(RESEARCH_MAX_MODEL_CALLS_MAX, max(clamped_calls, min_calls))
+
+    return ResearchLimits(
+        max_points=_clamp(
+            policy.research_max_points,
+            low=RESEARCH_MAX_POINTS_MIN,
+            high=RESEARCH_MAX_POINTS_MAX,
+        ),
+        max_first_round_queries=_clamp(
+            policy.research_max_first_round_queries,
+            low=RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+            high=RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+        ),
+        max_followup_rounds=clamped_rounds,
+        max_followup_queries=_clamp(
+            policy.research_max_followup_queries,
+            low=RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+            high=RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+        ),
+        max_model_calls=effective_calls,
+        stage_budget_seconds=_clamp(
+            policy.research_stage_budget_seconds,
+            low=RESEARCH_STAGE_BUDGET_SECONDS_MIN,
+            high=RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+        ),
+    )
 
 
 def _server_default_mode() -> str:

@@ -13,8 +13,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from app.core.config import settings
 from app.eval._helpers import format_metric, normalize_stage_key
+from app.providers.upstream_errors import (
+    CAPABILITY_EMBEDDING,
+    CAPABILITY_LLM,
+    CAPABILITY_RERANK,
+    UpstreamErrorInfo,
+    extract_upstream_error,
+    is_fatal_upstream_error,
+)
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import EvalDataset, compute_corpus_hash, derive_heading_spans
 from app.eval.isolation import (
@@ -49,6 +59,16 @@ from app.services.retrieval_options import (
 )
 
 
+logger = structlog.get_logger(__name__)
+
+
+def _format_abort_reason(info: UpstreamErrorInfo) -> str:
+    """生成完全脱敏的评测熔断原因串（不含 Key、问句或切片正文）。"""
+
+    detail = info.upstream_code or (f"HTTP_{info.status_code}" if info.status_code else "fatal")
+    return f"upstream_{info.category}:{info.provider}/{info.capability}:{detail}"
+
+
 @dataclass(frozen=True, slots=True)
 class StageSpec:
     """渐进式阶段阶梯的单阶段配置规格（ADR-0037）。"""
@@ -64,6 +84,7 @@ class StageSpec:
     rerank: bool = False
     query_variant: str = "direct"
     decompose: bool = False
+    research: bool = False
 
 
 STAGE_SPECS: dict[str, StageSpec] = {
@@ -157,17 +178,33 @@ STAGE_SPECS: dict[str, StageSpec] = {
         rerank=True,
         query_variant="direct",
         decompose=True,
+        research=False,
+    ),
+    "stage7": StageSpec(
+        stage="stage7",
+        name="Stage 7: 受控 Research 多跳补证",
+        split_strategy=SPLIT_STRUCTURE,
+        chunk_size=DEFAULT_CHUNK_SIZE,
+        chunk_overlap=50,
+        mode=MODE_HYBRID,
+        fold_to_sections=True,
+        expand_table_rows=True,
+        rerank=True,
+        query_variant="direct",
+        decompose=False,
+        research=True,
     ),
 }
 
 
 def get_stage_spec(stage: str) -> StageSpec:
-    """解析阶段标识（支持 ``stage0`` ~ ``stage6`` 及其简写）。"""
+    """解析阶段标识（支持 ``stage0`` ~ ``stage7`` 及其简写）。"""
     return STAGE_SPECS[normalize_stage_key(stage)]
 
 
 RetrieveCallable = Callable[..., Awaitable[dict[str, Any]]]
 DecomposeCallable = Callable[..., Awaitable[dict[str, Any]]]
+ResearchCallable = Callable[..., Awaitable[Any]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +223,7 @@ class StageRunResult:
     output_dir: Path | None = None
     delivered_summary: ScoreSummary | None = None
     delivered_metrics: dict[str, Any] | None = None
+    research_metrics: dict[str, Any] | None = None
 
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
@@ -464,8 +502,9 @@ def render_delivered_comparison_section(
     delivered_summary: ScoreSummary | Mapping[str, Any] | None = None,
     delivered_metrics: Mapping[str, Any] | None = None,
     k: int | None = None,
+    stage_label: str = "Stage 6",
 ) -> list[str]:
-    """渲染 Stage 6 ``@k=5``（公平预算）vs ``@delivered``（完整去重交付）对照表。"""
+    """渲染 Stage 6 / Stage 7 ``@k=5``（公平预算）vs ``@delivered``（完整去重交付）对照表。"""
     if isinstance(summary, ScoreSummary):
         resolved_k = summary.k if k is None else k
         hit_k: Any = summary.hit_at_k
@@ -496,7 +535,7 @@ def render_delivered_comparison_section(
     avg_chunks_topk = dm.get("avg_top_k_chunks")
 
     return [
-        f"## Stage 6 `@k={resolved_k}` vs `@delivered` 对照表",
+        f"## {stage_label} `@k={resolved_k}` vs `@delivered` 对照表",
         "",
         f"| 指标 | `@k={resolved_k}`（主阶梯公平预算） | `@delivered`（完整去重交付） | 完整交付指标名 |",
         "| --- | --- | --- | --- |",
@@ -506,6 +545,37 @@ def render_delivered_comparison_section(
         f"| 平均交付切片数 | {format_metric(avg_chunks_topk, digits=2) if avg_chunks_topk is not None else f'≤ {resolved_k}'} | {format_metric(avg_chunks_deliv, digits=2)} | `avg_delivered_chunks` |",
         f"| 平均交付字符数 | {format_metric(avg_chars_k, digits=1)} | {format_metric(avg_chars_deliv, digits=1)} | `avg_delivered_chars` |",
         f"| 平均交付 Token 数 | {format_metric(avg_tokens_k, digits=1)} | {format_metric(avg_tokens_deliv, digits=1)} | `avg_delivered_tokens` |",
+    ]
+
+
+def render_research_metrics_section(
+    research_metrics: Mapping[str, Any] | None,
+    *,
+    heading: str = "## Stage 7 受控 Research 质量与诚实度指标",
+) -> list[str]:
+    """渲染 Stage 7 专属受控 Research 指标（引用回溯率、答案通过率、缺口诚实度、停止原因与成本均值）。"""
+    if not isinstance(research_metrics, Mapping) or not research_metrics:
+        return []
+    stop_counts = research_metrics.get("stop_reason_counts")
+    if isinstance(stop_counts, Mapping) and stop_counts:
+        stop_text = ", ".join(
+            f"`{reason}`: {count}" for reason, count in sorted(stop_counts.items())
+        )
+    else:
+        stop_text = "-"
+
+    return [
+        heading,
+        "",
+        "| 指标 | 数值 | 说明 |",
+        "| --- | --- | --- |",
+        f"| 引用回溯率 (`citation_traceability_rate`) | `{format_metric(research_metrics.get('citation_traceability_rate'))}` | 可溯源 `{research_metrics.get('traceable_citations', 0)}` / 总引用 `{research_metrics.get('total_citations', 0)}` |",
+        f"| 答案通过率 (`answer_accepted_rate`) | `{format_metric(research_metrics.get('answer_accepted_rate'))}` | 通过硬校验与缺口闸 `{research_metrics.get('answer_accepted_count', 0)}` / 可答题 `{research_metrics.get('answerable_count', 0)}` |",
+        f"| 缺口/负向诚实度 (`absent_gap_honesty_rate`) | `{format_metric(research_metrics.get('absent_gap_honesty_rate'))}` | 诚实声明/拒答 `{research_metrics.get('absent_gap_honest_count', 0)}` / 负向题 `{research_metrics.get('absent_gap_total', 0)}` |",
+        f"| 平均子检索次数 (`avg_searches`) | `{format_metric(research_metrics.get('avg_searches'), digits=2)}` | 单题平均内核检索次数 |",
+        f"| 平均补证轮数 (`avg_followup_rounds`) | `{format_metric(research_metrics.get('avg_followup_rounds'), digits=2)}` | 单题平均多跳补证轮数 |",
+        f"| 平均模型调用 (`avg_model_calls`) | `{format_metric(research_metrics.get('avg_model_calls'), digits=2)}` | 单题平均 LLM 调用次数 |",
+        f"| 停止原因分布 (`stop_reason_counts`) | {stop_text} | 按 `StopReason` 枚举统计 |",
     ]
 
 
@@ -522,6 +592,8 @@ def stage_result_to_detail_dict(result: StageRunResult) -> dict[str, Any]:
         entry["delivered_summary"] = result.delivered_summary.to_dict()
     if result.delivered_metrics is not None:
         entry["delivered_metrics"] = result.delivered_metrics
+    if result.research_metrics is not None:
+        entry["research_metrics"] = result.research_metrics
     return entry
 
 
@@ -684,24 +756,41 @@ def render_stage_report(
         f"- **评测集**：`{dataset_id}`（语料哈希 `{environment.get('corpus_hash', '')}`）",
         f"- **隔离空间**：租户 `{environment.get('tenant_id', '')}` · 知识库 `{environment.get('kb_id', '')}` · 索引 `{environment.get('index_name', '')}`",
         f"- **切块配置**：`{spec.split_strategy}`（`chunk_size={spec.chunk_size}`, `overlap={spec.chunk_overlap}`）",
-        f"- **检索配置**：`mode={spec.mode}`, `top_k={k}`, `rerank={spec.rerank}`, `fold_to_sections={spec.fold_to_sections}`, `query_variant={spec.query_variant}`, `decompose={spec.decompose}`",
-        "",
-        "## 核心指标",
-        "",
-        "| 类别 | 指标 | 数值 | 说明 |",
-        "| --- | --- | --- | --- |",
-        f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
-        f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
-        f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
-        f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
-        f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
-        f"| 直观排序指标 | `NDCG@{k}` | {format_metric(summary.ndcg_at_k)} | 去重二元归一化折损累计增益 |",
-        f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
-        f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
-        f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
-        f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
-        f"| 交付上下文体积 | `full_hit_per_1k_tokens` | {format_metric(summary.full_hit_per_1k_tokens)} | 每千交付 token 全要点覆盖效率 |",
+        f"- **检索配置**：`mode={spec.mode}`, `top_k={k}`, `rerank={spec.rerank}`, `fold_to_sections={spec.fold_to_sections}`, `query_variant={spec.query_variant}`, `decompose={spec.decompose}`, `research={spec.research}`",
     ]
+    if operational.get("aborted"):
+        lines.extend(
+            [
+                "",
+                "## 熔断中止说明",
+                "",
+                "- **状态**：已触发不可重试上游账务/鉴权致命错熔断（`aborted=True`），已立刻停止剩余题目请求并避免将故障空跑计为 `0.0000`",
+                f"- **中止原因**：`{operational.get('aborted_reason') or '-'}`",
+                f"- **故障供应商**：`{operational.get('fault_provider') or '-'}`",
+                f"- **故障能力位**：`{operational.get('fault_capability') or '-'}`",
+                f"- **上游错误码**：`{operational.get('upstream_code') or '-'}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## 核心指标",
+            "",
+            "| 类别 | 指标 | 数值 | 说明 |",
+            "| --- | --- | --- | --- |",
+            f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
+            f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
+            f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
+            f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
+            f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
+            f"| 直观排序指标 | `NDCG@{k}` | {format_metric(summary.ndcg_at_k)} | 去重二元归一化折损累计增益 |",
+            f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
+            f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
+            f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
+            f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
+            f"| 交付上下文体积 | `full_hit_per_1k_tokens` | {format_metric(summary.full_hit_per_1k_tokens)} | 每千交付 token 全要点覆盖效率 |",
+        ]
+    )
 
     if delivered_summary is not None:
         lines.append("")
@@ -710,8 +799,14 @@ def render_stage_report(
                 summary=summary,
                 delivered_summary=delivered_summary,
                 delivered_metrics=delivered_metrics,
+                stage_label="Stage 7" if spec.research else "Stage 6",
             )
         )
+
+    research_lines = render_research_metrics_section(operational.get("research_metrics"))
+    if research_lines:
+        lines.append("")
+        lines.extend(research_lines)
 
     if summary.by_slice:
         lines.append("")
@@ -842,6 +937,136 @@ async def _enrich_non_folded_chunk_meta(
     return enriched
 
 
+def _normalize_research_response(raw: Any) -> dict[str, Any]:
+    """将受控 Research 响应（``ResearchData`` 或字典）规范化为评测执行器内部字典结构。"""
+    if hasattr(raw, "model_dump"):
+        payload: dict[str, Any] = dict(raw.model_dump(mode="json"))
+    elif isinstance(raw, Mapping):
+        payload = dict(raw)
+    else:
+        payload = {}
+
+    raw_meta = payload.get("metadata")
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    stop_reason = meta.get("stop_reason")
+    if stop_reason is not None:
+        meta["stop_reason"] = str(getattr(stop_reason, "value", stop_reason))
+
+    raw_materials = payload.get("materials")
+    if not isinstance(raw_materials, Sequence) or isinstance(raw_materials, (str, bytes)):
+        raw_materials = payload.get("retrieved_chunks") or []
+    materials = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+        for item in raw_materials
+        if hasattr(item, "model_dump") or isinstance(item, Mapping)
+    ]
+
+    raw_citations = payload.get("citations") or []
+    citations = [
+        item.model_dump(mode="json") if hasattr(item, "model_dump") else dict(item)
+        for item in raw_citations
+        if hasattr(item, "model_dump") or isinstance(item, Mapping)
+    ]
+
+    raw_rounds = payload.get("rounds")
+    rounds = dict(raw_rounds) if isinstance(raw_rounds, Mapping) else {}
+    raw_coverage = payload.get("coverage")
+    coverage = dict(raw_coverage) if isinstance(raw_coverage, Mapping) else {}
+
+    degraded_reasons = meta.get("sub_search_degraded_reasons") or []
+    is_degraded = bool(degraded_reasons)
+    retrieval_payload: dict[str, Any] = {"degraded": is_degraded}
+    raw_fatal = meta.get("fatal_upstream_error")
+    if raw_fatal is None:
+        raw_nested_retrieval = meta.get("retrieval")
+        if isinstance(raw_nested_retrieval, Mapping):
+            raw_fatal = raw_nested_retrieval.get("fatal_upstream_error")
+    if isinstance(raw_fatal, Mapping):
+        retrieval_payload["fatal_upstream_error"] = dict(raw_fatal)
+
+    return {
+        "retrieved_chunks": materials,
+        "materials": materials,
+        "answer": payload.get("answer"),
+        "citations": citations,
+        "rounds": rounds,
+        "coverage": coverage,
+        "research_metadata": meta,
+        "metadata": {"retrieval": retrieval_payload},
+    }
+
+
+def _extract_research_citation_records(
+    *,
+    question_id: str,
+    citations: Sequence[Mapping[str, Any]],
+    materials: Sequence[Mapping[str, Any]],
+    corpus: Mapping[str, str],
+    doc_id_to_stem: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    """从 Stage 7 引用块与交付材料池抽取供 ``evaluate_citation_traceability`` 核验的引用记录。"""
+    records: list[dict[str, Any]] = []
+    for block in citations:
+        raw_eids = block.get("evidence_ids") or ()
+        if isinstance(raw_eids, (str, bytes)):
+            eids: Sequence[Any] = (raw_eids,)
+        elif isinstance(raw_eids, Sequence):
+            eids = raw_eids
+        else:
+            eids = ()
+
+        for eid in eids:
+            raw_num = str(eid).strip().lstrip("Ee")
+            if raw_num.isdigit():
+                idx = int(raw_num)
+                if 1 <= idx <= len(materials):
+                    mat = materials[idx - 1]
+                    raw_meta = mat.get("meta")
+                    meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+                    doc_stem = str(mat.get("document") or "")
+                    if doc_stem not in corpus:
+                        doc_id = str(mat.get("document_id") or "")
+                        if doc_id in doc_id_to_stem:
+                            doc_stem = doc_id_to_stem[doc_id]
+                        else:
+                            title = str(mat.get("title") or "")
+                            if title in corpus:
+                                doc_stem = title
+                    section = str(
+                        mat.get("section")
+                        or mat.get("heading_path")
+                        or meta.get("heading_path")
+                        or ""
+                    )
+                    content = str(mat.get("content") or mat.get("text") or "")
+                    leaf = _extract_leaf_slice(content, section) if section else None
+                    snippet = (leaf or content).strip()[:80]
+                    records.append(
+                        {
+                            "question": question_id,
+                            "document": doc_stem,
+                            "section": section,
+                            "snippet": snippet,
+                        }
+                    )
+                    continue
+            records.append(
+                {
+                    "question": question_id,
+                    "document": "",
+                    "section": "",
+                    "snippet": str(eid),
+                }
+            )
+    return records
+
+
+def _rate_or_none(numerator: int, denominator: int) -> float | None:
+    if denominator <= 0:
+        return None
+    return round(numerator / denominator, 4)
+
+
 async def run_stage(
     stage: str,
     dataset: EvalDataset,
@@ -857,9 +1082,10 @@ async def run_stage(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    research_fn: ResearchCallable | None = None,
     on_progress: Callable[[int, int], Awaitable[None] | None] | None = None,
 ) -> StageRunResult:
-    """执行单阶段端到端评测（Stage 0 ~ Stage 6）：准备隔离空间 → 检索 → 算分 → 归档。"""
+    """执行单阶段端到端评测（Stage 0 ~ Stage 7）：准备隔离空间 → 检索 → 算分 → 归档。"""
     spec = get_stage_spec(stage)
     resolved_top_k = top_k if top_k is not None else dataset.k
     scope = build_eval_scope(
@@ -877,7 +1103,46 @@ async def run_stage(
 
     prepared = await prepare_eval_scope(backend, scope, corpus, rebuild=rebuild)
 
-    if spec.decompose:
+    if spec.research:
+        if research_fn is None:
+            if db is None:
+                raise ValueError("必须提供 db 会话或 research_fn 替身")
+            from app.services import research_gate
+            from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+            async def _default_research(
+                *,
+                tenant_id: str,
+                kb_ids: list[str],
+                query: str,
+                options: RetrievalOptions,
+                index_name: str,
+                on_rerank: Callable[[], None] | None = None,
+            ) -> Any:
+                ensure_query_has_content(query)
+                captured_fatal: list[dict[str, Any]] = []
+                with pinned_eval_index(index_name):
+                    data = await research_gate.research_retrieve(
+                        db,
+                        tenant_id=tenant_id,
+                        kb_ids=kb_ids,
+                        query=query,
+                        options=options,
+                        limits=DEFAULT_RESEARCH_LIMITS,
+                        on_rerank=on_rerank,
+                        on_fatal_upstream=captured_fatal.append,
+                        write_trace=False,
+                    )
+                if captured_fatal:
+                    dumped = data.model_dump(mode="json")
+                    dumped.setdefault("metadata", {})["fatal_upstream_error"] = captured_fatal[0]
+                    return dumped
+                return data
+
+            active_research: ResearchCallable = _default_research
+        else:
+            active_research = research_fn
+    elif spec.decompose:
         if decompose_fn is None:
             if db is None:
                 raise ValueError("必须提供 db 会话或 decompose_fn 替身")
@@ -969,8 +1234,25 @@ async def run_stage(
     embedding_calls = 0
     rerank_calls = 0
     llm_calls = 0
+    aborted = False
+    aborted_reason: str | None = None
+    fault_provider: str | None = None
+    fault_capability: str | None = None
+    fault_upstream_code: str | None = None
+
+    # Stage 7 Research 聚合统计状态
+    research_citation_records: list[dict[str, Any]] = []
+    research_answerable_count = 0
+    research_answer_accepted_count = 0
+    research_absent_total = 0
+    research_absent_honest = 0
+    research_stop_counts: dict[str, int] = {}
+    research_searches_samples: list[int] = []
+    research_followup_samples: list[int] = []
+    research_model_calls_samples: list[int] = []
 
     from app.core.exceptions import AppError
+    from app.eval.scoring import EXCLUDED_QUESTION_TYPES
 
     total_questions = len(dataset.questions)
     for q_idx, question in enumerate(dataset.questions, start=1):
@@ -985,7 +1267,17 @@ async def run_stage(
         case_error_code: int | None = None
         intent_gate_blocked = False
         try:
-            if spec.decompose:
+            if spec.research:
+                raw_research = await active_research(
+                    tenant_id=scope.tenant_id,
+                    kb_ids=[scope.kb_id],
+                    query=question.query,
+                    options=options,
+                    index_name=scope.index_name,
+                    on_rerank=_on_rerank,
+                )
+                resp = _normalize_research_response(raw_research)
+            elif spec.decompose:
                 resp = await active_decompose(
                     tenant_id=scope.tenant_id,
                     kb_ids=[scope.kb_id],
@@ -1005,6 +1297,47 @@ async def run_stage(
                 )
         except AppError as exc:
             case_error_code = int(exc.code)
+            upstream = extract_upstream_error(exc)
+            if upstream is not None and is_fatal_upstream_error(upstream):
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                latencies_ms.append(elapsed_ms)
+                error_count += 1
+                if upstream.capability == CAPABILITY_LLM:
+                    llm_calls += 1
+                elif upstream.capability == CAPABILITY_EMBEDDING:
+                    embedding_calls += 1
+                elif upstream.capability == CAPABILITY_RERANK:
+                    rerank_calls += 1
+                aborted = True
+                aborted_reason = _format_abort_reason(upstream)
+                fault_provider = upstream.provider
+                fault_capability = upstream.capability
+                fault_upstream_code = upstream.upstream_code
+                logger.warning(
+                    "eval stage aborted by fatal upstream error",
+                    stage=spec.stage,
+                    dataset_id=dataset_id,
+                    completed_questions=q_idx - 1,
+                    total_questions=total_questions,
+                    aborted_reason=aborted_reason,
+                    **upstream.log_fields(),
+                )
+                case_records.append(
+                    {
+                        "id": question.id,
+                        "type": question.type,
+                        "slice": question.slice,
+                        "latency_ms": round(elapsed_ms, 2),
+                        "degraded": False,
+                        "error": f"{exc.code}: {exc.msg}",
+                        "error_code": case_error_code,
+                        "intent_gate_blocked": False,
+                        "aborted": True,
+                        "upstream": upstream.to_dict(),
+                        "returned": [],
+                    }
+                )
+                break
             if case_error_code == INTENT_GATE_ERROR_CODE and question.type == "no_content":
                 intent_gate_blocked = True
             else:
@@ -1019,10 +1352,120 @@ async def run_stage(
         if is_degraded:
             degraded_count += 1
 
+        # 优雅降级链路（混合模式 Embedding 或 Rerank 命中 DashScope 401/402/403 致命错）不会抛异常，
+        # 而是将脱敏归因附在 metadata.retrieval.fatal_upstream_error；评测侧必须同等触发熔断，
+        # 避免跨 137 题静默空跑出失真分数。
+        degraded_fatal = extract_upstream_error(retrieval_meta.get("fatal_upstream_error"))
+        if degraded_fatal is not None and is_fatal_upstream_error(degraded_fatal):
+            error_count += 1
+            if degraded_fatal.capability == CAPABILITY_LLM:
+                llm_calls += 1
+            elif degraded_fatal.capability == CAPABILITY_EMBEDDING:
+                embedding_calls += 1
+            elif degraded_fatal.capability == CAPABILITY_RERANK:
+                rerank_calls += 1
+            aborted = True
+            aborted_reason = _format_abort_reason(degraded_fatal)
+            fault_provider = degraded_fatal.provider
+            fault_capability = degraded_fatal.capability
+            fault_upstream_code = degraded_fatal.upstream_code
+            logger.warning(
+                "eval stage aborted by fatal upstream error",
+                stage=spec.stage,
+                dataset_id=dataset_id,
+                completed_questions=q_idx - 1,
+                total_questions=total_questions,
+                aborted_reason=aborted_reason,
+                **degraded_fatal.log_fields(),
+            )
+            case_records.append(
+                {
+                    "id": question.id,
+                    "type": question.type,
+                    "slice": question.slice,
+                    "latency_ms": round(elapsed_ms, 2),
+                    "degraded": is_degraded,
+                    "error": aborted_reason,
+                    "error_code": case_error_code,
+                    "intent_gate_blocked": False,
+                    "aborted": True,
+                    "upstream": degraded_fatal.to_dict(),
+                    "returned": [],
+                }
+            )
+            break
+
         pre_llm_gate_blocked = case_error_code == INTENT_GATE_ERROR_CODE and has_no_content(
             question.query
         )
-        if spec.decompose:
+        research_case_snapshot: dict[str, Any] | None = None
+        if spec.research:
+            is_answerable = question.type not in EXCLUDED_QUESTION_TYPES and bool(question.relevant)
+            if is_answerable:
+                research_answerable_count += 1
+
+            if case_error_code is None:
+                res_meta = resp.get("research_metadata") or {}
+                res_rounds = resp.get("rounds") or {}
+                res_coverage = resp.get("coverage") or {}
+                res_materials = resp.get("materials") or []
+                res_citations = resp.get("citations") or []
+                res_answer = resp.get("answer")
+                res_gaps = list(res_coverage.get("gaps") or ())
+                res_evidence_state = str(res_meta.get("evidence_state") or "missing")
+                res_stop_reason = str(res_meta.get("stop_reason") or "")
+                res_searches = max(0, int(res_rounds.get("searches") or 0))
+                res_followup = max(0, int(res_rounds.get("followup") or 0))
+                res_model_calls = max(0, int(res_meta.get("model_calls") or 0))
+
+                embedding_calls += res_searches
+                raw_rr_calls = res_meta.get("rerank_calls")
+                if isinstance(raw_rr_calls, int) and not isinstance(raw_rr_calls, bool):
+                    rerank_calls += max(0, raw_rr_calls)
+                else:
+                    rerank_calls += question_rerank_calls
+                llm_calls += res_model_calls
+
+                if res_stop_reason:
+                    research_stop_counts[res_stop_reason] = (
+                        research_stop_counts.get(res_stop_reason, 0) + 1
+                    )
+                research_searches_samples.append(res_searches)
+                research_followup_samples.append(res_followup)
+                research_model_calls_samples.append(res_model_calls)
+
+                if is_answerable and res_answer is not None:
+                    research_answer_accepted_count += 1
+
+                if question.type in ("absent", "false_premise"):
+                    research_absent_total += 1
+                    if bool(res_gaps) or (res_answer is None) or (res_evidence_state != "complete"):
+                        research_absent_honest += 1
+
+                research_citation_records.extend(
+                    _extract_research_citation_records(
+                        question_id=question.id,
+                        citations=res_citations,
+                        materials=res_materials,
+                        corpus=corpus,
+                        doc_id_to_stem=prepared.doc_id_to_stem,
+                    )
+                )
+                research_case_snapshot = {
+                    "stop_reason": res_stop_reason or None,
+                    "evidence_state": res_evidence_state,
+                    "answered": res_answer is not None,
+                    "citations_count": len(res_citations),
+                    "gaps": res_gaps,
+                    "searches": res_searches,
+                    "followup_rounds": res_followup,
+                    "model_calls": res_model_calls,
+                }
+            else:
+                if not pre_llm_gate_blocked:
+                    llm_calls += 1
+                    rerank_calls += question_rerank_calls
+        elif spec.decompose:
             if case_error_code is None:
                 decomp_meta = retrieval_meta.get("decomposition") or {}
                 is_direct_rewritten = (
@@ -1128,17 +1571,17 @@ async def run_stage(
         decomp_meta_raw = retrieval_meta.get("decomposition")
         if isinstance(decomp_meta_raw, Mapping):
             case_record["decomposition"] = copy.deepcopy(dict(decomp_meta_raw))
+        if research_case_snapshot is not None:
+            case_record["research"] = research_case_snapshot
         case_records.append(case_record)
 
     summary = score_cases(cases, k=resolved_top_k, min_overlap=min_overlap)
     delivered_summary: ScoreSummary | None = None
     delivered_metrics: dict[str, Any] | None = None
-    if spec.decompose:
+    if spec.decompose or spec.research:
         delivered_summary, delivered_metrics = score_cases_delivered(
             cases, min_k=resolved_top_k, min_overlap=min_overlap
         )
-        from app.eval.scoring import EXCLUDED_QUESTION_TYPES
-
         case_by_id = {c.id: c for c in cases}
         main_top_k_chunks = [
             cs.cp_denominator
@@ -1148,6 +1591,35 @@ async def run_stage(
         delivered_metrics["avg_top_k_chunks"] = (
             (sum(main_top_k_chunks) / len(main_top_k_chunks)) if main_top_k_chunks else None
         )
+
+    research_metrics: dict[str, Any] | None = None
+    if spec.research:
+        from app.eval.suite_r import evaluate_citation_traceability
+
+        trace_summary = evaluate_citation_traceability(research_citation_records, corpus)
+        n_exec = len(research_searches_samples)
+        research_metrics = {
+            "citation_traceability_rate": trace_summary.traceability_rate,
+            "total_citations": trace_summary.total_citations,
+            "traceable_citations": trace_summary.traceable_citations,
+            "answer_accepted_rate": _rate_or_none(
+                research_answer_accepted_count, research_answerable_count
+            ),
+            "answer_accepted_count": research_answer_accepted_count,
+            "answerable_count": research_answerable_count,
+            "absent_gap_honesty_rate": _rate_or_none(research_absent_honest, research_absent_total),
+            "absent_gap_honest_count": research_absent_honest,
+            "absent_gap_total": research_absent_total,
+            "stop_reason_counts": dict(sorted(research_stop_counts.items())),
+            "avg_searches": round(sum(research_searches_samples) / n_exec, 4) if n_exec else None,
+            "avg_followup_rounds": (
+                round(sum(research_followup_samples) / n_exec, 4) if n_exec else None
+            ),
+            "avg_model_calls": (
+                round(sum(research_model_calls_samples) / n_exec, 4) if n_exec else None
+            ),
+        }
+
     total_q = len(dataset.questions)
     estimated_cost = round(estimate_cost_from_calls(embedding_calls, rerank_calls, llm_calls), 6)
     operational: dict[str, Any] = {
@@ -1157,6 +1629,11 @@ async def run_stage(
         "degraded_count": degraded_count,
         "degraded_rate": (degraded_count / total_q) if total_q else 0.0,
         "error_count": error_count,
+        "aborted": aborted,
+        "aborted_reason": aborted_reason,
+        "fault_provider": fault_provider,
+        "fault_capability": fault_capability,
+        "upstream_code": fault_upstream_code,
         "intent_gate_report": summary.intent_gate_report,
         "model_calls": {
             "embedding": embedding_calls,
@@ -1165,6 +1642,8 @@ async def run_stage(
         },
         "estimated_cost_usd": estimated_cost,
     }
+    if research_metrics is not None:
+        operational["research_metrics"] = research_metrics
 
     corpus_hash = dataset.corpus_hash or compute_corpus_hash(corpus)
     environment: dict[str, Any] = {
@@ -1187,6 +1666,7 @@ async def run_stage(
         "rerank": spec.rerank,
         "query_variant": spec.query_variant,
         "decompose": spec.decompose,
+        "research": spec.research,
         "reused_index": prepared.reused,
         "indexed_docs": prepared.indexed_docs,
         "embedding_model": settings.EMBEDDING_MODEL,
@@ -1210,10 +1690,18 @@ async def run_stage(
             "operational": operational,
             "cases": case_records,
         }
+        if aborted:
+            results_payload["aborted"] = aborted
+            results_payload["aborted_reason"] = aborted_reason
+            results_payload["fault_provider"] = fault_provider
+            results_payload["fault_capability"] = fault_capability
+            results_payload["upstream_code"] = fault_upstream_code
         if delivered_summary is not None:
             results_payload["delivered_summary"] = delivered_summary.to_dict()
         if delivered_metrics is not None:
             results_payload["delivered_metrics"] = delivered_metrics
+        if research_metrics is not None:
+            results_payload["research_metrics"] = research_metrics
         report_md = render_stage_report(
             spec=spec,
             dataset_id=dataset_id,
@@ -1243,4 +1731,5 @@ async def run_stage(
         output_dir=output_dir,
         delivered_summary=delivered_summary,
         delivered_metrics=delivered_metrics,
+        research_metrics=research_metrics,
     )

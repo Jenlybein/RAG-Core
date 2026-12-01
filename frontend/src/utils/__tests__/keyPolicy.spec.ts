@@ -9,6 +9,7 @@ import {
   llmCapabilitiesOpen,
   llmQuotaUnfunded,
   policyFormFrom,
+  researchParamsValid,
   toPolicyInput,
 } from '../keyPolicy'
 
@@ -42,6 +43,12 @@ const ORIGINAL: KeyPolicyData = {
   retrieval_rerank: false,
   decompose_max_sub_queries: 4,
   decompose_per_sub_top_k: 3,
+  research_max_points: 5,
+  research_max_first_round_queries: 4,
+  research_max_followup_rounds: 2,
+  research_max_followup_queries: 2,
+  research_max_model_calls: 5,
+  research_stage_budget_seconds: 90,
   include_parent: true,
   expand_table_rows: true,
   max_unit_chars: 2000,
@@ -69,6 +76,12 @@ describe('policyFormFrom', () => {
       retrieval_rerank: false,
       decompose_max_sub_queries: 4,
       decompose_per_sub_top_k: 3,
+      research_max_points: 5,
+      research_max_first_round_queries: 4,
+      research_max_followup_rounds: 2,
+      research_max_followup_queries: 2,
+      research_max_model_calls: 5,
+      research_stage_budget_seconds: 90,
       include_parent: true,
       expand_table_rows: true,
       max_unit_chars: 2000,
@@ -153,6 +166,18 @@ describe('buildPolicyPatch', () => {
     const form2 = { ...policyFormFrom(ORIGINAL), decompose_per_sub_top_k: 5 }
     expect(buildPolicyPatch(form2, ORIGINAL)).toEqual({ decompose_per_sub_top_k: 5 })
   })
+
+  it('受控 Research 预算参数各自独立比对，只发真改了的那几项', () => {
+    const form = {
+      ...policyFormFrom(ORIGINAL),
+      research_max_points: 6,
+      research_stage_budget_seconds: 120,
+    }
+    expect(buildPolicyPatch(form, ORIGINAL)).toEqual({
+      research_max_points: 6,
+      research_stage_budget_seconds: 120,
+    })
+  })
 })
 
 describe('toPolicyInput', () => {
@@ -180,6 +205,12 @@ describe('toPolicyInput', () => {
       retrieval_rerank: false,
       decompose_max_sub_queries: 4,
       decompose_per_sub_top_k: 3,
+      research_max_points: 5,
+      research_max_first_round_queries: 4,
+      research_max_followup_rounds: 2,
+      research_max_followup_queries: 2,
+      research_max_model_calls: 5,
+      research_stage_budget_seconds: 90,
       include_parent: true,
       expand_table_rows: true,
       max_unit_chars: 2000,
@@ -236,6 +267,12 @@ describe('llmQuotaUnfunded / fundLlmQuota（能力位开着、模型额度却是
     retrieval_rerank: false,
     decompose_max_sub_queries: 4,
     decompose_per_sub_top_k: 3,
+    research_max_points: 5,
+    research_max_first_round_queries: 4,
+    research_max_followup_rounds: 2,
+    research_max_followup_queries: 2,
+    research_max_model_calls: 5,
+    research_stage_budget_seconds: 90,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: 2000,
@@ -322,6 +359,12 @@ describe('decomposeParamsValid（与后端 2..6 / 1..5 整数边界对齐）', (
       retrieval_rerank: false,
       decompose_max_sub_queries: 0,
       decompose_per_sub_top_k: 99,
+      research_max_points: 5,
+      research_max_first_round_queries: 4,
+      research_max_followup_rounds: 2,
+      research_max_followup_queries: 2,
+      research_max_model_calls: 5,
+      research_stage_budget_seconds: 90,
       include_parent: true,
       expand_table_rows: true,
       max_unit_chars: 2000,
@@ -342,5 +385,105 @@ describe('decomposeParamsValid（与后端 2..6 / 1..5 整数边界对齐）', (
     expect(patch).toEqual({ retrieval_top_k: 5 })
     expect('decompose_max_sub_queries' in patch).toBe(false)
     expect('decompose_per_sub_top_k' in patch).toBe(false)
+  })
+})
+
+describe('researchParamsValid（与后端全局硬上下界与轮次调用自洽对齐，#267）', () => {
+  const defaults = {
+    research_max_points: 5,
+    research_max_first_round_queries: 4,
+    research_max_followup_rounds: 2,
+    research_max_followup_queries: 2,
+    research_max_model_calls: 5,
+    research_stage_budget_seconds: 90,
+  }
+
+  it('合法边界值返回 true', () => {
+    expect(researchParamsValid(defaults)).toBe(true)
+    expect(
+      researchParamsValid({
+        research_max_points: 1,
+        research_max_first_round_queries: 1,
+        research_max_followup_rounds: 0,
+        research_max_followup_queries: 1,
+        research_max_model_calls: 2,
+        research_stage_budget_seconds: 15,
+      }),
+    ).toBe(true)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 1,
+        research_max_model_calls: 4,
+      }),
+    ).toBe(true)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 3,
+        research_max_model_calls: 6,
+      }),
+    ).toBe(true)
+    expect(
+      researchParamsValid({
+        research_max_points: 6,
+        research_max_first_round_queries: 5,
+        research_max_followup_rounds: 3,
+        research_max_followup_queries: 4,
+        research_max_model_calls: 7,
+        research_stage_budget_seconds: 180,
+      }),
+    ).toBe(true)
+  })
+
+  it('越界、非整数或模型调用上限低于补证轮数所需最低次数时返回 false', () => {
+    expect(researchParamsValid({ ...defaults, research_max_points: 0 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_points: 7 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_first_round_queries: 6 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_followup_rounds: 4 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_followup_queries: 5 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_model_calls: 8 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_stage_budget_seconds: 14 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_stage_budget_seconds: 181 })).toBe(false)
+    expect(researchParamsValid({ ...defaults, research_max_points: 2.5 })).toBe(false)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 1,
+        research_max_model_calls: 3,
+      }),
+    ).toBe(false)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 2,
+        research_max_model_calls: 4,
+      }),
+    ).toBe(false)
+    expect(
+      researchParamsValid({
+        ...defaults,
+        research_max_followup_rounds: 3,
+        research_max_model_calls: 5,
+      }),
+    ).toBe(false)
+  })
+
+  it('未勾选 research_allowed 且隐藏参数非法时，toPolicyInput 回落默认值、buildPolicyPatch 跳过非法字段', () => {
+    const form: PolicyForm = {
+      ...policyFormFrom(ORIGINAL),
+      research_allowed: false,
+      research_max_points: 99,
+      research_max_model_calls: 1,
+      retrieval_top_k: 8,
+    }
+    const input = toPolicyInput(form)
+    expect(input.research_max_points).toBe(5)
+    expect(input.research_max_model_calls).toBe(5)
+
+    const patch = buildPolicyPatch(form, ORIGINAL)
+    expect(patch).toEqual({ retrieval_top_k: 8 })
+    expect('research_max_points' in patch).toBe(false)
+    expect('research_max_model_calls' in patch).toBe(false)
   })
 })

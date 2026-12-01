@@ -1,104 +1,230 @@
-"""受控 Research 的六条硬上限与六种停止原因（第 11 步票 #148；第 13 步收敛）。
+"""受控 Research 的全局硬上限、不可变预算对象与六种停止原因（票 #148 / #267）。
 
-这两样东西**写死在代码里**（父 spec #138 C 段：「硬上限（常量，不走环境变量）」），理由
-与已撤销的编排块那套池子配额一字不差：它们是**成本契约**，不是部署偏好。做成可调项之后，同一个
-``research_fixed`` 计划在两台机器上一次调用会烧掉不同数量的模型调用与子检索——调用方看到
-的计划名一样，账单与延迟却不一样，而这两件事都没有第二处可以归因。
+六项预算参数自 #267 起可在密钥配置（``KeyPolicy``）上按外部应用独立调节，但每一项
+都受限于本模块写死在代码里的全局合法区间 ``[MIN, MAX]``（不走环境变量，任何租户或
+密钥配置都无法把受控 Research 调成无界自由循环或失控账单）：
 
-六条上限各自管什么、为什么是那个数：
+| 预算项 | 最小值 | 默认值 | 全局硬上限 | 说明 |
+| --- | --- | --- | --- | --- |
+| ``max_points`` | 1 | 5 | 6 | 一次 Research 最多拆出的要点个数 |
+| ``max_first_round_queries`` | 1 | 4 | 5 | 首轮并行子检索条数上限 |
+| ``max_followup_rounds`` | 0 | 2 | 3 | 最多补证轮数（0 = 关闭补证） |
+| ``max_followup_queries`` | 1 | 2 | 4 | 每轮定向补证子检索条数上限 |
+| ``max_model_calls`` | 2 | 5 | 7 | 整次调用的模型调用次数上限（0 轮补证 ≥ 2；R ≥ 1 轮 ≥ ``R + 3``） |
+| ``stage_budget_seconds`` | 15 | 90 | 180 | 整次调用的阶段间时间预算（秒） |
 
-| 常量 | 值 | 管什么 | 为什么是这个数 |
-| --- | --- | --- | --- |
-| :data:`MAX_POINTS` | 5 | 一次 Research 能拆出几个要点 | 再多就不是「一个问题」，而是一份问卷；要点进判断提示词，越少越准 |
-| :data:`MAX_FIRST_ROUND_QUERIES` | 3 | 首轮并行子检索条数 | 一轮问答里真正互相独立的子问题很少超过 3 个；3 条也压住了首轮延迟 |
-| :data:`MAX_FOLLOWUP_QUERIES` | 2 | 补证轮的子检索条数 | 补证是「差一块」的定向补，2 条以上说明首轮规划本身没做对 |
-| :data:`MAX_FOLLOWUP_ROUNDS` | 1 | 补证跑几轮 | 一轮补不上就承认「材料不足」（ADR-0026 的 ``insufficient``），而不是无限追 |
-| :data:`MAX_MODEL_CALLS` | 4 | 整次调用的模型调用次数 | 规划 / 判断 / **复查** / 生成各一次。复查只在补证**真的捞到材料**时跑（把 ``unknown`` 落成结论），所以典型路径仍是 3 次 |
-| :data:`STAGE_BUDGET_SECONDS` | 90 | 整次调用的阶段预算 | 约 30 秒是典型值，90 秒是「明显不正常」的那条线 |
+**阶段预算是「阶段间检查」，不是硬超时**：它在进入新阶段之前判一次，绝不强制中断
+已经发出的单次外部请求（一次子检索、一次模型调用）。生成阶段单次调用的硬超时
+（:data:`FINALIZER_TIMEOUT_SECONDS`）是唯一例外。
 
-**阶段预算是「阶段间检查」，不是硬超时**：它在**进入新阶段之前**判一次，绝不强制中断
-已经发出的单次外部请求（一次子检索、一次模型调用）。理由很具体——强制中断要取消一个
-正在 ``await`` 的网络调用，而它已经付过钱、可能只差 200 毫秒就回来；把它丢掉换一条
-``timeout`` 记录，等于花钱买一次失败。真正需要防的是「一个阶段接一个阶段地磨下去」，
-那只需要在阶段边界上看一眼表。
-
-**「每个要点一条查询」是计划层面的要求，执行仍按上限截断**（票 #164）：要点最多 5 个
-（:data:`MAX_POINTS`），而首轮只执行 3 条（:data:`MAX_FIRST_ROUND_QUERIES`）＋补证最多 2 条
-＝ 5 次检索，落在 ADR-0029 预算闸的 ≤6 次里。ADR-0029 流水线那句「每个 Pi 一条检索查询」
-与「≤6 次检索」在 5 个要点时**无法同时满足**（5 + 3 = 8），这里取后者：成本闸不动，而计划
-层面仍然要求一一对应——一个要点连查询都没有，「它到底是材料里没有还是我们没查」就永远说不
-清（见 ``app.services.research._require_every_point_queried``）。
-
-**生成阶段是唯一的例外，而且只对「最后一次调用」例外**（票 #149）：它是状态机的最后一步，
-后面没有下一个阶段能替它收尾——一次挂住的生成调用会把整个请求挂到自己超时为止。所以那里
-有一个**单次调用的硬超时**（:data:`FINALIZER_TIMEOUT_SECONDS`）。第 13 步起超时与其它模型
-阶段失败一样，整单 50003（客户重试），不再有「换模型兜底」的第五次调用。
-
-六种停止原因（:class:`StopReason`）是**响应与日志共用的同一套词**：调用方拿它做统计与
-告警，运维拿它做排障，两边读的必须是同一份枚举——各写一份字符串的下场是某一天
-「``timeout``」与「``budget_exhausted``」在某处被拼成了第三种写法，而没有任何测试会红。
+兼容说明：模块级常量 :data:`MAX_POINTS` / :data:`MAX_FIRST_ROUND_QUERIES` /
+:data:`MAX_FOLLOWUP_QUERIES` / :data:`MAX_FOLLOWUP_ROUNDS` / :data:`MAX_MODEL_CALLS` /
+:data:`STAGE_BUDGET_SECONDS` 继续保留供既有 v1 状态机与历史评测脚本兼容读取；
+运行时受控 Research 消费不可变值对象 :class:`ResearchLimits`。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
-from typing import Final
+from typing import Any, Final
 
 #: 响应里的计划名（父 spec：「元数据含计划名 ``research_fixed``」）。
-#:
-#: 名字是**契约的一部分**：它说的是「这一次用的是固定流水线、不是自由循环」，将来若有第二条
-#: 规划策略（例如按要点数量自适应补证），它是调用方唯一能区分两者的字段。
 PLAN_NAME: Final[str] = "research_fixed"
+
+# ───────────────────────────────────────────── 密钥配置级全局硬上下界与默认值（#267）
+
+RESEARCH_MAX_POINTS_MIN: Final[int] = 1
+RESEARCH_MAX_POINTS_DEFAULT: Final[int] = 5
+RESEARCH_MAX_POINTS_MAX: Final[int] = 6
+
+RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN: Final[int] = 1
+RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT: Final[int] = 4
+RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX: Final[int] = 5
+
+RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN: Final[int] = 0
+RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT: Final[int] = 2
+RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX: Final[int] = 3
+
+RESEARCH_MAX_FOLLOWUP_QUERIES_MIN: Final[int] = 1
+RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT: Final[int] = 2
+RESEARCH_MAX_FOLLOWUP_QUERIES_MAX: Final[int] = 4
+
+RESEARCH_MAX_MODEL_CALLS_MIN: Final[int] = 2
+RESEARCH_MAX_MODEL_CALLS_DEFAULT: Final[int] = 5
+RESEARCH_MAX_MODEL_CALLS_MAX: Final[int] = 7
+
+RESEARCH_STAGE_BUDGET_SECONDS_MIN: Final[int] = 15
+RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT: Final[int] = 90
+RESEARCH_STAGE_BUDGET_SECONDS_MAX: Final[int] = 180
+
+#: 密钥配置列名 → ``(min, max, default)``，配置校验与控制台入参校验共用这一份真相。
+RESEARCH_LIMIT_BOUNDS: Final[dict[str, tuple[int, int, int]]] = {
+    "research_max_points": (
+        RESEARCH_MAX_POINTS_MIN,
+        RESEARCH_MAX_POINTS_MAX,
+        RESEARCH_MAX_POINTS_DEFAULT,
+    ),
+    "research_max_first_round_queries": (
+        RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+        RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+        RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+    ),
+    "research_max_followup_rounds": (
+        RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+        RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+        RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+    ),
+    "research_max_followup_queries": (
+        RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+        RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+        RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+    ),
+    "research_max_model_calls": (
+        RESEARCH_MAX_MODEL_CALLS_MIN,
+        RESEARCH_MAX_MODEL_CALLS_MAX,
+        RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+    ),
+    "research_stage_budget_seconds": (
+        RESEARCH_STAGE_BUDGET_SECONDS_MIN,
+        RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+        RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+    ),
+}
+
+# ───────────────────────────────────────────── 向后兼容的既有 v1 模块级常量
 
 #: 一次 Research 最多拆出几个要点。
 MAX_POINTS: Final[int] = 5
 
-#: 首轮并行子检索的条数上限。
+#: 首轮并行子检索的条数上限（v1 兼容常量）。
 MAX_FIRST_ROUND_QUERIES: Final[int] = 3
 
-#: 补证轮的子检索条数上限。
+#: 补证轮的子检索条数上限（v1 兼容常量）。
 MAX_FOLLOWUP_QUERIES: Final[int] = 2
 
-#: 补证最多跑几轮（固定 1：固定流水线，不是自由循环）。
+#: 补证最多跑几轮（v1 兼容常量）。
 MAX_FOLLOWUP_ROUNDS: Final[int] = 1
 
-#: 整次调用的模型调用次数上限（规划 / 判断 / **复查** / 生成各一次）。
-#:
-#: **为什么是 4 而不是 3**（#165 测出来的，ADR-0029 实施备注第 2 条那个悬而未决的问题）：
-#: 补证捞到材料之后，被补的要点原来记 ``unknown`` ——「材料到了，但没人再回答过它支不支持」。
-#: 而 ``unknown`` **不进 ``gaps``**，所以缺口闸（文本级）看不见它，生成步还拿着那条材料照答。
-#: 实测：真实跑批里 3/8 题停在 ``max_rounds``（这个停止原因的定义就是「补证捞到了新材料」），
-#: 也就是说 **37.5%** 的题会带至少一个 ``unknown`` 要点。
-#:
-#: 复查只在**补证真的捞到材料**时跑一次，所以典型路径仍是 3 次；4 是这条链路真正可能出现的
-#: 最大次数（没有兜底时）。
+#: 整次调用的模型调用次数上限（v1 兼容常量）。
 MAX_MODEL_CALLS: Final[int] = 4
 
-#: 生成阶段**单次调用**的硬超时（秒）。它是状态机里唯一的硬超时，理由见模块文档：
-#: 生成是最后一步，后面没有下一个阶段能替它收尾。超时按「模型调用失败」处理——
-#: 第 13 步起整单 50003，客户重试。
+#: 生成阶段**单次调用**的硬超时（秒）。它是状态机里唯一的硬超时。
 FINALIZER_TIMEOUT_SECONDS: Final[float] = 30.0
 
 #: 整次调用的阶段预算（秒）。**阶段间检查**，不中断已发出的单次请求。
 STAGE_BUDGET_SECONDS: Final[int] = 90
 
 
-class StopReason(str, Enum):
-    """六种固定停止原因：``str`` 混入是为了让它能直接进响应 JSON，不必再翻译一次。
+@dataclass(frozen=True)
+class ResearchLimits:
+    """一次受控 Research 运行时实际生效的不可变预算对象（#267）。"""
 
-    每个成员的语义是「**为什么停在这里**」，不是「结果好不好」：
+    max_points: int = RESEARCH_MAX_POINTS_DEFAULT
+    max_first_round_queries: int = RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT
+    max_followup_rounds: int = RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT
+    max_followup_queries: int = RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT
+    max_model_calls: int = RESEARCH_MAX_MODEL_CALLS_DEFAULT
+    stage_budget_seconds: int = RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT
 
-    * :attr:`EVIDENCE_COMPLETE`：判断阶段认为所有要点都有材料直接回答，不需要补证；
-    * :attr:`NO_NEW_EVIDENCE`：补证跑过了，但没有捞到任何一条新材料；
-    * :attr:`MAX_ROUNDS`：补证跑过了且捞到了新材料，但轮次已经用尽（**⑤ 复查已经把那批
-      ``unknown`` 落了结论**；不再补，也不再判第二次）；
-    * :attr:`DUPLICATE_QUERY`：判断阶段给的查询全都已经跑过，一条都不该重跑；
-    * :attr:`TIMEOUT`：阶段预算用尽，没进入下一个阶段（已到手的材料照给）；
-    * :attr:`BUDGET_EXHAUSTED`：模型调用次数用尽，同上。
+    @property
+    def max_total_searches(self) -> int:
+        """本次预算下允许执行的子检索自然上限（首轮 + 补证轮 × 每轮条数）。"""
 
-    第 13 步退役 ``degraded``：规划 / 判定 / 生成任一模型阶段失败都整单 50003，
-    不再有「降级出口 + 材料照给」这条路径，所以没有第七种停止原因。
+        return self.max_first_round_queries + self.max_followup_rounds * self.max_followup_queries
+
+    def as_dict(self) -> dict[str, int]:
+        """序列化为响应 ``metadata.tenant_policy.research_limits`` 的字典形状。"""
+
+        return {
+            "max_points": self.max_points,
+            "max_first_round_queries": self.max_first_round_queries,
+            "max_followup_rounds": self.max_followup_rounds,
+            "max_followup_queries": self.max_followup_queries,
+            "max_model_calls": self.max_model_calls,
+            "stage_budget_seconds": self.stage_budget_seconds,
+        }
+
+
+#: 默认受控 Research 预算对象（与迁移 ``server_default`` 及控制台新建默认值同源）。
+DEFAULT_RESEARCH_LIMITS: Final[ResearchLimits] = ResearchLimits()
+
+
+def min_model_calls_for_rounds(max_followup_rounds: int) -> int:
+    """给定补证轮数所需的最少模型调用次数（0 轮至少 2 次；R ≥ 1 轮需 Plan + Judge + R×Rejudge + Finalizer = R + 3）。"""
+
+    if max_followup_rounds <= 0:
+        return RESEARCH_MAX_MODEL_CALLS_MIN
+    return max_followup_rounds + 3
+
+
+def _check_int_in_range(value: Any, *, field_name: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ValueError(f"{field_name} 必须是 {low}~{high} 的整数，收到：{value!r}")
+    return value
+
+
+def validate_research_limits(
+    limits: ResearchLimits | None = None,
+    *,
+    max_points: Any = None,
+    max_first_round_queries: Any = None,
+    max_followup_rounds: Any = None,
+    max_followup_queries: Any = None,
+    max_model_calls: Any = None,
+    stage_budget_seconds: Any = None,
+) -> ResearchLimits:
+    """校验一组受控 Research 预算参数是否处于全局硬上下界内且彼此自洽。
+
+    规则：
+    1. 六项参数均为严格整数（拒绝 ``bool`` / ``float`` / ``str``）且落在各自 ``[MIN, MAX]`` 闭区间；
+    2. 模型调用上限至少满足 :func:`min_model_calls_for_rounds`：0 轮补证最低 2 次（快路径规划+合成），
+       ``R >= 1`` 轮补证最低 ``R + 3`` 次（Plan + Judge + R 次 Rejudge + Finalizer）。
     """
+
+    base = limits if limits is not None else DEFAULT_RESEARCH_LIMITS
+    raw_values = {
+        "max_points": base.max_points if max_points is None else max_points,
+        "max_first_round_queries": (
+            base.max_first_round_queries
+            if max_first_round_queries is None
+            else max_first_round_queries
+        ),
+        "max_followup_rounds": (
+            base.max_followup_rounds if max_followup_rounds is None else max_followup_rounds
+        ),
+        "max_followup_queries": (
+            base.max_followup_queries if max_followup_queries is None else max_followup_queries
+        ),
+        "max_model_calls": base.max_model_calls if max_model_calls is None else max_model_calls,
+        "stage_budget_seconds": (
+            base.stage_budget_seconds if stage_budget_seconds is None else stage_budget_seconds
+        ),
+    }
+
+    checked: dict[str, int] = {}
+    for policy_field, (low, high, _default) in RESEARCH_LIMIT_BOUNDS.items():
+        attr = policy_field.removeprefix("research_")
+        checked[attr] = _check_int_in_range(
+            raw_values[attr],
+            field_name=policy_field,
+            low=low,
+            high=high,
+        )
+
+    min_required_calls = min_model_calls_for_rounds(checked["max_followup_rounds"])
+    if checked["max_model_calls"] < min_required_calls:
+        raise ValueError(
+            "research_max_model_calls "
+            f"({checked['max_model_calls']}) 不能低于当前补证轮数 "
+            f"({checked['max_followup_rounds']}) 所需的最低模型调用次数（{min_required_calls}）"
+        )
+
+    return ResearchLimits(**checked)
+
+
+class StopReason(str, Enum):
+    """六种固定停止原因：``str`` 混入是为了让它能直接进响应 JSON，不必再翻译一次。"""
 
     EVIDENCE_COMPLETE = "evidence_complete"
     NO_NEW_EVIDENCE = "no_new_evidence"
@@ -109,13 +235,36 @@ class StopReason(str, Enum):
 
 
 __all__ = [
+    "DEFAULT_RESEARCH_LIMITS",
     "FINALIZER_TIMEOUT_SECONDS",
+    "MAX_FIRST_ROUND_QUERIES",
     "MAX_FOLLOWUP_QUERIES",
     "MAX_FOLLOWUP_ROUNDS",
-    "MAX_FIRST_ROUND_QUERIES",
     "MAX_MODEL_CALLS",
     "MAX_POINTS",
     "PLAN_NAME",
+    "RESEARCH_LIMIT_BOUNDS",
+    "RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT",
+    "RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX",
+    "RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN",
+    "RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT",
+    "RESEARCH_MAX_FOLLOWUP_QUERIES_MAX",
+    "RESEARCH_MAX_FOLLOWUP_QUERIES_MIN",
+    "RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT",
+    "RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX",
+    "RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN",
+    "RESEARCH_MAX_MODEL_CALLS_DEFAULT",
+    "RESEARCH_MAX_MODEL_CALLS_MAX",
+    "RESEARCH_MAX_MODEL_CALLS_MIN",
+    "RESEARCH_MAX_POINTS_DEFAULT",
+    "RESEARCH_MAX_POINTS_MAX",
+    "RESEARCH_MAX_POINTS_MIN",
+    "RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT",
+    "RESEARCH_STAGE_BUDGET_SECONDS_MAX",
+    "RESEARCH_STAGE_BUDGET_SECONDS_MIN",
+    "ResearchLimits",
     "STAGE_BUDGET_SECONDS",
     "StopReason",
+    "min_model_calls_for_rounds",
+    "validate_research_limits",
 ]

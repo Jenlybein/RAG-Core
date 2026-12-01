@@ -593,7 +593,7 @@ async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> Non
 
     from contextlib import asynccontextmanager
 
-    from app.services.decompose_gate import _LockedAsyncSession
+    from app.services.research_gate import wrap_locked_session
 
     class _SavepointSession:
         def __init__(self, *, active_tx: bool = True) -> None:
@@ -631,7 +631,7 @@ async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> Non
             return f"ok:{sql}"
 
     session = _SavepointSession(active_tx=True)
-    locked = _LockedAsyncSession(session, asyncio.Lock())  # type: ignore[arg-type]
+    locked = wrap_locked_session(session)  # type: ignore[arg-type]
 
     with pytest.raises(RuntimeError, match="syntax error"):
         await locked.execute("BAD SQL")
@@ -646,7 +646,7 @@ async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> Non
     # 即使外层尚未显式开启事务，支持 begin_nested() 的会话也会通过 savepoint 隔离错误，
     # 防止首次 SQL 失败把隐式事务打成 aborted 而污染后续兄弟子查询
     no_tx = _SavepointSession(active_tx=False)
-    locked_no_tx = _LockedAsyncSession(no_tx, asyncio.Lock())  # type: ignore[arg-type]
+    locked_no_tx = wrap_locked_session(no_tx)  # type: ignore[arg-type]
     with pytest.raises(RuntimeError, match="syntax error"):
         await locked_no_tx.execute("BAD SQL")
     assert no_tx.aborted is False
@@ -660,7 +660,7 @@ async def test_locked_async_session_uses_savepoint_to_isolate_db_errors() -> Non
         async def execute(self, sql: str) -> str:
             return f"plain:{sql}"
 
-    locked_plain = _LockedAsyncSession(_PlainFakeSession(), asyncio.Lock())  # type: ignore[arg-type]
+    locked_plain = wrap_locked_session(_PlainFakeSession())  # type: ignore[arg-type]
     assert await locked_plain.execute("SELECT 3") == "plain:SELECT 3"
 
 

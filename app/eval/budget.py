@@ -81,9 +81,7 @@ class BudgetExceededError(RuntimeError):
     def __init__(self, estimate: BudgetEstimate) -> None:
         self.estimate = estimate
         reasons = "；".join(estimate.exceeded_reasons)
-        super().__init__(
-            f"评测预算超出阈值（{reasons}），需显式确认后方可执行。"
-        )
+        super().__init__(f"评测预算超出阈值（{reasons}），需显式确认后方可执行。")
 
 
 def estimate_cost_from_calls(
@@ -115,6 +113,13 @@ def _per_question_calls(stage_key: str, *, avg_sub_queries: int) -> tuple[int, i
         # 子问题分解：1 次 LLM 规划 + N 次子检索嵌入 + N 次子检索重排
         sub_n = max(1, avg_sub_queries)
         return (sub_n, sub_n, 1)
+    if stage_key == "stage7":
+        # 受控 Research v2（上界）：基于 DEFAULT_RESEARCH_LIMITS 最大子检索次数与最大模型调用次数
+        from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+        max_searches = DEFAULT_RESEARCH_LIMITS.max_total_searches
+        max_llm = DEFAULT_RESEARCH_LIMITS.max_model_calls
+        return (max_searches, max_searches, max_llm)
     raise ValueError(f"不支持的评测阶段: {stage_key!r}")
 
 
@@ -134,13 +139,9 @@ def _build_budget_estimate(
 
     exceeded: list[str] = []
     if total_calls > resolved_thresholds.max_total_calls:
-        exceeded.append(
-            f"总模型调用 {total_calls} > 阈值 {resolved_thresholds.max_total_calls}"
-        )
+        exceeded.append(f"总模型调用 {total_calls} > 阈值 {resolved_thresholds.max_total_calls}")
     if total_llm > resolved_thresholds.max_llm_calls:
-        exceeded.append(
-            f"LLM 调用 {total_llm} > 阈值 {resolved_thresholds.max_llm_calls}"
-        )
+        exceeded.append(f"LLM 调用 {total_llm} > 阈值 {resolved_thresholds.max_llm_calls}")
     if total_cost > resolved_thresholds.max_estimated_cost_usd:
         exceeded.append(
             f"预估费用 ${total_cost:.4f} > 阈值 ${resolved_thresholds.max_estimated_cost_usd:.4f}"

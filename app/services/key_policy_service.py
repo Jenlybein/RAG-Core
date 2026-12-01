@@ -49,6 +49,7 @@ from app.models.key_policy import (
 from app.models.plan import Plan, plan_spec_of
 from app.repositories import key_policy_repository, plan_repository, tenant_repository
 from app.services.profile_policy import ensure_policy_consistent
+from app.services.research_limits import RESEARCH_LIMIT_BOUNDS
 from app.services.retrieval_options import (
     DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
     DECOMPOSE_MAX_SUB_QUERIES_MAX,
@@ -106,6 +107,8 @@ CREATE_DEFAULTS: Final[dict[str, Any]] = {
     # 查询分解独立参数（#244）：默认最多 4 条子问题、每条最多 3 块。
     "decompose_max_sub_queries": DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
     "decompose_per_sub_top_k": DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
+    # 受控 Research 独立预算参数（#267）：与迁移 server_default 同源。
+    **{field: bounds[2] for field, bounds in RESEARCH_LIMIT_BOUNDS.items()},
     "include_parent": True,
     "max_unit_chars": 2000,
     "expand_table_rows": True,
@@ -310,6 +313,12 @@ def _build_policy_row(
         retrieval_rerank=checked["retrieval_rerank"],
         decompose_max_sub_queries=checked["decompose_max_sub_queries"],
         decompose_per_sub_top_k=checked["decompose_per_sub_top_k"],
+        research_max_points=checked["research_max_points"],
+        research_max_first_round_queries=checked["research_max_first_round_queries"],
+        research_max_followup_rounds=checked["research_max_followup_rounds"],
+        research_max_followup_queries=checked["research_max_followup_queries"],
+        research_max_model_calls=checked["research_max_model_calls"],
+        research_stage_budget_seconds=checked["research_stage_budget_seconds"],
         include_parent=checked["include_parent"],
         max_unit_chars=checked["max_unit_chars"],
         expand_table_rows=checked["expand_table_rows"],
@@ -324,9 +333,7 @@ def policy_values_of(policy: KeyPolicy) -> dict[str, Any]:
     return _values_of(policy, policy_snapshot_of(policy))
 
 
-def _validate_int_range(
-    values: Mapping[str, Any], field: str, *, low: int, high: int
-) -> None:
+def _validate_int_range(values: Mapping[str, Any], field: str, *, low: int, high: int) -> None:
     """校验可选整型字段落在闭区间 ``[low, high]`` 内（排除 ``bool``）。"""
 
     if field not in values:
@@ -383,6 +390,8 @@ def _validated(changes: Mapping[str, Any]) -> dict[str, Any]:
         low=DECOMPOSE_PER_SUB_TOP_K_MIN,
         high=DECOMPOSE_PER_SUB_TOP_K_MAX,
     )
+    for field, (low, high, _default) in RESEARCH_LIMIT_BOUNDS.items():
+        _validate_int_range(values, field, low=low, high=high)
     # 一条结果正文的硬上限（第 16 步 #207）。上下界不是拍脑袋：下界 200 是「一片的
     # 最小长度」，比它还小就等于永远只给半片；上界 20000 已经远超任何合理的上下文预算。
     _validate_int_range(values, "max_unit_chars", low=200, high=20000)

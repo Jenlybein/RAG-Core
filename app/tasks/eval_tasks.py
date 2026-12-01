@@ -22,6 +22,7 @@ from app.eval.ladder import compute_small2big_delta, render_ladder_report
 from app.eval.registry import get_builtin_dataset, resolve_corpus_dir
 from app.eval.runner import (
     DecomposeCallable,
+    ResearchCallable,
     RetrieveCallable,
     StageRunResult,
     get_stage_spec,
@@ -107,9 +108,7 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         cp_denominator_note=str(
             set_gate.get("cp_denominator_note") or "unique_returned_chunks_in_top_k"
         ),
-        cr_denominator_note=str(
-            set_gate.get("cr_denominator_note") or "golden_answer_units_count"
-        ),
+        cr_denominator_note=str(set_gate.get("cr_denominator_note") or "golden_answer_units_count"),
         avg_delivered_chars=float(volume.get("avg_delivered_chars") or 0.0),
         avg_delivered_tokens=float(volume.get("avg_delivered_tokens") or 0.0),
         full_hit_per_1k_tokens=(
@@ -146,6 +145,9 @@ def _load_completed_stage_result(
             if isinstance(payload.get("delivered_metrics"), Mapping)
             else None
         )
+        operational = dict(payload.get("operational") or {})
+        raw_rm = payload.get("research_metrics") or operational.get("research_metrics")
+        research_metrics = dict(raw_rm) if isinstance(raw_rm, Mapping) else None
         env_path = stage_dir / "environment.json"
         env_data = json.loads(env_path.read_text(encoding="utf-8")) if env_path.is_file() else {}
         return StageRunResult(
@@ -156,14 +158,17 @@ def _load_completed_stage_result(
             prepared_scope=None,
             summary=summary,
             case_scores=(),
-            operational=dict(payload.get("operational") or {}),
+            operational=operational,
             environment=env_data,
             output_dir=stage_dir,
             delivered_summary=delivered_summary,
             delivered_metrics=delivered_metrics,
+            research_metrics=research_metrics,
         )
     except (ValueError, OSError, KeyError, TypeError) as exc:
-        logger.warning("failed to load cached stage result for resume", stage=stage_key, error=str(exc))
+        logger.warning(
+            "failed to load cached stage result for resume", stage=stage_key, error=str(exc)
+        )
         return None
 
 
@@ -171,6 +176,28 @@ def _load_json_if_exists(path: Path) -> Any:
     if not path.is_file():
         return None
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _format_eval_abort_error(operational: Mapping[str, Any], *, stage: str | None = None) -> str:
+    """构造完全脱敏的上游致命错熔断错误摘要（供 EvalRun.error 落盘与告警）。"""
+
+    parts: list[str] = []
+    if stage:
+        parts.append(f"stage={stage}")
+    reason = operational.get("aborted_reason")
+    if reason:
+        parts.append(f"reason={reason}")
+    provider = operational.get("fault_provider")
+    if provider:
+        parts.append(f"provider={provider}")
+    capability = operational.get("fault_capability")
+    if capability:
+        parts.append(f"capability={capability}")
+    upstream_code = operational.get("upstream_code")
+    if upstream_code:
+        parts.append(f"code={upstream_code}")
+    detail = ", ".join(parts) if parts else "fatal upstream error"
+    return f"上游模型致命错熔断（{detail}）"[:1000]
 
 
 async def execute_eval_run(
@@ -181,6 +208,7 @@ async def execute_eval_run(
     isolation_backend: EvalIsolationBackend | None = None,
     retrieve_fn: RetrieveCallable | None = None,
     decompose_fn: DecomposeCallable | None = None,
+    research_fn: ResearchCallable | None = None,
     judge_fn: JudgeCallable | None = None,
     corpus: Mapping[str, str] | None = None,
     output_root: Path | None = None,
@@ -279,18 +307,45 @@ async def execute_eval_run(
                     judge_fn=judge_fn,
                     dry_run=dry_run,
                 )
+                sr_summary_metrics: dict[str, Any] = {
+                    "suite": "suite_r",
+                    "conditions": list(sr_res.conditions),
+                    "summary": sr_res.summary.to_dict(),
+                    "operational": sr_res.operational,
+                }
+                if sr_res.operational.get("aborted"):
+                    sr_summary_metrics["aborted"] = True
+                    sr_summary_metrics["aborted_stage"] = "suite_r"
+                    sr_summary_metrics["aborted_reason"] = sr_res.operational.get("aborted_reason")
+                    sr_summary_metrics["fault_provider"] = sr_res.operational.get("fault_provider")
+                    sr_summary_metrics["fault_capability"] = sr_res.operational.get(
+                        "fault_capability"
+                    )
+                    sr_summary_metrics["upstream_code"] = sr_res.operational.get("upstream_code")
+                    run_row.status = EvalRunStatus.FAILED
+                    run_row.error = _format_eval_abort_error(sr_res.operational, stage="suite_r")
+                    run_row.progress = {
+                        "done": int(sr_res.operational.get("completed_cases") or 0),
+                        "total": max(1, len(cases)),
+                        "current_stage": "suite_r",
+                    }
+                    run_row.summary_metrics = sr_summary_metrics
+                    run_row.artifact_path = str(run_dir)
+                    run_row.finished_at = now()
+                    await async_commit_now(db)
+                    return {
+                        "status": EvalRunStatus.FAILED,
+                        "run_id": run_id,
+                        "error": run_row.error,
+                    }
+
                 run_row.status = EvalRunStatus.OK
                 run_row.progress = {
                     "done": len(cases),
                     "total": max(1, len(cases)),
                     "current_stage": None,
                 }
-                run_row.summary_metrics = {
-                    "suite": "suite_r",
-                    "conditions": list(sr_res.conditions),
-                    "summary": sr_res.summary.to_dict(),
-                    "operational": sr_res.operational,
-                }
+                run_row.summary_metrics = sr_summary_metrics
                 run_row.artifact_path = str(run_dir)
                 run_row.finished_at = now()
                 await async_commit_now(db)
@@ -301,6 +356,7 @@ async def execute_eval_run(
             rebuild = bool(cfg.get("rebuild", False))
 
             stage_results: list[StageRunResult] = []
+            aborted_stage_res: StageRunResult | None = None
             for stage_idx, stage_key in enumerate(stages):
                 base_done = stage_idx * total_q
                 stage_dir = run_dir / stage_key
@@ -308,7 +364,7 @@ async def execute_eval_run(
                     cached_res = _load_completed_stage_result(
                         stage_dir, stage_key, dataset_id=run_row.dataset_id
                     )
-                    if cached_res is not None:
+                    if cached_res is not None and not cached_res.operational.get("aborted"):
                         stage_results.append(cached_res)
                         run_row.progress = {
                             "done": (stage_idx + 1) * total_q,
@@ -364,9 +420,13 @@ async def execute_eval_run(
                     isolation_backend=isolation_backend,
                     retrieve_fn=retrieve_fn,
                     decompose_fn=decompose_fn,
+                    research_fn=research_fn,
                     on_progress=_on_progress,
                 )
                 stage_results.append(res)
+                if res.operational.get("aborted"):
+                    aborted_stage_res = res
+                    break
 
             small2big_delta = compute_small2big_delta(stage_results)
             stages_detail = [stage_result_to_detail_dict(r) for r in stage_results]
@@ -374,6 +434,14 @@ async def execute_eval_run(
                 "stages_detail": stages_detail,
                 "small2big_delta": small2big_delta,
             }
+            if aborted_stage_res is not None:
+                ab_op = aborted_stage_res.operational
+                summary_metrics["aborted"] = True
+                summary_metrics["aborted_stage"] = aborted_stage_res.stage
+                summary_metrics["aborted_reason"] = ab_op.get("aborted_reason")
+                summary_metrics["fault_provider"] = ab_op.get("fault_provider")
+                summary_metrics["fault_capability"] = ab_op.get("fault_capability")
+                summary_metrics["upstream_code"] = ab_op.get("upstream_code")
 
             if len(stages) > 1 or run_row.run_type == EvalRunType.LADDER:
                 run_dir.mkdir(parents=True, exist_ok=True)
@@ -390,6 +458,17 @@ async def execute_eval_run(
                     encoding="utf-8",
                 )
                 (run_dir / "report.md").write_text(report_md, encoding="utf-8")
+
+            if aborted_stage_res is not None:
+                run_row.status = EvalRunStatus.FAILED
+                run_row.error = _format_eval_abort_error(
+                    aborted_stage_res.operational, stage=aborted_stage_res.stage
+                )
+                run_row.summary_metrics = summary_metrics
+                run_row.artifact_path = str(run_dir)
+                run_row.finished_at = now()
+                await async_commit_now(db)
+                return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": run_row.error}
 
             run_row.status = EvalRunStatus.OK
             run_row.progress = {

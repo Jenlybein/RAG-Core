@@ -9,10 +9,30 @@ import {
   POLICY_CAPABILITY_FIELDS,
   POLICY_PARAM_FIELDS,
   POLICY_QUOTA_FIELDS,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX,
+  RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_MAX,
+  RESEARCH_MAX_FOLLOWUP_QUERIES_MIN,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX,
+  RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN,
+  RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+  RESEARCH_MAX_MODEL_CALLS_MAX,
+  RESEARCH_MAX_MODEL_CALLS_MIN,
+  RESEARCH_MAX_POINTS_DEFAULT,
+  RESEARCH_MAX_POINTS_MAX,
+  RESEARCH_MAX_POINTS_MIN,
+  RESEARCH_PARAM_FIELDS,
+  RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+  RESEARCH_STAGE_BUDGET_SECONDS_MAX,
+  RESEARCH_STAGE_BUDGET_SECONDS_MIN,
   type KeyPolicyData,
   type KeyPolicyInput,
   type KeyPolicyPatch,
   type PolicyForm,
+  type ResearchParamField,
 } from '../types/key'
 import type { ConsolePlanSnapshot } from '../types/console'
 
@@ -47,6 +67,8 @@ export function policyFormFrom(policy: KeyPolicyData): PolicyForm {
  * - 其余字段逐个严格比较，布尔与数字都用 `!==`（`false` 与 `0` 是真实的值，不能被
  *   `||` 之类的写法吞掉）。
  */
+const RESEARCH_PARAM_FIELD_SET: ReadonlySet<string> = new Set(RESEARCH_PARAM_FIELDS)
+
 export function buildPolicyPatch(form: PolicyForm, original: KeyPolicyData): KeyPolicyPatch {
   const patch: KeyPolicyPatch = {}
 
@@ -64,6 +86,11 @@ export function buildPolicyPatch(form: PolicyForm, original: KeyPolicyData): Key
     ) {
       continue
     }
+    // 关闭 research 授权位时，六项受控 Research 预算参数在界面已折叠隐藏；若其值非法或
+    // 彼此矛盾则不随 patch 提交，避免前端放行保存却被后端拒返 20015。
+    if (!form.research_allowed && RESEARCH_PARAM_FIELD_SET.has(key) && !researchParamsValid(form)) {
+      continue
+    }
     if (form[key] !== original[key]) {
       // 逐个键赋同一类型的值：各键类型不同，联合赋值需要在这里收窄一次。
       Object.assign(patch, { [key]: form[key] })
@@ -73,7 +100,7 @@ export function buildPolicyPatch(form: PolicyForm, original: KeyPolicyData): Key
   return patch
 }
 
-/** 签发时交给后端的**全量**值：白名单去重去空串；未开启分解且隐藏参数非法时回落默认值。 */
+/** 签发时交给后端的**全量**值：白名单去重去空串；未开启分解/研究且隐藏参数非法时回落默认值。 */
 export function toPolicyInput(form: PolicyForm): KeyPolicyInput {
   const sanitizedDecompose =
     !form.decompose_allowed && !decomposeParamsValid(form)
@@ -82,9 +109,21 @@ export function toPolicyInput(form: PolicyForm): KeyPolicyInput {
           decompose_per_sub_top_k: DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
         }
       : {}
+  const sanitizedResearch =
+    !form.research_allowed && !researchParamsValid(form)
+      ? {
+          research_max_points: RESEARCH_MAX_POINTS_DEFAULT,
+          research_max_first_round_queries: RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT,
+          research_max_followup_rounds: RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT,
+          research_max_followup_queries: RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT,
+          research_max_model_calls: RESEARCH_MAX_MODEL_CALLS_DEFAULT,
+          research_stage_budget_seconds: RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT,
+        }
+      : {}
   return {
     ...form,
     ...sanitizedDecompose,
+    ...sanitizedResearch,
     allowed_kb_ids: dedupeStrings(form.allowed_kb_ids),
   }
 }
@@ -198,5 +237,46 @@ export function decomposeParamsValid(
     Number.isInteger(perSub) &&
     perSub >= DECOMPOSE_PER_SUB_TOP_K_MIN &&
     perSub <= DECOMPOSE_PER_SUB_TOP_K_MAX
+  )
+}
+
+/** 给定补证轮数所需的最低模型调用次数（0 轮至少 2 次；R ≥ 1 轮需 Plan + Judge + R×Rejudge + Finalizer = R + 3）。 */
+export function minResearchModelCalls(followupRounds: number): number {
+  return followupRounds <= 0 ? RESEARCH_MAX_MODEL_CALLS_MIN : followupRounds + 3
+}
+
+/**
+ * 校验六项受控 Research 独立预算参数是否落在后端全局硬上下界内，且模型调用上限满足
+ * `0 轮 ≥ 2` / `R ≥ 1 轮 ≥ R + 3`（#267）。
+ */
+export function researchParamsValid(form: Pick<KeyPolicyInput, ResearchParamField>): boolean {
+  const {
+    research_max_points: points,
+    research_max_first_round_queries: firstQ,
+    research_max_followup_rounds: rounds,
+    research_max_followup_queries: followupQ,
+    research_max_model_calls: calls,
+    research_stage_budget_seconds: budget,
+  } = form
+  return (
+    Number.isInteger(points) &&
+    points >= RESEARCH_MAX_POINTS_MIN &&
+    points <= RESEARCH_MAX_POINTS_MAX &&
+    Number.isInteger(firstQ) &&
+    firstQ >= RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN &&
+    firstQ <= RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX &&
+    Number.isInteger(rounds) &&
+    rounds >= RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN &&
+    rounds <= RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX &&
+    Number.isInteger(followupQ) &&
+    followupQ >= RESEARCH_MAX_FOLLOWUP_QUERIES_MIN &&
+    followupQ <= RESEARCH_MAX_FOLLOWUP_QUERIES_MAX &&
+    Number.isInteger(calls) &&
+    calls >= RESEARCH_MAX_MODEL_CALLS_MIN &&
+    calls <= RESEARCH_MAX_MODEL_CALLS_MAX &&
+    Number.isInteger(budget) &&
+    budget >= RESEARCH_STAGE_BUDGET_SECONDS_MIN &&
+    budget <= RESEARCH_STAGE_BUDGET_SECONDS_MAX &&
+    calls >= minResearchModelCalls(rounds)
   )
 }

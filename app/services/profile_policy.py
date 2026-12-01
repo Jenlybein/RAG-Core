@@ -40,6 +40,7 @@ from app.models.key_policy import KeyPolicySnapshot
 from app.models.plan import PlanSpec
 from app.providers.rerank import rerank_capability
 from app.services.quota_gate import METER_BOOKS
+from app.services.research_limits import validate_research_limits
 from app.services.retrieval_authorization import CAPABILITIES, CAPABILITY_COLUMNS
 from app.services.retrieval_options import (
     MAX_TOP_K,
@@ -172,6 +173,20 @@ def ensure_policy_consistent(*, policy: KeyPolicySnapshot, plan: PlanSpec) -> No
             f"policy allows {len(policy.allowed_kb_ids)} knowledge bases > plan "
             f"{plan.code!r} max_kb {plan.max_kb}",
         )
+
+    # 第四段：受控 Research 独立预算参数（#267）。六项均不得突破全局硬上下界，且模型调用
+    # 上限不得低于所配置补证轮数所需的最低调用次数。
+    try:
+        validate_research_limits(
+            max_points=policy.research_max_points,
+            max_first_round_queries=policy.research_max_first_round_queries,
+            max_followup_rounds=policy.research_max_followup_rounds,
+            max_followup_queries=policy.research_max_followup_queries,
+            max_model_calls=policy.research_max_model_calls,
+            stage_budget_seconds=policy.research_stage_budget_seconds,
+        )
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
 
 def _top_k_cap(plan: PlanSpec) -> int:

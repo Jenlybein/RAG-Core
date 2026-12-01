@@ -48,6 +48,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.observability.stage_timing import (
     STAGE_FUSION,
     STAGE_KEYWORD_RECALL,
@@ -90,6 +91,7 @@ class HybridOutcome:
     degraded: bool
     degraded_reason: str | None
     rerank: dict[str, object] | None = None
+    fatal_upstream_error: dict[str, Any] | None = None
 
 
 async def hybrid_retrieve(
@@ -194,14 +196,21 @@ async def hybrid_retrieve(
 
     if vector_error is not None and keyword_error is not None:
         # 两路都挂才拒绝：此时没有任何可用结果，谎报「空」会让调用方以为换个问法就行。
+        upstream = extract_upstream_error(vector_error)
+        upstream_log = upstream.log_fields() if upstream is not None else {}
         logger.warning(
             "hybrid retrieval failed on both channels",
             tenant_id=tenant_id,
             kb_ids=list(kb_ids),
             vector_error=type(vector_error).__name__,
             keyword_error=type(keyword_error).__name__,
+            **upstream_log,
         )
-        raise AppError(ErrorCode.RETRIEVAL_FAILED, "both retrieval channels failed")
+        raise AppError(
+            ErrorCode.RETRIEVAL_FAILED,
+            "both retrieval channels failed",
+            data=upstream_error_data(upstream) if upstream is not None else None,
+        )
 
     degraded_reason = None
     if vector_error is not None:
@@ -209,12 +218,18 @@ async def hybrid_retrieve(
     elif keyword_error is not None:
         degraded_reason = REASON_KEYWORD_FAILED
 
+    fatal_upstream: dict[str, Any] | None = None
     if degraded_reason is not None:
+        upstream = extract_upstream_error(vector_error) if vector_error is not None else None
+        if upstream is not None and upstream.is_fatal:
+            fatal_upstream = upstream.to_dict()
+        upstream_log = upstream.log_fields() if upstream is not None else {}
         logger.warning(
             "hybrid retrieval degraded",
             tenant_id=tenant_id,
             kb_ids=list(kb_ids),
             degraded_reason=degraded_reason,
+            **upstream_log,
         )
 
     # 融合之后插入重排（GLOSSARY「检索链路」：召回 → 融合 → 重排）。失败只保留融合
@@ -243,12 +258,14 @@ async def hybrid_retrieve(
         timer.record(STAGE_RERANK, reranked.duration_ms)
     if reranked.reason is not None:
         degraded_reason = degraded_reason or reranked.reason
+    fatal_upstream = fatal_upstream or getattr(reranked, "fatal_upstream_error", None)
 
     return HybridOutcome(
         chunks=reranked.chunks,
         degraded=degraded_reason is not None,
         degraded_reason=degraded_reason,
         rerank=reranked.as_metadata(),
+        fatal_upstream_error=fatal_upstream,
     )
 
 

@@ -198,6 +198,12 @@ def policy_row(
         "retrieval_rerank": rerank,
         "decompose_max_sub_queries": 4,
         "decompose_per_sub_top_k": 3,
+        "research_max_points": 5,
+        "research_max_first_round_queries": 4,
+        "research_max_followup_rounds": 2,
+        "research_max_followup_queries": 2,
+        "research_max_model_calls": 5,
+        "research_stage_budget_seconds": 90,
         "include_parent": include_parent,
         "expand_table_rows": expand_table_rows,
         # 第 16 步 #207：正文上限。内存假行不经过 INSERT，列的 ``default=`` 不生效，

@@ -38,6 +38,10 @@ SLICE_BY_QUESTION_TYPE: dict[str, str] = {
     "symptom_to_term": "rewrite_target",
     "jargon_cross_lang": "rewrite_target",
     "implicit_constraint": "rewrite_target",
+    "negation_exclusion": "rewrite_target",
+    "noisy_ticket_flood": "rewrite_target",
+    "slang_to_term": "rewrite_target",
+    "dev_shorthand": "rewrite_target",
     # decompose_target
     "multi_entity_compare": "decompose_target",
     "cross_doc_compound": "decompose_target",
@@ -320,7 +324,9 @@ def score_case(
     ideal_hits = min(rel_count, k)
     idcg = sum(1.0 / math.log2(i + 1) for i in range(1, ideal_hits + 1)) if ideal_hits else 0.0
     ndcg_at_k = min(1.0, dcg / idcg) if idcg > 0.0 else 0.0
-    cp_at_k = (hit_chunks / ret_count) if (rel_count and ret_count) else (None if not ret_count else 0.0)
+    cp_at_k = (
+        (hit_chunks / ret_count) if (rel_count and ret_count) else (None if not ret_count else 0.0)
+    )
     cr_at_k = (len(matched_units) / rel_count) if rel_count else None
 
     return CaseScore(
@@ -480,9 +486,7 @@ def _summarize_scores(
 
     no_content_scores = [s for s in all_scores if s.type == "no_content"]
     no_content_total = len(no_content_scores)
-    no_content_blocked = sum(
-        1 for s in no_content_scores if s.error_code == INTENT_GATE_ERROR_CODE
-    )
+    no_content_blocked = sum(1 for s in no_content_scores if s.error_code == INTENT_GATE_ERROR_CODE)
     valid_total = len(main_scores)
     valid_false_refusal = sum(1 for s in main_scores if s.error_code == INTENT_GATE_ERROR_CODE)
     intent_gate_report = {
@@ -493,9 +497,7 @@ def _summarize_scores(
         ),
         "valid_total": valid_total,
         "valid_false_refusal": valid_false_refusal,
-        "valid_false_refusal_rate": (
-            (valid_false_refusal / valid_total) if valid_total else None
-        ),
+        "valid_false_refusal_rate": ((valid_false_refusal / valid_total) if valid_total else None),
     }
 
     full_hit_val = main_agg["full_hit_at_k"]

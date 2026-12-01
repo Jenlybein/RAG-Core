@@ -163,3 +163,159 @@ def test_non_positive_batch_size_is_rejected() -> None:
 
     with pytest.raises(ValueError):
         LangChainEmbedding(embeddings=_RecordingEmbeddings(), batch_size=0)
+
+
+# ─────────────────────────── 上游供应商账务/鉴权报错归因（Ticket #265）
+
+
+class _FailingEmbeddings(Embeddings):
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise self._error
+
+    async def aembed_documents(self, texts: list[str], **kwargs: Any) -> list[list[float]]:
+        raise self._error
+
+    def embed_query(self, text: str) -> list[float]:
+        raise self._error
+
+    async def aembed_query(self, text: str) -> list[float]:
+        raise self._error
+
+
+def test_langchain_embedding_attaches_sanitized_dashscope_billing_attribution() -> None:
+    """DashScope 403 Arrearage 在 embed_texts / embed_query 均附带脱敏归因且不泄露敏感值。"""
+
+    import httpx
+    import openai
+
+    request = httpx.Request(
+        "POST", "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/embeddings"
+    )
+    body = {
+        "code": "Arrearage",
+        "message": "Account in arrears. key=sk-emb-secret-888 query=敏感问句 chunk=敏感切片正文",
+    }
+    exc = openai.PermissionDeniedError(
+        message=f"Error code: 403 - {body}",
+        response=httpx.Response(403, json=body, request=request),
+        body=body,
+    )
+    provider = LangChainEmbedding(
+        embeddings=_FailingEmbeddings(exc),
+        batch_size=4,
+        base_url="https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    )
+
+    for coro in (provider.embed_texts(["敏感切片正文"]), provider.embed_query("敏感问句")):
+        with pytest.raises(AppError) as excinfo:
+            asyncio.run(coro)
+        err = excinfo.value
+        assert err.code == ErrorCode.EMBEDDING_FAILED
+        assert isinstance(err.data, dict)
+        upstream = err.data["upstream"]
+        assert upstream["provider"] == "dashscope"
+        assert upstream["capability"] == "embedding"
+        assert upstream["status_code"] == 403
+        assert upstream["upstream_code"] == "Arrearage"
+        assert upstream["retryable"] is False
+        serialized = f"{err.msg} {err.data}"
+        for secret in ("sk-emb-secret-888", "敏感问句", "敏感切片正文"):
+            assert secret not in serialized
+
+
+def test_openai_compatible_embedding_classifies_billing_vs_transient_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """直连嵌入实现对 402 余额不足标 retryable=False，对 429 限流标 retryable=True。"""
+
+    import httpx
+
+    from app.core import http_clients
+
+    def _run_with_response(base_url: str, response: httpx.Response) -> AppError:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _req: response))
+        monkeypatch.setattr(http_clients, "get_http_client", lambda: client)
+        provider = OpenAICompatibleEmbedding(
+            base_url=base_url,
+            api_key="sk-direct-secret-999",
+            model="qwen3.7-text-embedding",
+            dimensions=3,
+        )
+
+        async def _call() -> AppError:
+            try:
+                await provider.embed_query("机密查询")
+            except AppError as err:
+                return err
+            finally:
+                await client.aclose()
+            raise AssertionError("expected AppError")
+
+        return asyncio.run(_call())
+
+    billing_err = _run_with_response(
+        "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        httpx.Response(
+            402,
+            json={
+                "error": {
+                    "code": "InsufficientBalance",
+                    "message": "insufficient balance sk-direct-secret-999 机密查询",
+                }
+            },
+        ),
+    )
+    assert billing_err.code == ErrorCode.EMBEDDING_FAILED
+    assert billing_err.data["upstream"]["provider"] == "dashscope"
+    assert billing_err.data["upstream"]["capability"] == "embedding"
+    assert billing_err.data["upstream"]["status_code"] == 402
+    assert billing_err.data["upstream"]["upstream_code"] == "InsufficientBalance"
+    assert billing_err.data["upstream"]["retryable"] is False
+    assert "sk-direct-secret-999" not in f"{billing_err.msg} {billing_err.data}"
+    assert "机密查询" not in f"{billing_err.msg} {billing_err.data}"
+
+    rate_err = _run_with_response(
+        "https://ark.cn-beijing.volces.com/api/v3",
+        httpx.Response(429, json={"error": {"code": "RateLimitError", "message": "busy"}}),
+    )
+    assert rate_err.code == ErrorCode.EMBEDDING_FAILED
+    assert rate_err.data["upstream"]["provider"] == "ark"
+    assert rate_err.data["upstream"]["capability"] == "embedding"
+    assert rate_err.data["upstream"]["status_code"] == 429
+    assert rate_err.data["upstream"]["retryable"] is True
+
+
+def test_indexing_is_retryable_stops_retrying_non_retryable_embedding_billing_errors() -> None:
+    """Celery 索引任务对 retryable=False 的账务/鉴权 EMBEDDING_FAILED 不再盲目重试。"""
+
+    from app.tasks.indexing import _is_retryable
+
+    fatal = AppError(
+        ErrorCode.EMBEDDING_FAILED,
+        data={
+            "upstream": {
+                "provider": "dashscope",
+                "capability": "embedding",
+                "status_code": 403,
+                "upstream_code": "Arrearage",
+                "retryable": False,
+            }
+        },
+    )
+    transient = AppError(
+        ErrorCode.EMBEDDING_FAILED,
+        data={
+            "upstream": {
+                "provider": "dashscope",
+                "capability": "embedding",
+                "status_code": 503,
+                "upstream_code": "ServiceUnavailable",
+                "retryable": True,
+            }
+        },
+    )
+    assert _is_retryable(fatal) is False
+    assert _is_retryable(transient) is True
