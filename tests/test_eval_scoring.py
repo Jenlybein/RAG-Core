@@ -295,6 +295,10 @@ def test_resolve_question_slice_and_by_slice_aggregation() -> None:
         "symptom_to_term",
         "jargon_cross_lang",
         "implicit_constraint",
+        "negation_exclusion",
+        "noisy_ticket_flood",
+        "slang_to_term",
+        "dev_shorthand",
     ):
         assert resolve_question_slice(t) == "rewrite_target"
     for t in (

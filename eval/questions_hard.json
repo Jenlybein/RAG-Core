@@ -1,11 +1,11 @@
 {
   "_readme": [
-    "hard-distractor-v1 盲标强化压测评测集（v2）：共 130 题（k=5），基于 eval/corpus_hard 全部 114 篇多格式与高干扰归一化语料构建。",
-    "五大能力分层精确配比：rewrite_target(25, 零原始参数/错误码泄露) / decompose_target(30, 3-5 单元且 >=20 题为 4-5 单元) / core_regression(25, 零 giveaway 提示词且全含显式 trap) / negative_guard(20: 12 absent + 8 no_content) / sequential_multihop(30: 22 盲 2 跳 + 8 盲 3 跳)。",
+    "hard-distractor-v1 盲标强化压测评测集（v3）：共 137 题（k=5），基于 eval/corpus_hard 全部 114 篇多格式与高干扰归一化语料构建。",
+    "五大能力分层精确配比：rewrite_target(32: 12 保留原题 + 20 盲态反作弊特攻题覆盖 negation_exclusion/noisy_ticket_flood/slang_to_term/dev_shorthand 四类物理短板，零原始参数/错误码泄露) / decompose_target(30, 3-5 单元且 >=20 题为 4-5 单元) / core_regression(25, 零 giveaway 提示词且全含显式 trap) / negative_guard(20: 12 absent + 8 no_content) / sequential_multihop(30: 22 盲 2 跳 + 8 盲 3 跳)。",
     "全部 12 份原生多格式文档（4 PDF / 4 DOCX / 4 HTML）及全部 12 份超长混排 Markdown 均 100% 纳入金标覆盖，字符区间由 calibrate_questions_payload 机械校准。"
   ],
   "dataset_id": "hard-distractor-v1",
-  "version": "v2",
+  "version": "v3",
   "corpus_hash": "7b882d708525",
   "k": 5,
   "questions": [
@@ -25,21 +25,6 @@
       "note": "口语化问直营过保检测费（380元、修则全免、不修不退）与硬盘不返厂，对抗 dist_mf_warranty_partner_oem（520元/折抵50%/不支持硬盘不返厂）。"
     },
     {
-      "id": "hq002",
-      "type": "colloquial",
-      "slice": "rewrite_target",
-      "query": "上个月刚批下来的违约抵扣券，能不能拿去顶掉新买硬件的尾款或者工程师上门差旅费？要是当月账单少花不完，剩下的会不会直接清零？",
-      "relevant": [
-        {
-          "document": "mf_docx_billing_reconciliation",
-          "heading_path": "月度计费对账、调账工单与开票操作规程 > 三、SLA 抵扣冲抵规则与开票红冲 > 3.1 抵扣券冲抵顺序",
-          "start": 1281,
-          "end": 1417
-        }
-      ],
-      "note": "口语化问 SLA 抵扣券冲抵范围与 12 个月结转有效期，目标为原生 DOCX，对抗 dist_mf_billing_partner_rebate。"
-    },
-    {
       "id": "hq003",
       "type": "colloquial",
       "slice": "rewrite_target",
@@ -53,21 +38,6 @@
         }
       ],
       "note": "口语化问双密钥 48 小时双签宽限期，目标为原生 HTML，对抗 dist_mf_webhook_v1_md5_spec。"
-    },
-    {
-      "id": "hq004",
-      "type": "colloquial",
-      "slice": "rewrite_target",
-      "query": "我们是市属国企，走财政国库审批打款少说也得一个多月，每个月十来号肯定来不及付，能不能签补充协议先开发票再付款、最长给几天账期且不被系统自动停机？",
-      "relevant": [
-        {
-          "document": "pol_billing_exceptions",
-          "heading_path": "星穹云控平台计费与账务例外及特殊行业条款 > 一、政务、电网与央国企财政对公账期例外",
-          "start": 171,
-          "end": 623
-        }
-      ],
-      "note": "口语化问政务/央国企 T+45 对公账期、先票后款与豁免自动停机，对抗 pol_billing_current 与渠道对账文档。"
     },
     {
       "id": "hq005",
@@ -85,21 +55,6 @@
       "note": "口语化问升级前 72 小时静态预检与自动移出批次机制，目标为超长文档，对抗 dist_long_edge_upgrade_usb_offline。"
     },
     {
-      "id": "hq006",
-      "type": "jargon_cross_lang",
-      "slice": "rewrite_target",
-      "query": "对接官方客户端库碰到服务端瞬态过载报错要做带全随机抖动的截断指数退避，初始退避毫秒、封顶间隔和最大尝试次数的基线推荐值分别是多少？写接口防重放幂等键在服务端缓存多久？",
-      "relevant": [
-        {
-          "document": "mf_html_sdk_error_catalog",
-          "heading_path": "NebulaCloud SDK 错误码目录与重试退避指引 > 三、指数退避、全抖动与幂等键实现规范 > 3.1 Full Jitter 退避参数基线",
-          "start": 1824,
-          "end": 2207
-        }
-      ],
-      "note": "双语/工程语义问退避参数基线（200ms/15000ms/5次）与 24h 幂等缓存，零原词参数泄露，对抗 dist_mf_sdk_v3_legacy_errors。"
-    },
-    {
       "id": "hq007",
       "type": "jargon_cross_lang",
       "slice": "rewrite_target",
@@ -115,21 +70,6 @@
       "note": "工程语义问加密 Syslog 与批量 JSON 推送规格，零 RFC 5424 / Splunk HEC 泄露，对抗 dist_mf_audit_v1_syslog_legacy。"
     },
     {
-      "id": "hq008",
-      "type": "jargon_cross_lang",
-      "slice": "rewrite_target",
-      "query": "做年度硬件红队拆机和固件逆向专项评估时，针对增强版边缘与两款汇聚网关的启动镜像签名算法校验、主板硬件调试引脚熔断锁定，以及本地离线缓存分区加密分别要核查哪些要求？",
-      "relevant": [
-        {
-          "document": "mf_docx_security_penetration_sop",
-          "heading_path": "年度渗透测试授权、漏洞定级与修复时限规范 > 三、工业网关固件安全与合规归档 > 3.1 边缘固件安全专项检查",
-          "start": 1305,
-          "end": 1505
-        }
-      ],
-      "note": "安全语义问边缘固件安全检查项（RSA-4096/SM2、调试引脚熔断、AES-256-GCM/SM4），零 Secure Boot/JTAG 泄露，对抗 dist_mf_security_code_scan_sop。"
-    },
-    {
       "id": "hq009",
       "type": "jargon_cross_lang",
       "slice": "rewrite_target",
@@ -143,36 +83,6 @@
         }
       ],
       "note": "云原生语义问缩容防震荡窗口（900s）与连接排空保护，零 KEDA/scaleDown/stabilizationWindowSeconds/PodDeletionCost 泄露，对抗 dist_long_k8s_helm_v3_manual_ops。"
-    },
-    {
-      "id": "hq010",
-      "type": "jargon_cross_lang",
-      "slice": "rewrite_target",
-      "query": "多租户共享关系库场景下，万一业务微服务的查询语句不小心漏拼了租户过滤条件，底层数据库靠什么行级安全机制兜底防跨租户串数，每个事务开启时连接池必须先执行哪条会话上下文设定？",
-      "relevant": [
-        {
-          "document": "long_iam_rbac_guide",
-          "heading_path": "星穹云控平台多租户身份认证、RBAC 权限矩阵与密钥轮换实施手册 > 1. 多租户隔离架构与统一身份认证（SSO / MFA / mTLS） > 1.1 租户、组织、厂区与网关资产四级隔离模型 > 1.1.1 PG16 行级安全（RLS）与 ES 8.15 租户索引路由隔离",
-          "start": 708,
-          "end": 1375
-        }
-      ],
-      "note": "数据库安全语义问 PG16 行级安全与事务级上下文绑定，零 WHERE tenant_id 泄露，对抗 dist_long_iam_v3_local_users。"
-    },
-    {
-      "id": "hq011",
-      "type": "symptom_to_term",
-      "slice": "rewrite_target",
-      "query": "数据中心机房上架验收给汇聚网关插上万兆光纤模块测光功率，多模短距和单模长距实测收光落在什么区间才算合格？双机倒换实测断流不能超过几秒？",
-      "relevant": [
-        {
-          "document": "mf_pdf_datacenter_acceptance",
-          "heading_path": "各机型交付验收量化指标表",
-          "start": 673,
-          "end": 1275
-        }
-      ],
-      "note": "机房上架实测现象问 10G-SR/10G-LR 收光区间与 VRRP 倒换指标，目标原生 PDF，对抗 dist_mf_acceptance_outdoor_pole。"
     },
     {
       "id": "hq012",
@@ -205,21 +115,6 @@
       "note": "升级现象映射 FRR 8.4 默认强制策略要求补齐 prefix-list/route-map，对抗 dist_long_network_v3_ospf。"
     },
     {
-      "id": "hq014",
-      "type": "symptom_to_term",
-      "slice": "rewrite_target",
-      "query": "露天矿区一台边缘视觉计算盒子同时跑着四路以上缺陷识别模型，机箱风道积灰发烫后推理帧率突然从三十帧掉到个位数、视频告警严重滞后，这触发了什么告警、现场怎么快速降载降温？",
-      "relevant": [
-        {
-          "document": "long_alert_runbook",
-          "heading_path": "星穹工业网关与云控平台值班告警分级响应与百项典型故障排障手册 > 3. 边缘网关硬件、链路与协议类故障处置 > 3.1 NG-410 至 NG-520 全系列机型硬件告警与现场排障 > 3.1.2 NG-420 Pro NPU 过热限流、双 5G 切换抖动与 72h 断网缓存溢出",
-          "start": 17337,
-          "end": 18480
-        }
-      ],
-      "note": "视觉盒子过热掉帧现象映射 NG-420 Pro NPU 过热限流与降精度处置，对抗 dist_long_alert_l1_triage_faq。"
-    },
-    {
       "id": "hq015",
       "type": "symptom_to_term",
       "slice": "rewrite_target",
@@ -233,21 +128,6 @@
         }
       ],
       "note": "重连风暴现象映射内核全连接/半连接队列溢出，对抗 dist_long_perf_small_tenant_profile。"
-    },
-    {
-      "id": "hq016",
-      "type": "noisy_context",
-      "slice": "rewrite_target",
-      "query": "【工单转述】今天上午客户运维在群里吵翻了，说他们办公室网络抖了四十秒，财务又顺便扯上个月账单还没对完，还吐槽维护窗口太早起不来。我现在只想核对企业版主服务商务合同附件里，华北华东华南三个独立探针连续报错几分钟才计入有效不可用，单次不到一分钟的瞬时抖动算不算？",
-      "relevant": [
-        {
-          "document": "mf_pdf_enterprise_sla_contract",
-          "heading_path": "企业版云控平台 SLA 商务合同附件与赔付阶梯 > 服务可用性定义与统计口径",
-          "start": 140,
-          "end": 588
-        }
-      ],
-      "note": "长工单噪音包裹企业版 PDF 合同三探针 60 秒拨测与至少两探针连续 3 分钟 5xx 口径，对抗 dist_mf_sla_smb_edition。"
     },
     {
       "id": "hq017",
@@ -280,66 +160,6 @@
       "note": "长值班噪音包裹原生 HTML 1Hz→0.2Hz 降采样与提前 24h 申请 72h 两倍突发包（零错误码泄露），对抗 dist_mf_quota_edge_local_api。"
     },
     {
-      "id": "hq019",
-      "type": "noisy_context",
-      "slice": "rewrite_target",
-      "query": "【发版现场对话】刚推完生产微服务灰度才十分钟，开发看日志觉得零星报错问题不大不想撤，测试同学说检索接口好像变慢了不少，群里还在争要不要人工绕过门禁强推下一批。请确认生产变更制度里发布后十五分钟内触发自动熔断并强制回滚的三条实时观测红线分别是多少？",
-      "relevant": [
-        {
-          "document": "mf_docx_change_window_policy",
-          "heading_path": "生产变更窗口审批与封网期管控制度 > 四、变更熔断指标与强制回滚 > 4.1 自动熔断红线",
-          "start": 1426,
-          "end": 1616
-        }
-      ],
-      "note": "长发版噪音包裹原生 DOCX 生产变更自动熔断三条红线，对抗 dist_mf_change_window_nonprod。"
-    },
-    {
-      "id": "hq020",
-      "type": "noisy_context",
-      "slice": "rewrite_target",
-      "query": "【半夜应急群】刚才有同事在生产控制台误删了一批租户配置，群里乱成一锅粥，开发提议直接拿凌晨全量物理备份覆盖回原关系库主节点省事，数据库专家立刻喊停说那样会毁掉近几小时全部正常写入。请问误删恢复时为什么严禁直接覆盖原主库，应该怎么拉起独立隔离实例做精准时间点还原？",
-      "relevant": [
-        {
-          "document": "long_storage_backup",
-          "heading_path": "分布式存储、PostgreSQL/ES 备份恢复与归档治理手册 > 2. PostgreSQL 16 高可用备份与 PITR 恢复体系 > 2.1 Patroni 流复制、pgBackRest 物理备份与时间点恢复（PITR） > 2.1.3 误操作时间点恢复（PITR）标准化操作流程",
-          "start": 3901,
-          "end": 4677
-        }
-      ],
-      "note": "长应急群噪音包裹超长存储手册隔离实例时间点恢复 SOP，对抗 dist_long_storage_v3_sqlite_cold。"
-    },
-    {
-      "id": "hq021",
-      "type": "implicit_constraint",
-      "slice": "rewrite_target",
-      "query": "生产环境一次严重故障恢复后，主责同学多久内要提交无责复盘初稿、跨部门评审会几小时内开完、高优改进措施几天内闭环？复盘结论里只写「提醒值班操作人员下次注意」能不能作为最终整改项结案？",
-      "relevant": [
-        {
-          "document": "mf_pdf_incident_escalation_matrix",
-          "heading_path": "专业值班队列与事后复盘闭环",
-          "start": 1096,
-          "end": 1717
-        }
-      ],
-      "note": "隐含否定约束（严禁以提醒操作人员注意作为最终整改措施）与 24h/72h/14 天时限，目标原生 PDF，对抗 dist_mf_escalation_dev_sandbox。"
-    },
-    {
-      "id": "hq022",
-      "type": "implicit_constraint",
-      "slice": "rewrite_target",
-      "query": "客户签收刚满三天还没过一周，但这批网关是按他们要求丝印了专属商标并改配特种防爆外壳的，另一笔私有化买断授权也已经完成离线硬件指纹绑定激活，这两笔还能走七日无理由退货或五天无损全额体验退吗？",
-      "relevant": [
-        {
-          "document": "pol_refund_exceptions",
-          "heading_path": "星穹硬件与云控服务退货退款例外及特殊置换条款 > 一、不适用 7 日无理由退货的排除清单",
-          "start": 205,
-          "end": 658
-        }
-      ],
-      "note": "隐含排除约束问定制 OEM 网关与已绑定硬件指纹买断授权的排除清单，对抗 pol_refund_current 与 dist_soft_legacy_refund_sop。"
-    },
-    {
       "id": "hq023",
       "type": "implicit_constraint",
       "slice": "rewrite_target",
@@ -353,21 +173,6 @@
         }
       ],
       "note": "隐含跨境禁令约束问法兰克福独立区驻留红线与欧洲数据保护官 4 小时录屏只读授权，对抗 dist_long_compliance_iso27001_draft。"
-    },
-    {
-      "id": "hq024",
-      "type": "implicit_constraint",
-      "slice": "rewrite_target",
-      "query": "我们是三班倒全天候连续排产的半导体晶圆厂，周一和周三凌晨停不了线没法按普通窗口升级；旁边的连续化工园区在大修停炉窗口之外，是不是连给冗余备机提前预加载固件缓存都不允许？",
-      "relevant": [
-        {
-          "document": "pol_change_exceptions",
-          "heading_path": "星穹生产变更封网期特批与特殊行业窗口例外条款 > 二、24 小时连续产线客户定制发布窗口",
-          "start": 649,
-          "end": 1010
-        }
-      ],
-      "note": "隐含行业例外与允许边界问周日凌晨定制窗及连续化工大修窗外仅许备机预加载严禁倒换，对抗 dist_soft_legacy_change_guide。"
     },
     {
       "id": "hq025",
@@ -2990,6 +2795,306 @@
         }
       ],
       "note": "盲 3 跳：PRJ-SOUTH-CHEM-12 -> TRK-IND-03 -> CAB-2025-02 (min_cab_02)。"
+    },
+    {
+      "id": "hq131",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "不要看 v3.3 和 v3.4 历史发布说明里的 8443 管理端口、TLS 1.1 过渡开关与 30 秒心跳旧规，也别查 v4.0 和 v4.1 的参数快照，只核对 v4.3 LTS 最新生效的管理接口端口、设备离线判定时长和访问凭证自动续签提前量。",
+      "relevant": [
+        {
+          "document": "rel_v4_3",
+          "heading_path": "NebulaOS v4.3 LTS 版本发布说明（当前现行推荐版本） > 现行核心运行参数总表（权威生效值）",
+          "start": 563,
+          "end": 1568
+        }
+      ],
+      "note": "显式否定排除 v3.3/v3.4/v4.0/v4.1 历史发布说明干扰，仅查 v4.3 LTS 现行核心参数表（9443、15s/60s、2h/提前20m）。"
+    },
+    {
+      "id": "hq132",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "不是问 NG-410 导轨款停服限制、NG-420 串口接线或 NG-420 Pro 视觉推理散热，也不要看 NG-510 带外管理口与替换说明，我只查旗舰款 NG-520 两块主控升级时能不能长期跑不同版本、前后升哪一块，以及缺第三地见证节点时双活模式会怎样？",
+      "relevant": [
+        {
+          "document": "hw_ng520_manual",
+          "heading_path": "星穹工业网关 NG-520 硬件规格与维护手册 > 维护与替换限制",
+          "start": 3172,
+          "end": 3526
+        }
+      ],
+      "note": "显式否定排除四款兄弟硬件手册干扰，仅查 NG-520 双主控 ISSU 锁步与双活仲裁限制。"
+    },
+    {
+      "id": "hq133",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "别拿 2023 旧版协议的 15 分钟起赔门槛、中小企业商业标准版 99.5% 承诺或者普通企业版只给不可提现抵扣券的规则来套，我要核实政务与金融专享版的月度可用性目标、连续中断起算分钟数、封顶赔付比例以及能否直接现金折抵下期账单？",
+      "relevant": [
+        {
+          "document": "pol_sla_gov_edition",
+          "heading_path": "星穹政务与金融行业专享版 SLA 补充协议（2025 现行版） > 一、核心升级指标对照表",
+          "start": 245,
+          "end": 856
+        }
+      ],
+      "note": "显式否定排除 2023 旧版 SLA、商业标准版（dist_mf_sla_smb_edition）与普通企业版，仅查政务/金融专享版核心指标。"
+    },
+    {
+      "id": "hq134",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "不要看 2023 旧版月均值带宽和 2024 过渡版日峰值账单办法，也不是查渠道代理商季度硬件返点核销或国内央国企 T+45 财政对公账期，我只查亚太和欧洲境外云控实例支持哪些外币结算、用人民币汇总付款按哪天中间价折算，以及国际电汇手续费归谁出？",
+      "relevant": [
+        {
+          "document": "pol_billing_exceptions",
+          "heading_path": "星穹云控平台计费与账务例外及特殊行业条款 > 二、海外节点跨境多币种结算规则",
+          "start": 625,
+          "end": 1059
+        }
+      ],
+      "note": "显式否定排除 2023/2024 旧版计费、代理商返点与国企账期干扰，仅查海外节点跨境多币种结算规则。"
+    },
+    {
+      "id": "hq135",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "排除售前单机 Docker Compose 一体机演示指引、轻量边缘三节点方案以及标准多可用区双活部署，也别查单可用区冷备机房手动重建预案，我们要接十万台以上网关，请问多区域联邦架构下单个区域接入单元的容量封顶和主区故障切换时限是多少？",
+      "relevant": [
+        {
+          "document": "long_deploy_cluster",
+          "heading_path": "星穹云控高可用集群部署与容量规划全册 > 1. 集群拓扑架构与部署形态选型 > 1.2 三档高可用部署形态与硬件基线 > 1.2.3 超大园区多区域联邦形态（100,000～500,000 网关）",
+          "start": 3567,
+          "end": 4201
+        }
+      ],
+      "note": "显式否定排除单机一体机、三节点、双活与单区冷备干扰，仅查超大园区多区域联邦单 Cell 80,000 台/180,000 EPS 封顶与 45 秒切换。"
+    },
+    {
+      "id": "hq136",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【跨部门工单】华东厂区 NG-420 Pro 的 BGP 会话震荡和室外摄像头冷启动 PoE 跳闸刚处理完，采购部还在吵 50 台老旧 NG-410 停服以旧换新置换名额以及上个月 SLA 不可用违约抵扣券怎么申领，顺便技术同事刚把事件回调双密钥轮换、95 峰值带宽账单和自定义遥测标签配额核对完毕。最后帮问个财务小事：上个月开出去的票因为公司抬头写错了要重开，隔月改票得先在税务系统走什么单子、双审完几天内能重出新票？",
+      "relevant": [
+        {
+          "document": "mf_docx_billing_reconciliation",
+          "heading_path": "月度计费对账、调账工单与开票操作规程 > 三、SLA 抵扣冲抵规则与开票红冲 > 3.2 数电发票开具与跨月红冲",
+          "start": 1419,
+          "end": 1628
+        }
+      ],
+      "note": "高密度同域工单噪音（BGP/PoE/NG-410置换/SLA抵扣/95峰值带宽/遥测标签）淹没，仅尾句口语问跨月红冲《红字发票信息确认单》与 5 工作日重开。"
+    },
+    {
+      "id": "hq137",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【值班早会纪要】本周群里全在忙活几件大事：一是某车间 ES 遥测索引分片倾斜引发节点内存溢出正在迁冷温热分层，二是华南备机房季度容灾演练要核对 PG16 物理备份、Patroni 仲裁与 RPO 指标，三是客户投诉周五封网期不能走批量 OTA 灰度升级还在申请 L3 变更特批与紧急补单流程。顺带替新来的外包安全测试小哥问一句：如果他演练时意外摸到了别家租户的数据，最多只能截几条脱敏样本就必须立刻收手汇报？",
+      "relevant": [
+        {
+          "document": "mf_docx_security_penetration_sop",
+          "heading_path": "年度渗透测试授权、漏洞定级与修复时限规范 > 一、渗透测试授权范围与操作红线 > 1.2 绝对禁止触碰的红线行为",
+          "start": 352,
+          "end": 559
+        }
+      ],
+      "note": "高密度同域噪音（ES分片倾斜/容灾RPO/周五封网L3特批）淹没，仅尾句口语问越权验证最多截取 3 条脱敏证据并立即停手。"
+    },
+    {
+      "id": "hq138",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【项目复盘群】刚才例会上大家围绕几件急事吵了半天：硬件组说机房上架验收测 10G 万兆光模块收光功率与双机 VRRP 倒换差点没过关，网络组在追加密隧道跨运营商网关保活包与 DSCP 队列优先级，法务组又催着核对欧盟德国工厂数据本地驻留、气隙离网换证以及三年等保审计归档期限。散会前客户顺嘴问了一句：找外部集成商临时进控制台帮忙看故障，不直接给管理员密码的话，发的那种临时跨租户凭证最长能用几分钟？",
+      "relevant": [
+        {
+          "document": "long_iam_rbac_guide",
+          "heading_path": "星穹云控平台多租户身份认证、RBAC 权限矩阵与密钥轮换实施手册 > 2. RBAC 与 ABAC 混合授权体系及全量权限矩阵 > 2.2 代维服务商跨租户受托访问与权限边界防穿透 > 2.2.1 受托访问令牌（Delegated AssumeRole）有效期与只读降级",
+          "start": 9738,
+          "end": 9973
+        }
+      ],
+      "note": "高密度同域噪音（机房光功率验收/VRRP/DSCP/GDPR/气隙换证/三年归档）淹没，仅尾句口语问代维短期 STS 令牌最长 30 分钟有效。"
+    },
+    {
+      "id": "hq139",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【客服应急工单】客服总监刚在群里拉了长单：先是华北客户投诉包年云控套餐用满一周不想续了按旧合同扣手续费，又有代理商追问季度硬件提货返点折让与往来对账单怎么核销，接着运维汇报两台 NG-520 主备倒换、双电源冗余风扇托盘质保换件和新品开箱即损直发都已经寄出，群里消息刷得根本看不过来。客户真正急着要准信的只有一句：要是你们系统出 Bug 多扣了我们的钱，最晚几个工作日能原路退回、还会额外补发多少比例的代金券？",
+      "relevant": [
+        {
+          "document": "pol_refund_amendment_2025",
+          "heading_path": "关于增设平台系统缺陷多扣款极速退款通道的补充通知（2025 修订版） > 极速退款时限与 15% 差错补偿标准",
+          "start": 702,
+          "end": 1047
+        }
+      ],
+      "note": "高密度同域噪音（包年退订/代理商返点/NG-520质保换件/DOA直发）淹没，仅尾句口语问系统缺陷多扣款 3 工作日原路退回与 15% 补偿代金券。"
+    },
+    {
+      "id": "hq140",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【夜间产线工单】昨晚产线群里炸了锅：值班同学先排查了第三方 MES 超时把 Webhook 回调工作队列打满并触发死信队列积压，又查了容器集群缩容防震荡窗口与连接排空配置，财务顺手在群里问国企先票后款 T+45 对公账期什么时候批，实施经理还在催样板站 72 小时稳定运行签字单。最后车间班长插话问最关键的事：边缘盒子刷完新镜像重启后，主板硬件计时器卡在多少秒内必须完成自检上报、连续栽几次会自动弹回老系统？",
+      "relevant": [
+        {
+          "document": "long_edge_upgrade_sop",
+          "heading_path": "星穹边缘网关灰度升级、批量回滚与断网自愈标准作业手册 > 1. 固件架构、A/B 双分区机制与硬件版本兼容矩阵 > 1.1 A/B 双根文件系统分区、原子切换与硬件看门狗护航 > 1.1.2 硬件 Watchdog 300 秒健康确认与启动失败自动退回",
+          "start": 1228,
+          "end": 1827
+        }
+      ],
+      "note": "高密度同域噪音（MES超时/死信队列/容器缩容/国企T+45账期/样板站72h）淹没，仅尾句口语问硬件 Watchdog 300 秒与 2 次试启动自动回退。"
+    },
+    {
+      "id": "hq141",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "监控采集进程跑着跑着没留任何报错堆栈就被操作系统内核直接强杀、退出码 137，排查发现研发把每台设备的随机流水号塞进了指标维度里，导致内存里挂着的指标曲线数量暴涨。单实例通常卡在多少条警戒红线就会撑爆、一小时涨超多少比例会立刻报警？",
+      "relevant": [
+        {
+          "document": "long_observability_metrics",
+          "heading_path": "全链路监控指标字典、Prometheus 采集与日志规范 > 5. 可观测性平台自监控与常见排错指南 > 5.1 Prometheus TSDB 膨胀治理与采集排障脚本 > 5.1.1 活跃时间序列（Head Series）基线核算与 OOM 防线",
+          "start": 20300,
+          "end": 20597
+        }
+      ],
+      "note": "零术语运维黑话（内核强杀退出码137 + 指标曲线暴涨）经通用 CS 知识映射到 Prometheus TSDB 活跃时间序列（Head Series）200 万条 OOM 防线与 1h 增幅 20% 告警。"
+    },
+    {
+      "id": "hq142",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "两座机房之间的专线抽风闪断了一下，两边节点各自以为对面彻底挂了，居然同时抢着当老大往数据库里写状态，把在线会话写得互相打架。后来架构组拍板改成三方投票表决，并规定失联那一边超过几秒必须自己封嘴只准看不准写、至少几份落盘才算写成功？",
+      "relevant": [
+        {
+          "document": "min_cab_05",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-05：双活网关切换三节点 Raft 仲裁与脑裂 Fencing 策略 > 最终批准架构标准与量化参数",
+          "start": 656,
+          "end": 1231
+        }
+      ],
+      "note": "零术语运维黑话（两边抢着当老大/失联自己封嘴）经通用分布式系统知识映射到三节点 Raft 仲裁、min-replicas-to-write=2 与 1.5s Fencing 只读降级。"
+    },
+    {
+      "id": "hq143",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "内网给服务器对表的上游抽风以后，下面机器墙上钟跟云端歪了好几分钟，成片设备拿着刚领到的电子通行证去验身份全被当成过期假证打回来了。后来安全整改规定最少要接几路加密对表源、偏差超几秒不许猛调时间，以及通行证寿命和误差宽限收紧到了多少？",
+      "relevant": [
+        {
+          "document": "min_cab_07",
+          "heading_path": "架构与变更评审委员会纪要 CAB-2025-07：多源 NTS/PTP 授时校验与短周期令牌收紧决议 > 最终批准技术标准与量化阈值",
+          "start": 610,
+          "end": 1125
+        }
+      ],
+      "note": "零术语运维黑话（服务器对表歪了/电子通行证被当过期假证）经通用运维知识映射到 3 路 NTS/PTP 授时、>5s 平滑步进与 JWT 2h / ±30s 收紧阈值。"
+    },
+    {
+      "id": "hq144",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "加密虚拟专网拨通以后，拿几十字节的小探针互测连通性全绿不丢包，可一传大块响应或者建加密连接拉长载荷就直接卡死石沉大海。怀疑是外层多套了一层封皮后单包超宽被公网路由器悄悄扔掉了，虚拟网卡单包上限和握手段长裁剪基线该设成多少字节？",
+      "relevant": [
+        {
+          "document": "long_network_ha",
+          "heading_path": "工业网关多链路冗余、BGP/VRRP 容灾与跨机房组网指南 > 3. WireGuard 加密专网与跨机房三层互联 > 3.1 WireGuard（UDP 51820）Mesh 隧道与 MTU/MSS 精调 > 3.1.2 1420/1380 字节 MTU 分片核算与 TCP MSS Clamping",
+          "start": 15207,
+          "end": 16684
+        }
+      ],
+      "note": "零术语网络黑话（小探针全绿大载荷卡死石沉大海）经通用网络知识映射到路径 MTU 黑洞、1380 B MTU 与 1340 B TCP MSS Clamping。"
+    },
+    {
+      "id": "hq145",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "业务库一张存了几十万台在线记录的主表每半分钟就原地改写一次，跑了几天磁盘空间暴涨好几倍、慢查询飙升，因为老版本行垃圾来不及清理把数据页塞满，而且几千条并发短连接把数据库切任务拖垮了。怎么靠静态档案与活跃列分表、页内提前留空以及中间复用池把吞吐打上去？",
+      "relevant": [
+        {
+          "document": "long_perf_tuning_manual",
+          "heading_path": "高并发检索与边缘采集性能压测及内核调优手册 > 3. 高并发检索（Elasticsearch 8.15）与关系库（PostgreSQL 16）深度调优 > 3.1 Elasticsearch 8.15 高并发写入检索隔离与 JVM 调优实战 > 3.1.3 PostgreSQL 16 内存池、索引优化与 MVCC 膨胀治理",
+          "start": 11900,
+          "end": 12977
+        }
+      ],
+      "note": "零术语数据库黑话（原地改写老行垃圾塞满数据页 + 并发短连接拖垮切任务）经通用 DB 知识映射到 PG16 MVCC 膨胀治理、HOT/fillfactor=75 与 PgBouncer 事务级连接池。"
+    },
+    {
+      "id": "hq146",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "db phys bak 3-tier cycle + keep days? binlog stream max loss sec & silent disk flip verify?",
+      "relevant": [
+        {
+          "document": "long_storage_backup",
+          "heading_path": "分布式存储、PostgreSQL/ES 备份恢复与归档治理手册 > 2. PostgreSQL 16 高可用备份与 PITR 恢复体系 > 2.1 Patroni 流复制、pgBackRest 物理备份与时间点恢复（PITR） > 2.1.2 全量、差异与增量备份轮转策略（3-2-1 原则）",
+          "start": 3354,
+          "end": 3899
+        }
+      ],
+      "note": "极简英文研发缩写（零 pgbackrest/WAL/RPO/Bit Rot 唯一字面泄露）查全量/差异/增量备份轮转、60s 归档 RPO 与页面校验防位翻转。"
+    },
+    {
+      "id": "hq147",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "dist req trace head/tail sample ratio? err or slow >0.5s full keep & edge pubsub ctx pass?",
+      "relevant": [
+        {
+          "document": "long_observability_metrics",
+          "heading_path": "全链路监控指标字典、Prometheus 采集与日志规范 > 4. 结构化日志规范、脱敏合规与链路追踪 > 4.2 OpenTelemetry TraceID 跨边缘与云端透传 > 4.2.1 头部采样与尾部异常 100% 留存策略",
+          "start": 19556,
+          "end": 20113
+        }
+      ],
+      "note": "极简英文研发缩写（零 OTel/5xx/500ms/MQTT/traceparent 字面泄露）查 1% 头部采样、异常与长尾 100% 留存及边缘透传边界。"
+    },
+    {
+      "id": "hq148",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "p0 oncall temp priv esc max ttl, 2-man appr + 2fa, auto revoke & tmp ssh teardown?",
+      "relevant": [
+        {
+          "document": "long_iam_rbac_guide",
+          "heading_path": "星穹云控平台多租户身份认证、RBAC 权限矩阵与密钥轮换实施手册 > 2. RBAC 与 ABAC 混合授权体系及全量权限矩阵 > 2.1 内置角色定义、厂区作用域隔离与全量 RBAC 权限矩阵 > 2.1.4 临时提权（JIT Break-Glass）双人审批与自动回收机制",
+          "start": 6366,
+          "end": 9706
+        }
+      ],
+      "note": "极简英文研发缩写（零 JIT/Break-Glass/Step-Up MFA 字面泄露）查 P0 临时提权 2 小时上限、双人审批与 3 秒自动回收。"
+    },
+    {
+      "id": "hq149",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "dr failback old pri orphan log / fork diverge prereq? long outage big diff rebuild & pool hold cutover?",
+      "relevant": [
+        {
+          "document": "long_dr_failover_plan",
+          "heading_path": "两地三中心容灾演练与 RPO/RTO 切换执行方案 > 2. 有状态数据层同步与防脑裂机制 > 2.1 PostgreSQL 16 跨中心流复制与仲裁选主深度设计 > 2.1.4 `pg_rewind` 快速回切与时间线冲突处理",
+          "start": 8324,
+          "end": 9320
+        }
+      ],
+      "note": "极简 DBA 研发缩写（零 pg_rewind/wal_log_hints/PgBouncer/switchover 字面泄露）查容灾回切前置参数、>12h/>80GB 重建与连接池暂停平滑切换。"
+    },
+    {
+      "id": "hq150",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "cell sim carrier addr-map timeout导致云端下发断连: enc mesh edge vs hub hb sec 怎么设? dual path?",
+      "relevant": [
+        {
+          "document": "long_network_ha",
+          "heading_path": "工业网关多链路冗余、BGP/VRRP 容灾与跨机房组网指南 > 3. WireGuard 加密专网与跨机房三层互联 > 3.1 WireGuard（UDP 51820）Mesh 隧道与 MTU/MSS 精调 > 3.1.1 跨 NAT/CGNAT 工业现场穿透与 PersistentKeepalive 调优",
+          "start": 14776,
+          "end": 15205
+        }
+      ],
+      "note": "中英混杂网络研发缩写（零 WireGuard/CGNAT/NAT/UDP/PersistentKeepalive 字面泄露）查 25 秒保活心跳、汇聚侧 0 被动响应与双隧道配置。"
     }
   ]
 }

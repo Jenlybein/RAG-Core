@@ -85,7 +85,7 @@ EXPECTED_LONG_STEMS: frozenset[str] = frozenset(
     }
 )
 
-REWRITE_TYPES: frozenset[str] = frozenset(
+ORIGINAL_REWRITE_TYPES: frozenset[str] = frozenset(
     {
         "colloquial",
         "jargon_cross_lang",
@@ -93,6 +93,47 @@ REWRITE_TYPES: frozenset[str] = frozenset(
         "noisy_context",
         "implicit_constraint",
     }
+)
+
+HARDENED_REWRITE_TYPES: frozenset[str] = frozenset(
+    {
+        "negation_exclusion",
+        "noisy_ticket_flood",
+        "slang_to_term",
+        "dev_shorthand",
+    }
+)
+
+REWRITE_TYPES: frozenset[str] = ORIGINAL_REWRITE_TYPES | HARDENED_REWRITE_TYPES
+
+_NEGATION_EXCLUSION_RE = re.compile(r"不要看|不是|排除|别查|别拿|并非")
+
+FORBIDDEN_SLANG_TERMS: tuple[str, ...] = (
+    "Prometheus",
+    "TSDB",
+    "Head Series",
+    "活跃时间序列",
+    "OOM",
+    "Raft",
+    "脑裂",
+    "Fencing",
+    "Witness",
+    "NTS",
+    "PTP",
+    "NTP",
+    "JWT",
+    "TTL",
+    "WireGuard",
+    "MTU",
+    "MSS",
+    "Clamping",
+    "PostgreSQL",
+    "PG16",
+    "MVCC",
+    "PgBouncer",
+    "Autovacuum",
+    "fillfactor",
+    "CAB-2025-",
 )
 
 DECOMPOSE_TYPES: frozenset[str] = frozenset(
@@ -134,6 +175,18 @@ FORBIDDEN_REWRITE_RAW_IDENTIFIERS: tuple[str, ...] = (
     "GW-40102",
     "53014",
     "NG-E4304",
+    "pg_rewind",
+    "wal_log_hints",
+    "data_checksums",
+    "pgbackrest",
+    "PersistentKeepalive",
+    "traceparent",
+    "Break-Glass",
+    "prometheus_tsdb_head_series",
+    "fencing_lease_ms",
+    "min-replicas-to-write",
+    "NG-E5202",
+    "OTA-5012",
 )
 
 _FILENAME_LEAK_RE = re.compile(
@@ -191,13 +244,14 @@ def test_hard_assets_integrity_guard_passes_and_detects_tampering(tmp_path: Path
 
 
 def test_questions_hard_structure_distribution_calibration_and_coverage() -> None:
-    """校验 v2 130 题精确配比、0 error/warning 校验、anti-leakage/anti-giveaway 守卫与全量多格式及长文档覆盖。"""
+    """校验 v3 137 题精确配比（含改写特攻分层升级）、0 error/warning 校验、anti-leakage/anti-giveaway 守卫与全量多格式及长文档覆盖。"""
     assert QUESTIONS_HARD_PATH.is_file(), f"缺少题库文件: {QUESTIONS_HARD_PATH}"
     payload = json.loads(QUESTIONS_HARD_PATH.read_text(encoding="utf-8"))
     corpus = load_corpus(CORPUS_HARD_DIR)
     expected_hash = compute_corpus_hash(corpus)
 
     assert payload["k"] == 5
+    assert payload.get("version") == "v3"
     assert payload.get("corpus_hash") == expected_hash
 
     report = validate_dataset(payload, corpus)
@@ -205,13 +259,18 @@ def test_questions_hard_structure_distribution_calibration_and_coverage() -> Non
     assert report.warnings == [], f"validate_dataset 存在告警: {report.warnings}"
 
     dataset = load_dataset(QUESTIONS_HARD_PATH, CORPUS_HARD_DIR)
-    assert len(dataset.questions) == 130
+    assert len(dataset.questions) == 137
     assert dataset.corpus_hash == expected_hash
-    assert [q.id for q in dataset.questions] == [f"hq{idx:03d}" for idx in range(1, 131)]
+    qids = [q.id for q in dataset.questions]
+    assert len(qids) == len(set(qids)), "存在重复题目 ID"
+    assert all(re.fullmatch(r"hq\d{3}", qid) for qid in qids), "题目 ID 须统一遵循 hqNNN 命名"
+    # 非 rewrite_target 分层的既有 105 道题 ID（hq026..hq130）保持 100% 稳定不变
+    non_rw_ids = [q.id for q in dataset.questions if q.slice != "rewrite_target"]
+    assert non_rw_ids == [f"hq{idx:03d}" for idx in range(26, 131)]
 
     slice_counts = Counter(q.slice for q in dataset.questions)
     assert slice_counts == {
-        "rewrite_target": 25,
+        "rewrite_target": 32,
         "decompose_target": 30,
         "core_regression": 25,
         "negative_guard": 20,
@@ -220,6 +279,7 @@ def test_questions_hard_structure_distribution_calibration_and_coverage() -> Non
 
     relevant_docs: set[str] = set()
     rewrite_types: Counter[str] = Counter()
+    rewrite_targets: set[tuple[str, int, int]] = set()
     decompose_types: Counter[str] = Counter()
     decompose_4plus = 0
     soft_or_dist_traps = 0
@@ -237,11 +297,39 @@ def test_questions_hard_structure_distribution_calibration_and_coverage() -> Non
         if q.slice == "rewrite_target":
             assert q.type in REWRITE_TYPES, f"{q.id} 非法 rewrite_target type={q.type}"
             assert len(q.relevant) == 1, f"{q.id} rewrite_target 必须为单金标"
+            rel_u = q.relevant[0]
+            target_key = (rel_u.document, rel_u.start, rel_u.end)
+            assert target_key not in rewrite_targets, (
+                f"{q.id} 与其他 rewrite_target 题目重复命中同一区间 {target_key}"
+            )
+            rewrite_targets.add(target_key)
             rewrite_types[q.type] += 1
             query_lower = q.query.lower()
             for raw_id in FORBIDDEN_REWRITE_RAW_IDENTIFIERS:
                 assert raw_id.lower() not in query_lower, (
                     f"{q.id} rewrite_target 泄露原始参数/错误码标识 {raw_id!r}: {q.query}"
+                )
+            if q.type == "negation_exclusion":
+                assert _NEGATION_EXCLUSION_RE.search(q.query), (
+                    f"{q.id} negation_exclusion 缺少显式否定/排除标记: {q.query}"
+                )
+            elif q.type == "noisy_ticket_flood":
+                assert 180 <= len(q.query) <= 260, (
+                    f"{q.id} noisy_ticket_flood 长度须在 180..260 字，实际 {len(q.query)}: {q.query}"
+                )
+            elif q.type == "slang_to_term":
+                for term in FORBIDDEN_SLANG_TERMS:
+                    assert term.lower() not in query_lower, (
+                        f"{q.id} slang_to_term 泄露目标标准术语 {term!r}: {q.query}"
+                    )
+            elif q.type == "dev_shorthand":
+                assert len(q.query) <= 130, (
+                    f"{q.id} dev_shorthand 应为精简研发缩写（<=130 字），实际 {len(q.query)}"
+                )
+                ascii_chars = sum(1 for ch in q.query if ch.isascii() and not ch.isspace())
+                non_space = sum(1 for ch in q.query if not ch.isspace())
+                assert ascii_chars / max(1, non_space) >= 0.5, (
+                    f"{q.id} dev_shorthand 英文/缩写密度不足 50%: {q.query}"
                 )
         elif q.slice == "decompose_target":
             assert q.type in DECOMPOSE_TYPES, f"{q.id} 非法 decompose_target type={q.type}"
@@ -299,12 +387,20 @@ def test_questions_hard_structure_distribution_calibration_and_coverage() -> Non
                     )
 
     assert rewrite_types == {
-        "colloquial": 5,
-        "jargon_cross_lang": 5,
-        "symptom_to_term": 5,
-        "noisy_context": 5,
-        "implicit_constraint": 5,
+        "colloquial": 3,
+        "jargon_cross_lang": 2,
+        "symptom_to_term": 3,
+        "noisy_context": 2,
+        "implicit_constraint": 2,
+        "negation_exclusion": 5,
+        "noisy_ticket_flood": 5,
+        "slang_to_term": 5,
+        "dev_shorthand": 5,
     }
+    retained_originals = sum(rewrite_types[t] for t in ORIGINAL_REWRITE_TYPES)
+    hardened_new = sum(rewrite_types[t] for t in HARDENED_REWRITE_TYPES)
+    assert retained_originals == 12
+    assert hardened_new == 20
     assert decompose_types == {
         "multi_entity_compare": 8,
         "cross_doc_compound": 8,
@@ -449,8 +545,47 @@ def test_real_hard_assets_manifest_and_golden_frozen_guard_both_pass() -> None:
     assert frozen.checked == 25
 
 
+def test_rewrite_system_prompt_has_zero_hard_corpus_or_question_leakage() -> None:
+    """反作弊守卫：改写系统提示词不得泄露任何 hard-distractor-v1 语料文件名、专有型号/版本/错误码或新题特例映射。"""
+    from app.services.query.rewrite import _SYSTEM_PROMPT
+
+    corpus = load_corpus(CORPUS_HARD_DIR)
+    prompt_lower = _SYSTEM_PROMPT.lower()
+    for stem in corpus:
+        assert stem.lower() not in prompt_lower, f"改写提示词泄露语料文件名: {stem}"
+    for forbidden in (
+        "星穹",
+        "星云",
+        "NebulaOS",
+        "NebulaCloud",
+        "NG-410",
+        "NG-420",
+        "NG-510",
+        "NG-520",
+        "v3.3",
+        "v3.4",
+        "v4.3",
+        "CAB-2025",
+        "POL-",
+        "ALM-",
+        "OTA-",
+        "NG-E",
+        "pg_rewind",
+        "pgbackrest",
+        "PersistentKeepalive",
+        "Head Series",
+        "Fencing",
+        "Break-Glass",
+        "MSS Clamping",
+        "SFP28",
+        "WireGuard",
+        "PgBouncer",
+    ):
+        assert forbidden.lower() not in prompt_lower, f"改写提示词泄露语料专词/映射: {forbidden}"
+
+
 def test_registry_and_console_api_expose_both_golden_and_hard_distractor_datasets() -> None:
-    """注册表与控制面 HTTP API 同时无误暴露 golden-v1（201 题）与 hard-distractor-v1（130 题）并支持同步与路由。"""
+    """注册表与控制面 HTTP API 同时无误暴露 golden-v1（201 题）与 hard-distractor-v1（137 题）并支持同步与路由。"""
     hard_spec = get_builtin_dataset("hard-distractor-v1")
     assert hard_spec is not None
     assert hard_spec.is_available() is True
@@ -519,7 +654,7 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
             items_by_id = {item["id"]: item for item in list_resp["data"]["items"]}
             assert set(items_by_id.keys()) >= {"golden-v1", "hard-distractor-v1"}
             assert items_by_id["golden-v1"]["question_count"] == 201
-            assert items_by_id["hard-distractor-v1"]["question_count"] == 130
+            assert items_by_id["hard-distractor-v1"]["question_count"] == 137
             assert db._rows[EvalDataset] == []
 
             sync_resp = client.post("/console/eval/datasets/sync").json()
@@ -527,14 +662,14 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
             assert sync_resp["data"]["synced_count"] == 2
             synced_by_id = {row.id: row for row in db._rows[EvalDataset]}
             assert synced_by_id["golden-v1"].question_count == 201
-            assert synced_by_id["hard-distractor-v1"].question_count == 130
+            assert synced_by_id["hard-distractor-v1"].question_count == 137
 
             est_resp = client.post(
                 "/console/eval/runs/estimate",
                 json={"dataset_id": "hard-distractor-v1", "select": "stage1"},
             ).json()
             assert est_resp["code"] == 0
-            assert est_resp["data"]["question_count"] == 130
+            assert est_resp["data"]["question_count"] == 137
 
             run_resp = client.post(
                 "/console/eval/runs",
