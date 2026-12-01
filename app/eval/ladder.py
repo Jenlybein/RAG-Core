@@ -175,8 +175,8 @@ def render_ladder_report(
         "",
         "## 阶段对照总表",
         "",
-        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        f"| Stage | 切块策略 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` | `CP@{k}` | `CR@{k}` | 平均字符 | 平均Token | `full_hit_per_1k_tokens` | P50 (ms) | P95 (ms) | 降级率 | 模型调用 (E/R/L) | 预估费用 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
 
     for r in stage_results:
@@ -189,6 +189,7 @@ def render_ladder_report(
             f"{format_metric(s.full_hit_at_k)} | {format_metric(s.mrr)} | {format_metric(s.recall_at_k)} | "
             f"{format_metric(s.ndcg_at_k)} | {format_metric(s.cp_at_k)} | {format_metric(s.cr_at_k)} | "
             f"{format_metric(s.avg_delivered_chars, digits=1)} | {format_metric(s.avg_delivered_tokens, digits=1)} | "
+            f"{format_metric(s.full_hit_per_1k_tokens)} | "
             f"{format_metric(op.get('p50_ms'), digits=1)} | {format_metric(op.get('p95_ms'), digits=1)} | "
             f"{format_metric(op.get('degraded_rate'))} | `{call_str}` | `${format_metric(op.get('estimated_cost_usd'), digits=6)}` |"
         )

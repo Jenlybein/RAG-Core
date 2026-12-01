@@ -1096,7 +1096,7 @@ async def test_run_stage_6_planner_app_error_counts_zero_embedding_calls() -> No
 async def test_run_stage_6_direct_with_rewritten_query_metering_and_slice_matrix_report(
     tmp_path: Path,
 ) -> None:
-    """Stage 6 对 direct + rewritten_query 计入 2 次嵌入与实际 rerank.calls，并渲染能力切片矩阵与 NDCG@5。"""
+    """Stage 6 对 direct + rewritten_query 计入 2 次嵌入与实际 rerank.calls，并渲染能力分层矩阵与 NDCG@5。"""
     doc_text = (
         "# 运维手册\n\n"
         "## 错误码\nERR-503 表示上游熔断。\n\n"
@@ -1266,7 +1266,7 @@ async def test_run_stage_6_direct_with_rewritten_query_metering_and_slice_matrix
 
     report_md = (out_dir / "report.md").read_text(encoding="utf-8")
     for token in (
-        "能力切片矩阵（Stage × Slice）",
+        "能力分层矩阵（Stage × Slice）",
         "`core_regression`",
         "`rewrite_target`",
         "`decompose_target`",

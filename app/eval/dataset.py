@@ -16,7 +16,6 @@ from app.eval.scoring import (
     EXCLUDED_QUESTION_TYPES,
     AnswerUnit,
     CharSpan,
-    resolve_question_slice as resolve_question_slice,
 )
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")

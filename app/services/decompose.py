@@ -12,8 +12,9 @@ A 子问题的高分命中把 B 子问题的唯一命中挤掉——而「别漏
 2. 按交付单元身份去重（优先 ``(section_id, section_part)``，没有时退到 ``chunk_id``），
    并预统计每个交付单元跨不同子查询流出现的总次数 ``consensus_count``；
 3. 第 1 轮：每条子查询各交出自己的第 1 条（**保底**，不受 ``top_k`` 截断），轮内按
-   ``(-consensus_count, -confidence_score, stream_index)`` 排入全局列表；
-4. 之后各轮：每条流再各交出下一条，轮内同样按共识度与置信分排序，直到 ``top_k`` 填满或都没料；
+   ``(-consensus_count, -has_rerank_score, -score_val, stream_index)`` 排入全局列表；
+4. 之后各轮：每条流跳过已交付项（同时补齐 ``matched_queries``）直到取到下一条未交付候选，
+   轮内同样按共识度与分桶置信分排序，直到 ``top_k`` 填满或都没料；
 5. 每条结果补 ``matched_queries``：所有把它顶上来的子查询原句。
 
 **保底优先于条数上限**：子问题有 4 条而 ``top_k=2`` 时，返回的是 4 条而不是 2 条。这不是
@@ -60,23 +61,28 @@ def _as_finite_float(value: Any) -> float | None:
     return None
 
 
-def _confidence_score(row: Mapping[str, Any]) -> float:
-    """提取轮内排序置信分：优先取有限数值 ``rerank_score``，缺失时回落 ``score``，否则 ``0.0``。"""
+def _confidence_score(row: Mapping[str, Any]) -> tuple[int, float]:
+    """提取轮内排序置信键 ``(has_rerank_score, value)``。
+
+    存在有限数值 ``rerank_score`` 时返回 ``(1, rerank_score)``，否则存在有限数值 ``score`` 时
+    返回 ``(0, score)``，均缺失时返回 ``(0, 0.0)``。将重排分与未重排分隔离在不同分桶中，
+    避免降级流的无界 BM25 原始分在同轮内压过正常重排结果。
+    """
 
     rerank = _as_finite_float(row.get("rerank_score"))
     if rerank is not None:
-        return rerank
+        return (1, rerank)
     score = _as_finite_float(row.get("score"))
     if score is not None:
-        return score
-    return 0.0
+        return (0, score)
+    return (0, 0.0)
 
 
 @dataclass
 class _RoundCandidate:
     identity: str
     row: Mapping[str, Any]
-    confidence: float
+    confidence: tuple[int, float]
     stream_index: int
     queries: list[str]
 
@@ -149,7 +155,8 @@ def merge_sub_query_results(
             round_map.values(),
             key=lambda cand: (
                 -consensus_count.get(cand.identity, 1),
-                -cand.confidence,
+                -cand.confidence[0],
+                -cand.confidence[1],
                 cand.stream_index,
             ),
         )
@@ -174,16 +181,22 @@ def merge_sub_query_results(
             cursors[index] = 1
     _commit_round(round1_batch, cap=None)
 
-    # 之后各轮：按轮次从各流各取下一条，轮内按共识+置信排序填满 top_k。
+    # 之后各轮：每条流跳过已交付项（同时补齐 matched_queries）直到找到本流下一条未交付候选，
+    # 轮内按共识+分桶置信排序填满 top_k。
     while len(delivered) < top_k:
         round_batch: list[tuple[int, str, str, Mapping[str, Any]]] = []
         for index, (query, entries) in enumerate(streams):
             cursor = cursors[index]
-            if cursor >= len(entries):
-                continue
-            cursors[index] = cursor + 1
-            identity, entry_row = entries[cursor]
-            round_batch.append((index, query, identity, entry_row))
+            while cursor < len(entries):
+                identity, entry_row = entries[cursor]
+                cursor += 1
+                if identity in delivered:
+                    if query not in matched[identity]:
+                        matched[identity].append(query)
+                    continue
+                round_batch.append((index, query, identity, entry_row))
+                break
+            cursors[index] = cursor
         if not round_batch:
             break
         _commit_round(round_batch, cap=top_k)
