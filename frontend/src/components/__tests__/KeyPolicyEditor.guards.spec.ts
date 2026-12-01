@@ -62,6 +62,12 @@ function form(): PolicyForm {
     retrieval_rerank: false,
     decompose_max_sub_queries: 4,
     decompose_per_sub_top_k: 3,
+    research_max_points: 5,
+    research_max_first_round_queries: 4,
+    research_max_followup_rounds: 2,
+    research_max_followup_queries: 2,
+    research_max_model_calls: 5,
+    research_stage_budget_seconds: 90,
     include_parent: true,
     expand_table_rows: true,
     max_unit_chars: 2000,
@@ -230,5 +236,59 @@ describe('KeyPolicyEditor 查询分解参数区（#244）', () => {
     await wrapper.setProps({ modelValue: formRef.value })
     await nextTick()
     expect(wrapper.find('[data-testid="decompose-params-error"]').exists()).toBe(true)
+  })
+})
+
+describe('KeyPolicyEditor 受控 Research 预算参数区（#267）', () => {
+  it('未勾选 research_allowed 时不渲染，勾选后展示 6 项输入框与边界并可收起', async () => {
+    const { wrapper, form: formRef } = mountEditor(form())
+
+    expect(wrapper.find('[data-testid="research-params-section"]').exists()).toBe(false)
+
+    await toggle(wrapper, formRef, 'research_allowed')
+    await nextTick()
+
+    const section = wrapper.find('[data-testid="research-params-section"]')
+    expect(section.exists()).toBe(true)
+
+    const expectations: [string, string, string][] = [
+      ['research-max-points-input', '1', '6'],
+      ['research-max-first-round-queries-input', '1', '5'],
+      ['research-max-followup-rounds-input', '0', '3'],
+      ['research-max-followup-queries-input', '1', '4'],
+      ['research-max-model-calls-input', '2', '7'],
+      ['research-stage-budget-seconds-input', '15', '180'],
+    ]
+    for (const [testId, min, max] of expectations) {
+      const input = section.find(`[data-testid="${testId}"]`)
+      expect(input.exists()).toBe(true)
+      expect(input.attributes('min')).toBe(min)
+      expect(input.attributes('max')).toBe(max)
+    }
+    expect(section.text()).toContain('8 次子检索')
+
+    formRef.value = { ...formRef.value, research_allowed: false }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+    expect(wrapper.find('[data-testid="research-params-section"]').exists()).toBe(false)
+  })
+
+  it('参数越界或模型调用上限低于补证轮数要求时展示行内错误', async () => {
+    const { wrapper, form: formRef } = mountEditor({
+      ...form(),
+      research_allowed: true,
+    })
+
+    expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(false)
+
+    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 3 }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+    expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(true)
+
+    formRef.value = { ...formRef.value, research_max_followup_rounds: 2, research_max_model_calls: 4 }
+    await wrapper.setProps({ modelValue: formRef.value })
+    await nextTick()
+    expect(wrapper.find('[data-testid="research-params-error"]').exists()).toBe(false)
   })
 })

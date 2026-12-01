@@ -40,6 +40,44 @@ export const DECOMPOSE_PER_SUB_TOP_K_MAX = 5
 export const DECOMPOSE_PER_SUB_TOP_K_DEFAULT = 3
 
 /**
+ * 受控 Research 独立预算参数的全局硬上下限与默认值（#267）：与后端
+ * `app/services/research_limits.py` 同源，前端校验边界与后端 20015 校验保持一致。
+ */
+export const RESEARCH_MAX_POINTS_MIN = 1
+export const RESEARCH_MAX_POINTS_MAX = 6
+export const RESEARCH_MAX_POINTS_DEFAULT = 5
+
+export const RESEARCH_MAX_FIRST_ROUND_QUERIES_MIN = 1
+export const RESEARCH_MAX_FIRST_ROUND_QUERIES_MAX = 5
+export const RESEARCH_MAX_FIRST_ROUND_QUERIES_DEFAULT = 4
+
+export const RESEARCH_MAX_FOLLOWUP_ROUNDS_MIN = 0
+export const RESEARCH_MAX_FOLLOWUP_ROUNDS_MAX = 3
+export const RESEARCH_MAX_FOLLOWUP_ROUNDS_DEFAULT = 2
+
+export const RESEARCH_MAX_FOLLOWUP_QUERIES_MIN = 1
+export const RESEARCH_MAX_FOLLOWUP_QUERIES_MAX = 4
+export const RESEARCH_MAX_FOLLOWUP_QUERIES_DEFAULT = 2
+
+export const RESEARCH_MAX_MODEL_CALLS_MIN = 2
+export const RESEARCH_MAX_MODEL_CALLS_MAX = 7
+export const RESEARCH_MAX_MODEL_CALLS_DEFAULT = 5
+
+export const RESEARCH_STAGE_BUDGET_SECONDS_MIN = 15
+export const RESEARCH_STAGE_BUDGET_SECONDS_MAX = 180
+export const RESEARCH_STAGE_BUDGET_SECONDS_DEFAULT = 90
+
+export const RESEARCH_PARAM_FIELDS = [
+  'research_max_points',
+  'research_max_first_round_queries',
+  'research_max_followup_rounds',
+  'research_max_followup_queries',
+  'research_max_model_calls',
+  'research_stage_budget_seconds',
+] as const
+export type ResearchParamField = (typeof RESEARCH_PARAM_FIELDS)[number]
+
+/**
  * 一条结果正文的硬上限（字符，第 16 步 #207）。与后端
  * `KeyPolicySnapshot.max_unit_chars` 的默认值同源；正常情况永不触发（节段 ≤ 库阈值 ≤ 上限），
  * 它管的是老索引、表格单元与「片边界使节段超阈值」。
@@ -69,13 +107,19 @@ export const POLICY_QUOTA_FIELDS = [
 ] as const
 export type PolicyQuotaField = (typeof POLICY_QUOTA_FIELDS)[number]
 
-/** 三项直参数 + 查询分解独立参数 + 两个形状开关 + 正文上限。 */
+/** 三项直参数 + 查询分解独立参数 + 受控 Research 预算参数 + 两个形状开关 + 正文上限。 */
 export const POLICY_PARAM_FIELDS = [
   'retrieval_mode',
   'retrieval_top_k',
   'retrieval_rerank',
   'decompose_max_sub_queries',
   'decompose_per_sub_top_k',
+  'research_max_points',
+  'research_max_first_round_queries',
+  'research_max_followup_rounds',
+  'research_max_followup_queries',
+  'research_max_model_calls',
+  'research_stage_budget_seconds',
   'include_parent',
   'expand_table_rows',
   'max_unit_chars',
@@ -122,12 +166,18 @@ export interface KeyPolicyInput {
   rerank_daily: number
   llm_qps: number
   llm_daily: number
-  /** 第四组：三项直参数 + 查询分解独立参数（#244）。 */
+  /** 第四组：三项直参数 + 查询分解独立参数（#244）+ 受控 Research 预算参数（#267）。 */
   retrieval_mode: string
   retrieval_top_k: number
   retrieval_rerank: boolean
   decompose_max_sub_queries: number
   decompose_per_sub_top_k: number
+  research_max_points: number
+  research_max_first_round_queries: number
+  research_max_followup_rounds: number
+  research_max_followup_queries: number
+  research_max_model_calls: number
+  research_stage_budget_seconds: number
   /** 第五组：结果形状。 */
   include_parent: boolean
   expand_table_rows: boolean

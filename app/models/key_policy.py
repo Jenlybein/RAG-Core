@@ -57,6 +57,13 @@ class KeyPolicy(Base):
     # ── 查询分解独立参数（#244）：不复用 retrieval_top_k，避免单次检索与分解预算互相干扰。
     decompose_max_sub_queries: Mapped[int] = mapped_column(Integer, default=4)
     decompose_per_sub_top_k: Mapped[int] = mapped_column(Integer, default=3)
+    # ── 受控 Research 独立预算参数（#267）：各列受代码级全局硬上限与自洽校验约束。
+    research_max_points: Mapped[int] = mapped_column(Integer, default=5)
+    research_max_first_round_queries: Mapped[int] = mapped_column(Integer, default=4)
+    research_max_followup_rounds: Mapped[int] = mapped_column(Integer, default=2)
+    research_max_followup_queries: Mapped[int] = mapped_column(Integer, default=2)
+    research_max_model_calls: Mapped[int] = mapped_column(Integer, default=5)
+    research_stage_budget_seconds: Mapped[int] = mapped_column(Integer, default=90)
     # 结果形状偏好：折叠成整节 / 表格行折回整表。默认都开（与既有响应默认一致）。
     include_parent: Mapped[bool] = mapped_column(Boolean, default=True)
     #: 一条结果 `content` 的硬上限（字符，第 16 步 #207）。与库的节段阈值同值 2000：
@@ -106,6 +113,13 @@ class KeyPolicySnapshot:
     decompose_max_sub_queries: int
     #: 查询分解每个子问题最多返回的块数（#244，合法区间 1~5，默认 3）。
     decompose_per_sub_top_k: int
+    #: 受控 Research 独立预算参数（#267，受全局硬上下界约束）。
+    research_max_points: int
+    research_max_first_round_queries: int
+    research_max_followup_rounds: int
+    research_max_followup_queries: int
+    research_max_model_calls: int
+    research_stage_budget_seconds: int
     include_parent: bool
     expand_table_rows: bool
     #: 一条结果 ``content`` 的硬上限（字符数，第 16 步 #207）。
@@ -135,6 +149,12 @@ def policy_snapshot_of(row: KeyPolicy) -> KeyPolicySnapshot:
         retrieval_rerank=row.retrieval_rerank,
         decompose_max_sub_queries=row.decompose_max_sub_queries,
         decompose_per_sub_top_k=row.decompose_per_sub_top_k,
+        research_max_points=row.research_max_points,
+        research_max_first_round_queries=row.research_max_first_round_queries,
+        research_max_followup_rounds=row.research_max_followup_rounds,
+        research_max_followup_queries=row.research_max_followup_queries,
+        research_max_model_calls=row.research_max_model_calls,
+        research_stage_budget_seconds=row.research_stage_budget_seconds,
         include_parent=row.include_parent,
         max_unit_chars=row.max_unit_chars,
         expand_table_rows=row.expand_table_rows,

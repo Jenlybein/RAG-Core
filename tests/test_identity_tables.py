@@ -192,6 +192,12 @@ def test_key_policy_switches_start_closed_but_result_shape_starts_open() -> None
     assert _default_arg(KeyPolicy, "retrieval_rerank") is False
     assert _default_arg(KeyPolicy, "decompose_max_sub_queries") == 4
     assert _default_arg(KeyPolicy, "decompose_per_sub_top_k") == 3
+    assert _default_arg(KeyPolicy, "research_max_points") == 5
+    assert _default_arg(KeyPolicy, "research_max_first_round_queries") == 4
+    assert _default_arg(KeyPolicy, "research_max_followup_rounds") == 2
+    assert _default_arg(KeyPolicy, "research_max_followup_queries") == 2
+    assert _default_arg(KeyPolicy, "research_max_model_calls") == 5
+    assert _default_arg(KeyPolicy, "research_stage_budget_seconds") == 90
 
 
 def test_key_policies_limits_are_integers() -> None:

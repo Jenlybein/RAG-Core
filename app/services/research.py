@@ -84,6 +84,7 @@ import structlog
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.exceptions import AppError, ErrorCode
+from app.providers.upstream_errors import extract_upstream_error, upstream_error_data
 from app.services.query_intent import (
     INTENT_NO_CONTENT,
     INTENT_SEARCH,
@@ -105,9 +106,11 @@ from app.services.citation_blocks import (
 from app.services.research_limits import (
     FINALIZER_TIMEOUT_SECONDS,
     MAX_FOLLOWUP_QUERIES,
+    MAX_FOLLOWUP_ROUNDS,
     MAX_FIRST_ROUND_QUERIES,
     MAX_MODEL_CALLS,
     MAX_POINTS,
+    ResearchLimits,
     STAGE_BUDGET_SECONDS,
     StopReason,
 )
@@ -321,31 +324,57 @@ class ResearchOutcome:
 # ─────────────────────────────────────────────────────────── 提示词
 
 
-_PLANNER_SYSTEM = (
-    "你在为一次知识库检索做计划。给定用户的问题：第一步，先判**意图**——如果这句话里"
-    "没有任何想查的东西（只有标点、符号、感叹词、复读的字符，或纯粹是情绪发泄而没有"
-    "信息需求），把 intent 设为 no_content、reason 用一句话说明，**要点与查询都留空**，"
-    "到此为止；只要它问到了任何具体的事，intent 就是 search，再照下面继续。"
-    "第二步（intent 为 search 时）：列出回答它需要的要点，"
-    f"每个要点一句不超过 30 字的中文，最多 {MAX_POINTS} 个；第三，为**每一个**要点各给一条"
-    f"可以直接拿去检索的查询（一个要点一条，一条都不能少），每条查询绑定它对应的要点序号"
-    f"（从 1 起）；首轮最多执行 {MAX_FIRST_ROUND_QUERIES} 条查询，但**不要为了省查询而少列要点**"
-    "——要点列少了，那一块就永远不会被检索到，缺口也不会出现（这是这次设计最忌讳的失败）。"
-    "要求：只做检索计划，不要生成答案正文，不要复述材料，不要输出"
-    "切片 id 或文档 id；查询写成文档里可能出现的陈述句，不要写成向助手提的问句。"
+def _planner_system(limits: ResearchLimits) -> str:
+    return (
+        "你在为一次知识库检索做计划。给定用户的问题：第一步，先判**意图**——如果这句话里"
+        "没有任何想查的东西（只有标点、符号、感叹词、复读的字符，或纯粹是情绪发泄而没有"
+        "信息需求），把 intent 设为 no_content、reason 用一句话说明，**要点与查询都留空**，"
+        "到此为止；只要它问到了任何具体的事，intent 就是 search，再照下面继续。"
+        "第二步（intent 为 search 时）：列出回答它需要的要点，"
+        f"每个要点一句不超过 30 字的中文，最多 {limits.max_points} 个；第三，为**每一个**要点各给一条"
+        f"可以直接拿去检索的查询（一个要点一条，一条都不能少），每条查询绑定它对应的要点序号"
+        f"（从 1 起）；首轮最多执行 {limits.max_first_round_queries} 条查询，但**不要为了省查询而少列要点**"
+        "——要点列少了，那一块就永远不会被检索到，缺口也不会出现（这是这次设计最忌讳的失败）。"
+        "要求：只做检索计划，不要生成答案正文，不要复述材料，不要输出"
+        "切片 id 或文档 id；查询写成文档里可能出现的陈述句，不要写成向助手提的问句。"
+    )
+
+
+def _judge_system(limits: ResearchLimits) -> str:
+    return (
+        "你在判定一次检索的材料能不能支撑回答。**「支撑」的定义：材料里能直接读出该事实**，"
+        "不是「主题相关」——相关但读不出结论的材料不算支撑。"
+        "给定问题、要点清单（A1 起）与已经检索到的材料（带序号），"
+        "对**每一个要点**各给一条判定：status=supported 并列出能直接读出该事实的材料序号；"
+        f"或 status={SUPPORT_NONE}（材料里没有能直接读出它的事实）——没有支撑时必须写 {SUPPORT_NONE}，"
+        "不要为了凑出一个完整答案把它算成 supported，也不要因为「看起来相关」就当成支撑。"
+        f"对 status 为 {SUPPORT_NONE} 的要点，各给一条换过说法、可以直接拿去检索的定向补证查询，"
+        f"最多 {limits.max_followup_queries} 条。要求：每个要点都要有一条判定，一个都不许漏；"
+        "只输出要点序号、状态、材料序号与查询文本；不要输出材料正文，不要输出切片 id，"
+        "不要生成答案。"
+    )
+
+
+_PLANNER_SYSTEM = _planner_system(
+    ResearchLimits(
+        max_points=MAX_POINTS,
+        max_first_round_queries=MAX_FIRST_ROUND_QUERIES,
+        max_followup_rounds=MAX_FOLLOWUP_ROUNDS,
+        max_followup_queries=MAX_FOLLOWUP_QUERIES,
+        max_model_calls=MAX_MODEL_CALLS,
+        stage_budget_seconds=STAGE_BUDGET_SECONDS,
+    )
 )
 
-_JUDGE_SYSTEM = (
-    "你在判定一次检索的材料能不能支撑回答。**「支撑」的定义：材料里能直接读出该事实**，"
-    "不是「主题相关」——相关但读不出结论的材料不算支撑。"
-    "给定问题、要点清单（A1 起）与已经检索到的材料（带序号），"
-    "对**每一个要点**各给一条判定：status=supported 并列出能直接读出该事实的材料序号；"
-    f"或 status={SUPPORT_NONE}（材料里没有能直接读出它的事实）——没有支撑时必须写 {SUPPORT_NONE}，"
-    "不要为了凑出一个完整答案把它算成 supported，也不要因为「看起来相关」就当成支撑。"
-    f"对 status 为 {SUPPORT_NONE} 的要点，各给一条换过说法、可以直接拿去检索的定向补证查询，"
-    f"最多 {MAX_FOLLOWUP_QUERIES} 条。要求：每个要点都要有一条判定，一个都不许漏；"
-    "只输出要点序号、状态、材料序号与查询文本；不要输出材料正文，不要输出切片 id，"
-    "不要生成答案。"
+_JUDGE_SYSTEM = _judge_system(
+    ResearchLimits(
+        max_points=MAX_POINTS,
+        max_first_round_queries=MAX_FIRST_ROUND_QUERIES,
+        max_followup_rounds=MAX_FOLLOWUP_ROUNDS,
+        max_followup_queries=MAX_FOLLOWUP_QUERIES,
+        max_model_calls=MAX_MODEL_CALLS,
+        stage_budget_seconds=STAGE_BUDGET_SECONDS,
+    )
 )
 
 
@@ -435,7 +464,7 @@ def _normalize(text: str) -> str:
     return " ".join(text.split())
 
 
-def _coerce_points(raw: Any) -> list[str]:
+def _coerce_points(raw: Any, *, max_points: int = MAX_POINTS) -> list[str]:
     """要点：非空文本列表；超过上限按上限截断（截断后就是本次真实使用的清单）。"""
 
     items = _field(raw, "points")
@@ -450,7 +479,7 @@ def _coerce_points(raw: Any) -> list[str]:
         points.append(text.strip())
     if not points:
         raise _IllegalOutput("no usable point")
-    return points[:MAX_POINTS]
+    return points[:max_points]
 
 
 def _coerce_query_items(raw: Any) -> list[tuple[int, str]]:
@@ -483,7 +512,11 @@ def _coerce_query_items(raw: Any) -> list[tuple[int, str]]:
 
 
 def _bound_queries(
-    pairs: Sequence[tuple[int, str]], *, points: Sequence[PlanPoint], round_no: int
+    pairs: Sequence[tuple[int, str]],
+    *,
+    points: Sequence[PlanPoint],
+    round_no: int,
+    limit: int | None = None,
 ) -> list[PlanQuery]:
     """按要点清单判越界、去重、截断到上限，产出**绑定好的**查询。
 
@@ -497,7 +530,11 @@ def _bound_queries(
        返回的那一份，所以「计划 = 跑过的东西」这件事在结构上成立。
     """
 
-    limit = MAX_FIRST_ROUND_QUERIES if round_no == 1 else MAX_FOLLOWUP_QUERIES
+    cap = (
+        limit
+        if limit is not None
+        else (MAX_FIRST_ROUND_QUERIES if round_no == 1 else MAX_FOLLOWUP_QUERIES)
+    )
     seen: set[str] = set()
     bound: list[PlanQuery] = []
     for point, text in pairs:
@@ -508,11 +545,9 @@ def _bound_queries(
             continue
         seen.add(key)
         bound.append(PlanQuery(point_id=points[point - 1].point_id, query=text, round=round_no))
-    if len(bound) > limit:
-        logger.warning(
-            "research queries over the cap", wanted=len(bound), kept=limit, round=round_no
-        )
-        bound = bound[:limit]
+    if len(bound) > cap:
+        logger.warning("research queries over the cap", wanted=len(bound), kept=cap, round=round_no)
+        bound = bound[:cap]
     return bound
 
 
@@ -575,15 +610,20 @@ def _plan_intent(raw: Any) -> tuple[str, str | None]:
     return INTENT_SEARCH, None
 
 
-def _coerce_plan(raw: Any) -> tuple[list[PlanPoint], list[PlanQuery]]:
+def _coerce_plan(
+    raw: Any,
+    *,
+    max_points: int = MAX_POINTS,
+    max_first_round_queries: int = MAX_FIRST_ROUND_QUERIES,
+) -> tuple[list[PlanPoint], list[PlanQuery]]:
     """规划输出 → (要点清单, 首轮查询)。任一处不合法都抛 :class:`_IllegalOutput`。"""
 
-    texts = _coerce_points(raw)
+    texts = _coerce_points(raw, max_points=max_points)
     points = [
         PlanPoint(point_id=f"A{index}", text=text) for index, text in enumerate(texts, start=1)
     ]
     pairs = _ensure_every_point_queried(_coerce_query_items(raw), points=points)
-    queries = _bound_queries(pairs, points=points, round_no=1)
+    queries = _bound_queries(pairs, points=points, round_no=1, limit=max_first_round_queries)
     if not queries:
         # 要点有了、查询一条都没有：这不构成一次检索计划（没法检索）。按规划失败处理，
         # 退回原问题跑一次普通检索——比交回一份「有要点、没材料」的材料诚实。
@@ -721,12 +761,25 @@ class _Run:
         llm_factory: LLMFactory | None,
         sub_search_degraded: Sequence[str],
         clock: Clock,
+        limits: ResearchLimits | None = None,
     ) -> None:
         self.query = query
         self.tenant_id = tenant_id
         self.search = search
         self.llm_factory = llm_factory or _default_llm_factory
         self.clock = clock
+        self.limits: ResearchLimits = (
+            limits
+            if limits is not None
+            else ResearchLimits(
+                max_points=MAX_POINTS,
+                max_first_round_queries=MAX_FIRST_ROUND_QUERIES,
+                max_followup_rounds=MAX_FOLLOWUP_ROUNDS,
+                max_followup_queries=MAX_FOLLOWUP_QUERIES,
+                max_model_calls=MAX_MODEL_CALLS,
+                stage_budget_seconds=STAGE_BUDGET_SECONDS,
+            )
+        )
 
         self.points: list[PlanPoint] = []
         self.queries: list[PlanQuery] = []
@@ -782,8 +835,10 @@ class _Run:
             return StopReason.EVIDENCE_COMPLETE
 
         # ④ 定向补证：只对没有支撑的要点补检索。
+        if self.limits.max_followup_rounds <= 0:
+            return StopReason.MAX_ROUNDS
         targeted = self._targeted_followup(proposed)
-        fresh = self._fresh(targeted)[:MAX_FOLLOWUP_QUERIES]
+        fresh = self._fresh(targeted)[: self.limits.max_followup_queries]
         if not fresh:
             return StopReason.DUPLICATE_QUERY
 
@@ -821,16 +876,23 @@ class _Run:
 
         try:
             raw = await self._call(
-                ResearchPlan, _PLANNER_SYSTEM, build_planner_prompt(query=self.query)
+                ResearchPlan,
+                _planner_system(self.limits),
+                build_planner_prompt(query=self.query),
             )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research planning model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="plan",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
 
         # 意图判定**先于**计划校验，且在两段 ``try`` 之间：判成 ``no_content`` 时计划本来
         # 就是空的（模型按提示词留空点与查询），先校验会把它当成「一份没法执行的计划」翻成
@@ -839,7 +901,11 @@ class _Run:
         ensure_search_intent(intent=intent, reason=reason)
 
         try:
-            points, queries = _coerce_plan(raw)
+            points, queries = _coerce_plan(
+                raw,
+                max_points=self.limits.max_points,
+                max_first_round_queries=self.limits.max_first_round_queries,
+            )
         except Exception as exc:  # noqa: BLE001 - 形状不合法 = 这次模型回答没法用
             logger.warning(
                 "research plan output rejected",
@@ -903,19 +969,29 @@ class _Run:
         try:
             raw = await self._call(
                 CoverageJudgement,
-                _JUDGE_SYSTEM,
+                _judge_system(self.limits),
                 build_judge_prompt(query=self.query, points=self.points, materials=self.materials),
             )
             verdicts = _coerce_coverage(raw, points=self.points, material_count=len(self.materials))
-            queries = _bound_queries(_coerce_judged_queries(raw), points=self.points, round_no=2)
+            queries = _bound_queries(
+                _coerce_judged_queries(raw),
+                points=self.points,
+                round_no=2,
+                limit=self.limits.max_followup_queries,
+            )
         except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research coverage judgement model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="judge",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
         return verdicts, queries
 
     def _gap_verdicts(self) -> tuple[str, ...]:
@@ -1060,13 +1136,18 @@ class _Run:
             )
             return
         except Exception as exc:  # noqa: BLE001 - 模型调用失败：整单 50003，客户重试
+            upstream = extract_upstream_error(exc)
             logger.warning(
                 "research model call failed",
                 tenant=tenant_fingerprint(self.tenant_id),
                 stage="finalize",
                 error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
             )
-            raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
 
         self._accept(result)
 
@@ -1135,9 +1216,9 @@ class _Run:
         感受，而且 ``timeout`` 还能解释「为什么这次明明没到 4 次调用也停了」。
         """
 
-        if self._elapsed() >= STAGE_BUDGET_SECONDS:
+        if self._elapsed() >= self.limits.stage_budget_seconds:
             return StopReason.TIMEOUT
-        if self.model_calls >= MAX_MODEL_CALLS:
+        if self.model_calls >= self.limits.max_model_calls:
             return StopReason.BUDGET_EXHAUSTED
         return None
 
@@ -1231,6 +1312,7 @@ async def run_research(
     llm_factory: LLMFactory | None = None,
     sub_search_degraded: Sequence[str] = (),
     clock: Clock | None = None,
+    limits: ResearchLimits | None = None,
 ) -> ResearchOutcome:
     """跑一次「规划 → 并行检索 → 覆盖判定 → 定向补证 → 生成引用块」。
 
@@ -1251,6 +1333,7 @@ async def run_research(
         llm_factory=llm_factory,
         sub_search_degraded=sub_search_degraded,
         clock=clock or time.monotonic,
+        limits=limits,
     )
     return await run.execute()
 

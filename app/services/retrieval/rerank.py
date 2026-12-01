@@ -32,6 +32,7 @@ from typing import Any
 import structlog
 
 from app.providers.rerank import RerankProvider, get_rerank_provider
+from app.providers.upstream_errors import extract_upstream_error
 from app.utils.retrieval_fields import with_score_columns
 
 logger = structlog.get_logger(__name__)
@@ -211,13 +212,19 @@ async def _rerank_single(
         ranked = await provider.rerank(query=query, chunks=list(chunks), top_n=top_n)
     except Exception as exc:  # noqa: BLE001 - 重排失败必须降级，绝不冒泡成整单失败
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
+        upstream = extract_upstream_error(exc)
+        upstream_log = upstream.log_fields() if upstream is not None else {}
         logger.warning(
             "rerank failed",
             candidates=len(chunks),
             duration_ms=duration_ms,
-            # 只记异常类型，不记原文：异常文案可能夹带提示词或切片内容。
+            # 只记异常类型与脱敏归因，不记原文：异常文案可能夹带提示词或切片内容。
             error=type(exc).__name__,
-            provider=provider.provider_name,
+            provider=upstream_log.get("provider", provider.provider_name),
+            capability=upstream_log.get("capability", "rerank"),
+            status_code=upstream_log.get("status_code"),
+            upstream_code=upstream_log.get("upstream_code"),
+            retryable=upstream_log.get("retryable"),
             calls=0,
             attempted_calls=1,
         )
@@ -310,14 +317,20 @@ async def _rerank_parallel(
     succeeded: list[tuple[int, list[dict]]] = []
     for branch_index, result in enumerate(results):
         if isinstance(result, Exception):
+            upstream = extract_upstream_error(result)
+            upstream_log = upstream.log_fields() if upstream is not None else {}
             logger.warning(
                 "rerank branch failed",
                 branch=branch_index,
                 candidates=pool_size,
                 duration_ms=duration_ms,
-                # 只记异常类型与分支序号，绝不记原句或改写句原文。
+                # 只记异常类型、分支序号与脱敏归因，绝不记原句或改写句原文。
                 error=type(result).__name__,
-                provider=provider.provider_name,
+                provider=upstream_log.get("provider", provider.provider_name),
+                capability=upstream_log.get("capability", "rerank"),
+                status_code=upstream_log.get("status_code"),
+                upstream_code=upstream_log.get("upstream_code"),
+                retryable=upstream_log.get("retryable"),
             )
             continue
         branch_chunks = list(result) if result else []
