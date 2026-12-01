@@ -1,110 +1,309 @@
 <script setup lang="ts">
 /**
- * 管理员下钻到某个租户（第 14 步 #203）。
- *
- * 与「用量」页的租户口径**同一份实现**（同一个服务层、同一套指标），区别只有两个：
- * 它跨租户（管理员身份），以及页头写明这里看的是别人的账。
- *
- * 查一个不存在的租户得到全 0 的空图而不是 404：那回答了「这个 id 到底有没有量」，
- * 比一句「找不到」有用。
+ * 管理员下钻到某个租户：面包屑返回「站点用量」、固定标题「租户用量」+ 可复制租户 ID 徽章，
+ * 四本账拆分汇总、趋势图与该租户的 Key 消耗明细。
  */
 import { useQuery } from '@tanstack/vue-query'
-import { computed, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
-import PageHeader from '../../components/PageHeader.vue'
+import PageHeader, { type PageBreadcrumb } from '../../components/PageHeader.vue'
 import UsageChart from '../../components/UsageChart.vue'
+import {
+  SERIES_ACCENT,
+  SERIES_TEAL,
+  SERIES_VIOLET,
+  SERIES_WARM,
+} from '../../lib/charts'
 import { fetchTenantUsageDetail, usageQueryKey } from '../../services/usageService'
 import { USAGE_WINDOWS, type UsageWindow } from '../../types/usage'
 import { errorText } from '../../utils/errorText'
-import { formatCount, formatMs, formatRatio, p95Label, sourceLabel } from '../../utils/usageFormat'
+import {
+  formatCount,
+  formatMs,
+  formatRatio,
+  formatTokens,
+  p95Label,
+  sourceLabel,
+} from '../../utils/usageFormat'
 
 const route = useRoute()
 const tenantId = computed(() => String(route.params.tenantId ?? ''))
 const window = ref<UsageWindow>('1d')
 
+const breadcrumbs: readonly PageBreadcrumb[] = [
+  { label: '站点用量', to: '/admin/usage' },
+  { label: '租户详情' },
+]
+
 const query = useQuery({
   queryKey: computed(() => usageQueryKey('tenant-detail', window.value, tenantId.value)),
   queryFn: () => fetchTenantUsageDetail(tenantId.value, window.value),
+  enabled: computed(() => tenantId.value !== ''),
 })
 
 const data = computed(() => query.data.value ?? null)
 const loadError = computed(() => (query.isError.value ? errorText(query.error.value) : ''))
 const totals = computed(() => data.value?.totals ?? null)
+
+const ledgerItems = computed(() => {
+  const t = totals.value
+  return [
+    {
+      key: 'retrieve',
+      label: '检索',
+      color: SERIES_ACCENT,
+      value: t === null ? '—' : `${formatCount(t.meterR)} 次`,
+    },
+    {
+      key: 'rerank',
+      label: '重排',
+      color: SERIES_WARM,
+      value: t === null ? '—' : `${formatCount(t.meterRr)} 次`,
+    },
+    {
+      key: 'llm',
+      label: '大模型',
+      color: SERIES_VIOLET,
+      value: t === null ? '—' : `${formatCount(t.meterLlm)} 次`,
+    },
+    {
+      key: 'chunk',
+      label: '切块',
+      color: SERIES_TEAL,
+      value: t === null ? '—' : `${formatTokens(t.meterChunk)} tok`,
+    },
+  ]
+})
+
+function successRateClass(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined) return 'text-muted'
+  if (rate >= 0.95) return 'text-ok font-medium'
+  if (rate >= 0.9) return 'text-indexing font-medium'
+  return 'text-fail font-medium'
+}
+
+// ── 复制租户 ID ──
+const copied = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearCopyTimer(): void {
+  if (copyTimer !== null) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+}
+
+async function copyTenantId(): Promise<void> {
+  if (tenantId.value === '') return
+  try {
+    await navigator.clipboard.writeText(tenantId.value)
+    clearCopyTimer()
+    copied.value = true
+    copyTimer = setTimeout(() => {
+      copied.value = false
+      copyTimer = null
+    }, 2000)
+  } catch {
+    ElMessage.error('复制失败，请手动选中复制')
+  }
+}
+
+async function refresh(): Promise<void> {
+  await query.refetch()
+}
+
+onBeforeUnmount(() => {
+  clearCopyTimer()
+})
 </script>
 
 <template>
-  <div class="space-y-6">
-    <PageHeader :title="tenantId === '' ? '租户用量' : tenantId" subtitle="这个租户的调用、成功率与它的 Key。">
+  <section class="space-y-6">
+    <PageHeader
+      title="租户用量"
+      subtitle="查看该租户的调用量、四本账分布、成功率及下属 API Key 明细。"
+      :breadcrumbs="breadcrumbs"
+    >
+      <template #badge>
+        <button
+          v-if="tenantId !== ''"
+          type="button"
+          class="pressable inline-flex max-w-full items-center gap-1.5 rounded-pill border border-line bg-surface-sunken px-2.5 py-0.5 font-mono text-xs text-ink hover:border-line-strong"
+          :title="`点击复制租户 ID：${tenantId}`"
+          @click="copyTenantId"
+        >
+          <span class="truncate">{{ tenantId }}</span>
+          <span
+            class="shrink-0 whitespace-nowrap text-[11px] font-sans font-medium"
+            :class="copied ? 'text-ok' : 'text-accent'"
+          >
+            {{ copied ? '已复制' : '复制' }}
+          </span>
+        </button>
+      </template>
+
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
             {{ item.label }}
           </el-radio-button>
         </el-radio-group>
+        <el-button size="small" :loading="query.isFetching.value" @click="refresh">
+          刷新
+        </el-button>
       </template>
     </PageHeader>
 
-    <p v-if="loadError !== ''" class="card card-body text-sm text-red-700">{{ loadError }}</p>
+    <div v-if="loadError !== ''" class="callout callout--fail space-y-2" role="alert">
+      <p>租户用量读取失败：{{ loadError }}</p>
+      <el-button size="small" @click="refresh">重试</el-button>
+    </div>
 
     <template v-else>
+      <!-- KPI 卡片 + 加载骨架 -->
       <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div class="card card-body">
-          <p class="metric-label">调用次数</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatCount(totals?.requests) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">成功率</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatRatio(totals?.successRate) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">P50 耗时</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p50Ms) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">{{ p95Label(data?.p95Source ?? 'exact') }}</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p95Ms) }}</p>
-        </div>
+        <template v-if="query.isPending.value">
+          <div v-for="n in 4" :key="n" class="card card-body space-y-2.5">
+            <div class="h-3.5 w-20 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-7 w-28 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-3 w-24 animate-pulse rounded bg-surface-sunken" />
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="card card-body">
+            <p class="metric-label">调用次数</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatCount(totals?.requests) }}</p>
+            <p class="mt-1 text-xs tabular-nums text-muted">
+              <span :class="(totals?.failed ?? 0) > 0 ? 'text-fail' : 'text-muted'">
+                失败 {{ formatCount(totals?.failed) }} 次
+              </span>
+            </p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">成功率</p>
+            <p
+              class="metric-value mt-1 text-[26px]"
+              :class="successRateClass(totals?.successRate)"
+            >
+              {{ formatRatio(totals?.successRate) }}
+            </p>
+            <p v-if="(totals?.unknownCode ?? 0) > 0" class="mt-1 text-xs tabular-nums text-muted">
+              其中 {{ formatCount(totals?.unknownCode) }} 次未统计
+            </p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">P50 耗时</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p50Ms) }}</p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">{{ p95Label(data?.p95Source ?? 'exact') }}</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p95Ms) }}</p>
+          </div>
+        </template>
       </div>
 
-      <section class="card card-body">
-        <div class="flex items-baseline justify-between gap-2">
-          <h2 class="section-title">趋势</h2>
-          <span class="text-xs text-muted">{{ sourceLabel(data?.source ?? 'events') }}</span>
+      <!-- 趋势 + 四本账汇总条 -->
+      <section class="card card-body space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-baseline gap-2.5">
+            <h2 class="section-title">趋势</h2>
+            <span class="text-xs text-muted">
+              {{ sourceLabel(data?.source ?? 'events') }}<template v-if="data?.partialLastBucket">
+                · 最后一桶未走完</template
+              >
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              v-for="item in ledgerItems"
+              :key="item.key"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2.5 py-0.5 text-xs tabular-nums"
+            >
+              <span
+                class="h-2 w-2 shrink-0 rounded-full"
+                :style="{ backgroundColor: item.color }"
+                aria-hidden="true"
+              />
+              <span class="text-muted">{{ item.label }}</span>
+              <span class="font-medium text-ink">{{ item.value }}</span>
+            </span>
+          </div>
         </div>
-        <div v-if="(data?.buckets.length ?? 0) === 0" class="py-10 text-center text-sm text-muted">
+
+        <div
+          v-if="query.isPending.value"
+          class="h-[220px] animate-pulse rounded-control bg-surface-sunken"
+        />
+        <div
+          v-else-if="(data?.buckets.length ?? 0) === 0"
+          class="py-12 text-center text-sm text-muted"
+        >
           这个窗口内该租户没有调用记录。
         </div>
         <UsageChart v-else :buckets="data?.buckets ?? []" kind="stacked" :height="220" />
       </section>
 
-      <section class="card">
-        <div class="card-body flex items-baseline justify-between gap-2">
+      <!-- 它的 Key -->
+      <section class="card overflow-hidden">
+        <div class="card-body flex flex-wrap items-baseline justify-between gap-2 pb-3">
           <h2 class="section-title">它的 Key</h2>
-          <span class="text-xs text-muted">已删除的 Key 保留历史</span>
+          <span class="text-xs text-muted">已删除的 Key 保留历史账目</span>
         </div>
-        <el-table :data="data?.keys ?? []" size="small" empty-text="这个窗口内没有 Key 调用过">
-          <el-table-column label="Key" min-width="180">
-            <template #default="{ row }">
-              <span class="font-medium">{{ row.label ?? '（未命名）' }}</span>
-              <span v-if="row.masked" class="ml-2 text-xs text-muted">{{ row.masked }}</span>
-            </template>
-          </el-table-column>
-          <el-table-column label="调用" width="100" align="right">
-            <template #default="{ row }">{{ formatCount(row.requests) }}</template>
-          </el-table-column>
-          <el-table-column label="成功率" width="110" align="right">
-            <template #default="{ row }">{{ formatRatio(row.successRate) }}</template>
-          </el-table-column>
-          <el-table-column label="状态" width="110">
-            <template #default="{ row }">
-              <span :class="row.deleted ? 'text-xs text-muted' : 'text-xs'">
-                {{ row.deleted ? '已删除（历史）' : '在用' }}
-              </span>
-            </template>
-          </el-table-column>
-        </el-table>
+
+        <div v-if="query.isPending.value" class="space-y-2.5 px-5 pb-5">
+          <div
+            v-for="n in 3"
+            :key="n"
+            class="h-9 animate-pulse rounded bg-surface-sunken"
+          />
+        </div>
+
+        <div v-else class="px-5 pb-5">
+          <el-table :data="data?.keys ?? []" size="small" empty-text="这个窗口内没有 Key 调用过">
+            <el-table-column label="Key" min-width="220">
+              <template #default="{ row }">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-medium text-ink">{{ row.label ?? '（未命名）' }}</span>
+                  <span v-if="row.masked" class="mono-tag">{{ row.masked }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column label="调用" width="110" align="right">
+              <template #default="{ row }">
+                <span class="tabular-nums text-ink">{{ formatCount(row.requests) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="成功率" width="110" align="right">
+              <template #default="{ row }">
+                <span class="tabular-nums" :class="successRateClass(row.successRate)">
+                  {{ formatRatio(row.successRate) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="130" align="right">
+              <template #default="{ row }">
+                <span
+                  class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+                  :class="
+                    row.deleted
+                      ? 'border-line bg-unknown-bg text-unknown'
+                      : 'border-ok-border bg-ok-bg text-ok'
+                  "
+                >
+                  {{ row.deleted ? '已删除（历史）' : '在用' }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
       </section>
     </template>
-  </div>
+  </section>
 </template>
