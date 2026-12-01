@@ -180,6 +180,7 @@ grep -rnE '^\s*(from|import)\s+langchain' app/ --include=*.py | grep -vE 'app/pr
 
 ## 翻案条件
 
+- **受控 Research 编排层例外（2026-12-02，见 [ADR-0039](0039-langgraph-for-controlled-research.md)）**：`app/services/research/` 采用 `langgraph` 无状态内存 `StateGraph` 显式编排受控 Research 的 6 步有界状态机；检索内核（`app/services/retrieval/`）、`/rag/retrieve`、`/rag/rewrite`、`/rag/decompose` 仍严格维持零框架边界不变。
 - **第 8 步换专业重排模型时**：LangChain 的 `DocumentCompressor` 抽象在「接 Cohere / BGE / Jina 都是一行」这件事上**确有价值**，届时单独评估、单独接，不影响本步的召回与融合契约。
 - 若将来产品需求从「可解释的检索结果」退化成「一个够用的排序列表」，`EnsembleRetriever` 的性价比会反转 —— 那意味着本项目的定位变了。
 
