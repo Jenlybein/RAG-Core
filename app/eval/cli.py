@@ -22,6 +22,11 @@ from app.eval.dataset import (
     load_dataset,
     validate_dataset,
 )
+from app.eval.integrity import (
+    HARD_ASSETS_MANIFEST_REL,
+    check_hard_assets,
+    render_hard_assets_manifest,
+)
 from app.eval.ladder import ALL_STAGES, parse_stage_selection, run_ladder
 from app.eval.registry import get_builtin_dataset
 from app.eval.runner import run_stage
@@ -341,6 +346,38 @@ def _cmd_run_suite_r(args: argparse.Namespace) -> int:
     return int(asyncio.run(_run_suite_r_async(args)))
 
 
+def _cmd_check_hard_assets(args: argparse.Namespace) -> int:
+    root = Path(args.root) if args.root else None
+    manifest = Path(args.manifest) if args.manifest else None
+    result = check_hard_assets(root=root, manifest_path=manifest)
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    return 0 if result.ok else 1
+
+
+def _cmd_freeze_hard_assets(args: argparse.Namespace) -> int:
+    root = Path(args.root) if args.root else None
+    manifest_payload = render_hard_assets_manifest(root=root)
+    text = json.dumps(manifest_payload, ensure_ascii=False, indent=2) + "\n"
+    if not args.write:
+        print(text)
+        return 0
+    target = (
+        Path(args.manifest)
+        if args.manifest
+        else ((root or Path.cwd()) / HARD_ASSETS_MANIFEST_REL)
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    print(
+        json.dumps(
+            {"written": str(target), "files": len(manifest_payload["files"])},
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.eval", description="RAG-Core 离线评测工具")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -414,6 +451,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_r.add_argument("--output-dir", default=None)
     p_suite_r.add_argument("--dry-run", action="store_true", help="离线空跑（零 LLM 调用）")
     p_suite_r.set_defaults(func=_cmd_run_suite_r)
+
+    p_check_hard = sub.add_parser(
+        "check-hard-assets", help="校验 hard-distractor-v1 语料与题库独立 SHA-256 资产清单"
+    )
+    p_check_hard.add_argument("--root", default=None)
+    p_check_hard.add_argument("--manifest", default=None)
+    p_check_hard.set_defaults(func=_cmd_check_hard_assets)
+
+    p_freeze_hard = sub.add_parser(
+        "freeze-hard-assets", help="生成/写入 hard-distractor-v1 独立 SHA-256 资产清单"
+    )
+    p_freeze_hard.add_argument("--root", default=None)
+    p_freeze_hard.add_argument("--manifest", default=None)
+    p_freeze_hard.add_argument(
+        "--write", action="store_true", help="写入 eval/hard-assets.sha256.json"
+    )
+    p_freeze_hard.set_defaults(func=_cmd_freeze_hard_assets)
 
     return parser
 
