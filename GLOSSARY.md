@@ -485,8 +485,8 @@ _Avoid_: 轻量图谱（那是已撤销的节级关系边）, 结构图, 章节�
 _Avoid_: 证据编排, Evidence Pack, evidence_pack（对外文案里）
 
 **受控 Research**：
-叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)、[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md)），生成边界见「引用块」。
-_Avoid_: Agentic RAG, 多跳检索, 深度研究
+叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)、[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md)、[ADR-0039](docs/adr/0039-langgraph-for-controlled-research.md)），生成边界见「引用块」。
+_Avoid_: Agentic RAG, 自由 Agent, ReAct 循环, 多跳检索, 深度研究
 
 **引用指针（reference pointer，历史片型）**：
 存量库里一种**只在旧版本产生**的片型：正文里那句指路（「参见《X》第 N 节」）被单独切出来的一片。

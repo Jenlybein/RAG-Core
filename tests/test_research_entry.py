@@ -502,15 +502,19 @@ def test_the_sub_search_never_writes_an_attribution_row_by_source() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
-    state_machine = (root / "app" / "services" / "research.py").read_text(encoding="utf-8")
-    for forbidden in (
-        "rag_service",
-        "direct_query",
-        "optimize_for_rewrite",
-        "record_retrieval_trace",
-        "emit_retrieval_trace",
-    ):
-        assert forbidden not in state_machine, f"research.py 不该出现 {forbidden}"
+    research_pkg = root / "app" / "services" / "research"
+    research_files = sorted(research_pkg.glob("*.py"))
+    assert research_files, "app/services/research/ 包内应存在状态机源码"
+    for path in research_files:
+        source = path.read_text(encoding="utf-8")
+        for forbidden in (
+            "rag_service",
+            "direct_query",
+            "optimize_for_rewrite",
+            "record_retrieval_trace",
+            "emit_retrieval_trace",
+        ):
+            assert forbidden not in source, f"{path.relative_to(root)} 不该出现 {forbidden}"
 
     # 组合根里恰好一处：一次 Research 一行，调用点只有一个。
     gate = (root / "app" / "services" / "research_gate.py").read_text(encoding="utf-8")

@@ -287,10 +287,13 @@ def test_the_state_machine_never_reads_settings_or_the_environment() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
-    for name in ("research.py", "research_limits.py"):
-        source = (root / "app" / "services" / name).read_text(encoding="utf-8")
+    research_pkg = root / "app" / "services" / "research"
+    targets = [*sorted(research_pkg.glob("*.py")), root / "app" / "services" / "research_limits.py"]
+    assert len(targets) > 1, "app/services/research/ 包内应存在状态机源码"
+    for path in targets:
+        source = path.read_text(encoding="utf-8")
         for forbidden in ("from app.core.config import", "os.environ", "os.getenv", "settings."):
-            assert forbidden not in source, f"{name} 不该出现 {forbidden}"
+            assert forbidden not in source, f"{path.relative_to(root)} 不该出现 {forbidden}"
 
 
 def test_the_seven_stop_reasons_are_one_vocabulary() -> None:

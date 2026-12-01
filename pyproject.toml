@@ -52,8 +52,9 @@ dependencies = [
     "ragas==0.4.3",
     "datasets==4.8.5",
     # 第 4 步票 1（模型接入层）：LangChain 只住在大模型与嵌入两个 Provider 内部，
-    # 检索层不套框架（ADR-0011）。langgraph 由 langchain 1.x 自己依赖，不单独声明。
+    # 检索层不套框架（ADR-0011）。受控 Research 编排层显式声明 langgraph（ADR-0039）。
     "langchain==1.4.9",
+    "langgraph==1.2.20",
     "langchain-openai==1.7.4",
     "langchain-anthropic==1.7.10",
     "langchain-google-genai==3.2.0",
