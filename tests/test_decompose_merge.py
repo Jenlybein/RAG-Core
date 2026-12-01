@@ -116,7 +116,7 @@ def test_a_non_positive_top_k_yields_nothing(top_k: int) -> None:
 
 
 def test_a_duplicate_in_a_later_round_does_not_starve_the_remaining_rows() -> None:
-    """轮转中途撞到重复行时，跳过它继续往后取，不许把后面可用的行饿死。"""
+    """轮转中途撞到重复行时，当轮跳过它推进到下一条未交付行，不浪费该流本轮名额。"""
 
     shared = dict(_row("shared"))
     a = [shared, dict(shared), _row("a2"), _row("a3")]  # 第 2 条是重复的
@@ -124,14 +124,14 @@ def test_a_duplicate_in_a_later_round_does_not_starve_the_remaining_rows() -> No
 
     merged = merge_sub_query_results([("查询A", a), ("查询B", b)], top_k=4)
 
-    # 保底：A 的 shared、B 的 b0；轮转第 1 轮：A 的 rows[1] 是重复的（只推进 A 的
-    # 指针、不占名额），B 的 rows[1]=b1 占位；第 2 轮：A 的 rows[2]=a2 占位。
-    # 每条子查询各自一个指针，重复行不会把该流后面的行饿死。
+    # 第 1 轮保底：A 的 shared、B 的 b0；
+    # 第 2 轮：A 跳过已交付的 rows[1]=shared 推进到 rows[2]=a2，与 B 的 rows[1]=b1 同轮竞争，
+    # 两者同分按原流序号依次交付 a2、b1，重复行不会把该流拖晚一轮或饿死后续行。
     assert [row["chunk_id"] for row in merged] == [
         "chunk-shared",
         "chunk-b0",
-        "chunk-b1",
         "chunk-a2",
+        "chunk-b1",
     ]
 
 
@@ -167,3 +167,143 @@ def test_missing_section_id_falls_back_to_chunk_id_identity() -> None:
     assert [row["chunk_id"] for row in merged] == ["chunk-x", "chunk-y"]
     assert merged[0]["matched_queries"] == ["查询A", "查询B"]
     assert merged[1]["matched_queries"] == ["查询B"]
+
+
+def test_intra_round_orders_by_consensus_then_confidence_then_stream_index() -> None:
+    """同轮内高共识 > 高重排分/排序分 > 原流序号，同时保持第 1 轮每流保底 1 条。"""
+
+    # shared 同时出现在流 0（第 2 位）与流 1（第 1 位）→ 共识度=2；
+    # a0 只在流 0，且重排分偏低（0.40）；c0 只在流 2，但重排分极高（0.96）。
+    # 第 1 轮保底拿到 {a0(c=1, rr=0.40, idx=0), shared(c=2, rr=0.75, idx=1), c0(c=1, rr=0.96, idx=2)}，
+    # 同轮排序后应为 shared → c0 → a0（高共识最先、高置信次之、低分流 0 保底仍在第 1 轮）。
+    a = [
+        {**_row("a0", score=0.40), "rerank_score": 0.40},
+        {**_row("shared", score=0.70), "rerank_score": 0.70},
+    ]
+    b = [
+        {**_row("shared", score=0.75), "rerank_score": 0.75},
+        {**_row("b1", score=0.50), "rerank_score": 0.50},
+    ]
+    c = [
+        {**_row("c0", score=0.96), "rerank_score": 0.96},
+        {**_row("c1", score=0.88), "rerank_score": 0.88},
+    ]
+
+    merged = merge_sub_query_results([("查询A", a), ("查询B", b), ("查询C", c)], top_k=6)
+
+    assert [row["chunk_id"] for row in merged] == [
+        "chunk-shared",
+        "chunk-c0",
+        "chunk-a0",
+        "chunk-c1",
+        "chunk-b1",
+    ]
+    assert set(merged[0]["matched_queries"]) == {"查询A", "查询B"}
+
+
+def test_duplicate_within_same_stream_does_not_inflate_consensus() -> None:
+    """同一条子查询流内部重复出现同一交付单元，不计为跨流共识。"""
+
+    a0_first = {**_row("a0", score=0.30), "rerank_score": 0.30}
+    a0_dup_same_stream = {**_row("a0", score=0.30), "rerank_score": 0.30}
+    b0 = {**_row("b0", score=0.90), "rerank_score": 0.90}
+
+    merged = merge_sub_query_results(
+        [("查询A", [a0_first, a0_dup_same_stream]), ("查询B", [b0])],
+        top_k=4,
+    )
+
+    # 两者跨流共识度均为 1，按置信分 b0(0.90) 排在 a0(0.30) 前。
+    assert [row["chunk_id"] for row in merged] == ["chunk-b0", "chunk-a0"]
+
+
+def test_confidence_prefers_numeric_rerank_score_including_zero_over_score() -> None:
+    """置信分优先取数值 ``rerank_score``（含 ``0.0``），不得回落到 ``score``。"""
+
+    # a0 的 score 很高但 rerank_score=0.0（合法数值），不得回落到 score=0.99；
+    # b0 的 score 较低但 rerank_score=0.50 > 0.0，同为已重排分桶时 b0 应排在 a0 之前。
+    a = [{**_row("a0", score=0.99), "rerank_score": 0.0}]
+    b = [{**_row("b0", score=0.10), "rerank_score": 0.50}]
+
+    merged = merge_sub_query_results([("查询A", a), ("查询B", b)], top_k=4)
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-b0", "chunk-a0"]
+
+
+def test_round2_skips_already_delivered_and_lets_next_undelivered_compete_in_same_round() -> None:
+    """第 2 轮跳过已交付项（同时补齐 matched_queries），让该流下一条未交付高分候选在同轮参与竞争。"""
+
+    # 第 1 轮保底交付 a0(0.80) 与 b0(0.85)；
+    # 第 2 轮：流 A 下一条是低分 a1(0.40)；流 B 第 2 条是已交付的 a0（跳过并补齐查询B到 matched_queries），
+    # 推进到第 3 条高分未交付 b2(0.95) 与 a1(0.40) 在第 2 轮正面竞争；top_k=3 时应选出 b2。
+    a = [
+        {**_row("a0", score=0.80), "rerank_score": 0.80},
+        {**_row("a1", score=0.40), "rerank_score": 0.40},
+    ]
+    b = [
+        {**_row("b0", score=0.85), "rerank_score": 0.85},
+        {**_row("a0", score=0.70), "rerank_score": 0.70},
+        {**_row("b2", score=0.95), "rerank_score": 0.95},
+    ]
+
+    merged = merge_sub_query_results([("查询A", a), ("查询B", b)], top_k=3)
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-a0", "chunk-b0", "chunk-b2"]
+    assert merged[0]["matched_queries"] == ["查询A", "查询B"]
+
+
+def test_reranked_chunk_outranks_unreranked_degraded_bm25_raw_score_in_same_round() -> None:
+    """同轮内具 ``rerank_score`` 的正常流候选高于无界未重排降级分（如 BM25 ``score=18.5``）。"""
+
+    degraded_bm25 = [_row("bm25_raw", score=18.5)]  # 降级未重排：无 rerank_score，无界原始分
+    reranked_qwen = [{**_row("reranked", score=0.03), "rerank_score": 0.92}]
+
+    merged = merge_sub_query_results(
+        [("降级子查询", degraded_bm25), ("正常子查询", reranked_qwen)],
+        top_k=4,
+    )
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-reranked", "chunk-bm25_raw"]
+
+
+def test_round_1_guarantee_still_exceeds_top_k_when_more_streams_than_top_k() -> None:
+    """子查询条数大于 ``top_k`` 时第 1 轮保底仍全数交付，且按置信分排序。"""
+
+    merged = merge_sub_query_results(
+        [
+            ("查询A", [_row("a0", score=0.20)]),
+            ("查询B", [_row("b0", score=0.95)]),
+            ("查询C", [_row("c0", score=0.60)]),
+        ],
+        top_k=2,
+    )
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-b0", "chunk-c0", "chunk-a0"]
+
+
+def test_later_round_budget_cut_keeps_highest_confidence_candidate_in_round() -> None:
+    """第 2 轮起剩余配额小于本轮批次数时，优先保留本轮排序靠前的候选。"""
+
+    a = [_row("a0", score=0.90), _row("a1", score=0.30)]
+    b = [_row("b0", score=0.80), _row("b1", score=0.85)]
+
+    # top_k=3：第 1 轮取 a0、b0；第 2 轮剩 1 个名额，在 {a1(0.30), b1(0.85)} 中取 b1。
+    merged = merge_sub_query_results([("查询A", a), ("查询B", b)], top_k=3)
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-a0", "chunk-b0", "chunk-b1"]
+
+
+def test_same_round_duplicate_preserves_stream_order_for_matched_queries() -> None:
+    """同轮两条流命中同一节时，即使流 1 分更高，``matched_queries`` 仍保持子查询顺序。"""
+
+    shared_a = {**_row("shared", score=0.70), "rerank_score": 0.70}
+    shared_b = {**_row("shared", score=0.95), "rerank_score": 0.95}
+
+    merged = merge_sub_query_results(
+        [("查询A", [shared_a]), ("查询B", [shared_b])],
+        top_k=4,
+    )
+
+    assert [row["chunk_id"] for row in merged] == ["chunk-shared"]
+    assert merged[0]["matched_queries"] == ["查询A", "查询B"]
+    assert merged[0]["rerank_score"] == 0.95

@@ -363,7 +363,10 @@ def _seed_eval_run(
 
 def test_admin_compare_runs_baseline_and_report(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import asyncio
+
     client, db, _dispatched = console_env
     _login(client, "admin", "AdminPass123!")
 
@@ -372,9 +375,19 @@ def test_admin_compare_runs_baseline_and_report(
     r3 = _seed_eval_run("run-3", corpus_hash="hash-different", hit_at_1=0.9)
     db._rows[EvalRun].extend([r1, r2, r3])
 
-    # 可比对比
+    to_thread_calls: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    # 可比对比（且通过 asyncio.to_thread 卸载同步读盘与 Bootstrap 计算）
     cmp_ok = client.get("/console/eval/compare?base_run_id=run-1&target_run_id=run-2").json()
     assert cmp_ok["code"] == 0
+    assert "compare_runs" in to_thread_calls
     assert cmp_ok["data"]["comparable"] is True
     assert cmp_ok["data"]["overall_delta"]["hit_at_1"] == 0.15
     assert "fact" in cmp_ok["data"]["by_type_delta"]

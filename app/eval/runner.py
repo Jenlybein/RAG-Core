@@ -31,6 +31,7 @@ from app.eval.scoring import (
     EvalCase,
     RetrievedChunk,
     ScoreSummary,
+    order_slices,
     score_case,
     score_cases,
     score_cases_delivered,
@@ -513,6 +514,43 @@ def stage_result_to_detail_dict(result: StageRunResult) -> dict[str, Any]:
     return entry
 
 
+def render_slice_matrix_section(
+    stage_slices: Sequence[tuple[str, Mapping[str, Mapping[str, Any]]]],
+    *,
+    k: int,
+    heading: str = "## 能力分层矩阵（Stage × Slice）",
+) -> list[str]:
+    """生成单阶段与阶梯报告共用的能力分层矩阵（Stage × Slice）Markdown 表格。"""
+    present_slices: set[str] = set()
+    for _stage_id, by_slice in stage_slices:
+        present_slices.update(by_slice.keys())
+    if not present_slices:
+        return []
+
+    ordered_slices = order_slices(present_slices)
+    lines = [
+        heading,
+        "",
+        f"| Stage | 分层 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for stage_id, by_slice in stage_slices:
+        for slice_name in ordered_slices:
+            stats = by_slice.get(slice_name)
+            if not stats:
+                continue
+            lines.append(
+                f"| `{stage_id}` | `{slice_name}` | {stats.get('count', 0)} | "
+                f"{format_metric(stats.get('hit_at_1'), missing='-')} | "
+                f"{format_metric(stats.get('hit_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('full_hit_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('mrr'), missing='-')} | "
+                f"{format_metric(stats.get('recall_at_k'), missing='-')} | "
+                f"{format_metric(stats.get('ndcg_at_k'), missing='-')} |"
+            )
+    return lines
+
+
 def render_by_type_section(
     by_type: Mapping[str, Mapping[str, Any]],
     *,
@@ -523,15 +561,15 @@ def render_by_type_section(
     lines = [
         heading,
         "",
-        f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        f"| 题型 | 题数 | `hit@1` | `hit@{k}` | `full_hit@{k}` | `MRR` | `R@{k}` | `NDCG@{k}` |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for q_type, stats in by_type.items():
         lines.append(
             f"| `{q_type}` | {stats.get('count', 0)} | "
             f"{format_metric(stats.get('hit_at_1'))} | {format_metric(stats.get('hit_at_k'))} | "
             f"{format_metric(stats.get('full_hit_at_k'))} | {format_metric(stats.get('mrr'))} | "
-            f"{format_metric(stats.get('recall_at_k'))} |"
+            f"{format_metric(stats.get('recall_at_k'))} | {format_metric(stats.get('ndcg_at_k'))} |"
         )
     return lines
 
@@ -565,10 +603,12 @@ def render_stage_report(
         f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
         f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
         f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
+        f"| 直观排序指标 | `NDCG@{k}` | {format_metric(summary.ndcg_at_k)} | 去重二元归一化折损累计增益 |",
         f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
         f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
         f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
         f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
+        f"| 交付上下文体积 | `full_hit_per_1k_tokens` | {format_metric(summary.full_hit_per_1k_tokens)} | 每千交付 token 全要点覆盖效率 |",
     ]
 
     if delivered_summary is not None:
@@ -580,6 +620,10 @@ def render_stage_report(
                 delivered_metrics=delivered_metrics,
             )
         )
+
+    if summary.by_slice:
+        lines.append("")
+        lines.extend(render_slice_matrix_section([(spec.stage, summary.by_slice)], k=k))
 
     if summary.by_type:
         lines.append("")
@@ -788,15 +832,25 @@ async def run_stage(
         if spec.decompose:
             if case_error is None:
                 decomp_meta = retrieval_meta.get("decomposition") or {}
-                sub_queries: Any = (
-                    decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
+                is_direct_rewritten = (
+                    isinstance(decomp_meta, Mapping)
+                    and decomp_meta.get("action") == "direct"
+                    and isinstance(decomp_meta.get("rewritten_query"), str)
+                    and bool(decomp_meta["rewritten_query"].strip())
                 )
-                sub_count = (
-                    len(sub_queries)
-                    if isinstance(sub_queries, Sequence) and not isinstance(sub_queries, (str, bytes))
-                    else 1
-                )
-                embedding_calls += max(1, sub_count)
+                if is_direct_rewritten:
+                    embedding_calls += 2
+                else:
+                    sub_queries: Any = (
+                        decomp_meta.get("queries") if isinstance(decomp_meta, Mapping) else None
+                    )
+                    sub_count = (
+                        len(sub_queries)
+                        if isinstance(sub_queries, Sequence)
+                        and not isinstance(sub_queries, (str, bytes))
+                        else 1
+                    )
+                    embedding_calls += max(1, sub_count)
 
                 rerank_meta = retrieval_meta.get("rerank")
                 if isinstance(rerank_meta, Mapping):
@@ -843,6 +897,7 @@ async def run_stage(
             relevant=question.relevant,
             trap=question.trap,
             returned=returned,
+            slice=question.slice,
         )
         cases.append(eval_case)
         c_score = score_case(eval_case, k=resolved_top_k, min_overlap=min_overlap)

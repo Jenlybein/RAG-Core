@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.eval.scoring import EXCLUDED_QUESTION_TYPES, AnswerUnit, CharSpan
+from app.eval.scoring import (
+    EXCLUDED_QUESTION_TYPES,
+    AnswerUnit,
+    CharSpan,
+)
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)$")
 
@@ -27,6 +31,7 @@ class EvalQuestion:
     relevant: tuple[AnswerUnit, ...]
     trap: tuple[AnswerUnit, ...] = ()
     note: str = ""
+    slice: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +260,9 @@ def validate_dataset(
         type_name = str(item.get("type") or "")
         if not type_name:
             problems.append(f"{qid}: 缺 type 字段")
+        raw_slice = item.get("slice")
+        if raw_slice is not None and not isinstance(raw_slice, str):
+            problems.append(f"{qid}: slice 必须是字符串")
         query = str(item.get("query") or "")
         if not query.strip():
             problems.append(f"{qid}: query 为空")
@@ -341,6 +349,7 @@ def load_dataset(questions_path: Path, corpus_dir: Path | None = None) -> EvalDa
                 relevant=relevant,
                 trap=trap,
                 note=str(item.get("note") or ""),
+                slice=str(item.get("slice") or ""),
             )
         )
     return EvalDataset(

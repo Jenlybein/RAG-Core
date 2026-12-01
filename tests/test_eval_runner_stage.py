@@ -1090,3 +1090,187 @@ async def test_run_stage_6_planner_app_error_counts_zero_embedding_calls() -> No
     )
     assert result.operational["error_count"] == 1
     assert result.operational["model_calls"] == {"embedding": 0, "rerank": 0, "llm": 1}
+
+
+@pytest.mark.asyncio
+async def test_run_stage_6_direct_with_rewritten_query_metering_and_slice_matrix_report(
+    tmp_path: Path,
+) -> None:
+    """Stage 6 对 direct + rewritten_query 计入 2 次嵌入与实际 rerank.calls，并渲染能力分层矩阵与 NDCG@5。"""
+    doc_text = (
+        "# 运维手册\n\n"
+        "## 错误码\nERR-503 表示上游熔断。\n\n"
+        "## 扩容方案\n连接池超时应调大 max_pool。\n\n"
+        "## 监控指标\n关注 p99 延迟与错误率。\n"
+    )
+    corpus = {"ops": doc_text}
+    s_err = doc_text.index("## 错误码")
+    e_err = doc_text.index("## 扩容方案")
+    s_scale = doc_text.index("## 扩容方案")
+    e_scale = doc_text.index("## 监控指标")
+    s_mon = doc_text.index("## 监控指标")
+    e_mon = len(doc_text.rstrip())
+
+    dataset = EvalDataset(
+        k=5,
+        corpus_hash=compute_corpus_hash(corpus),
+        questions=(
+            EvalQuestion(
+                id="q_core",
+                type="exact_code",
+                query="ERR-503 是什么意思？",
+                relevant=(AnswerUnit(document="ops", start=s_err, end=e_err),),
+            ),
+            EvalQuestion(
+                id="q_rw",
+                type="colloquial",
+                query="池子老是卡死怎么调大？",
+                relevant=(AnswerUnit(document="ops", start=s_scale, end=e_scale),),
+            ),
+            EvalQuestion(
+                id="q_dec",
+                type="cross_doc_compound",
+                query="扩容和监控各怎么配？",
+                relevant=(
+                    AnswerUnit(document="ops", start=s_scale, end=e_scale),
+                    AnswerUnit(document="ops", start=s_mon, end=e_mon),
+                ),
+            ),
+        ),
+    )
+    backend = _FakeIsolationBackend()
+
+    async def fake_decompose(
+        *,
+        tenant_id: str,
+        kb_ids: list[str],
+        query: str,
+        options: Any,
+        index_name: str,
+        on_rerank: Any = None,
+    ) -> dict[str, Any]:
+        doc_id = next(did for did, d in backend.docs.items() if d.kb_id == kb_ids[0])
+        if "ERR-503" in query:
+            # direct 无 rewritten_query -> embedding=1, rerank=1 (via on_rerank fallback)
+            if on_rerank is not None:
+                on_rerank()
+            return {
+                "query": query,
+                "kb_ids": kb_ids,
+                "retrieved_chunks": [
+                    {
+                        "chunk_id": "c-err",
+                        "document_id": doc_id,
+                        "content": "ERR-503 表示上游熔断。",
+                        "heading_path": "运维手册 > 错误码",
+                        "chunk_type": "text",
+                    }
+                ],
+                "metadata": {
+                    "retrieval": {
+                        "mode": options.mode,
+                        "degraded": False,
+                        "decomposition": {
+                            "action": "direct",
+                            "queries": [query],
+                            "rewritten_query": None,
+                        },
+                    }
+                },
+            }
+        if "池子老是卡死" in query:
+            # direct + rewritten_query 非空 -> embedding=2, rerank=2 (via rerank.calls)
+            return {
+                "query": query,
+                "kb_ids": kb_ids,
+                "retrieved_chunks": [
+                    {
+                        "chunk_id": "c-scale",
+                        "document_id": doc_id,
+                        "content": "连接池超时应调大 max_pool。",
+                        "heading_path": "运维手册 > 扩容方案",
+                        "chunk_type": "text",
+                    }
+                ],
+                "metadata": {
+                    "retrieval": {
+                        "mode": options.mode,
+                        "degraded": False,
+                        "rerank": {"applied": True, "calls": 2},
+                        "decomposition": {
+                            "action": "direct",
+                            "queries": [query],
+                            "rewritten_query": "连接池超时 max_pool 扩容配置",
+                        },
+                    }
+                },
+            }
+        # decompose 2 条子查询 -> embedding=2, rerank=2
+        return {
+            "query": query,
+            "kb_ids": kb_ids,
+            "retrieved_chunks": [
+                {
+                    "chunk_id": "c-scale",
+                    "document_id": doc_id,
+                    "content": "连接池超时应调大 max_pool。",
+                    "heading_path": "运维手册 > 扩容方案",
+                    "chunk_type": "text",
+                },
+                {
+                    "chunk_id": "c-mon",
+                    "document_id": doc_id,
+                    "content": "关注 p99 延迟与错误率。",
+                    "heading_path": "运维手册 > 监控指标",
+                    "chunk_type": "text",
+                },
+            ],
+            "metadata": {
+                "retrieval": {
+                    "mode": options.mode,
+                    "degraded": False,
+                    "rerank": {"applied": True, "calls": 2},
+                    "decomposition": {
+                        "action": "decompose",
+                        "queries": ["连接池扩容方案", "监控指标配置"],
+                    },
+                }
+            },
+        }
+
+    out_dir = tmp_path / "stage6_direct_rw"
+    res = await run_stage(
+        "stage6",
+        dataset,
+        corpus,
+        dataset_id="s6-direct-rw",
+        output_dir=out_dir,
+        isolation_backend=backend,
+        decompose_fn=fake_decompose,
+    )
+
+    # embedding: 1 (direct clean) + 2 (direct + rewritten_query) + 2 (decompose 2 sub) = 5
+    # rerank: 1 (fallback) + 2 (rerank.calls) + 2 (rerank.calls) = 5
+    # llm: 3
+    assert res.operational["model_calls"] == {"embedding": 5, "rerank": 5, "llm": 3}
+
+    results_json = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    by_id = {c["id"]: c for c in results_json["cases"]}
+    assert by_id["q_rw"]["decomposition"]["rewritten_query"] == "连接池超时 max_pool 扩容配置"
+    assert results_json["summary"]["ranking"]["ndcg_at_5"] == pytest.approx(1.0)
+    assert set(results_json["summary"]["by_slice"].keys()) == {
+        "core_regression",
+        "rewrite_target",
+        "decompose_target",
+    }
+
+    report_md = (out_dir / "report.md").read_text(encoding="utf-8")
+    for token in (
+        "能力分层矩阵（Stage × Slice）",
+        "`core_regression`",
+        "`rewrite_target`",
+        "`decompose_target`",
+        "`NDCG@5`",
+        "`full_hit_per_1k_tokens`",
+    ):
+        assert token in report_md

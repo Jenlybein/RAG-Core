@@ -17,6 +17,10 @@ from app.eval.compare import (
     RunCompareResult,
     check_comparability,
     compare_runs,
+    compute_paired_significance,
+    exact_mcnemar_pvalue,
+    paired_bootstrap_ci,
+    render_compare_report,
     render_run_report,
 )
 from app.eval.dataset import (
@@ -64,6 +68,7 @@ from app.eval.runner import (
 )
 from app.eval.scoring import (
     EXCLUDED_QUESTION_TYPES,
+    STANDARD_SLICES,
     AnswerUnit,
     CaseScore,
     CharSpan,
@@ -71,6 +76,8 @@ from app.eval.scoring import (
     RetrievedChunk,
     ScoreSummary,
     chunk_matches_unit,
+    order_slices,
+    resolve_question_slice,
     score_case,
     score_cases,
     score_cases_delivered,
@@ -96,6 +103,7 @@ from app.eval.suite_r import (
 __all__ = [
     "ALL_STAGES",
     "EXCLUDED_QUESTION_TYPES",
+    "STANDARD_SLICES",
     "STAGE_SPECS",
     "AnswerUnit",
     "BudgetEstimate",
@@ -105,6 +113,10 @@ __all__ = [
     "RunCompareResult",
     "check_comparability",
     "compare_runs",
+    "compute_paired_significance",
+    "exact_mcnemar_pvalue",
+    "paired_bootstrap_ci",
+    "render_compare_report",
     "render_run_report",
     "CaseScore",
     "CharSpan",
@@ -163,6 +175,8 @@ __all__ = [
     "resolve_citation_in_corpus",
     "run_suite_r",
     "score_suite_r_verdicts",
+    "order_slices",
+    "resolve_question_slice",
     "score_case",
     "score_cases",
     "score_cases_delivered",

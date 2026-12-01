@@ -53,3 +53,12 @@
 1. **全要点覆盖率（`full_hit@k`）**：在 `CaseScore` 与 `ScoreSummary` 中新增 `full_hit_at_k`——单题仅当 `len(matched_units) == len(relevant)` 时计 `1.0`，部分命中计 `0.0`；同步进入 `ranking`、`by_type` 与阶段报告，弥补 `hit@k` 无法区分「命中 1/3 单元」与「3/3 全命中」的盲区。
 2. **完整交付口径（`@delivered`）与体积配对**：针对 Stage 6（`/rag/decompose`）在 `@k=5` 主阶梯公平预算之外额外对完整去重 `retrieved_chunks` 计算 `R@delivered`、`full_hit@delivered`、`avg_delivered_chunks` 与 `avg_delivered_tokens`，强制将召回增量与交付体积代价并列展示。
 
+## 后续修订（#249 / #251，2026-12-01）：能力分层矩阵、`NDCG@k`、Token 效率与配对显著性检验
+
+为避免单一总均分掩盖不同检索能力的正交分工与小样本分层上的随机抖动，补充四项零第三方统计依赖的确定性规范（注：下文统一称评测题分组 `slice` 为**能力分层（Capability Slice）**，以区别于检索返回单元**切片（Chunk）**，两者不在同一语境混称）：
+
+1. **能力分层分类与矩阵（Stage × Slice）**：评测题支持可选 `slice` 字段，缺省由 `resolve_question_slice(q_type, explicit_slice)` 确定性映射到 4 个标准能力分层——`core_regression`（其余可答题）、`rewrite_target`（`colloquial`、`noisy_context`、`symptom_to_term`、`jargon_cross_lang`、`implicit_constraint`）、`decompose_target`（`multi_entity_compare`、`cross_doc_compound`、`multi_symptom_triage`、`cross_doc_policy_chain`）与 `negative_guard`（`absent`、`false_premise`）。`ScoreSummary.by_slice` 按 `order_slices` 稳定顺序聚合全部非空分层（含 `negative_guard`，该分层因无金标答案单元，排序指标置 `None` 并在矩阵中渲染为 `-`，同时保留题数、平均交付体积与适用时的 `absent_false_positive_rate`），单阶段与阶梯 Markdown 报告同步渲染「能力分层矩阵（Stage × Slice）」。
+2. **去重二元相关性 `NDCG@k`**：按名次 `rank = 1..len(prefix)` 遍历去重 Top-k 返回切片（Chunk），单条切片仅对其**首次命中**的金标答案单元累加工分 `new_hits / log2(rank + 1)`（同一金标被后续重复/重叠切片再次命中时增益为 `0`），以 `IDCG@k = sum_{i=1}^{min(rel_count, k)} 1 / log2(i + 1)` 归一化并上界收敛至 `1.0`（`NDCG@k = min(1.0, DCG@k / IDCG@k)`；无金标或零命中为 `0.0`），兼顾多金标靠前奖励、折叠单切片同时覆盖多单元与防重复刷分。
+3. **Token 效率指标 `full_hit_per_1k_tokens`**：当 `full_hit_at_k is not None` 且 `avg_delivered_tokens > 0` 时计算 `round(full_hit_at_k / (avg_delivered_tokens / 1000.0), 4)`（零全命中时如实返回 `0.0`，无交付 token 时返回 `None`），随 `delivered_volume` 同步归档并在单阶段、阶梯与控制台报告总览表中展示。
+4. **双 Run 配对统计显著性检验**：可比双 Run 均具逐题明细时按 `question_id` 内连接对齐共同有效题（排除 `absent` / `false_premise`）：二元指标（`hit@1`、`hit@k`、`full_hit@k`）采用双侧精确 McNemar 检验（`n = b + c <= 1000` 用整数精确 `math.comb / 2^n`，`n > 1000` 切换至 `math.lgamma` 对数空间稳定求和避免大样本溢出）；连续指标（`MRR`、`R@k`、`NDCG@k`）采用固定种子 `random.Random(42)`、2000 次重采样的 Paired Bootstrap 95% 置信区间与双侧 `p-value`，并在顶层对比与逐阶段 `stage_deltas` 中同步产出、在对比报告中标注 `*`（`p < 0.05`）或 `ns`；缺少逐题明细或有效配对为 0 时诚实留空不报错。
+

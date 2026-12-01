@@ -279,3 +279,253 @@ def test_score_cases_delivered_evaluates_full_deduplicated_returned_list() -> No
     # 6 条去重切片长度: 4 + 2 + 2 + 4 + 2 + 4 = 18
     assert deliv_metrics["avg_delivered_tokens"] == pytest.approx(18.0)
     assert deliv_metrics["avg_delivered_chars"] == pytest.approx(18.0)
+
+
+def test_resolve_question_slice_and_by_slice_aggregation() -> None:
+    """能力分层映射按显式 slice 优先、缺省按题型确定性回落，并聚合全部 4 个标准分层至 ScoreSummary.by_slice。"""
+    from app.eval.runner import render_slice_matrix_section
+    from app.eval.scoring import order_slices, resolve_question_slice
+
+    # 4 个标准分层的确定性映射
+    assert resolve_question_slice("absent") == "negative_guard"
+    assert resolve_question_slice("false_premise") == "negative_guard"
+    for t in (
+        "colloquial",
+        "noisy_context",
+        "symptom_to_term",
+        "jargon_cross_lang",
+        "implicit_constraint",
+    ):
+        assert resolve_question_slice(t) == "rewrite_target"
+    for t in (
+        "multi_entity_compare",
+        "cross_doc_compound",
+        "multi_symptom_triage",
+        "cross_doc_policy_chain",
+    ):
+        assert resolve_question_slice(t) == "decompose_target"
+    for t in (
+        "exact_code",
+        "model_number",
+        "rare_token",
+        "table_lookup",
+        "noise_robust",
+        "negative_scope",
+        "counterfactual",
+        "synonym",
+        "cross_section",
+    ):
+        assert resolve_question_slice(t) == "core_regression"
+
+    # 显式 slice 优先于题型默认回落；order_slices 保持标准分层顺序并将未知分层附后
+    assert resolve_question_slice("exact_code", "rewrite_target") == "rewrite_target"
+    assert resolve_question_slice("colloquial", "  decompose_target  ") == "decompose_target"
+    assert resolve_question_slice("colloquial", "   ") == "rewrite_target"
+    assert order_slices(["custom_b", "negative_guard", "core_regression", "custom_a"]) == [
+        "core_regression",
+        "negative_guard",
+        "custom_a",
+        "custom_b",
+    ]
+
+    u1 = AnswerUnit(document="d1", start=0, end=100)
+    u2 = AnswerUnit(document="d2", start=0, end=100)
+    cases = [
+        EvalCase(
+            id="q_core",
+            type="exact_code",
+            relevant=(u1,),
+            returned=(RetrievedChunk(chunk_id="c1", document="d1", text="aaaa", start=0, end=100),),
+        ),
+        EvalCase(
+            id="q_rewrite_default",
+            type="colloquial",
+            relevant=(u1,),
+            returned=(RetrievedChunk(chunk_id="c1", document="d1", text="aaaa", start=0, end=100),),
+        ),
+        EvalCase(
+            id="q_rewrite_override",
+            type="exact_code",
+            slice="rewrite_target",
+            relevant=(u1,),
+            returned=(
+                RetrievedChunk(chunk_id="miss", document="d2", text="xxxx", start=0, end=100),
+            ),
+        ),
+        EvalCase(
+            id="q_decomp",
+            type="cross_doc_compound",
+            relevant=(u1, u2),
+            returned=(RetrievedChunk(chunk_id="c1", document="d1", text="aaaa", start=0, end=100),),
+        ),
+        EvalCase(
+            id="q_abs",
+            type="absent",
+            relevant=(),
+            returned=(),
+        ),
+        EvalCase(
+            id="q_abs_fp",
+            type="absent",
+            relevant=(),
+            returned=(
+                RetrievedChunk(chunk_id="fp1", document="d1", text="xxxxxx", start=0, end=50),
+            ),
+        ),
+    ]
+
+    cs_override = score_case(cases[2], k=5, token_counter=len)
+    assert cs_override.slice == "rewrite_target"
+    assert score_case(cases[4], k=5, token_counter=len).slice == "negative_guard"
+
+    summary = score_cases(cases, k=5, token_counter=len)
+    assert list(summary.by_slice.keys()) == [
+        "core_regression",
+        "rewrite_target",
+        "decompose_target",
+        "negative_guard",
+    ]
+    assert summary.by_slice["core_regression"]["count"] == 1
+    assert summary.by_slice["core_regression"]["hit_at_1"] == pytest.approx(1.0)
+    assert summary.by_slice["rewrite_target"]["count"] == 2
+    assert summary.by_slice["rewrite_target"]["hit_at_1"] == pytest.approx(0.5)
+    assert summary.by_slice["decompose_target"]["count"] == 1
+    assert summary.by_slice["decompose_target"]["full_hit_at_k"] == pytest.approx(0.0)
+    neg = summary.by_slice["negative_guard"]
+    assert neg["count"] == 2
+    assert neg["hit_at_1"] is None
+    assert neg["hit_at_k"] is None
+    assert neg["full_hit_at_k"] is None
+    assert neg["mrr"] is None
+    assert neg["recall_at_k"] is None
+    assert neg["ndcg_at_k"] is None
+    assert neg["avg_delivered_chars"] == pytest.approx(3.0)
+    assert neg["avg_delivered_tokens"] == pytest.approx(3.0)
+    assert neg["absent_false_positive_rate"] == pytest.approx(0.5)
+    assert summary.to_dict()["by_slice"] == summary.by_slice
+
+    matrix_md = "\n".join(render_slice_matrix_section([("stage4", summary.by_slice)], k=5))
+    assert "能力分层矩阵（Stage × Slice）" in matrix_md
+    assert "| `stage4` | `negative_guard` | 2 | - | - | - | - | - | - |" in matrix_md
+
+
+def test_ndcg_at_k_truth_table_and_token_efficiency() -> None:
+    """NDCG@k 手算真值表：单金标、多金标靠前/靠后、折叠双覆盖、重复切片不虚增、零命中/空结果与 full_hit_per_1k_tokens。"""
+    import math
+
+    u1 = AnswerUnit(document="d1", start=0, end=100)
+    u2 = AnswerUnit(document="d1", start=200, end=300)
+
+    def noise(cid: str) -> RetrievedChunk:
+        return RetrievedChunk(chunk_id=cid, document="dx", text="x" * 100, start=0, end=50)
+
+    # 1. 单金标排第 1 -> 1.0
+    c_single_r1 = EvalCase(
+        id="q1",
+        type="exact_code",
+        relevant=(u1,),
+        returned=(RetrievedChunk(chunk_id="g1", document="d1", text="a" * 100, start=0, end=100),),
+    )
+    assert score_case(c_single_r1, k=5, token_counter=len).ndcg_at_k == pytest.approx(1.0)
+
+    # 2. 单金标排第 2 且第 3 条重复命中同一金标 -> 不得虚增，精确等于 1 / log2(3)
+    c_single_dup = EvalCase(
+        id="q2",
+        type="exact_code",
+        relevant=(u1,),
+        returned=(
+            noise("n1"),
+            RetrievedChunk(chunk_id="g1a", document="d1", text="a" * 100, start=0, end=100),
+            RetrievedChunk(chunk_id="g1b", document="d1", text="b" * 100, start=10, end=90),
+        ),
+    )
+    assert score_case(c_single_dup, k=5, token_counter=len).ndcg_at_k == pytest.approx(
+        1.0 / math.log2(3)
+    )
+
+    # 3. 多金标(2 个)排第 1 与第 2 -> 1.0
+    c_multi_top = EvalCase(
+        id="q3",
+        type="cross_doc_compound",
+        relevant=(u1, u2),
+        returned=(
+            RetrievedChunk(chunk_id="g1", document="d1", text="a" * 200, start=0, end=100),
+            RetrievedChunk(chunk_id="g2", document="d1", text="b" * 200, start=200, end=300),
+        ),
+    )
+    assert score_case(c_multi_top, k=5, token_counter=len).ndcg_at_k == pytest.approx(1.0)
+
+    # 4. 多金标(2 个)排第 3 与第 5 -> (1/log2(4) + 1/log2(6)) / (1/log2(2) + 1/log2(3))
+    c_multi_late = EvalCase(
+        id="q4",
+        type="cross_doc_compound",
+        relevant=(u1, u2),
+        returned=(
+            noise("n1"),
+            noise("n2"),
+            RetrievedChunk(chunk_id="g1", document="d1", text="a" * 100, start=0, end=100),
+            noise("n3"),
+            RetrievedChunk(chunk_id="g2", document="d1", text="b" * 100, start=200, end=300),
+        ),
+    )
+    expected_late = (1.0 / math.log2(4) + 1.0 / math.log2(6)) / (
+        1.0 / math.log2(2) + 1.0 / math.log2(3)
+    )
+    assert score_case(c_multi_late, k=5, token_counter=len).ndcg_at_k == pytest.approx(
+        expected_late
+    )
+
+    # 5. 折叠单切片在 rank 1 同时覆盖 2 个金标 -> 严格上界 1.0；在 rank 2 -> 严格 < 1.0
+    c_folded_r1 = EvalCase(
+        id="q5",
+        type="cross_doc_compound",
+        relevant=(u1, u2),
+        returned=(RetrievedChunk(chunk_id="big", document="d1", text="a" * 100, start=0, end=300),),
+    )
+    assert score_case(c_folded_r1, k=5, token_counter=len).ndcg_at_k == pytest.approx(1.0)
+
+    c_folded_r2 = EvalCase(
+        id="q6",
+        type="cross_doc_compound",
+        relevant=(u1, u2),
+        returned=(
+            noise("n1"),
+            RetrievedChunk(chunk_id="big", document="d1", text="a" * 100, start=0, end=300),
+        ),
+    )
+    expected_folded_r2 = (2.0 / math.log2(3)) / (1.0 / math.log2(2) + 1.0 / math.log2(3))
+    assert score_case(c_folded_r2, k=5, token_counter=len).ndcg_at_k == pytest.approx(
+        expected_folded_r2
+    )
+
+    # 6. 零命中、空返回与 absent -> 0.0
+    c_zero = EvalCase(id="q7", type="exact_code", relevant=(u1,), returned=(noise("n1"),))
+    c_empty = EvalCase(id="q8", type="exact_code", relevant=(u1,), returned=())
+    c_abs = EvalCase(id="q9", type="absent", relevant=(), returned=(noise("n1"),))
+    assert score_case(c_zero, k=5, token_counter=len).ndcg_at_k == 0.0
+    assert score_case(c_empty, k=5, token_counter=len).ndcg_at_k == 0.0
+    assert score_case(c_abs, k=5, token_counter=len).ndcg_at_k == 0.0
+
+    # 7. 聚合与 full_hit_per_1k_tokens
+    summary = score_cases([c_single_r1, c_multi_top], k=5, token_counter=len)
+    # c_single_r1: tokens=100, full_hit=1.0; c_multi_top: tokens=400, full_hit=1.0
+    # avg_tokens = 250.0, full_hit = 1.0 -> full_hit_per_1k_tokens = 1.0 / 0.25 = 4.0
+    assert summary.ndcg_at_k == pytest.approx(1.0)
+    assert summary.full_hit_per_1k_tokens == pytest.approx(4.0)
+    d = summary.to_dict()
+    assert d["ranking"]["ndcg_at_5"] == pytest.approx(1.0)
+    assert d["delivered_volume"]["full_hit_per_1k_tokens"] == pytest.approx(4.0)
+    assert d["by_type"]["exact_code"]["ndcg_at_k"] == pytest.approx(1.0)
+    assert d["by_slice"]["decompose_target"]["ndcg_at_k"] == pytest.approx(1.0)
+
+    # full_hit == 0 且 avg_delivered_tokens > 0 时，full_hit_per_1k_tokens 如实为 0.0
+    zero_summary = score_cases([c_zero], k=5, token_counter=len)
+    assert zero_summary.full_hit_per_1k_tokens == pytest.approx(0.0)
+    assert zero_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] == pytest.approx(
+        0.0
+    )
+
+    # avg_delivered_tokens == 0 时无定义，返回 None
+    empty_summary = score_cases([c_empty], k=5, token_counter=len)
+    assert empty_summary.full_hit_per_1k_tokens is None
+    assert empty_summary.to_dict()["delivered_volume"]["full_hit_per_1k_tokens"] is None
