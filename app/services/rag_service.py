@@ -252,18 +252,21 @@ async def retrieve(
     # （含「库还没有生效版本就拦下」的守卫）已整层删除——那一条守的是回填漏做，现在没有
     # 可回填的东西。
 
+    rerank_queries = getattr(optimized, "rerank_queries", (query,))
+    primary_rerank_query = rerank_queries[0] if rerank_queries else query
     outcome = await retrieve_kernel(
         db,
         tenant_id=tenant_id,
         kb_ids=list(kb_ids),
         query=query,
         mode=resolved_mode,
-        # 内核拿一组召回用句（``direct`` / ``keep`` 为单句，``rewrite`` 为原句 + 改写句，
-        # 两路对称并按池内 RRF 合并），外加重排用句（``direct`` / ``keep`` 单次重排，
-        # ``rewrite`` 并发双路重排按 max(score) 取优，#241）。
+        # 内核拿一组召回用句（``direct`` / ``keep`` 为单句原句，``expand`` 为原句 + 改写句
+        # 两路对称并按池内 RRF 合并，``denoise`` 仅用去噪改写句单句），外加重排用句
+        # （``direct`` / ``keep`` 单次原句重排，``expand`` 并发双路重排按 max(score) 取优，
+        # ``denoise`` 仅以去噪改写句单次重排，彻底隔离有毒原句）。
         recall_queries=optimized.recall_queries,
-        rerank_query=query,
-        rerank_queries=getattr(optimized, "rerank_queries", (query,)),
+        rerank_query=primary_rerank_query,
+        rerank_queries=rerank_queries,
         top_k=resolved_top_k,
         recall_top_k=recall_top_k,
         # 「召回宽、返回窄、融合池更宽」：两个深度只在这里读配置，内核不碰 settings。
@@ -315,7 +318,7 @@ async def retrieve(
         # 检索不行，还是因为改写把问题改坏了」——q16 的退化当年正是因此无法归因。
         #
         # 保持向后兼容（``rewrite_applied`` / ``effective_query`` / ``recall_queries``），
-        # 并补齐 ``action``（``keep`` / ``rewrite``）与 ``rerank_queries`` 供事后归因与
+        # 并补齐 ``action``（``keep`` / ``expand`` / ``denoise``）与 ``rerank_queries`` 供事后归因与
         # 下游重排编排使用。
         #
         # 只在改写**真的发生**时（即 /rag/rewrite）才加这一栏：/rag/retrieve 是恒等
@@ -492,7 +495,5 @@ async def _empty_reason(
 
     if chunks:
         return None
-    indexed = await chunk_repository.count_by_kb_ids(
-        db, tenant_id=tenant_id, kb_ids=list(kb_ids)
-    )
+    indexed = await chunk_repository.count_by_kb_ids(db, tenant_id=tenant_id, kb_ids=list(kb_ids))
     return EMPTY_NO_INDEXED_CHUNKS if indexed == 0 else EMPTY_NO_CHUNKS_MATCHED

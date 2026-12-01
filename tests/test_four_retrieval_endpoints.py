@@ -95,7 +95,7 @@ def test_rewrite_embeds_both_the_raw_and_the_rewritten_query(
     optimization = body["data"]["metadata"]["retrieval"]["query_optimization"]
     assert optimization == {
         "rewrite_applied": True,
-        "action": "rewrite",
+        "action": "expand",
         "effective_query": u.REWRITTEN,
         "recall_queries": [u.RAW_QUERY, u.REWRITTEN],
         "rerank_queries": [u.RAW_QUERY, u.REWRITTEN],

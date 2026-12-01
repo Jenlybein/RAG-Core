@@ -19,6 +19,8 @@ from app.services.query.optimizer import (
     optimize_for_rewrite,
 )
 from app.services.query.rewrite import (
+    ACTION_DENOISE,
+    ACTION_EXPAND,
     ACTION_KEEP,
     ACTION_REWRITE,
     QueryRewrite,
@@ -28,7 +30,9 @@ from app.services.query.rewrite import (
 )
 
 __all__ = [
+    "ACTION_DENOISE",
     "ACTION_DIRECT",
+    "ACTION_EXPAND",
     "ACTION_KEEP",
     "ACTION_REWRITE",
     "QueryAction",

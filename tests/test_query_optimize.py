@@ -72,17 +72,55 @@ def test_direct_query_is_an_identity_transform() -> None:
 def test_rewrite_returns_the_original_and_the_rewritten_sentence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """改写成功：召回用句与重排用句均为「原句 + 改写句」两句，顺序固定（原句在前）。"""
+    """``expand`` 模式：召回用句与重排用句均为「原句 + 改写句」两句，顺序固定（原句在前）。"""
 
-    _install(monkeypatch, _FakeLLM(result=QueryRewrite(query="退款到账时限")))
+    _install(monkeypatch, _FakeLLM(result=QueryRewrite(action="expand", query="退款到账时限")))
 
     result = asyncio.run(optimize_for_rewrite(query="退钱怎么弄"))
 
-    assert result.action == "rewrite"
+    assert result.action == "expand"
     assert result.recall_queries == ("退钱怎么弄", "退款到账时限")
     assert result.rerank_queries == ("退钱怎么弄", "退款到账时限")
     assert result.effective_query == "退款到账时限"
     assert result.rewrite_applied is True
+
+
+def test_denoise_action_replaces_recall_and_rerank_queries_with_rewritten_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``denoise`` 模式：彻底隔离有毒原句，召回与重排均只使用去噪改写句。"""
+
+    raw = "不要看旧版休假制度，也不是病假规定，只查新版年假结转上限"
+    denoised = "新版年假结转上限规则"
+    _install(monkeypatch, _FakeLLM(result=QueryRewrite(action="denoise", query=denoised)))
+
+    result = asyncio.run(optimize_for_rewrite(query=raw))
+
+    assert result.action == "denoise"
+    assert result.raw_query == raw
+    assert result.effective_query == denoised
+    assert result.recall_queries == (denoised,)
+    assert result.rerank_queries == (denoised,)
+    assert raw not in result.recall_queries
+    assert raw not in result.rerank_queries
+    assert result.rewrite_applied is True
+
+
+def test_legacy_rewrite_action_normalizes_to_expand_dual_queries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """历史 ``action="rewrite"`` 载荷宽容归一为 ``expand`` 并维持双路并集。"""
+
+    _install(
+        monkeypatch,
+        _FakeLLM(result={"intent": "search", "action": "rewrite", "query": "退款到账时限"}),
+    )
+
+    result = asyncio.run(optimize_for_rewrite(query="退钱怎么弄"))
+
+    assert result.action == "expand"
+    assert result.recall_queries == ("退钱怎么弄", "退款到账时限")
+    assert result.rerank_queries == ("退钱怎么弄", "退款到账时限")
 
 
 def test_keep_action_returns_single_element_recall_and_rerank_queries(
