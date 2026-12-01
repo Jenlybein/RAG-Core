@@ -1164,6 +1164,7 @@ def _write_docx(spec: DocxSpec, out_path: pathlib.Path) -> None:
     with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in entries:
             info = zipfile.ZipInfo(name, date_time=_FIXED_ZIP_TIME)
+            info.create_system = 0
             info.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info, content.encode("utf-8"))
 
