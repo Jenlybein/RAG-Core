@@ -52,14 +52,20 @@ _SYSTEM_PROMPT = (
     "你是检索查询分解器：根据用户提问与可选知识库范围，判断是否需要把复合问题拆成多条独立子查询，供并行文档检索使用。\n"
     "1. 先判意图（intent）：\n"
     "- 若输入没有任何想查的内容（仅标点、符号、感叹词、复读字符或纯情绪发泄而无具体信息需求），"
-    '设 intent="no_content"、action="direct"、sub_queries=[]，并在 reason 中用一句话简述原因。\n'
+    '设 intent="no_content"、action="direct"、sub_queries=[]、rewritten_query=null，并在 reason 中用一句话简述原因。\n'
     '- 只要包含具体信息需求，设 intent="search"，且 reason 必须为 null（不得输出任何解释文本）。\n'
-    '2. 保守直查门禁（action，仅 intent="search" 时）：\n'
+    '2. 保守直查门禁与单句可选去噪（action 与 rewritten_query，仅 intent="search" 时）：\n'
     "- 若原句只询问单一事实、单一概念、单一参数、单一错误码、单一规则或单一故障排查——"
     "即使包含较长的工单场景背景、口语铺垫或同一故障的多个伴随现象，只要核心诉求仍指向同一主题或同一条规则，"
     '一律设 action="direct"、sub_queries=[]，严禁为了凑数把单个问题同义改写或按「原因/影响/处置」硬拆成多条。\n'
-    "- 仅当原句确实提出至少 2 个彼此独立的子问题、横向对比至少 2 个并列对象/方案、"
-    '同时排查至少 2 个独立报错/告警，或需跨多个独立政策/流程环节串联核对时，才设 action="decompose"。\n'
+    "- 单纯询问两个概念、模式或规则之间的区别、差异、对比或兼容/共用关系（文档中往往位于同一篇综合对比节）时，"
+    '优先设 action="direct"（必要时在 rewritten_query 中给出一句精炼对比短句）；若原句同时包含其他独立子问题需拆解，'
+    "则保留一条同时包含两者的联合对比子查询，严禁拆碎成两条孤立的单概念查询。\n"
+    '- 仅当 action="direct" 且原句存在明显口语、行业黑话/研发缩写或长工单背景噪音时，'
+    "在 rewritten_query 中提炼一条 10~25 字的规范书面中文检索短句（完整保留原句实体、编号、错误码与限定条件）；"
+    "若原句本身已经清晰、简洁、精确，rewritten_query 必须为 null。\n"
+    "- 仅当原句确实提出至少 2 个彼此独立的子问题、横向对比至少 2 个独立产品/方案的多维参数、"
+    '同时排查至少 2 个独立报错/告警，或需跨多个独立政策/流程环节串联核对时，才设 action="decompose" 且 rewritten_query=null。\n'
     '3. 最小正交拆解规范（仅 action="decompose" 时）：\n'
     "- 严格按原句实际包含的独立子问题数量最小化拆解（2 至 max_sub_queries 条，宁少勿多）："
     "原句只有 2 个独立子问就只拆 2 条，严禁为了凑满 max_sub_queries 而额外扩写「原因/影响/处置/规范」等冗余子查询。\n"
@@ -79,6 +85,7 @@ class DecomposePlan(BaseModel):
     intent: QueryIntent = INTENT_SEARCH
     action: DecomposeAction = ACTION_DIRECT
     sub_queries: list[str] = Field(default_factory=list)
+    rewritten_query: str | None = None
     reason: str | None = None
 
     @field_validator("intent", mode="before")
@@ -105,13 +112,15 @@ class DecomposePlan(BaseModel):
 class DecomposeOutcome:
     """一次查询分解的成功结果。
 
-    ``action == "direct"`` 时 ``sub_queries`` 恒为空元组 ``()``；
-    ``action == "decompose"`` 时 ``sub_queries`` 至少含 2 条去重后的非空短句。
+    ``action == "direct"`` 时 ``sub_queries`` 恒为空元组 ``()``，可携带去噪后的可选
+    ``rewritten_query``；``action == "decompose"`` 时 ``sub_queries`` 至少含 2 条去重后的
+    非空短句且 ``rewritten_query`` 恒为 ``None``。
     """
 
     action: DecomposeAction
     sub_queries: tuple[str, ...]
     duration_ms: float
+    rewritten_query: str | None = None
 
 
 async def _default_llm_factory() -> Any:
@@ -164,12 +173,29 @@ def _coerce_plan(raw: Any) -> DecomposePlan:
     raise ValueError(f"查询分解返回了不认识的形状：{type(raw).__name__}")
 
 
+def _normalize_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _normalize_rewritten_query(
+    candidate: str | None,
+    *,
+    original_query: str,
+) -> str | None:
+    if not isinstance(candidate, str):
+        return None
+    normalized = _normalize_text(candidate)
+    if not normalized or normalized == _normalize_text(original_query):
+        return None
+    return normalized
+
+
 def _normalize_sub_queries(raw_queries: Sequence[str], *, max_sub_queries: int) -> tuple[str, ...]:
     limit = max(1, max_sub_queries)
     seen: set[str] = set()
     cleaned: list[str] = []
     for item in raw_queries:
-        normalized = " ".join(item.split())
+        normalized = _normalize_text(item)
         if not normalized or normalized in seen:
             continue
         seen.add(normalized)
@@ -242,17 +268,37 @@ async def plan_decompose(
     ensure_search_intent(intent=plan.intent, reason=plan.reason)
 
     if plan.action == ACTION_DIRECT:
-        logger.info("decompose planned direct", duration_ms=duration_ms)
-        return DecomposeOutcome(action=ACTION_DIRECT, sub_queries=(), duration_ms=duration_ms)
+        rewritten = _normalize_rewritten_query(plan.rewritten_query, original_query=query)
+        logger.info(
+            "decompose planned direct",
+            duration_ms=duration_ms,
+            has_rewritten_query=rewritten is not None,
+        )
+        return DecomposeOutcome(
+            action=ACTION_DIRECT,
+            sub_queries=(),
+            duration_ms=duration_ms,
+            rewritten_query=rewritten,
+        )
 
     cleaned = _normalize_sub_queries(plan.sub_queries, max_sub_queries=max_sub_queries)
     if len(cleaned) <= 1:
+        folded_candidate = cleaned[0] if len(cleaned) == 1 else plan.rewritten_query
+        rewritten = _normalize_rewritten_query(folded_candidate, original_query=query)
+        if rewritten is None and len(cleaned) == 1:
+            rewritten = _normalize_rewritten_query(plan.rewritten_query, original_query=query)
         logger.info(
             "decompose folded to direct",
             duration_ms=duration_ms,
             unique_sub_queries=len(cleaned),
+            has_rewritten_query=rewritten is not None,
         )
-        return DecomposeOutcome(action=ACTION_DIRECT, sub_queries=(), duration_ms=duration_ms)
+        return DecomposeOutcome(
+            action=ACTION_DIRECT,
+            sub_queries=(),
+            duration_ms=duration_ms,
+            rewritten_query=rewritten,
+        )
 
     logger.info(
         "decompose planned multi-query",
@@ -263,6 +309,7 @@ async def plan_decompose(
         action=ACTION_DECOMPOSE,
         sub_queries=cleaned,
         duration_ms=duration_ms,
+        rewritten_query=None,
     )
 
 
