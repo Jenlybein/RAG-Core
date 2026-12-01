@@ -44,7 +44,9 @@ def test_builtin_registry_exposes_golden_and_hard_distractor_specs() -> None:
     assert golden.kb_description == EVAL_KB_DESCRIPTION
     assert golden.format_description(201) == "仓库内置黄金评测集（201 题，跨粒度区间重叠判据）"
 
-    assert hard.version == "v1"
+    assert hard.version == "v2"
+    assert "114" in hard.format_description(130)
+    assert "130 题" in hard.format_description(130)
     assert hard.corpus_dir.parts[-2:] == ("eval", "corpus_hard")
     assert hard.questions_path.parts[-2:] == ("eval", "questions_hard.json")
     assert hard.suite_r_cases_path is not None
