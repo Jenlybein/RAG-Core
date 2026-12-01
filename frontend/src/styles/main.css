@@ -3,25 +3,28 @@
 @tailwind utilities;
 
 /**
- * 全局样式：液态玻璃。
+ * 全局样式：精密陶瓷白 / 黑曜石遥测工作台。
  *
- * 所有颜色 / 圆角 / 阴影都来自 `tokens.css`（在 `main.ts` 里先于本文件导入）。
- * 这里只做两件事：把 Element Plus 拉进同一套令牌，以及给「面」加上玻璃的物理层
- * （半透明填充 + 折射模糊 + 亮边 + 内高光 + 两层投影）。
- *
- * 不以 `!important` 逐个压组件：Element 的观感靠 CSS 变量对齐，对齐一次，所有 el-* 跟着走；
- * 只有它不暴露变量、或必须改结构的地方（遮罩层级、弹窗布局）才单独覆盖。
+ * 1. 实体卡面（`.card` / `.el-card`）不叠 `backdrop-filter`，保证表格、代码和数字最高清晰度；
+ * 2. 浮动 Chrome（顶栏、侧栏抽屉、悬浮条、弹窗、Popover）采用 `blur(16px)` 诚实磨砂；
+ * 3. 所有交互遵循细指针悬停隔离（`@media (hover: hover) and (pointer: fine)`）与安全减弱动态。
  */
 
 body {
   @apply bg-canvas font-sans text-ink antialiased;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  font-feature-settings: 'tnum' 1; /* 表格里的数字等宽，列才对得齐 */
-  /* 触摸设备上不要有 300ms 的双击缩放延迟 */
+  font-feature-settings: 'tnum' 1;
   touch-action: manipulation;
-  /* 页面本身不允许被「橡皮筋」拉出画布 —— 只有内层滚动容器可以 */
   overscroll-behavior-y: none;
+}
+
+/* 手动切明暗时的短促亮度缓和（由 theme.ts 在非减弱动态下短暂挂载 200ms） */
+html.theme-transitioning body,
+html.theme-transitioning .card,
+html.theme-transitioning .el-card,
+html.theme-transitioning .glass-chrome {
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
 }
 
 ::selection {
@@ -29,24 +32,18 @@ body {
   color: rgb(var(--c-ink));
 }
 
-/**
- * 键盘焦点：玻璃上单靠一圈蓝描边会「陷」进背景里，看不清。
- * 这里用「蓝环 + 外侧 1px 白空隙」两圈：底色再怎么变，边都切得出来。
- *
- * 注意**不含 `input` / `textarea`**：Element Plus 的输入框是「外壳 `.el-input__wrapper`
- * + 里面一个裸 `<input>`」两层结构。给它里面的 `<input>` 画外描边，描边会落在比外壳小
- * 一圈、圆角也更小的地方——看起来就是「焦点框和输入框没重合、里面的框露出来了」。
- * 所以 Element 的输入框焦点只画在外壳上（见下方 `.el-input__wrapper.is-focus`），
- * 这里只处理没有外壳的原生控件。
- */
+/* 键盘焦点：不写死 border-radius，让原生 outline 贴合元素自身圆角 */
 :where(a, button, [role='button'], [tabindex]):focus-visible,
 input:not([class*='el-']):focus-visible,
 select:focus-visible,
 textarea:not([class*='el-']):focus-visible {
   outline: 2px solid rgb(var(--c-accent));
   outline-offset: 2px;
-  border-radius: 10px;
-  box-shadow: 0 0 0 1px var(--stroke-hi), 0 0 0 5px rgb(var(--c-accent) / 0.22);
+}
+
+/* 主区焦点承接目标（切页清除导航焦点残影时不画外框） */
+main#main-content:focus {
+  outline: none;
 }
 
 a[href],
@@ -58,21 +55,18 @@ button:not(:disabled),
   cursor: pointer;
 }
 
-/* 可点目标在触摸设备上不要被长按选中文字（那种「蓝色选区闪一下」很不原生） */
 @media (pointer: coarse) {
   button,
   .el-button,
   .nav-pill,
+  .sidebar-item,
   .chip,
   label {
     -webkit-user-select: none;
     user-select: none;
   }
 
-  /*
-   * iOS Safari 在输入框字号 <16px 时会在聚焦瞬间把整页放大——用户点一下账号框，
-   * 页面就跳到一个放大的版本，后退不回去。16px 是那个阈值，不是审美选择。
-   */
+  /* 防止 iOS Safari 聚焦 <16px 输入框时自动放大页面 */
   input:not([type='checkbox']):not([type='radio']),
   textarea,
   select,
@@ -82,27 +76,15 @@ button:not(:disabled),
   }
 }
 
-/* 尊重系统的减少动态偏好：动效一律关掉，但**不改变最终视觉状态** */
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-    scroll-behavior: auto !important;
-  }
-}
-
-/* 细滚动条：默认那种 12px 灰条会把这套界面的克制感一次性破坏 */
+/* 细滚动条 */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
 }
 ::-webkit-scrollbar-thumb {
   background: var(--scroll-thumb);
   border-radius: 9999px;
-  border: 3px solid transparent;
+  border: 2.5px solid transparent;
   background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
@@ -113,198 +95,234 @@ button:not(:disabled),
   background: transparent;
 }
 
-/* ══════════════════════════ 材质的三个档位 ══════════════════════════
- *
- * 一层玻璃 = 半透明面 + backdrop-filter + 亮边 + 上沿内高光 + 两层投影。
- * 三档只差厚度与模糊半径，不另起一套规则，免得三处各调一次、最后不一致。
- *
- * 用 @mixin 不现实（Tailwind 不管），所以每档写成一组变量，由 `.card` / `.panel` /
- * `.el-dialog` 各自引用 —— 改厚度只改 tokens.css 里的 alpha。
- */
 @layer components {
-  /**
-   * 卡片：整站唯一的「面」。
-   *
-   * 苹果的卡片没有描边；这里保留玻璃的亮边（`--glass-stroke`）作为「材料的边缘」，
-   * 而不是「框线」——它只在光打到的地方亮，不是一圈实线。
-   */
+  /* 实体精密卡片：清晰高对比度 + 细描边 + 克制轻影 */
   .card {
     @apply relative rounded-card;
-    background: rgb(var(--glass-fill-card) / var(--glass-alpha-card));
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    box-shadow: var(--glass-shadow), var(--glass-highlight);
-    border: 1px solid var(--glass-stroke);
+    background: rgb(var(--c-surface));
+    border: 1px solid rgb(var(--c-line) / 0.78);
+    box-shadow: var(--glass-shadow);
   }
 
-  /* 卡片内边距：留白是苹果观感的主要来源，宁可松一点 */
   .card-body {
-    @apply p-6 sm:p-8;
+    @apply p-5 sm:p-6;
   }
 
-  /**
-   * 紧凑面板：控制台里一块一块的「区」用它。比 `.card` 内距小一档，
-   * 目的是一屏放下更多**真实信息**——但不靠把字号压到 10px 来换空间。
-   */
+  /* 紧凑子面板 */
   .panel {
     @apply relative rounded-control;
-    background: rgb(var(--glass-fill-card) / calc(var(--glass-alpha-card) - 0.06));
-    -webkit-backdrop-filter: var(--glass-blur-soft);
-    backdrop-filter: var(--glass-blur-soft);
-    box-shadow: var(--glass-shadow-nav), var(--sheen-soft);
-    border: 1px solid var(--glass-stroke);
+    background: rgb(var(--c-surface-muted));
+    border: 1px solid rgb(var(--c-line) / 0.75);
   }
+
   .panel-head {
     @apply flex flex-wrap items-baseline justify-between gap-2 px-4 py-3;
-    border-bottom: 1px solid rgb(var(--c-line) / 0.6);
+    border-bottom: 1px solid rgb(var(--c-line) / 0.65);
   }
 
-  /**
-   * 页面标题：苹果的 hero 字号——很大、很紧的字距、600 而不是 700。
-   * 这一段是「像不像苹果」最吃紧的地方：字号不够大、字距不收，立刻变成普通后台。
-   */
+  /* 浮动磨砂层（顶栏、侧边抽屉、底部悬浮保存条） */
+  .glass-chrome {
+    background: rgb(var(--glass-fill-nav) / var(--glass-alpha-nav));
+    -webkit-backdrop-filter: var(--glass-blur-nav);
+    backdrop-filter: var(--glass-blur-nav);
+    border-color: var(--glass-stroke);
+    box-shadow: var(--glass-shadow-nav);
+  }
+
+  /* 统一语义告警条（明暗双模均满足 WCAG 4.5:1） */
+  .callout {
+    @apply rounded-control border px-3.5 py-2.5 text-[13px] leading-relaxed;
+  }
+  .callout--ok {
+    background: rgb(var(--c-ok-bg));
+    border-color: rgb(var(--c-ok-border));
+    color: rgb(var(--c-ok));
+  }
+  .callout--warn {
+    background: rgb(var(--c-indexing-bg));
+    border-color: rgb(var(--c-indexing-border));
+    color: rgb(var(--c-indexing));
+  }
+  .callout--fail {
+    background: rgb(var(--c-fail-bg));
+    border-color: rgb(var(--c-fail-border));
+    color: rgb(var(--c-fail));
+  }
+  .callout--info {
+    background: rgb(var(--c-queued-bg));
+    border-color: rgb(var(--c-queued-border));
+    color: rgb(var(--c-queued));
+  }
+
+  /* 统一可点控件按压反馈（补足非 Element Plus 自定义控件） */
+  .pressable {
+    transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease,
+      transform var(--dur-press) var(--ease-out);
+  }
+  .pressable:active:not(:disabled) {
+    transform: scale(0.97);
+    transition-duration: 100ms;
+  }
+  .pressable-card {
+    transition: border-color 150ms ease, box-shadow 150ms ease,
+      transform var(--dur-press) var(--ease-out);
+  }
+  .pressable-card:active {
+    transform: scale(0.985);
+    transition-duration: 100ms;
+  }
+
+  /* 工程控制台排版阶梯 */
   .page-title {
-    @apply text-[34px] font-semibold leading-[1.08] tracking-[-0.025em] text-ink sm:text-[44px];
+    @apply text-[22px] font-semibold leading-[1.25] tracking-[-0.02em] text-ink sm:text-[24px];
   }
   .page-subtitle {
-    @apply mt-3 max-w-2xl text-[15px] leading-relaxed text-muted;
+    @apply mt-1.5 max-w-3xl text-[13.5px] leading-relaxed text-muted;
   }
 
-  /* 卡片小标题 */
   .section-title {
-    @apply text-[17px] font-semibold tracking-[-0.01em] text-ink;
+    @apply text-[15px] font-semibold tracking-[-0.01em] text-ink;
   }
   .section-hint {
     @apply mt-1 text-xs leading-relaxed text-muted;
   }
 
-  /**
-   * 字段标签与值。标签 12px 灰、值 14px 主色；正文一律 ≥13px。
-   */
   .field-label {
-    @apply text-[12px] text-muted;
+    @apply text-[12px] font-medium text-muted;
   }
   .field-value {
-    @apply text-[14px] text-ink;
+    @apply text-[13.5px] text-ink;
   }
   .hint {
     @apply text-xs leading-relaxed text-muted;
   }
 
-  /** 指标：数值大、标签小。诊断面板里的一屏读数靠它拉层级。 */
   .metric-value {
-    @apply text-[17px] font-semibold tabular-nums text-ink;
+    @apply text-[22px] font-semibold leading-tight tabular-nums text-ink;
   }
   .metric-label {
-    @apply text-[12px] text-muted;
+    @apply text-[12px] font-medium text-muted;
   }
 
-  /** 小胶囊：库名、档位、能力这类短标签。苹果的标签也走药丸形。 */
+  /* 紧凑标签胶囊 */
   .chip {
-    @apply inline-flex items-center gap-1 rounded-pill px-2.5 py-1 text-[12px] text-muted;
+    @apply inline-flex items-center gap-1 rounded-pill px-2.5 py-0.5 text-[12px] text-muted;
     background: var(--fill-md);
-    box-shadow: var(--sheen-soft);
+    border: 1px solid rgb(var(--c-line) / 0.55);
   }
 
-  /* 顶栏导航：药丸 + 选中浅底（苹果的导航选中就是一小块浮起） */
+  /* 导航项（侧边栏与紧凑顶栏共用） */
   .nav-pill {
-    @apply rounded-pill px-3.5 py-1.5 text-[13px] font-normal transition-colors duration-150;
+    @apply rounded-control px-3 py-1.5 text-[13px] font-normal transition-colors duration-150;
   }
   .nav-pill.is-active {
-    background: var(--fill-hi);
-    color: rgb(var(--c-ink));
+    background: rgb(var(--c-accent-soft));
+    color: rgb(var(--c-accent));
     font-weight: 500;
-    box-shadow: var(--sheen);
   }
 
-  /**
-   * 导航轨道：窄屏上不折行，横向滚动。
-   *
-   * 折行的代价很大——五项入口在 390px 会占掉顶栏一半高度，一屏连标题都看不见。
-   * 用两端渐隐的 mask 提示「还有更多」，滚动条本身隐藏（滑块会把胶囊撑出一道灰边）。
-   */
-  .nav-track {
-    scrollbar-width: none;
-    scroll-snap-type: x proximity;
-    -webkit-overflow-scrolling: touch;
+  .sidebar-item {
+    @apply relative flex items-center gap-2.5 rounded-control px-3 py-2 text-[13.5px] font-normal text-muted transition-colors duration-150;
   }
-  .nav-track::-webkit-scrollbar {
-    display: none;
+  .sidebar-item.is-active {
+    background: rgb(var(--c-accent-soft));
+    color: rgb(var(--c-accent));
+    font-weight: 500;
   }
 
-  /* 表头：苹果不用全大写，用 12px 中灰 */
   .th-label {
     @apply text-[12px] font-medium text-muted;
   }
 
-  /** 行内代码：报告、诊断面板里到处是路径与字段名。 */
+  /* 行内代码胶囊 */
   .mono-tag {
-    @apply rounded-small px-1 py-0.5 font-mono text-[11px] text-slate-700;
-    background: var(--fill-md);
+    @apply rounded-small px-1.5 py-0.5 font-mono text-[12px] text-ink;
+    background: rgb(var(--c-surface-sunken));
+    border: 1px solid rgb(var(--c-line) / 0.65);
   }
 
-  /**
-   * 主题三态开关：跟随 / 浅 / 深。
-   *
-   * 状态由 `ThemeSwitch.vue` 写进 `html[data-theme]`，这里只管长相。
-   * `bg-white/85` 这类浅色填充在深色下由 `[data-theme=dark]` 分支换掉 —— 见文件末尾。
-   */
+  /* 主题三态切换 */
   .theme-switch {
     @apply inline-flex items-center gap-0.5 rounded-pill p-0.5;
-    border: 1px solid var(--stroke-md);
-    background: var(--fill-xlo);
-    box-shadow: var(--sheen-soft);
+    border: 1px solid rgb(var(--c-line) / 0.85);
+    background: rgb(var(--c-surface-sunken));
   }
   .theme-opt {
-    @apply grid h-[22px] w-[26px] place-items-center rounded-pill text-muted transition-colors duration-150;
+    @apply grid h-[24px] w-[26px] place-items-center rounded-pill text-muted;
+    transition: color 150ms ease, background-color 150ms ease,
+      transform var(--dur-press) var(--ease-out);
+  }
+  .theme-opt:active {
+    transform: scale(0.94);
+    transition-duration: 100ms;
   }
   .theme-opt svg {
     @apply h-[14px] w-[14px];
   }
   .theme-opt.is-on {
-    background: var(--fill-hi);
+    background: rgb(var(--c-surface));
     color: rgb(var(--c-ink));
-    box-shadow: 0 1px 3px rgb(24 33 52 / 0.16), var(--sheen);
+    box-shadow: 0 1px 2px rgb(15 23 42 / 0.14);
+  }
+
+  /* 折叠卡片 CSS Grid 同步动画轨道 */
+  .accordion-grid {
+    display: grid;
+    grid-template-rows: 0fr;
+    opacity: 0;
+    transition: grid-template-rows var(--dur-panel) var(--ease-in-out),
+      opacity 160ms var(--ease-out);
+  }
+  .accordion-grid.is-open {
+    grid-template-rows: 1fr;
+    opacity: 1;
+  }
+  .accordion-inner {
+    overflow: hidden;
   }
 }
 
 /* ══════════════════════════ Element Plus ══════════════════════════ */
 
-/**
- * 按钮：苹果的药丸形 + 蓝色实底主按钮。
- *
- * 苹果站上没有方角按钮。圆角拉到 980px（药丸），主按钮是蓝底白字、hover 只提亮一点点。
- */
 .el-button {
-  --el-button-font-weight: 400;
-  border-radius: var(--r-pill);
-  padding-left: 18px;
-  padding-right: 18px;
-  transition: background-color 160ms ease, box-shadow 160ms ease, transform 120ms ease;
+  --el-button-font-weight: 500;
+  border-radius: var(--r-control);
+  padding-left: 16px;
+  padding-right: 16px;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease,
+    transform var(--dur-press) var(--ease-out);
+}
+.el-button--small {
+  padding-left: 11px;
+  padding-right: 11px;
+  border-radius: var(--r-small);
 }
 .el-button:active:not(.is-disabled) {
   transform: scale(0.97);
+  transition-duration: 100ms;
 }
+
+/* 根治 Element Plus 在 flex gap 容器中叠加 12px 左边距造成的 20px 间距与折行阶梯错位 */
+.flex > .el-button + .el-button,
+.inline-flex > .el-button + .el-button {
+  margin-left: 0;
+}
+
 .el-button--primary {
   --el-button-bg-color: rgb(var(--c-accent));
   --el-button-border-color: rgb(var(--c-accent));
   --el-button-hover-bg-color: rgb(var(--c-accent-hover));
   --el-button-hover-border-color: rgb(var(--c-accent-hover));
-  --el-button-active-bg-color: rgb(0 91 181);
-  --el-button-active-border-color: rgb(0 91 181);
-  --el-button-text-color: #fff;
-  box-shadow: 0 6px 16px -8px rgb(var(--c-accent) / 0.9), var(--sheen-soft);
+  --el-button-active-bg-color: rgb(0 82 163);
+  --el-button-active-border-color: rgb(0 82 163);
+  --el-button-text-color: #ffffff;
 }
-/* 文字按钮（表格行里的操作）不占方框，hover 时才浮出一层浅底 */
-.el-button.is-text {
-  padding-left: 8px;
-  padding-right: 8px;
-  border-radius: 10px;
+.el-button.is-text,
+.el-button.is-link {
+  padding-left: 6px;
+  padding-right: 6px;
+  border-radius: var(--r-small);
 }
-/**
- * 禁用的主按钮：Element 默认把它刷成 primary 的中间调，看上去仍然「像是能点」。
- * 这里改成浅灰底 + 灰字，一眼是「现在不行」。
- */
 .el-button.is-disabled,
 .el-button.is-disabled:hover {
   --el-button-disabled-bg-color: rgb(var(--c-slate-100));
@@ -313,108 +331,77 @@ button:not(:disabled),
   box-shadow: none;
 }
 
-/* 输入框：纸面内凹的一小槽 + 聚焦时蓝描边（苹果的表单就是「无框感 + 蓝色对焦」） */
+/* 输入框：清晰内凹槽 + 单道 inset 蓝色焦点 */
 .el-input__wrapper,
 .el-textarea__inner {
   border-radius: var(--el-border-radius-base);
-  box-shadow: var(--well-shadow);
-  background-color: rgb(var(--c-surface-sunken) / 0.7);
-  transition: box-shadow 160ms ease, background-color 160ms ease;
+  box-shadow: inset 0 0 0 1px rgb(var(--c-line)), var(--well-shadow);
+  background-color: rgb(var(--c-surface-sunken));
+  transition: background-color 160ms ease, border-color 160ms ease;
 }
-.el-input__wrapper:hover,
-.el-textarea__inner:hover {
-  box-shadow: inset 0 0 0 1px rgb(var(--c-line-strong)), var(--well-shadow);
-}
-/**
- * 焦点只画**一道**，而且贴着输入框自己的边（inset），不留缝隙。
- *
- * 两个坑都踩过：
- * 1. 早期把焦点环画在里层原生 `<input>` 上 —— 它比外壳小一圈、圆角也更小，
- *    于是「框里还有一个框」；
- * 2. 后来改成外壳的 `outline` + `outline-offset: 1px` —— 那 1px 缝隙把外壳自己的
- *    底色边界露了出来，看起来仍是两道边（截图里那条内框就是它）。
- *
- * 现在用 inset 阴影：与外壳同一个 border-box、同一个 14px 圆角、零缝隙，
- * 视觉上就是输入框边框本身变蓝变粗，只有一条边。
- */
 .el-input__wrapper.is-focus,
 .el-textarea__inner:focus {
   box-shadow: inset 0 0 0 2px rgb(var(--c-accent));
+  background-color: rgb(var(--c-surface));
   outline: none;
 }
-
-/**
- * Element 的输入框里那层原生 `<input>` 不参与绘制：不画框、不画圆角、不画焦点。
- *
- * 它的盒子比外壳 `.el-input__wrapper` 小一圈、圆角也不同（10px vs 14px），
- * 只要它身上出现任何 shadow / outline，视觉上就是「框里还有一个框」。
- * 焦点与边框统一由外壳表达（见上一条 `.el-input__wrapper.is-focus`）。
- * 用 !important 是因为 Element 的深浅两套样式表都会往这个元素上写 box-shadow。
- */
 .el-input__inner {
   box-shadow: none !important;
   border-radius: 0;
   outline: none;
 }
 
-/**
- * Chrome 的自动填充会把输入框刷成浅蓝（或黄）并覆盖文字色，和这套界面撞得很明显——
- * 登录页尤其难看：整页只有那一个框是蓝的。这里用超长过渡把填充底色顶掉，
- * 只保留文字色（`-webkit-text-fill-color` 必须显式给，否则 Chrome 用自己算的对比色）。
- */
 input:-webkit-autofill,
 input:-webkit-autofill:hover,
 input:-webkit-autofill:focus {
   -webkit-text-fill-color: rgb(var(--c-ink));
-  -webkit-box-shadow: 0 0 0 1000px rgb(var(--c-surface)) inset;
-  box-shadow: 0 0 0 1000px rgb(var(--c-surface)) inset;
+  -webkit-box-shadow: 0 0 0 1000px rgb(var(--c-surface-sunken)) inset;
+  box-shadow: 0 0 0 1000px rgb(var(--c-surface-sunken)) inset;
   transition: background-color 9999s ease-out 0s;
 }
 
-/* 卡片容器：el-card 的圆角 / 描边对齐到 .card 那一套 */
+/* 卡片容器：与 .card 保持完全一致的实体精密表面 */
 .el-card {
   --el-card-border-radius: var(--r-card);
-  --el-card-border-color: var(--glass-stroke);
-  --el-card-padding: 24px;
+  --el-card-border-color: rgb(var(--c-line) / 0.78);
+  --el-card-padding: 20px;
   border-radius: var(--r-card);
-  background: rgb(var(--glass-fill-card) / var(--glass-alpha-card));
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow), var(--glass-highlight);
-  border: 1px solid var(--glass-stroke);
+  background: rgb(var(--c-surface));
+  box-shadow: var(--glass-shadow);
+  border: 1px solid rgb(var(--c-line) / 0.78);
 }
 .el-card__header {
-  border-bottom: 1px solid rgb(var(--c-line) / 0.6);
-  padding: 18px 24px;
+  border-bottom: 1px solid rgb(var(--c-line) / 0.65);
+  padding: 14px 20px;
 }
 .el-card.is-never-shadow {
-  box-shadow: var(--glass-shadow), var(--glass-highlight);
+  box-shadow: var(--glass-shadow);
 }
 .el-card__header h2 {
   font-size: 15px;
   letter-spacing: -0.01em;
 }
 
-/* 表格：外框去掉，只留行间细线 */
+/* 表格 */
 .el-table {
   --el-table-border-color: rgb(var(--c-line) / 0.7);
   --el-table-header-text-color: rgb(var(--c-muted));
   --el-table-text-color: rgb(var(--c-ink));
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
-  --el-table-header-bg-color: rgb(var(--c-surface-muted) / 0.5);
-  --el-table-row-hover-bg-color: var(--fill-xlo);
+  --el-table-header-bg-color: rgb(var(--c-surface-muted));
+  --el-table-row-hover-bg-color: var(--fill-lo);
   border-radius: var(--r-control);
-  font-size: 13px;
+  font-size: 13.5px;
   background: transparent;
 }
 .el-table th.el-table__cell {
   font-weight: 600;
+  font-size: 12px;
 }
 .el-table__inner-wrapper::before {
-  display: none; /* 底部那条通栏线在无外框的卡片里是多余的 */
+  display: none;
 }
-/* 纯数值列右对齐：数位对齐才扫得快（.num-end 在页面里挂到表头与单元格上） */
 .el-table .num-end {
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -428,42 +415,15 @@ input:-webkit-autofill:focus {
   color: rgb(var(--c-muted));
 }
 
-/**
- * 弹窗遮罩的硬契约：**必须盖住整个视口，包括吸顶顶栏**。
- *
- * 现场是这样的：`el-dialog` 默认 `append-to-body=false`，把遮罩渲染在页面里；即使
- * 挂到 body，Element 的遮罩也可能与页面里 z-index 更高的元素（这里是 `sticky z-30`
- * 的顶栏）发生层级竞争，结果是「对话框开了，顶栏还是亮的」——用户看到的是一个没盖住
- * 的遮罩，像界面坏了。
- *
- * 这里用 `!important` 覆盖 Element 写在元素上的内联 `z-index`（内联值没带 important，
- * 所以 CSS 的 important 声明能赢），并把尺寸钉成视口：
- *
- * - `position: fixed` + `inset: 0` + `height: 100vh`：不受任何祖先的包含块影响；
- * - **`z-index: 2000`（Element 的默认值，刻意不往上抬）**。
- *
- * 为什么第二版把 z-index 从 3000 改回 2000：抬到 3000 之后，**弹窗里的下拉面板全被
- * 遮罩压住了**——Element 的 popper 从 2000 起递增（2001、2002…），永远追不上 3000，
- * 于是「点供应商没有下拉出来」其实只是选项被盖在遮罩下面。遮罩只需高于页面常规层级
- * （顶栏 30），不必高于 Element 自己的弹层；这两类元素本来就该由 Element 统一排序。
- */
+/* 遮罩：去掉 !important 固定 z-index 与多层模糊，恢复 Element Plus 原生叠层排序与 GPU 性能 */
 .el-overlay {
   position: fixed !important;
   inset: 0 !important;
   height: 100vh !important;
-  z-index: 2000 !important;
   background: var(--el-overlay-color-lighter);
-  -webkit-backdrop-filter: blur(6px);
-  backdrop-filter: blur(6px);
 }
 
-/**
- * 弹窗：这套界面里「偶发动作」的容器（建库、上传、签发 Key、改套餐都走它）。
- * 它是最厚的那档玻璃（读字最久）。
- *
- * 注意不要在 `.el-dialog` 上加 padding——Element 的 header/body/footer 各自有内边距，
- * 外层再加一圈就成了「双重留白」，弹窗里的表单会被挤窄。这里只定圆角、阴影与标题排版。
- */
+/* 弹窗 & 抽屉：浮动 Chrome 层保留克制磨砂 */
 .el-dialog {
   --el-dialog-padding-primary: 24px;
   --el-dialog-border-radius: var(--r-card);
@@ -472,19 +432,14 @@ input:-webkit-autofill:focus {
   background: rgb(var(--glass-fill-strong) / var(--glass-alpha-strong));
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--glass-stroke);
-  box-shadow: var(--glass-shadow-lift), var(--glass-highlight);
-  /*
-   * 长弹窗不能超出视口：模型配置、套餐编辑这些表单比一屏还高，撑出屏幕后底部的
-   * 「保存」按钮就点不到了——而它恰恰是唯一能完成操作的地方。
-   * 这里把弹窗变成 flex 列，只让 body 滚动，标题与底部按钮始终可见。
-   */
-  max-height: 86vh;
+  border: 1px solid rgb(var(--c-line) / 0.85);
+  box-shadow: var(--glass-shadow-lift);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
 }
 .el-dialog__title {
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: rgb(var(--c-ink));
@@ -492,23 +447,46 @@ input:-webkit-autofill:focus {
 .el-dialog__header {
   padding-bottom: 14px;
   flex: none;
+  border-bottom: 1px solid rgb(var(--c-line) / 0.55);
 }
 .el-dialog__body {
   overflow-y: auto;
   flex: 1 1 auto;
+  padding-top: 18px;
 }
 .el-dialog__footer {
-  padding-top: 16px;
+  padding-top: 14px;
   flex: none;
   border-top: 1px solid rgb(var(--c-line) / 0.6);
 }
 
-/**
- * 折叠面板（`el-collapse`）：去掉 Element 自带的上下通栏边框，改成「组与组之间一条线」。
- *
- * 默认的 `.el-collapse` 在整块上下各画一条 border，放在卡片里会出现两条与卡片边缘
- * 平行的多余横线；而每组之间没有分隔，收起三组时它们会糊成一片。
- */
+.el-drawer {
+  background: rgb(var(--glass-fill-strong) / var(--glass-alpha-strong)) !important;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-left: 1px solid rgb(var(--c-line) / 0.8);
+  box-shadow: var(--glass-shadow-lift);
+}
+.el-drawer.ltr {
+  border-left: none;
+  border-right: 1px solid rgb(var(--c-line) / 0.8);
+}
+.el-drawer__header {
+  margin-bottom: 0;
+  padding: 16px 24px;
+  border-bottom: 1px solid rgb(var(--c-line) / 0.65);
+  color: rgb(var(--c-ink));
+  font-weight: 600;
+}
+.el-drawer__body {
+  padding: 20px 24px;
+}
+.el-drawer__footer {
+  padding: 14px 24px;
+  border-top: 1px solid rgb(var(--c-line) / 0.65);
+}
+
+/* 折叠面板 */
 .el-collapse {
   border-top: none;
   border-bottom: none;
@@ -518,13 +496,8 @@ input:-webkit-autofill:focus {
   border-bottom: 1px solid rgb(var(--c-line) / 0.7);
   background: transparent;
   padding-left: 0;
-  /*
-   * Element 给标题行写死了 `height: 48px; line-height: 48px`，而标题里放的是自定义
-   * flex 内容（名字 + 徽章 + 计数）。子元素继承那个 48px 行高，徽章就会被撑成一个
-   * 竖椭圆——看起来像排版坏了。所以这里把行高交还给内容自己。
-   */
   height: auto;
-  min-height: 48px;
+  min-height: 46px;
   line-height: normal;
 }
 .el-collapse-item__header.is-active {
@@ -535,19 +508,98 @@ input:-webkit-autofill:focus {
   border-bottom: 1px solid rgb(var(--c-line) / 0.7);
 }
 .el-collapse-item__content {
-  padding-bottom: 20px;
+  padding-bottom: 18px;
   padding-left: 0;
   color: rgb(var(--c-ink));
 }
 
+/* 浮层 / Tooltip：彻底修复暗黑模式 `.el-popper.is-dark` 纯白底 + 依定位设原点与克制缩放 */
 .el-tooltip__popper,
-.el-popper.is-light {
-  border-radius: var(--r-small);
-  border-color: rgb(var(--c-line) / 0.8);
-  background: rgb(var(--c-surface) / 0.94);
+.el-popper.is-light,
+.el-popper.is-dark {
+  border-radius: var(--r-small) !important;
+  border: 1px solid rgb(var(--c-line) / 0.9) !important;
+  background: rgb(var(--glass-fill-strong) / var(--glass-alpha-strong)) !important;
+  color: rgb(var(--c-ink)) !important;
   -webkit-backdrop-filter: var(--glass-blur-soft);
   backdrop-filter: var(--glass-blur-soft);
-  box-shadow: var(--glass-shadow-nav);
+  box-shadow: var(--glass-shadow-lift) !important;
+}
+.el-popper.is-dark > .el-popper__arrow::before,
+.el-popper.is-light > .el-popper__arrow::before {
+  background: rgb(var(--glass-fill-strong)) !important;
+  border-color: rgb(var(--c-line) / 0.9) !important;
+}
+
+.el-popper[data-popper-placement^='top'] {
+  transform-origin: bottom center;
+}
+.el-popper[data-popper-placement^='bottom'] {
+  transform-origin: top center;
+}
+.el-popper[data-popper-placement^='left'] {
+  transform-origin: right center;
+}
+.el-popper[data-popper-placement^='right'] {
+  transform-origin: left center;
+}
+
+/* 消除 Element Plus 默认 scaleY(0)：改为 scale(0.96) + opacity 克制浮现 */
+.el-zoom-in-top-enter-active,
+.el-zoom-in-bottom-enter-active {
+  transition: transform 180ms var(--ease-out), opacity 160ms var(--ease-out) !important;
+}
+.el-zoom-in-top-leave-active,
+.el-zoom-in-bottom-leave-active {
+  transition: transform 140ms var(--ease-out), opacity 140ms var(--ease-out) !important;
+}
+.el-zoom-in-top-enter-from,
+.el-zoom-in-top-leave-to {
+  opacity: 0 !important;
+  transform: scale(0.96) translateY(-4px) !important;
+}
+.el-zoom-in-bottom-enter-from,
+.el-zoom-in-bottom-leave-to {
+  opacity: 0 !important;
+  transform: scale(0.96) translateY(4px) !important;
+}
+
+/* 条件子面板通用过渡（KeyPolicyEditor、OneTimeKeyDialog 等） */
+.panel-reveal-enter-active {
+  transition: opacity 180ms var(--ease-out), transform 200ms var(--ease-out);
+}
+.panel-reveal-leave-active {
+  transition: opacity 150ms var(--ease-out), transform 150ms var(--ease-out);
+}
+.panel-reveal-enter-from,
+.panel-reveal-leave-to {
+  opacity: 0;
+  transform: scale(0.985) translateY(-4px);
+}
+
+.key-swap-enter-active {
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+}
+.key-swap-leave-active {
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+}
+.key-swap-enter-from {
+  opacity: 0;
+  transform: scale(0.97) translateY(4px);
+}
+.key-swap-leave-to {
+  opacity: 0;
+  transform: scale(0.98) translateY(-3px);
+}
+
+.label-fade-enter-active,
+.label-fade-leave-active {
+  transition: opacity 180ms var(--ease-out), filter 180ms var(--ease-out);
+}
+.label-fade-enter-from,
+.label-fade-leave-to {
+  opacity: 0;
+  filter: blur(2px);
 }
 
 .el-pagination {
@@ -558,19 +610,9 @@ input:-webkit-autofill:focus {
 .el-switch.is-checked .el-switch__core {
   background: rgb(var(--c-accent));
   border-color: rgb(var(--c-accent));
-  box-shadow: 0 4px 12px -6px rgb(var(--c-accent) / 0.9);
 }
 
-/**
- * 「要查的知识库」里的可选项：把裸复选框做成一张可以点的小卡。
- *
- * 为什么需要：`☐ lian diao kb · a6cf720a-…` 这样一行读起来像一段无关文本——没有边框
- * 就没有「这是一个可以点的对象」的暗示，也没法表达「选中 / 置灰」两种状态。加上边框
- * 之后，选中与禁用都只需改边框与底色，不必依赖那个 14px 的小方块。
- *
- * 用 `.kb-option.el-checkbox` 双类名提高特异性，不去动全局 `.el-checkbox`：同一个页面
- * 里其它复选框（如果有）不该跟着变形。
- */
+/* 知识库选择小卡 */
 .kb-option.el-checkbox {
   display: flex;
   align-items: flex-start;
@@ -578,20 +620,15 @@ input:-webkit-autofill:focus {
   height: auto;
   margin: 0;
   padding: 0.625rem 0.75rem;
-  border: 1px solid rgb(var(--c-line) / 0.8);
+  border: 1px solid rgb(var(--c-line) / 0.85);
   border-radius: var(--r-control);
-  background: var(--fill-xlo);
-  transition: border-color 0.15s, background-color 0.15s;
+  background: rgb(var(--c-surface-muted));
+  transition: border-color 150ms ease, background-color 150ms ease;
 }
-.kb-option.el-checkbox:hover:not(.is-disabled) {
-  border-color: rgb(var(--c-line-strong));
-}
-/* 选中：实线深边 + 浅底，与全站「强调」用同一套颜色。 */
 .kb-option--on.el-checkbox {
   border-color: rgb(var(--c-accent));
-  background: rgb(var(--c-accent) / 0.06);
+  background: rgb(var(--c-accent-soft) / 0.6);
 }
-/* 不可选（不在白名单）：虚线边，视觉上「这里本来有东西，但对你关着」。 */
 .kb-option--off.el-checkbox {
   border-style: dashed;
   background: var(--fill-xlo);
@@ -599,20 +636,39 @@ input:-webkit-autofill:focus {
 .kb-option .el-checkbox__input {
   margin-top: 1px;
 }
-/* Element 给 label 加了左内边距和 nowrap；卡片里的两行文字需要换行与正常行高。 */
 .kb-option .el-checkbox__label {
   padding-left: 0;
   white-space: normal;
-  line-height: 1.3;
+  line-height: 1.35;
 }
 
-/* ══════════════════════════ 移动端 ══════════════════════════
- *
- * 目标不是「缩小桌面版」，而是「像一个装上去的 App」：没有粘住的 hover、
- * 没有点击高亮、没有 100vh 引起的地址栏抖动、输入框不缩放页面。
- */
+/* 细指针悬停隔离：仅鼠标/触控板触发 hover，彻底杜绝触屏黏滞悬停与抹色 Bug */
+@media (hover: hover) and (pointer: fine) {
+  .el-input__wrapper:hover:not(.is-focus),
+  .el-textarea__inner:hover:not(:focus) {
+    box-shadow: inset 0 0 0 1px rgb(var(--c-line-strong)), var(--well-shadow);
+  }
+  .kb-option.el-checkbox:hover:not(.is-disabled) {
+    border-color: rgb(var(--c-line-strong));
+  }
+  .sidebar-item:hover:not(.is-active) {
+    background: var(--fill-md);
+    color: rgb(var(--c-ink));
+  }
+  .nav-pill:hover:not(.is-active) {
+    background: var(--fill-md);
+    color: rgb(var(--c-ink));
+  }
+  .theme-opt:hover:not(.is-on) {
+    color: rgb(var(--c-ink));
+  }
+  .pressable-card:hover {
+    border-color: rgb(var(--c-line-strong));
+  }
+}
+
+/* 移动端底置弹窗：真实底边滑入滑出，移除未接手势的假拖拽条 */
 @media (max-width: 640px) {
-  /* 弹窗在窄屏变成底部 sheet：上沿两个圆角 + 抓手条 + 让出安全区 */
   .el-dialog {
     --el-dialog-width: 100% !important;
     margin: 0 !important;
@@ -627,51 +683,71 @@ input:-webkit-autofill:focus {
     right: 0;
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
-  .el-dialog::before {
-    /* 抓手条：告诉人「这一块可以往下拖」，也把标题和屏幕边缘分开 */
-    content: '';
-    display: block;
-    width: 38px;
-    height: 4px;
-    margin: 8px auto 0;
-    border-radius: var(--r-pill);
-    background: rgb(var(--c-line-strong) / 0.9);
+  .dialog-fade-enter-active .el-dialog {
+    transition: transform 300ms var(--ease-drawer) !important;
   }
-  .el-dialog__header {
-    padding-top: 10px;
+  .dialog-fade-leave-active .el-dialog {
+    transition: transform 220ms var(--ease-drawer) !important;
+  }
+  .dialog-fade-enter-from .el-dialog,
+  .dialog-fade-leave-to .el-dialog {
+    transform: translateY(100%) !important;
   }
 }
 
-/* 触摸设备上唯一允许的按压反馈：轻微缩小；hover 全部关掉，避免「点一下就一直亮着」 */
-@media (hover: none) {
-  .nav-pill:hover,
-  .el-button:hover,
-  .theme-opt:hover {
-    background: inherit;
+/* 安全减弱动态：去掉位移/缩放/模糊，保留 ~150ms 淡入淡出与 .is-loading 加载旋转 */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  .el-button:active:not(.is-disabled),
+  .pressable:active:not(:disabled),
+  .pressable-card:active,
+  .theme-opt:active {
+    transform: none !important;
+  }
+  .el-dialog,
+  .el-drawer,
+  .el-popper,
+  .panel-reveal-enter-active,
+  .panel-reveal-leave-active,
+  .key-swap-enter-active,
+  .key-swap-leave-active,
+  .label-fade-enter-active,
+  .label-fade-leave-active,
+  .accordion-grid {
+    transition: opacity 150ms ease !important;
+    transform: none !important;
+    filter: none !important;
+  }
+  .dialog-fade-enter-from .el-dialog,
+  .dialog-fade-leave-to .el-dialog,
+  .el-zoom-in-top-enter-from,
+  .el-zoom-in-top-leave-to,
+  .el-zoom-in-bottom-enter-from,
+  .el-zoom-in-bottom-leave-to,
+  .panel-reveal-enter-from,
+  .panel-reveal-leave-to,
+  .key-swap-enter-from,
+  .key-swap-leave-to,
+  .label-fade-enter-from,
+  .label-fade-leave-to {
+    transform: none !important;
+    filter: none !important;
   }
 }
 
-/* ══════════════════════════ 深色下需要换掉的几处 ══════════════════════════
- *
- * 绝大多数颜色都走变量，这里只处理「变量表达不了」的：Tailwind 的 `bg-white/85`
- * （带 alpha 的白色，值已经烘进 utility 里）。把它们收回语义填充色。
- */
-/* Tailwind 的 `border-white/50` 是烘进 utility 的白色，深色下要换成玻璃亮边 */
+/* 兜底兼容少量历史 utility 类在深色下的可读性 */
 :root[data-theme='dark'] .border-white\/50 {
-  border-color: rgb(255 255 255 / 0.16);
+  border-color: rgb(240 246 252 / 0.12);
 }
-:root[data-theme='dark'] .bg-white\/85 {
-  background: rgb(58 62 72 / 0.96);
-}
+:root[data-theme='dark'] .bg-white\/85,
 :root[data-theme='dark'] .bg-white\/80 {
-  background: rgb(58 62 72 / 0.94);
+  background: rgb(var(--glass-fill-nav) / var(--glass-alpha-nav));
 }
 :root[data-theme='dark'] .bg-white {
   background: rgb(var(--c-surface));
 }
 :root[data-theme='dark'] .text-white {
-  color: rgb(245 245 247);
-}
-:root[data-theme='dark'] .shadow-\[0_1px_2px_rgba\(28\,26\,21\,0\.22\)\] {
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.5), var(--sheen);
+  color: rgb(240 243 247);
 }

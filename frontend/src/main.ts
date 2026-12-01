@@ -1,54 +1,48 @@
 import { VueQueryPlugin } from '@tanstack/vue-query'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import 'element-plus/dist/index.css'
-// Element Plus 的深色变量（`.dark` 选择器）。必须在 index.css 之后：
-// 它覆盖的是同一批 --el-* 变量，顺序反了就会被默认值顶回去。
 import 'element-plus/theme-chalk/dark/css-vars.css'
 import { createPinia } from 'pinia'
 import { createApp } from 'vue'
 
 import App from './App.vue'
+import { queryClient } from './lib/queryClient'
 import { initTheme } from './lib/theme'
 import router from './router'
-// 令牌先于样式表：main.css 里的组件与 Element 覆盖都读 tokens.css 的变量。
 import './styles/tokens.css'
 import './styles/main.css'
 
-// 主题要在挂载之前落定，否则首帧会闪一次浅色（深色系统上尤其明显）。
+// 主题在挂载前落定，避免深色系统首帧闪浅色。
 initTheme()
 
-/**
- * 启动失败必须看得见。
- *
- * 之前任何一处模块级错误（依赖预构建缓存坏了、某个页面在 import 期就抛）的结果都是
- * **一片白**：`#app` 里什么都没有，控制台在用户眼里不存在，只能靠猜。调试台的定位是
- * 「出问题时告诉人发生了什么」，它自己坏掉的时候尤其不该沉默。
- *
- * 这个兜底刻意不依赖 Vue / Element Plus（它们可能正是坏掉的那一环）：纯 DOM + 内联样式，
- * 把错误信息原样摊在页面上。样式也刻意写死——外部 CSS 也可能没加载成功。
- */
+let mounted = false
+
 function renderBootFailure(title: string, detail: string): void {
   const host = document.getElementById('app')
   if (host === null) return
+  const dark =
+    document.documentElement.dataset.theme === 'dark' ||
+    (window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
   host.innerHTML = ''
   const panel = document.createElement('div')
   panel.setAttribute('role', 'alert')
   panel.style.cssText =
-    'max-width:44rem;margin:12vh auto;padding:28px;border:1px solid #d2d2d7;border-radius:20px;' +
-    'background:#fff;box-shadow:0 1px 2px rgba(28,26,21,.04),0 12px 32px -18px rgba(28,26,21,.18);' +
-    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;color:#1d1d1f;"
+    `max-width:44rem;margin:12vh auto;padding:28px;border:1px solid ${dark ? '#303641' : '#dde2ea'};border-radius:16px;` +
+    `background:${dark ? '#161b22' : '#fff'};box-shadow:0 4px 24px rgba(0,0,0,${dark ? '0.45' : '0.12'});` +
+    `font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC',sans-serif;color:${dark ? '#f0f3f7' : '#111827'};`
   const heading = document.createElement('h1')
   heading.textContent = title
   heading.style.cssText = 'margin:0 0 8px;font-size:20px;font-weight:600;letter-spacing:-0.02em;'
   const hint = document.createElement('p')
   hint.textContent =
     '页面没能启动。把下面这段原文发给开发同学；硬刷新（Ctrl+Shift+R）通常能解决缓存导致的这类问题。'
-  hint.style.cssText = 'margin:0 0 16px;font-size:13px;line-height:1.6;color:#6B6558;'
+  hint.style.cssText = `margin:0 0 16px;font-size:13px;line-height:1.6;color:${dark ? '#8b949e' : '#525b69'};`
   const pre = document.createElement('pre')
   pre.textContent = detail
   pre.style.cssText =
-    'margin:0;padding:14px;border-radius:12px;background:#fafafc;border:1px solid #d2d2d7;' +
-    'font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:#8C2F22;' +
+    `margin:0;padding:14px;border-radius:10px;background:${dark ? '#11151c' : '#f7f8fa'};border:1px solid ${dark ? '#303641' : '#dde2ea'};` +
+    `font-size:12px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:${dark ? '#f87171' : '#b91c1c'};` +
     "font-family:ui-monospace,'SF Mono',Menlo,Consolas,monospace;"
   panel.append(heading, hint, pre)
   host.append(panel)
@@ -64,33 +58,46 @@ function describe(reason: unknown): string {
   }
 }
 
-// 模块求值期就抛的错误（最常见：依赖预构建缓存与源码不一致）：DOMContentLoaded 之后
-// `#app` 可能还是空的，所以两个时机都兜一次。
 window.addEventListener('error', (event) => {
-  if (event.error !== undefined && event.error !== null) {
+  if (event.error === undefined || event.error === null) return
+  if (!mounted) {
     renderBootFailure('调试台启动失败', describe(event.error))
+  } else {
+    ElMessage.error(event.error instanceof Error ? event.error.message : '页面发生未捕获异常')
   }
 })
+
 window.addEventListener('unhandledrejection', (event) => {
-  renderBootFailure('调试台启动失败', describe(event.reason))
+  if (!mounted) {
+    renderBootFailure('调试台启动失败', describe(event.reason))
+  } else {
+    const msg = event.reason instanceof Error ? event.reason.message : String(event.reason)
+    if (msg) ElMessage.error(msg)
+  }
 })
 
 const app = createApp(App)
 
-// Vue 渲染期错误：已经挂载成功但某个组件抛了，同样摊到页面上，而不是留一块空白。
 app.config.errorHandler = (error) => {
-  renderBootFailure('页面渲染出错', describe(error))
+  if (!mounted) {
+    renderBootFailure('页面渲染出错', describe(error))
+  } else {
+    ElMessage.error(error instanceof Error ? error.message : '页面渲染出错')
+  }
 }
 
-// Pinia 现在只放骨架；T10 的「选中 Key 只进内存」会依赖它，所以底座先立起来。
 app.use(createPinia())
 app.use(router)
-// 数据请求都走两个手写客户端；query 留给后续页面的缓存与轮询（T3/T4）。
-app.use(VueQueryPlugin)
-app.use(ElementPlus)
+app.use(VueQueryPlugin, { queryClient })
+app.use(ElementPlus, { locale: zhCn })
 
-try {
-  app.mount('#app')
-} catch (error) {
-  renderBootFailure('调试台启动失败', describe(error))
-}
+// 先等待首个路由守卫落定再挂载：避免 START_LOCATION 短暂挂载 AppHeader 触发多余的 `/console/me`。
+router
+  .isReady()
+  .then(() => {
+    app.mount('#app')
+    mounted = true
+  })
+  .catch((error) => {
+    renderBootFailure('调试台启动失败', describe(error))
+  })

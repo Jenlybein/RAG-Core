@@ -1,31 +1,63 @@
 <script setup lang="ts">
 /**
- * 布局层：顶栏只在这里挂一次。
- *
- * 布局用路由 `meta.layout` 判断，不按 `path === '/login'` 比较：布局是路由的属性，
- * 按路径判断会把「某个字符串」和「一种布局」绑死，将来再加一个无顶栏页面
- * （独立错误页、打印页）就得回来改一次条件。
+ * 布局壳层：
+ * - `meta.layout === 'blank'`（如 `/login`）：整屏直出，不挂导航壳；
+ * - 业务页：左侧可折叠 `AppSidebar` + 右侧 56px 吸顶 `AppHeader` + 宽画布主区（`max-w-page: 1360px`）。
  */
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import AppHeader from './components/AppHeader.vue'
+import AppSidebar from './components/AppSidebar.vue'
+
+const SIDEBAR_STORAGE_KEY = 'rag-console.sidebar.collapsed'
 
 const route = useRoute()
-const withHeader = computed(() => route.meta.layout !== 'blank')
+const isBlankLayout = computed(() => route.meta.layout === 'blank')
+
+function readCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+const sidebarCollapsed = ref<boolean>(readCollapsed())
+const mobileNavOpen = ref(false)
+
+watch(sidebarCollapsed, (val) => {
+  try {
+    window.localStorage.setItem(SIDEBAR_STORAGE_KEY, val ? '1' : '0')
+  } catch {
+    // 隐私模式忽略
+  }
+})
 </script>
 
 <template>
-  <!--
-    画布是**一整块平的中性灰**：不放渐变、不放彩色光晕。
-    层次全部由玻璃面自己给（半透明 + 模糊 + 亮边 + 两层投影），
-    背景一旦也带层次，两层就打架，看起来像没擦干净的屏幕。
-  -->
-  <div class="relative flex min-h-dvh flex-col bg-canvas">
-    <AppHeader v-if="withHeader" />
-
-    <main class="relative mx-auto w-full max-w-page flex-1 px-5 pb-14 pt-8 sm:px-8 sm:pt-10">
+  <div v-if="isBlankLayout" class="min-h-dvh bg-canvas">
+    <main id="main-content" tabindex="-1">
       <RouterView />
     </main>
+  </div>
+
+  <div v-else class="flex min-h-dvh bg-canvas">
+    <AppSidebar
+      v-model:collapsed="sidebarCollapsed"
+      v-model:mobile-open="mobileNavOpen"
+    />
+
+    <div class="flex min-w-0 flex-1 flex-col">
+      <AppHeader @open-mobile-nav="mobileNavOpen = true" />
+
+      <main
+        id="main-content"
+        tabindex="-1"
+        class="mx-auto w-full max-w-page flex-1 px-4 pb-14 pt-6 sm:px-6 lg:px-8"
+      >
+        <RouterView />
+      </main>
+    </div>
   </div>
 </template>

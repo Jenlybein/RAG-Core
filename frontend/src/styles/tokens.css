@@ -1,157 +1,138 @@
 /**
- * 设计令牌（唯一出处）。
+ * 设计令牌（唯一出处）：Precision Ceramic & Obsidian Telemetry Studio。
  *
- * 与设计稿 `design/rag-console-replica/tokens.css` 同源：平灰画布 + 液态玻璃 + 语义色。
- * 差别只有一处：这里的颜色都拆成 **RGB 三元组**，Tailwind 用
- * `rgb(var(--c-x) / <alpha-value>)` 读，所以 `bg-surface/85`、`border-line/70`
- * 这类带透明度的写法照旧能用——如果直接写 `var(--canvas)`，Tailwind 的 `/xx`
- * 会失效（它只会输出 color-mix 或干脆不生效）。
- *
- * 换主题只换这一套值：组件与页面不写任何明暗分支。
+ * 颜色拆成 RGB 三元组，Tailwind 用 `rgb(var(--c-x) / <alpha-value>)` 读取；
+ * 材质遵循诚实原则：实体卡片读 `--c-surface`，浮动 Chrome 层（顶栏、侧栏抽屉、浮层、弹窗、悬浮条）
+ * 才叠加 `--glass-blur`。换主题只改这一份文件，组件不写明暗分支。
  */
 
 :root {
   color-scheme: light;
 
   /* ── 画布与面 ── */
-  --c-canvas: 228 232 239; /* 页面底：一整块平的中性灰，没有渐变、没有彩色光晕 */
-  --c-surface: 255 255 255; /* 卡片面 */
-  --c-surface-muted: 246 247 250; /* 卡片内的次级块（表头、代码块） */
-  --c-surface-sunken: 236 239 244; /* 内凹：输入框、进度槽 */
+  --c-canvas: 242 244 247; /* #F2F4F7 */
+  --c-surface: 255 255 255; /* #FFFFFF */
+  --c-surface-muted: 247 248 250; /* #F7F8FA */
+  --c-surface-sunken: 238 241 245; /* #EEF1F5 */
 
   /* ── 文字 ── */
-  --c-ink: 29 29 31;
-  --c-muted: 91 91 97; /* 玻璃上要更沉一点才够 4.5:1 */
-  --c-faint: 108 108 114;
-  --c-disabled: 169 169 176;
+  --c-ink: 17 24 39; /* #111827 */
+  --c-muted: 82 91 105; /* #525B69，对比度 >6:1 */
+  --c-faint: 107 114 128; /* #6B7280，对比度 >4.6:1 */
+  --c-disabled: 156 163 175;
 
   /* ── 描边 ── */
-  --c-line: 210 210 215;
-  --c-line-strong: 184 184 191;
+  --c-line: 221 226 234;
+  --c-line-strong: 189 197 209;
 
   /* ── 强调 ── */
-  --c-accent: 0 113 227;
-  --c-accent-hover: 0 119 237;
-  --c-accent-soft: 232 242 255;
-  --c-brand: 0 113 227;
-  --c-danger: 215 0 21;
-  --c-star: 255 159 10;
+  --c-accent: 0 102 204; /* #0066CC */
+  --c-accent-hover: 0 115 230;
+  --c-accent-soft: 235 244 255; /* #EBF4FF */
+  --c-brand: 0 102 204;
+  --c-danger: 220 38 38; /* #DC2626 */
+  --c-star: 245 158 11;
 
-  /* ── 四态徽章（保留仓库 StatusBadge 的语义配色） ── */
-  --c-ok: 51 73 31;
-  --c-fail: 140 47 34;
-  --c-indexing: 107 79 0;
-  /* 排队中：冷调石板蓝。它必须与「索引中」的暖琥珀区分得开（一个在等、一个在跑），
-     又不能像失败那样刺眼。深底浅字对比度 6.6:1。 */
-  --c-queued: 70 82 120;
-  --c-unknown: 84 84 90;
-  --c-ok-bg: 228 237 221;
-  --c-fail-bg: 247 226 221;
-  --c-indexing-bg: 255 248 230;
-  --c-queued-bg: 236 239 247;
-  --c-unknown-bg: 240 236 228;
+  /* ── 语义反馈与四态徽章（均满足 WCAG ≥4.5:1） ── */
+  --c-ok: 21 128 61; /* #15803D */
+  --c-ok-bg: 234 247 238; /* #EAF7EE */
+  --c-ok-border: 187 232 202;
 
-  /**
-   * ── 中性灰阶（映射 `slate-*`）──
-   * 页面里有几百处 `text-slate-500` / `bg-slate-100`，意义是「次要一点」「浅一档」。
-   * 深色下整体反转（50↔900），语义保持，颜色跟着主题走。
-   */
-  --c-slate-50: 245 245 247;
-  --c-slate-100: 232 232 237;
-  --c-slate-200: 210 210 215;
-  --c-slate-300: 184 184 191;
-  --c-slate-400: 134 134 139;
-  --c-slate-500: 110 110 115;
-  --c-slate-600: 81 81 84;
-  --c-slate-700: 58 58 60;
-  --c-slate-800: 29 29 31;
-  --c-slate-900: 0 0 0;
+  --c-fail: 185 28 28; /* #B91C1C */
+  --c-fail-bg: 254 242 242; /* #FEF2F2 */
+  --c-fail-border: 252 199 199;
 
-  /* ══════════════ 液态玻璃 ══════════════
-   *
-   * 三档厚度：nav（顶栏，要盖住滚过的内容）/ card（主卡片）/ strong（弹窗、需要读字最久的层）。
-   * 一层玻璃 = 半透明面 + 折射模糊 + 亮边 + 上沿内高光 + 两层投影，缺一个都不像玻璃。
-   */
-  --glass-fill-nav: 255 255 255; /* 配 /92 用：顶栏比卡片实，否则内容从边上露头 */
+  --c-indexing: 161 98 7; /* #A16207 */
+  --c-indexing-bg: 254 249 231; /* #FEF9E7 */
+  --c-indexing-border: 248 221 149;
+
+  --c-queued: 59 78 130;
+  --c-queued-bg: 238 242 252;
+  --c-queued-border: 199 210 240;
+
+  --c-unknown: 75 85 99;
+  --c-unknown-bg: 241 243 246;
+  --c-unknown-border: 218 222 229;
+
+  /* ── 中性灰阶（映射 `slate-*`，深色下反转） ── */
+  --c-slate-50: 248 250 252;
+  --c-slate-100: 241 245 249;
+  --c-slate-200: 226 232 240;
+  --c-slate-300: 203 213 225;
+  --c-slate-400: 148 163 184;
+  --c-slate-500: 100 116 139;
+  --c-slate-600: 71 85 105;
+  --c-slate-700: 51 65 85;
+  --c-slate-800: 30 41 59;
+  --c-slate-900: 15 23 42;
+
+  /* ══════════════ 浮动 Chrome 玻璃令牌（≤20px GPU 预算） ══════════════ */
+  --glass-fill-nav: 255 255 255;
   --glass-fill-card: 255 255 255;
   --glass-fill-strong: 255 255 255;
-  --glass-alpha-nav: 0.92;
-  --glass-alpha-card: 0.62;
-  --glass-alpha-strong: 0.82;
-  --glass-blur: blur(28px) saturate(185%);
-  --glass-blur-soft: blur(16px) saturate(170%);
-  --glass-stroke: rgb(255 255 255 / 0.9);
-  --glass-edge: rgb(24 33 52 / 0.08);
-  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 1), inset 0 -1px 0 rgb(255 255 255 / 0.42),
-    inset 1px 0 0 rgb(255 255 255 / 0.55), inset -1px 0 0 rgb(255 255 255 / 0.55);
-  --glass-shadow: 0 1px 3px rgb(24 33 52 / 0.07), 0 18px 32px -22px rgb(24 33 52 / 0.3),
-    0 34px 64px -36px rgb(24 33 52 / 0.3);
-  --glass-shadow-lift: 0 2px 8px rgb(24 33 52 / 0.1), 0 26px 44px -26px rgb(24 33 52 / 0.36),
-    0 48px 88px -44px rgb(24 33 52 / 0.36);
-  --glass-shadow-nav: 0 1px 2px rgb(24 33 52 / 0.07), 0 8px 20px -14px rgb(24 33 52 / 0.3);
-  /* 无障碍降级用的实底（prefers-reduced-transparency / prefers-contrast 时换成它） */
-  --glass-solid: 246 247 250;
+  --glass-alpha-nav: 0.88;
+  --glass-alpha-card: 1;
+  --glass-alpha-strong: 0.94;
+  --glass-blur: blur(16px) saturate(170%);
+  --glass-blur-soft: blur(12px) saturate(160%);
+  --glass-blur-nav: var(--glass-blur);
+  --glass-stroke: rgb(15 23 42 / 0.08);
+  --glass-edge: rgb(15 23 42 / 0.08);
+  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.85);
+  --glass-shadow: 0 1px 2px rgb(15 23 42 / 0.04), 0 6px 18px -10px rgb(15 23 42 / 0.12);
+  --glass-shadow-lift: 0 4px 12px rgb(15 23 42 / 0.08), 0 24px 48px -20px rgb(15 23 42 / 0.24);
+  --glass-shadow-nav: 0 1px 2px rgb(15 23 42 / 0.05), 0 6px 16px -12px rgb(15 23 42 / 0.14);
+  --glass-solid: 247 248 250;
   --glass-solid-card: 255 255 255;
 
-  /* 语义化的填充与描边：组件一律用这三组，不在页面里写裸 rgba(255,255,255,α) */
-  --fill-hi: rgb(255 255 255 / 0.9);
-  --fill-md: rgb(255 255 255 / 0.56);
-  --fill-lo: rgb(255 255 255 / 0.42);
-  --fill-xlo: rgb(255 255 255 / 0.32);
-  --stroke-hi: rgb(255 255 255 / 0.82);
-  --stroke-md: rgb(255 255 255 / 0.62);
-  --stroke-lo: rgb(255 255 255 / 0.42);
-  --sheen: inset 0 1px 0 rgb(255 255 255 / 0.92);
+  /* 语义填充与描边 */
+  --fill-hi: rgb(255 255 255 / 0.96);
+  --fill-md: rgb(15 23 42 / 0.045);
+  --fill-lo: rgb(15 23 42 / 0.03);
+  --fill-xlo: rgb(15 23 42 / 0.02);
+  --stroke-hi: rgb(255 255 255 / 0.9);
+  --stroke-md: rgb(15 23 42 / 0.1);
+  --stroke-lo: rgb(15 23 42 / 0.06);
+  --sheen: inset 0 1px 0 rgb(255 255 255 / 0.85);
   --sheen-soft: inset 0 1px 0 rgb(255 255 255 / 0.45);
-  --well-shadow: inset 0 1px 2px rgb(24 33 52 / 0.07), inset 0 -1px 0 rgb(255 255 255 / 0.7);
+  --well-shadow: inset 0 1px 2px rgb(15 23 42 / 0.06);
 
-  /* ── 圆角 ── */
-  --r-card: 24px;
-  --r-control: 14px;
-  --r-small: 10px;
-  --r-pill: 980px;
+  /* ── 圆角（收敛为 3 档 + pill） ── */
+  --r-card: 16px;
+  --r-control: 10px;
+  --r-small: 8px;
+  --r-pill: 999px;
 
-  /* ── 字号阶梯 ── */
-  --fs-11: 11px;
-  --fs-12: 12px;
-  --fs-13: 13px;
-  --fs-14: 14px;
-  --fs-15: 15px;
-  --fs-17: 17px;
-  --fs-20: 20px;
-  --fs-26: 26px;
-  --fs-34: 34px;
-  --fs-44: 44px;
+  /* ── 字体栈 ── */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue',
+    'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace;
 
-  /* ── 间距（4 的倍数）── */
-  --sp-1: 4px;
-  --sp-2: 8px;
-  --sp-3: 12px;
-  --sp-4: 16px;
-  --sp-5: 20px;
-  --sp-6: 24px;
-  --sp-8: 32px;
-  --sp-10: 40px;
-  --sp-12: 48px;
-  --sp-14: 56px;
+  /* ── 统一动效三曲线 + 时长令牌 ── */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --dur-press: 160ms;
+  --dur-fast: 150ms;
+  --dur-panel: 200ms;
 
-  /* ── 动效 ── */
-  --ease-glass: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur-glass: 220ms;
+  /* ── 杂项 ── */
+  --selection-bg: rgb(0 102 204 / 0.16);
+  --scroll-thumb: rgb(15 23 42 / 0.2);
+  --scroll-thumb-hover: rgb(15 23 42 / 0.34);
 
-  /* ── 杂项（跟着主题走）── */
-  --selection-bg: rgb(0 113 227 / 0.18);
-  --scroll-thumb: rgb(24 33 52 / 0.22);
-  --scroll-thumb-hover: rgb(24 33 52 / 0.34);
-
-  /* ── Element Plus 对齐到同一套令牌 ── */
+  /* ── Element Plus 令牌对齐 ── */
   --el-color-primary: rgb(var(--c-accent));
-  --el-color-primary-light-3: rgb(61 147 236);
-  --el-color-primary-light-5: rgb(102 174 241);
-  --el-color-primary-light-7: rgb(153 201 246);
-  --el-color-primary-light-8: rgb(179 214 248);
+  --el-color-primary-light-3: rgb(51 133 214);
+  --el-color-primary-light-5: rgb(102 163 224);
+  --el-color-primary-light-7: rgb(153 194 235);
+  --el-color-primary-light-8: rgb(184 214 242);
   --el-color-primary-light-9: rgb(var(--c-accent-soft));
-  --el-color-primary-dark-2: rgb(0 91 181);
+  --el-color-primary-dark-2: rgb(0 82 163);
+  --el-color-danger: rgb(var(--c-danger));
+  --el-color-warning: rgb(var(--c-indexing));
+  --el-color-success: rgb(var(--c-ok));
+  --el-color-info: rgb(var(--c-muted));
   --el-border-radius-base: var(--r-control);
   --el-border-radius-small: var(--r-small);
   --el-text-color-primary: rgb(var(--c-ink));
@@ -168,112 +149,117 @@
   --el-fill-color-blank: rgb(var(--c-surface));
   --el-fill-color-light: rgb(var(--c-surface-muted));
   --el-fill-color-lighter: rgb(var(--c-surface-muted));
-  --el-overlay-color-lighter: rgb(0 0 0 / 0.28);
-  --el-overlay-color: rgb(0 0 0 / 0.48);
+  --el-overlay-color-lighter: rgb(15 23 42 / 0.36);
+  --el-overlay-color: rgb(15 23 42 / 0.54);
+  --el-popper-bg-color-dark: rgb(var(--c-surface));
   --el-table-header-bg-color: rgb(var(--c-surface-muted));
   --el-table-border-color: rgb(var(--c-line));
   --el-table-row-hover-bg-color: rgb(var(--c-surface-muted));
-  --el-box-shadow-light: 0 2px 8px rgb(0 0 0 / 0.04), 0 12px 32px -20px rgb(0 0 0 / 0.12);
-  --el-box-shadow: 0 4px 16px rgb(0 0 0 / 0.08), 0 24px 56px -24px rgb(0 0 0 / 0.28);
-  --el-font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', 'Segoe UI',
-    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --el-box-shadow-light: 0 2px 8px rgb(15 23 42 / 0.06), 0 12px 28px -18px rgb(15 23 42 / 0.16);
+  --el-box-shadow: 0 4px 16px rgb(15 23 42 / 0.08), 0 20px 44px -20px rgb(15 23 42 / 0.24);
+  --el-font-family: var(--font-sans);
 }
 
-/**
- * 深色：`theme.ts` 把 auto 解析成实际值后写 `data-theme`，所以这里只有一份深色值——
- * 不需要「跟随系统」的媒体查询副本（那是纯 CSS 方案才要付的重复代价）。
- */
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --c-canvas: 20 22 26;
-  --c-surface: 34 38 45;
-  --c-surface-muted: 27 30 36;
-  --c-surface-sunken: 18 20 24;
+  --c-canvas: 14 17 22; /* #0E1116 */
+  --c-surface: 22 27 34; /* #161B22 */
+  --c-surface-muted: 28 34 43; /* #1C222B */
+  --c-surface-sunken: 17 21 28; /* #11151C */
 
-  --c-ink: 245 245 247;
-  --c-muted: 157 157 164;
-  --c-faint: 138 138 145;
-  --c-disabled: 106 106 113;
+  --c-ink: 240 243 247; /* #F0F3F7 */
+  --c-muted: 139 148 158; /* #8B949E */
+  --c-faint: 125 133 144;
+  --c-disabled: 96 104 115;
 
-  --c-line: 66 70 79;
-  --c-line-strong: 96 101 112;
+  --c-line: 48 54 65;
+  --c-line-strong: 72 80 94;
 
-  --c-accent: 10 132 255;
-  --c-accent-hover: 44 148 255;
-  --c-accent-soft: 24 48 76;
-  --c-brand: 10 132 255;
-  --c-danger: 255 96 84;
-  --c-star: 255 214 10;
+  --c-accent: 77 163 255; /* #4DA3FF */
+  --c-accent-hover: 105 178 255;
+  --c-accent-soft: 22 44 72;
+  --c-brand: 77 163 255;
+  --c-danger: 248 113 113; /* #F87171 */
+  --c-star: 251 191 36;
 
-  --c-ok: 173 214 138;
-  --c-fail: 255 157 148;
-  --c-indexing: 255 210 122;
-  /* 排队中：深色下提亮一档的冷蓝，与索引中的琥珀仍分得开（7.7:1）。 */
-  --c-queued: 176 190 230;
-  --c-unknown: 180 180 187;
-  /* 徽章底：深色下用低亮度的同色系，不用高饱和浅底（那种浅底在深色页上像贴纸） */
-  --c-ok-bg: 44 58 34;
-  --c-fail-bg: 74 38 32;
-  --c-indexing-bg: 62 50 20;
-  --c-queued-bg: 38 42 56;
-  --c-unknown-bg: 48 48 54;
+  --c-ok: 74 222 128; /* #4ADE80 */
+  --c-ok-bg: 22 50 35;
+  --c-ok-border: 42 92 64;
 
-  /* 灰阶反转：深色下「浅一档」= 更暗一档 */
-  --c-slate-50: 34 38 45;
-  --c-slate-100: 42 46 53;
-  --c-slate-200: 52 57 65;
-  --c-slate-300: 66 70 79;
-  --c-slate-400: 96 101 112;
-  --c-slate-500: 138 138 145;
-  --c-slate-600: 157 157 164;
-  --c-slate-700: 201 201 208;
-  --c-slate-800: 226 226 232;
-  --c-slate-900: 245 245 247;
+  --c-fail: 248 113 113; /* #F87171 */
+  --c-fail-bg: 64 26 29;
+  --c-fail-border: 118 46 52;
 
-  /* 深色玻璃 = 极低 alpha 的白叠在半透黑上：填充色本身也要换深。
-     沿用白色的话，白 62% 叠在黑底上是一块死灰，字全糊在里面。 */
-  --glass-fill-nav: 58 62 72;
-  --glass-fill-card: 42 46 54;
-  --glass-fill-strong: 58 63 74;
-  --glass-alpha-nav: 0.96;
-  --glass-alpha-card: 0.86;
-  --glass-alpha-strong: 0.92;
-  --glass-stroke: rgb(255 255 255 / 0.16);
-  --glass-edge: rgb(0 0 0 / 0.5);
-  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.14), inset 0 -1px 0 rgb(255 255 255 / 0.04);
-  --glass-shadow: 0 1px 3px rgb(0 0 0 / 0.5), 0 20px 36px -24px rgb(0 0 0 / 0.7);
-  --glass-shadow-lift: 0 2px 8px rgb(0 0 0 / 0.55), 0 30px 56px -30px rgb(0 0 0 / 0.8);
-  --glass-shadow-nav: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 16px -12px rgb(0 0 0 / 0.55);
-  --glass-solid: 28 31 37;
-  --glass-solid-card: 34 38 45;
+  --c-indexing: 251 191 36; /* #FBBF24 */
+  --c-indexing-bg: 58 44 18;
+  --c-indexing-border: 106 79 28;
 
-  --fill-hi: rgb(255 255 255 / 0.12);
-  --fill-md: rgb(255 255 255 / 0.08);
-  --fill-lo: rgb(255 255 255 / 0.055);
-  --fill-xlo: rgb(255 255 255 / 0.035);
-  --stroke-hi: rgb(255 255 255 / 0.18);
-  --stroke-md: rgb(255 255 255 / 0.12);
-  --stroke-lo: rgb(255 255 255 / 0.08);
-  --sheen: inset 0 1px 0 rgb(255 255 255 / 0.1);
-  --sheen-soft: inset 0 1px 0 rgb(255 255 255 / 0.06);
-  --well-shadow: inset 0 1px 2px rgb(0 0 0 / 0.45), inset 0 -1px 0 rgb(255 255 255 / 0.05);
+  --c-queued: 165 186 236;
+  --c-queued-bg: 30 39 58;
+  --c-queued-border: 60 76 112;
 
-  --selection-bg: rgb(10 132 255 / 0.3);
+  --c-unknown: 177 184 196;
+  --c-unknown-bg: 36 41 50;
+  --c-unknown-border: 60 67 80;
+
+  /* 灰阶反转 */
+  --c-slate-50: 22 27 34;
+  --c-slate-100: 28 34 43;
+  --c-slate-200: 38 45 56;
+  --c-slate-300: 54 62 76;
+  --c-slate-400: 96 105 119;
+  --c-slate-500: 139 148 158;
+  --c-slate-600: 168 176 186;
+  --c-slate-700: 204 210 218;
+  --c-slate-800: 226 231 238;
+  --c-slate-900: 240 243 247;
+
+  /* 深色浮动玻璃 */
+  --glass-fill-nav: 22 27 34;
+  --glass-fill-card: 22 27 34;
+  --glass-fill-strong: 28 34 43;
+  --glass-alpha-nav: 0.9;
+  --glass-alpha-card: 1;
+  --glass-alpha-strong: 0.95;
+  --glass-stroke: rgb(240 246 252 / 0.1);
+  --glass-edge: rgb(0 0 0 / 0.55);
+  --glass-highlight: inset 0 1px 0 rgb(255 255 255 / 0.07);
+  --glass-shadow: 0 1px 2px rgb(0 0 0 / 0.45), 0 10px 24px -14px rgb(0 0 0 / 0.65);
+  --glass-shadow-lift: 0 4px 14px rgb(0 0 0 / 0.55), 0 28px 56px -24px rgb(0 0 0 / 0.85);
+  --glass-shadow-nav: 0 1px 2px rgb(0 0 0 / 0.4), 0 6px 16px -12px rgb(0 0 0 / 0.6);
+  --glass-solid: 22 27 34;
+  --glass-solid-card: 28 34 43;
+
+  --fill-hi: rgb(255 255 255 / 0.11);
+  --fill-md: rgb(255 255 255 / 0.07);
+  --fill-lo: rgb(255 255 255 / 0.045);
+  --fill-xlo: rgb(255 255 255 / 0.03);
+  --stroke-hi: rgb(255 255 255 / 0.16);
+  --stroke-md: rgb(255 255 255 / 0.11);
+  --stroke-lo: rgb(255 255 255 / 0.07);
+  --sheen: inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --sheen-soft: inset 0 1px 0 rgb(255 255 255 / 0.05);
+  --well-shadow: inset 0 1px 2px rgb(0 0 0 / 0.45);
+
+  --selection-bg: rgb(77 163 255 / 0.28);
   --scroll-thumb: rgb(255 255 255 / 0.18);
-  --scroll-thumb-hover: rgb(255 255 255 / 0.28);
+  --scroll-thumb-hover: rgb(255 255 255 / 0.3);
 
-  /* Element Plus 的深色变量由 element-plus/theme-chalk/dark/css-vars.css 提供，
-     这里只把与品牌相关的几项拉回我们的令牌（它默认用 #409eff 那套蓝）。 */
+  /* Element Plus 深色覆盖 */
   --el-color-primary: rgb(var(--c-accent));
-  --el-color-primary-light-3: rgb(58 148 255);
-  --el-color-primary-light-5: rgb(80 160 255);
-  --el-color-primary-light-7: rgb(102 172 255);
-  --el-color-primary-light-8: rgb(113 178 255);
-  --el-color-primary-light-9: rgb(24 48 76);
-  --el-color-primary-dark-2: rgb(0 110 214);
+  --el-color-primary-light-3: rgb(105 178 255);
+  --el-color-primary-light-5: rgb(128 191 255);
+  --el-color-primary-light-7: rgb(153 204 255);
+  --el-color-primary-light-8: rgb(179 217 255);
+  --el-color-primary-light-9: rgb(var(--c-accent-soft));
+  --el-color-primary-dark-2: rgb(42 132 232);
+  --el-color-danger: rgb(var(--c-danger));
+  --el-color-warning: rgb(var(--c-indexing));
+  --el-color-success: rgb(var(--c-ok));
+  --el-color-info: rgb(var(--c-muted));
   --el-bg-color: rgb(var(--c-surface));
-  --el-bg-color-overlay: rgb(var(--c-surface));
+  --el-bg-color-overlay: rgb(var(--c-surface-muted));
   --el-bg-color-page: rgb(var(--c-canvas));
   --el-text-color-primary: rgb(var(--c-ink));
   --el-text-color-regular: rgb(var(--c-slate-700));
@@ -285,23 +271,27 @@
   --el-fill-color-blank: rgb(var(--c-surface));
   --el-fill-color-light: rgb(var(--c-surface-muted));
   --el-fill-color-lighter: rgb(var(--c-surface-muted));
+  --el-overlay-color-lighter: rgb(0 0 0 / 0.6);
+  --el-overlay-color: rgb(0 0 0 / 0.72);
+  --el-popper-bg-color-dark: rgb(var(--c-surface-muted));
   --el-table-header-bg-color: rgb(var(--c-surface-muted));
   --el-table-border-color: rgb(var(--c-line));
-  --el-table-row-hover-bg-color: rgb(var(--c-surface-muted));
-  --el-mask-color: rgb(0 0 0 / 0.6);
+  --el-table-row-hover-bg-color: rgb(255 255 255 / 0.035);
+  --el-mask-color: rgb(0 0 0 / 0.64);
 }
 
 /**
- * 三层无障碍降级：玻璃是「看得见 + 读得清」的前提，
- * 用户把透明度 / 对比度 / 动效调低时，材料要跟着变成实底。
+ * 无障碍降级：浅色与深色同等生效（匹配 `:root[data-theme='dark']` 特异性）。
  */
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root,
+  :root[data-theme='dark'] {
     --glass-alpha-nav: 1;
     --glass-alpha-card: 1;
     --glass-alpha-strong: 1;
     --glass-blur: none;
     --glass-blur-soft: none;
+    --glass-blur-nav: none;
     --el-bg-color: rgb(var(--glass-solid));
     --el-bg-color-overlay: rgb(var(--glass-solid-card));
   }
@@ -309,15 +299,15 @@
 
 @media (prefers-contrast: more) {
   :root {
-    --c-line: 120 124 132;
-    --c-line-strong: 80 84 92;
-    --c-muted: 60 60 66;
-    --c-faint: 60 60 66;
+    --c-line: 120 128 140;
+    --c-line-strong: 75 82 94;
+    --c-muted: 52 58 68;
+    --c-faint: 58 64 74;
   }
   :root[data-theme='dark'] {
-    --c-line: 190 194 202;
-    --c-line-strong: 220 224 230;
-    --c-muted: 220 220 226;
-    --c-faint: 210 210 216;
+    --c-line: 168 176 190;
+    --c-line-strong: 210 216 226;
+    --c-muted: 214 218 226;
+    --c-faint: 200 206 216;
   }
 }
