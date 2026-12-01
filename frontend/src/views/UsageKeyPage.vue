@@ -1,95 +1,127 @@
 <script setup lang="ts">
 /**
- * 单把 Key 的用量（第 14 步 #203）。
+ * 单把 Key 用量下钻页（第 14 步 #203）。
  *
- * 与租户页同一套指标，只收窄到一把 Key——**不重写一套口径**：同一个接口带 `key_id`，
- * 后端先校验它属于本租户（不属于就 `20011`），所以这一页拿到的数一定是自己的。
- *
- * 为什么要单独一页而不是弹窗：单 Key 的问题是「它最近是不是在拖」，
- * 那需要时间轴；弹窗里画一条轴，宽度和高度都不够。
+ * 与租户总览页共用 `UsageMetricsBoard`，挂载面包屑导航、可复制掩码/ID 徽章与直达 `/keys?key_id=...` 入口。
  */
 import { useQuery } from '@tanstack/vue-query'
+import { ElMessage } from 'element-plus'
 import { computed, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import PageHeader from '../components/PageHeader.vue'
-import UsageChart from '../components/UsageChart.vue'
+import UsageMetricsBoard from '../components/UsageMetricsBoard.vue'
 import { fetchTenantUsage, usageQueryKey } from '../services/usageService'
 import { USAGE_WINDOWS, type UsageWindow } from '../types/usage'
 import { errorText } from '../utils/errorText'
-import { formatCount, formatMs, formatRatio, p95Label, sourceLabel } from '../utils/usageFormat'
 
 const route = useRoute()
-const keyId = computed(() => String(route.params.keyId ?? ''))
+const router = useRouter()
+const keyId = computed(() => String(route.params.keyId ?? '').trim())
 const window = ref<UsageWindow>('1d')
+const copied = ref(false)
 
 const query = useQuery({
   queryKey: computed(() => usageQueryKey('key', window.value, keyId.value)),
   queryFn: () => fetchTenantUsage(window.value, keyId.value),
+  enabled: computed(() => keyId.value !== ''),
 })
 
 const data = computed(() => query.data.value ?? null)
 const loadError = computed(() => (query.isError.value ? errorText(query.error.value) : ''))
-const totals = computed(() => data.value?.totals ?? null)
+
+const matchedKeyRow = computed(
+  () => data.value?.keys.find((row) => row.keyId === keyId.value) ?? null,
+)
+
+const keyDisplayName = computed(() => {
+  const label = matchedKeyRow.value?.label?.trim()
+  if (label) return label
+  if (keyId.value === '') return '单把 Key'
+  return keyId.value.length > 12 ? `${keyId.value.slice(0, 8)}…` : keyId.value
+})
+
+const keyBadgeText = computed(() => matchedKeyRow.value?.masked ?? keyId.value)
+
+const breadcrumbs = computed(() => [
+  { label: '用量总览', to: '/usage' },
+  { label: keyDisplayName.value },
+])
+
+async function copyKeyBadge(): Promise<void> {
+  if (keyBadgeText.value === '') return
+  try {
+    await navigator.clipboard.writeText(keyBadgeText.value)
+    copied.value = true
+    ElMessage.success('已复制 Key 标识')
+    setTimeout(() => {
+      copied.value = false
+    }, 1800)
+  } catch {
+    ElMessage.warning('复制失败，请手动复制')
+  }
+}
+
+function goEditPolicy(): void {
+  if (keyId.value === '') return
+  void router.push({ path: '/keys', query: { key_id: keyId.value } })
+}
 </script>
 
 <template>
-  <div class="space-y-6">
-    <PageHeader title="单把 Key" :subtitle="keyId === '' ? '缺少 key_id' : keyId">
+  <section class="space-y-5">
+    <PageHeader
+      :title="keyDisplayName"
+      :breadcrumbs="breadcrumbs"
+      subtitle="单把 API Key 的调用量、成功率与延迟趋势"
+    >
+      <template #badge>
+        <button
+          v-if="keyBadgeText !== ''"
+          type="button"
+          class="pressable mono-tag inline-flex items-center gap-1.5 text-xs transition-colors duration-150 hover:border-accent hover:text-accent"
+          :title="`点击复制：${keyBadgeText}`"
+          @click="copyKeyBadge"
+        >
+          <span>{{ keyBadgeText }}</span>
+          <span class="text-[11px] text-faint">{{ copied ? '已复制' : '复制' }}</span>
+        </button>
+      </template>
+
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
             {{ item.label }}
           </el-radio-button>
         </el-radio-group>
+        <el-button size="small" :loading="query.isFetching.value" @click="query.refetch()">
+          刷新
+        </el-button>
+        <el-button
+          v-if="keyId !== ''"
+          size="small"
+          type="primary"
+          plain
+          @click="goEditPolicy"
+        >
+          编辑密钥配置
+        </el-button>
       </template>
     </PageHeader>
 
-    <p v-if="loadError !== ''" class="card card-body text-sm text-red-700">{{ loadError }}</p>
+    <div v-if="keyId === ''" role="alert" class="callout callout--warn">
+      缺少 key_id 参数，请从用量总览重新进入。
+    </div>
 
-    <template v-else>
-      <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div class="card card-body">
-          <p class="metric-label">调用次数</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatCount(totals?.requests) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">成功率</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatRatio(totals?.successRate) }}</p>
-          <p v-if="(totals?.unknownCode ?? 0) > 0" class="mt-1 text-xs text-muted">
-            其中 {{ formatCount(totals?.unknownCode) }} 次未统计
-          </p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">P50 耗时</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p50Ms) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">{{ p95Label(data?.p95Source ?? 'exact') }}</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p95Ms) }}</p>
-        </div>
-      </div>
+    <div v-else-if="loadError !== ''" role="alert" class="callout callout--fail">
+      {{ loadError }}
+    </div>
 
-      <section class="card card-body">
-        <div class="flex items-baseline justify-between gap-2">
-          <h2 class="section-title">三本账</h2>
-          <span class="text-xs text-muted">{{ sourceLabel(data?.source ?? 'events') }}</span>
-        </div>
-        <div v-if="(data?.buckets.length ?? 0) === 0" class="py-10 text-center text-sm text-muted">
-          这个窗口内这把 Key 没有调用。
-        </div>
-        <UsageChart v-else :buckets="data?.buckets ?? []" kind="stacked" :height="220" />
-      </section>
-
-      <section class="card card-body">
-        <h2 class="section-title">成功率与 P95</h2>
-        <UsageChart
-          v-if="(data?.buckets.length ?? 0) > 0"
-          :buckets="data?.buckets ?? []"
-          kind="quality"
-          :height="180"
-        />
-      </section>
-    </template>
-  </div>
+    <UsageMetricsBoard
+      v-else
+      :data="data"
+      :loading="query.isPending.value"
+      empty-text="这个窗口内这把 Key 没有调用。"
+    />
+  </section>
 </template>

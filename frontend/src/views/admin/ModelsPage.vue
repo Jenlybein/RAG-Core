@@ -1,28 +1,17 @@
 <script setup lang="ts">
 /**
- * 模型配置页：列出全部模型接入、增删改、改角色指向、二次确认后显示一次明文 Key。
+ * 模型配置页：顶部「当前模型路由」聚光卡片 + 4 列精简模型配置表 + 增删改与一次性明文查看。
  *
- * 五处刻意的写法，都是票面点名的：
- *
- * 1. **列表与表单里的 Key 永远 masked**。明文只从「显示原文」弹窗出一次，关闭即丢弃，
- *    不写 localStorage / sessionStorage / URL——`api_key` 是能直接花掉的钱。
- * 2. **删除被引用的配置由后端 20015 兜底**：`20015` 的通用文案是「参数非法」，会把
- *    后端那句「先把 fast/strong 的指向改掉」吃掉，所以这里单独取 `ApiError.backendMsg`
- *    展示原文并指明下一步。前端不从 `roles` 反推「能不能删」——那等于把后端的判定抄一遍。
- * 3. **角色指向保存走配置中台**（`PATCH /console/settings?dry_run=false`，body
- *    `{values: {"model.role.fast": <id 或 "">}}`）：指针不是 `model_configs` 的列，它
- *    属于运行时配置，这样一次改指向和改别的热配置走同一条审计与缓存失效路径。
- * 4. **「不指向（回落 .env）」是下拉里的一项**：它是管理员撤销指向、回到单供应商的
- *    唯一入口，不是一个要藏起来的空值。
- * 5. **写清楚「重排跟随 fast，没有独立的重排模型配置」**：重排一期包着 `LLMProvider`
- *    （ADR-0002），不写这句，用户会去找一个不存在的下拉。
+ * 1. **列表与表单里的 Key 永远 masked**。明文只从「显示 Key 原文」弹窗出一次，关闭即丢弃；
+ * 2. **删除被引用的配置由后端 20015 兜底**：单独取 `ApiError.backendMsg` 展示原文并指明下一步；
+ * 3. **角色指向保存走配置中台**（`PATCH /console/settings?dry_run=false`）；
+ * 4. **「不指向（回落 .env）」是下拉里的第一项**，方便管理员随时撤销指向。
  */
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 
 import PageHeader from '../../components/PageHeader.vue'
-
 import { ApiError } from '../../lib/envelope'
 import {
   MODEL_CONFIGS_QUERY_KEY,
@@ -33,11 +22,16 @@ import {
   updateModelConfig,
 } from '../../services/consoleModels'
 import { updateSettings } from '../../services/consoleSettings'
-import type { ModelConfigCreateRequest, ModelConfigData, ModelConfigPatchRequest } from '../../types/modelConfig'
+import type {
+  ModelConfigCreateRequest,
+  ModelConfigData,
+  ModelConfigPatchRequest,
+} from '../../types/modelConfig'
 import { errorText } from '../../utils/errorText'
 import {
   MODEL_VENDORS,
   referencedRolesOf,
+  roleHint,
   roleOptions,
   vendorLabel,
 } from '../../utils/modelsPage'
@@ -56,32 +50,16 @@ const loadError = computed(() =>
   configsQuery.isError.value ? errorText(configsQuery.error.value) : '',
 )
 
-/** 下拉选项只在配置列表变化时重算；「不指向」永远是第一项。 */
 const options = computed(() => roleOptions(configs.value))
 
-// ───────────────────────────────────────────────── 角色指向
+// ───────────────────────────────────────────────── 当前模型路由（角色指向）
 
-/**
- * 角色词表：**后端给的那一份**（`GET /console/model-configs` 的 `roles`），不再在前端
- * 写死。写死过一次 `fast` / `strong`，而第 13 步把角色并成了一个 `default`——结果面板
- * 让人选两个后端不认识的角色（保存必 20015），真正该改的 `default` 却不在界面上。
- */
 const roles = computed<readonly string[]>(() => configsQuery.data.value?.roles ?? [])
-
-/**
- * 当前指向与编辑中的指向分成两份：`pointers` 是服务端事实（每次列表刷新重算），
- * `roleDraft` 是管理员这次要保存的值。混成一份会在列表刷新时把正在改的选择冲掉。
- */
 const pointers = reactive<Record<string, string>>({})
 const roleDraft = reactive<Record<string, string>>({})
 const rolesLoaded = ref(false)
 const savingRoles = ref(false)
 
-/**
- * 从列表行反推当前指向：后端已经在每行上算好 `roles`，这里只按角色归位。
- * 指针若指向一条已被手工删掉的行，则没有任何行声明这个角色 → 视为「不指向」
- * （运行时本来也会回落到 `.env`，与后端的处理一致）。
- */
 function pointersFrom(
   items: readonly ModelConfigData[],
   knownRoles: readonly string[],
@@ -96,9 +74,6 @@ function pointersFrom(
   return result
 }
 
-// 首次载入与保存后刷新时同步；管理员正在改的那一次不被后台 refetch 冲掉。
-// 监听 query 的 data 而不是 `configs`：后者在「还没载入」时也返回 `[]`，拿它 immediate
-// 同步会把「空列表」当成事实并锁住 `rolesLoaded`，随后真实数据到达时反而不同步了。
 watch(
   () => configsQuery.data.value,
   (data) => {
@@ -111,7 +86,6 @@ watch(
   { immediate: true },
 )
 
-/** 这次要提交的指针键：只发真的变了的角色，没动的角色不写库也不进审计。 */
 const roleChanges = computed<Record<string, string>>(() => {
   const values: Record<string, string> = {}
   for (const role of roles.value) {
@@ -124,6 +98,12 @@ const roleChanges = computed<Record<string, string>>(() => {
 
 const roleDirty = computed(() => Object.keys(roleChanges.value).length > 0)
 
+function resetRoleDraft(): void {
+  for (const role of roles.value) {
+    roleDraft[role] = pointers[role] ?? ''
+  }
+}
+
 async function saveRoles(): Promise<void> {
   if (!roleDirty.value) {
     ElMessage.info('角色指向没有改动，未发送请求')
@@ -132,8 +112,6 @@ async function saveRoles(): Promise<void> {
 
   savingRoles.value = true
   try {
-    // dry_run=false 才是真写：这一页没有影响面可预览（改指向不会让谁失去能力，
-    // 只是换一个模型接入），所以不必像套餐页那样先试算。
     await updateSettings(roleChanges.value, false)
     ElMessage.success('已保存：下一次模型装配即按新指向（读指针不走缓存，不需要重启）')
     rolesLoaded.value = false
@@ -143,6 +121,10 @@ async function saveRoles(): Promise<void> {
   } finally {
     savingRoles.value = false
   }
+}
+
+function roleBadgeLabel(role: string): string {
+  return role === 'default' ? '当前默认' : role
 }
 
 // ───────────────────────────────────────────────── 新增 / 编辑
@@ -171,8 +153,7 @@ function openEdit(config: ModelConfigData): void {
     provider: config.provider,
     base_url: config.base_url,
     model: config.model,
-    // **留空 = 不改**：把列表里的 masked 值预填进表单再提交，会把真实 Key 覆盖成
-    // "sk-…abcd" 这个打码串，下次调用直接 401。
+    // 留空 = 不修改，避免把打码串写回覆盖真实 Key
     api_key: '',
   })
   editingConfig.value = config
@@ -189,12 +170,6 @@ function validateDraft(): string | null {
   return null
 }
 
-/**
- * 编辑时只发真正动过的字段。
- *
- * `api_key` 单独处理：留空表示「不改」，所以不放进 patch；填了才发（明确输入空串的
- * 方式不提供——「清掉 Key」不是一个常用动作，要做就明确填一个占位以外的东西）。
- */
 function buildPatch(config: ModelConfigData): ModelConfigPatchRequest {
   const patch: ModelConfigPatchRequest = {}
   const label = draft.label.trim()
@@ -257,7 +232,7 @@ async function remove(config: ModelConfigData): Promise<void> {
   try {
     await ElMessageBox.confirm(
       `确认删除模型配置「${config.label}」？删除不可撤销。` +
-        '若仍有 fast / strong 指向它，后端会拒绝并提示先改指向。',
+        '若仍有模型角色（如 default）指向它，后端会拒绝并提示先改指向。',
       '删除模型配置',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
@@ -272,10 +247,9 @@ async function remove(config: ModelConfigData): Promise<void> {
     await queryClient.invalidateQueries({ queryKey: MODEL_CONFIGS_QUERY_KEY })
   } catch (error) {
     if (error instanceof ApiError && error.code === 20015) {
-      // 通用 20015 文案会把后端原文吃掉，这里把原文原样展示并给出下一步。
       await ElMessageBox.alert(
         `后端原文：${error.backendMsg}\n\n` +
-          '先改角色指向：在下方「模型角色」区块把 fast / strong 改成别的配置，' +
+          '先改角色指向：在页面上方「当前模型路由」区块把 default 等角色改成别的配置，' +
           '或选「不指向（回落 .env）」，再回来删除。',
         '仍被角色引用，不能删除',
         { type: 'warning', confirmButtonText: '知道了' },
@@ -286,22 +260,42 @@ async function remove(config: ModelConfigData): Promise<void> {
   }
 }
 
-// ───────────────────────────────────────────────── 显示原文
+// ───────────────────────────────────────────────── 显示 Key 原文 + 一键复制
 
 const secretVisible = ref(false)
 const secretValue = ref('')
 const secretConfig = ref<ModelConfigData | null>(null)
+const secretCopied = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
 
-/**
- * 明文只活在 `secretValue` 这一个组件内变量里，关闭弹窗立刻清空；不写任何存储、
- * 不进 URL、不进日志。后端每次调用都会留一条 `model.reveal` 审计。
- */
+function clearCopyTimer(): void {
+  if (copyTimer !== null) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+}
+
+async function copySecret(): Promise<void> {
+  if (secretValue.value === '') return
+  try {
+    await navigator.clipboard.writeText(secretValue.value)
+    clearCopyTimer()
+    secretCopied.value = true
+    copyTimer = setTimeout(() => {
+      secretCopied.value = false
+      copyTimer = null
+    }, 2000)
+  } catch {
+    ElMessage.error('复制失败，请手动选中复制')
+  }
+}
+
 async function reveal(config: ModelConfigData): Promise<void> {
   try {
     await ElMessageBox.confirm(
       `确认显示「${config.label}」的 Key 明文？` +
         '明文只显示这一次，查看动作会写进审计日志。',
-      '显示原文',
+      '显示 Key 原文',
       { type: 'warning', confirmButtonText: '显示原文', cancelButtonText: '取消' },
     )
   } catch {
@@ -312,6 +306,7 @@ async function reveal(config: ModelConfigData): Promise<void> {
     const data = await revealModelConfigSecret(config.id)
     secretConfig.value = config
     secretValue.value = data.api_key
+    secretCopied.value = false
     secretVisible.value = true
   } catch (error) {
     ElMessage.error(errorText(error))
@@ -319,171 +314,268 @@ async function reveal(config: ModelConfigData): Promise<void> {
 }
 
 function onSecretClosed(): void {
-  // 关闭即丢弃：不保留任何一份明文引用。
+  clearCopyTimer()
+  secretCopied.value = false
   secretValue.value = ''
   secretConfig.value = null
+}
+
+function onMoreCommand(command: string, config: ModelConfigData): void {
+  if (command === 'reveal') {
+    void reveal(config)
+  } else if (command === 'delete') {
+    void remove(config)
+  }
 }
 
 async function refresh(): Promise<void> {
   rolesLoaded.value = false
   await configsQuery.refetch()
 }
+
+onBeforeUnmount(() => {
+  clearCopyTimer()
+})
 </script>
 
 <template>
   <section class="space-y-6">
-    <PageHeader title="模型配置">
-      <template #actions>
-        <span v-if="configs.length > 0" class="text-sm text-muted">
-          {{ configs.length }} 条
+    <PageHeader title="模型配置" subtitle="管理平台可用的大模型接入凭证，并指定默认路由指向。">
+      <template #badge>
+        <span
+          v-if="configs.length > 0"
+          class="whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2.5 py-0.5 text-xs tabular-nums text-muted"
+        >
+          {{ configs.length }} 条配置
         </span>
-        <el-button size="small" @click="openCreate">新增模型配置</el-button>
+      </template>
+      <template #actions>
         <el-button size="small" :loading="configsQuery.isFetching.value" @click="refresh">
           刷新
         </el-button>
+        <el-button type="primary" size="small" @click="openCreate">新增模型配置</el-button>
       </template>
     </PageHeader>
 
-    <section class="card card-body">
-    <div v-if="loading" class="py-10 text-center text-sm text-slate-500">加载模型配置…</div>
-
-    <div
-      v-else-if="loadError !== ''"
-      class="mt-4 rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800"
-    >
+    <div v-if="loadError !== ''" class="callout callout--fail space-y-2" role="alert">
       <p>模型配置读取失败：{{ loadError }}</p>
-      <el-button class="mt-2" size="small" @click="refresh">重试</el-button>
+      <el-button size="small" @click="refresh">重试</el-button>
     </div>
 
-    <div v-else class="mt-5 overflow-x-auto">
-      <!--
-        空态与表格分开写：把「还没有配置」塞进表格的最后一行会让它读起来像一条数据，
-        而且 colspan 上那行字在窄屏会被压成一条细线。
-      -->
-      <div v-if="configs.length === 0" class="py-10 text-center">
-        <p class="text-[15px] font-semibold text-ink">还没有模型配置</p>
-        <el-button type="primary" class="!mt-5" @click="openCreate">新增模型配置</el-button>
-      </div>
-
-      <table v-else class="min-w-full text-sm">
-        <thead>
-          <tr>
-            <th class="th-label px-3 py-2 text-left">备注名</th>
-            <th class="th-label px-3 py-2 text-left">供应商</th>
-            <th class="th-label px-3 py-2 text-left">模型</th>
-            <th class="th-label px-3 py-2 text-left">接入地址</th>
-            <th class="th-label px-3 py-2 text-left">Key</th>
-            <th class="th-label px-3 py-2 text-left">被哪些角色引用</th>
-            <th class="th-label px-3 py-2 text-left">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="config in configs" :key="config.id" class="border-t border-line align-top transition-colors hover:bg-surface-muted/60">
-            <td class="px-3 py-3">
-              <p class="font-medium text-ink">{{ config.label }}</p>
-              <p class="font-mono text-xs text-muted" :title="config.id">
-                {{ config.id.length > 10 ? `${config.id.slice(0, 10)}…` : config.id }}
-              </p>
-            </td>
-            <td class="px-3 py-3 text-slate-600">{{ vendorLabel(config.provider) }}</td>
-            <td class="px-3 py-3 font-mono text-slate-600">{{ config.model }}</td>
-            <td class="px-3 py-3 text-slate-600">
-              <span v-if="config.base_url === ''" class="text-slate-400">默认地址</span>
-              <span v-else class="break-all font-mono text-xs">{{ config.base_url }}</span>
-            </td>
-            <td class="px-3 py-3">
-              <!-- 列表里永远是后端给的回显形态（sk-…abcd），本页不存也不展示明文。 -->
-              <span class="font-mono text-xs text-slate-500">
-                {{ config.api_key === '' ? '—（未填 Key）' : config.api_key }}
+    <template v-else>
+      <!-- 顶部聚光卡片：当前模型路由 -->
+      <section class="card card-body space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="section-title">当前模型路由</h2>
+              <span
+                v-if="roleDirty"
+                class="whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-2 py-0.5 text-[11px] font-medium text-indexing"
+              >
+                有未保存改动
               </span>
-            </td>
-            <td class="px-3 py-3">
-              <div class="flex flex-wrap gap-1">
-                <!-- 中性胶囊而不是成功绿：被引用是事实，不是「好」或「成功」。 -->
+            </div>
+            <p class="text-xs text-muted">
+              切换路由指向立即生效（不走缓存，无需重启）；选「不指向」将回落到部署期 .env 配置。
+            </p>
+          </div>
+
+          <div v-if="roleDirty" class="flex items-center gap-2">
+            <el-button size="small" :disabled="savingRoles" @click="resetRoleDraft">
+              重置
+            </el-button>
+            <el-button
+              type="primary"
+              size="small"
+              :loading="savingRoles"
+              @click="saveRoles"
+            >
+              保存指向
+            </el-button>
+          </div>
+        </div>
+
+        <div v-if="loading" class="h-14 animate-pulse rounded-control bg-surface-sunken" />
+
+        <div v-else-if="roles.length === 0" class="text-xs text-muted">
+          暂无可配置的模型角色。
+        </div>
+
+        <div v-else class="space-y-3">
+          <div
+            v-for="role in roles"
+            :key="role"
+            class="flex flex-col gap-3 rounded-control border border-line bg-surface-muted/70 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
                 <span
-                  v-for="role in referencedRolesOf(config, roles)"
-                  :key="role"
-                  class="rounded-full border border-line bg-surface-muted px-2 py-0.5 font-mono text-xs text-slate-600"
+                  class="whitespace-nowrap rounded-pill border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-xs font-semibold text-accent"
                 >
                   {{ role }}
                 </span>
-                <span v-if="referencedRolesOf(config, roles).length === 0" class="text-xs text-slate-400">
-                  —
+                <span
+                  v-if="roleDraft[role] !== pointers[role]"
+                  class="whitespace-nowrap text-[11px] font-medium text-indexing"
+                >
+                  已修改
                 </span>
               </div>
-            </td>
-            <td class="px-3 py-3">
-              <div class="flex flex-wrap items-center gap-2">
-                <el-button size="small" @click="openEdit(config)">编辑</el-button>
-                <el-button size="small" @click="reveal(config)">显示原文</el-button>
-                <el-button size="small" type="danger" plain @click="remove(config)">
-                  删除
-                </el-button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+              <p class="text-xs leading-relaxed text-muted">
+                {{ roleHint(role) }}
+              </p>
+            </div>
 
-    <!-- 角色指向区：保存按钮只在有改动时出现（常驻的灰色禁用按钮不传达任何信息）。 -->
-    <div class="mt-8 rounded-card border border-line bg-surface-muted p-5">
-      <div class="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 class="section-title">模型角色</h3>
+            <div class="w-full shrink-0 sm:w-80">
+              <el-select
+                v-model="roleDraft[role]"
+                class="!w-full"
+                :disabled="options.length === 1"
+                placeholder="选择模型配置"
+              >
+                <el-option
+                  v-for="option in options"
+                  :key="option.value"
+                  :value="option.value"
+                  :label="option.label"
+                />
+              </el-select>
+            </div>
+          </div>
+
+          <p v-if="options.length === 1" class="text-xs text-muted">
+            还没有任何模型配置，当前所有调用均回落 .env。
+          </p>
         </div>
-        <el-button
-          v-if="roleDirty"
-          type="primary"
-          size="small"
-          class="shrink-0"
-          :loading="savingRoles"
-          @click="saveRoles"
-        >
-          保存角色指向
-        </el-button>
-      </div>
+      </section>
 
-      <div class="mt-4 grid gap-4 sm:grid-cols-2">
-        <div v-for="role in roles" :key="role">
-          <label class="mb-1 flex flex-wrap items-baseline gap-1.5">
-            <span class="font-mono text-[12px] font-semibold text-ink">{{ role }}</span>
-          </label>
-          <el-select v-model="roleDraft[role]" class="w-full" :disabled="options.length === 1">
-            <el-option
-              v-for="option in options"
-              :key="option.value"
-              :value="option.value"
-              :label="option.label"
-            />
-          </el-select>
+      <!-- 模型接入列表：4 列宽敞布局 -->
+      <section class="card card-body">
+        <div v-if="loading" class="space-y-3 py-2">
+          <div
+            v-for="n in 3"
+            :key="n"
+            class="flex items-center justify-between gap-4 rounded-control border border-line bg-surface-muted/50 px-4 py-3.5"
+          >
+            <div class="h-4 w-36 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-4 w-44 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-4 w-52 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-6 w-24 animate-pulse rounded bg-surface-sunken" />
+          </div>
         </div>
-      </div>
 
-      <p v-if="options.length === 1" class="mt-3 text-xs text-muted">
-        还没有任何模型配置。
-      </p>
-      <p v-else-if="roleDirty" class="mt-3 text-xs text-amber-700">
-        有未保存的改动。
-      </p>
-    </div>
+        <div v-else-if="configs.length === 0" class="py-10 text-center">
+          <p class="text-[15px] font-semibold text-ink">还没有模型配置</p>
+          <p class="mt-1.5 text-xs text-muted">
+            新增模型配置后，可在上方「当前模型路由」中切换启用。
+          </p>
+          <el-button type="primary" size="small" class="!mt-4" @click="openCreate">
+            新增模型配置
+          </el-button>
+        </div>
 
+        <div v-else class="overflow-x-auto">
+          <table class="min-w-full text-sm">
+            <thead>
+              <tr>
+                <th class="th-label px-3 py-2.5 text-left">配置</th>
+                <th class="th-label px-3 py-2.5 text-left">供应商 / 模型</th>
+                <th class="th-label px-3 py-2.5 text-left">接入地址 &amp; Key</th>
+                <th class="th-label w-[150px] whitespace-nowrap px-3 py-2.5 text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="config in configs"
+                :key="config.id"
+                class="border-t border-line align-middle transition-colors duration-150 hover:bg-surface-muted/60"
+              >
+                <!-- 配置：备注名 + 路由激活胶囊 + 短 ID -->
+                <td class="px-3 py-3.5">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-medium text-ink">{{ config.label }}</span>
+                    <span
+                      v-for="role in referencedRolesOf(config, roles)"
+                      :key="role"
+                      class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border border-accent/25 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent"
+                    >
+                      {{ roleBadgeLabel(role) }}
+                    </span>
+                  </div>
+                  <p class="mt-0.5 font-mono text-[11px] text-faint" :title="config.id">
+                    {{ config.id.length > 12 ? `${config.id.slice(0, 12)}…` : config.id }}
+                  </p>
+                </td>
+
+                <!-- 供应商 / 模型 -->
+                <td class="px-3 py-3.5">
+                  <div class="space-y-1">
+                    <span
+                      class="inline-flex whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-muted"
+                    >
+                      {{ vendorLabel(config.provider) }}
+                    </span>
+                    <p class="font-mono text-xs text-ink">{{ config.model }}</p>
+                  </div>
+                </td>
+
+                <!-- 接入地址 & Key：单行截断 + tooltip，拒绝 break-all 竖排 -->
+                <td class="max-w-[300px] px-3 py-3.5">
+                  <div class="space-y-1">
+                    <p
+                      v-if="config.base_url !== ''"
+                      class="truncate font-mono text-xs text-ink"
+                      :title="config.base_url"
+                    >
+                      {{ config.base_url }}
+                    </p>
+                    <p v-else class="text-xs text-faint">默认官方地址</p>
+                    <p class="truncate font-mono text-[11px] text-muted">
+                      {{ config.api_key === '' ? '—（未填 Key）' : config.api_key }}
+                    </p>
+                  </div>
+                </td>
+
+                <!-- 操作：单行「编辑」+「更多」下拉，永不阶梯折行 -->
+                <td class="w-[150px] whitespace-nowrap px-3 py-3.5 text-right">
+                  <div class="inline-flex items-center justify-end gap-2">
+                    <el-button size="small" @click="openEdit(config)">编辑</el-button>
+                    <el-dropdown
+                      trigger="click"
+                      placement="bottom-end"
+                      @command="(cmd: string) => onMoreCommand(cmd, config)"
+                    >
+                      <el-button size="small">更多</el-button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="reveal">显示 Key 原文</el-dropdown-item>
+                          <el-dropdown-item command="delete" divided>
+                            <span class="text-fail">删除配置</span>
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </div>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>
+
+    <!-- 新增 / 编辑模型配置弹窗 -->
     <el-dialog
       v-model="dialogVisible"
       append-to-body
       :title="dialogMode === 'create' ? '新增模型配置' : '编辑模型配置'"
-      width="640px"
+      width="min(600px, 94vw)"
       :close-on-click-modal="false"
     >
-      <!--
-        `autocomplete="off"` 不是装饰：Chrome 的密码管理器会把「接入地址」「Key」当成
-        登录表单，自动填进账号与口令——实测里 `接入地址` 被填成 `admin`、`Key` 被填成
-        登录密码。用户不注意就会保存出一条指向 `admin` 的配置，而界面看起来「已经填好了」。
-        Key 那栏另外用 `new-password`：Chrome 对形似口令的输入框只认这个值才会放过。
-      -->
       <div class="space-y-4 text-sm" autocomplete="off">
-        <label class="flex items-center gap-3">
-          <span class="w-24 shrink-0 text-slate-500">备注名</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="field-label">备注名</span>
           <el-input
             v-model="draft.label"
             maxlength="128"
@@ -492,30 +584,32 @@ async function refresh(): Promise<void> {
           />
         </label>
 
-        <label class="flex items-center gap-3">
-          <span class="w-24 shrink-0 text-slate-500">供应商</span>
-          <el-select v-model="draft.provider" class="flex-1">
-            <el-option
-              v-for="provider in MODEL_VENDORS"
-              :key="provider"
-              :value="provider"
-              :label="vendorLabel(provider)"
+        <div class="grid gap-4 sm:grid-cols-2">
+          <label class="flex flex-col gap-1.5">
+            <span class="field-label">供应商</span>
+            <el-select v-model="draft.provider" class="!w-full">
+              <el-option
+                v-for="provider in MODEL_VENDORS"
+                :key="provider"
+                :value="provider"
+                :label="vendorLabel(provider)"
+              />
+            </el-select>
+          </label>
+
+          <label class="flex flex-col gap-1.5">
+            <span class="field-label">模型名</span>
+            <el-input
+              v-model="draft.model"
+              maxlength="128"
+              autocomplete="off"
+              placeholder="例如：deepseek-v4-pro"
             />
-          </el-select>
-        </label>
+          </label>
+        </div>
 
-        <label class="flex items-center gap-3">
-          <span class="w-24 shrink-0 text-slate-500">模型名</span>
-          <el-input
-            v-model="draft.model"
-            maxlength="128"
-            autocomplete="off"
-            placeholder="例如：deepseek-v4-pro"
-          />
-        </label>
-
-        <label class="flex items-center gap-3">
-          <span class="w-24 shrink-0 text-slate-500">接入地址</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="field-label">接入地址（可选）</span>
           <el-input
             v-model="draft.base_url"
             maxlength="255"
@@ -524,8 +618,8 @@ async function refresh(): Promise<void> {
           />
         </label>
 
-        <label class="flex items-center gap-3">
-          <span class="w-24 shrink-0 text-slate-500">Key</span>
+        <label class="flex flex-col gap-1.5">
+          <span class="field-label">API Key</span>
           <el-input
             v-model="draft.api_key"
             type="password"
@@ -539,7 +633,6 @@ async function refresh(): Promise<void> {
             "
           />
         </label>
-
       </div>
 
       <template #footer>
@@ -548,32 +641,43 @@ async function refresh(): Promise<void> {
       </template>
     </el-dialog>
 
+    <!-- 明文 Key 展示弹窗：明暗双模高对比度 + 一键复制 -->
     <el-dialog
       v-model="secretVisible"
       append-to-body
       title="Key 明文（只显示这一次）"
-      width="640px"
+      width="min(600px, 94vw)"
       :close-on-click-modal="false"
       @closed="onSecretClosed"
     >
       <div class="space-y-3 text-sm">
-        <p class="text-slate-600">
-          配置「{{ secretConfig?.label ?? '' }}」的明文 Key：
+        <p class="text-muted">
+          配置「<span class="font-medium text-ink">{{ secretConfig?.label ?? '' }}</span>」的明文 Key（关闭窗口后立即丢弃）：
         </p>
+
         <div
           v-if="secretValue !== ''"
-          class="break-all rounded border border-amber-200 bg-amber-50 px-3 py-2 font-mono text-xs text-slate-800"
+          class="flex items-start justify-between gap-3 rounded-control border border-indexing-border bg-indexing-bg px-3.5 py-3 text-ink"
         >
-          {{ secretValue }}
+          <code class="min-w-0 flex-1 break-all font-mono text-xs leading-relaxed text-ink">
+            {{ secretValue }}
+          </code>
+          <el-button size="small" class="shrink-0" @click="copySecret">
+            {{ secretCopied ? '已复制' : '复制' }}
+          </el-button>
         </div>
-        <p v-else class="rounded bg-[#F8F9FA] px-3 py-2 text-sm text-slate-500">
+
+        <p
+          v-else
+          class="rounded-control border border-line bg-surface-sunken px-3.5 py-2.5 text-sm text-muted"
+        >
           这条配置还没有填 Key。
         </p>
       </div>
+
       <template #footer>
         <el-button type="primary" @click="secretVisible = false">关闭并丢弃</el-button>
       </template>
     </el-dialog>
-    </section>
   </section>
 </template>

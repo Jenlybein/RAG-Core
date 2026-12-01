@@ -130,29 +130,28 @@ function isKeyRow(row: unknown): row is KeyData {
   )
 }
 
-/**
- * 配置摘要拆成若干「标签块」（chips），而不是一整串文字。
- *
- * 一整句话放在表格列里，列一窄就折行，而且会折在词中间——看着像坏了。
- * 拆成 chips 之后，换行只发生在块与块之间，每一块都是完整语义，怎么折都不难看。
- */
-function policyChips(row: unknown): string[] {
-  const key = row as KeyData
-  const policy: KeyPolicyData | null = key.policy
-  if (policy === null) return ['配置缺失']
+interface KeySpecGroups {
+  strategy: string
+  capabilities: string
+  scopeQuota: string
+}
+
+function keySpecGroups(row: KeyData): KeySpecGroups {
+  const policy: KeyPolicyData | null = row.policy
+  if (policy === null) {
+    return { strategy: '配置缺失', capabilities: '无', scopeQuota: '—' }
+  }
   const capabilities: string[] = []
   if (policy.retrieve_allowed) capabilities.push('retrieve')
   if (policy.rewrite_allowed) capabilities.push('rewrite')
   if (policy.decompose_allowed) capabilities.push('decompose')
   if (policy.research_allowed) capabilities.push('research')
   if (policy.rerank_allowed) capabilities.push('rerank')
-  return [
-    `${policy.retrieval_mode} · top_k ${policy.retrieval_top_k}${policy.retrieval_rerank ? ' · 重排' : ''}`,
-    capabilities.length === 0 ? '无授权能力' : capabilities.join(' / '),
-    `白名单 ${policy.allowed_kb_ids.length} 个库`,
-    `${policy.retrieve_qps} 次/秒`,
-    `${policy.retrieve_daily} 次/天`,
-  ]
+  return {
+    strategy: `${policy.retrieval_mode} · top_k ${policy.retrieval_top_k}${policy.retrieval_rerank ? ' · 重排' : ''}`,
+    capabilities: capabilities.length === 0 ? '无授权能力' : capabilities.join(' / '),
+    scopeQuota: `白名单 ${policy.allowed_kb_ids.length} 个库 · ${policy.retrieve_qps} 次/秒 · ${policy.retrieve_daily} 次/天`,
+  }
 }
 
 function keyLabel(row: unknown): string {
@@ -516,95 +515,80 @@ watch(
 
 <template>
   <section class="space-y-6">
-  <PageHeader
-    title="API Key"
-  />
+    <PageHeader title="API Key" subtitle="管理数据面接入凭证、检索策略与三本账限额">
+      <template #actions>
+        <el-button type="primary" @click="openIssue">签发新 Key</el-button>
+      </template>
+    </PageHeader>
+
     <el-card shadow="never">
       <template #header>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="th-label">共 {{ keys.length }} 把</span>
-          <el-button type="primary" @click="openIssue">签发新 Key</el-button>
+          <span class="th-label tabular-nums">共 {{ keys.length }} 把</span>
+          <span class="text-xs text-muted">明文仅在签发或重新生成时展示一次</span>
         </div>
       </template>
 
-      <p v-if="keysPending" class="text-sm text-slate-400">正在读取 Key 列表…</p>
-      <div
-        v-else-if="keysError !== ''"
-        class="rounded-control border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700"
-      >
+      <p v-if="keysPending" class="py-6 text-center text-sm text-muted">正在读取 Key 列表…</p>
+      <div v-else-if="keysError !== ''" role="alert" class="callout callout--fail">
         {{ keysError }}
       </div>
 
-      <div v-else-if="keys.length === 0" class="py-8 text-center">
+      <div v-else-if="keys.length === 0" class="py-10 text-center">
         <p class="text-[15px] font-semibold text-ink">还没有 Key</p>
+        <p class="mt-1 text-xs text-muted">签发一把 API Key 后即可接入数据面接口或在调试台验证检索。</p>
         <el-button type="primary" class="!mt-5" @click="openIssue">签发新 Key</el-button>
       </div>
 
-      <!--
-        列表做成卡片行而不是表格：原来「配置摘要」一列塞着一整句话，列一窄就折行、
-        还断在词中间。改成卡片后每一行的信息按「名字 → 配置块 → 操作」排下来，
-        宽度不够时只有 chips 会在块之间换行，永远是完整的语义块。
-
-        masked Key 不再单独占一行：它只是「这是哪一把」的辅助信息，而短 id 已经承担了
-        同一件事。把「看原文」留在右侧操作里，左列就只剩真正要扫读的两行。
-      -->
       <ul v-else class="divide-y divide-line">
         <li
           v-for="row in keys"
           :key="row.key_id"
           class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 py-4 first:pt-1 last:pb-1"
         >
-          <div class="min-w-0 flex-1 space-y-2">
-            <!-- 第一层：名字 + 状态。
-                 key_id 不显示：它是数据面的行身份证，对使用者没有意义（要操作这把 Key
-                 就点右边按钮），而露出 UUID 只会让人以为那是一串「密钥」，
-                 反而增加「能不能贴到别处用」的误判。 -->
+          <div class="min-w-0 flex-1 space-y-2.5">
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-sm font-semibold text-ink">{{ keyLabel(row) }}</span>
+              <code class="mono-tag">{{ row.key_masked }}</code>
               <span
                 class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium"
                 :style="statusPillStyle(row.status)"
               >
                 {{ keyStatusLabel(row.status) }}
               </span>
-              <!--
-                过渡 Key 的提示只在**过渡窗口还没结束时**出现。判据是 `prev_key_expires_at > now`，
-                不是 `prev_key_masked !== null`：作废实现成「把窗口截止时刻改到过去」，旧址的
-                打码形态会保留（显示末 5 位、给审计用）。窗口关掉之后这里什么都不剩——不写
-                「旧 Key 已失效」这类追认文案：用户要的是「现在还能不能过校验」，不是变更史。
-              -->
               <el-tooltip
                 v-if="transitionActive(row)"
                 :content="prevKeyTooltipOf(row)"
                 placement="top"
                 :show-after="200"
               >
-                <span
-                  class="cursor-help text-xs text-muted"
+                <button
+                  type="button"
+                  class="pressable inline-flex h-5 w-5 items-center justify-center rounded-full text-xs text-indexing hover:bg-indexing-bg"
                   aria-label="过渡 Key 的可用情况"
                   data-testid="prev-key-hint"
-                >ⓘ</span>
+                >ⓘ</button>
               </el-tooltip>
             </div>
 
-            <!-- 第二层：配置摘要拆成 chips，换行只在块之间发生 -->
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span v-for="chip in policyChips(row)" :key="chip" class="chip">
-                {{ chip }}
-              </span>
+            <div class="grid gap-2 text-xs sm:grid-cols-3">
+              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
+                <p class="text-[11px] font-medium text-faint">检索策略</p>
+                <p class="mt-0.5 text-ink tabular-nums">{{ keySpecGroups(row).strategy }}</p>
+              </div>
+              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
+                <p class="text-[11px] font-medium text-faint">授权能力</p>
+                <p class="mt-0.5 text-ink">{{ keySpecGroups(row).capabilities }}</p>
+              </div>
+              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
+                <p class="text-[11px] font-medium text-faint">范围与限额</p>
+                <p class="mt-0.5 text-ink tabular-nums">{{ keySpecGroups(row).scopeQuota }}</p>
+              </div>
             </div>
           </div>
 
-          <div class="flex shrink-0 flex-wrap items-center gap-1">
-            <!--
-              「获取 Key」只在行内出现：空状态页继续用「签发新 Key」，那里没有「已有一把
-              可以重新生成」可言。这两个动作用的是同一段警示 → 展示流程（同一个组件）。
-            -->
+          <div class="flex shrink-0 flex-wrap items-center gap-1 pt-0.5">
             <el-button link type="primary" size="small" @click="openGetKey(row)">获取 Key</el-button>
-            <!--
-              作废入口与过渡期提示同进同退：窗口结束后链接不出现，用户不会看到一个
-              点下去只会回「已经没有可作废的过渡 Key」的按钮。
-            -->
             <el-button
               v-if="transitionActive(row)"
               link
@@ -623,56 +607,59 @@ watch(
             >
               编辑配置
             </el-button>
-            <!--
-              文案刻意是「删除 Key」而不是「删除配置」：这个按钮删的是凭证行，
-              密钥配置（key_policy）会原样保留——确认框里也是这么写的。写成「删除配置」
-              会让人以为按下去是把那套配置清掉，正好说反。
-            -->
+            <RouterLink
+              :to="`/usage/keys/${row.key_id}`"
+              class="pressable rounded-small px-1.5 py-1 text-xs font-medium text-accent transition-colors duration-150 hover:bg-accent-soft"
+            >
+              用量
+            </RouterLink>
             <el-button link type="danger" size="small" @click="askDelete(row)">删除 Key</el-button>
           </div>
         </li>
       </ul>
     </el-card>
 
-    <!-- 签发 / 编辑 -->
-    <el-dialog
+    <!-- 签发 / 编辑：宽敞右侧抽屉，操作按钮置于默认插槽底部确保单测与实际渲染一致 -->
+    <el-drawer
       v-model="editorOpen"
       append-to-body
       :title="editorTitle"
-      width="880px"
+      size="min(740px, 94vw)"
       :close-on-click-modal="!saving"
       :close-on-press-escape="!saving"
       :show-close="!saving"
     >
-      <el-form v-if="editingKey === null" label-position="top" class="!mb-1">
-        <el-form-item label="备注名（可选）">
-          <el-input
-            v-model="issueLabel"
-            maxlength="128"
-            show-word-limit
-            placeholder="例如：集成 A"
+      <div class="flex h-full flex-col">
+        <div class="flex-1 space-y-4 overflow-y-auto pr-1">
+          <el-form v-if="editingKey === null" label-position="top" class="!mb-1">
+            <el-form-item label="备注名（可选）">
+              <el-input
+                v-model="issueLabel"
+                maxlength="128"
+                show-word-limit
+                placeholder="例如：集成 A"
+              />
+            </el-form-item>
+          </el-form>
+          <p v-else class="text-xs text-muted">
+            正在编辑《{{ keyLabel(editingKey) }}》（<code class="mono-tag">{{ editingKey.key_masked }}</code>）
+          </p>
+
+          <KeyPolicyEditor
+            v-model="form"
+            :kb-options="kbOptions"
+            :plan="plan"
           />
-        </el-form-item>
-      </el-form>
-      <p v-else class="mb-3 text-xs text-slate-500">
-        正在编辑《{{ keyLabel(editingKey) }}》（<code class="font-mono">{{ editingKey.key_masked }}</code>）
-      </p>
+        </div>
 
-      <KeyPolicyEditor
-        v-model="form"
-        :kb-options="kbOptions"
-        :plan="plan"
-      />
-
-      <template #footer>
-        <div class="flex justify-end gap-2">
+        <div class="mt-4 flex shrink-0 justify-end gap-2 border-t border-line pt-4">
           <el-button :disabled="saving" @click="closeEditor">取消</el-button>
           <el-button type="primary" :disabled="!canSave" :loading="saving" @click="save">
             {{ editingKey === null ? '签发' : '保存配置' }}
           </el-button>
         </div>
-      </template>
-    </el-dialog>
+      </div>
+    </el-drawer>
 
     <!-- 删除二次确认 -->
     <ConfirmDialog

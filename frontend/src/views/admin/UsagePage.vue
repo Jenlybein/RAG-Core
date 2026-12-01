@@ -1,12 +1,9 @@
 <script setup lang="ts">
 /**
- * 站点用量（管理员，第 14 步 #203）。
+ * 站点用量（管理员）：全站调用量、四本账汇总、健康告警与租户排名下钻。
  *
  * 与观测页的分工：观测页看「质量」（降级、空结果、评分、六段耗时），这一页看「量」——
- * 全站用了多少、谁在拖、有没有该看一眼的事。
- *
- * 「需要看一眼」是**提示，不是处置**：阈值（额度百分比、成功率掉几个点）在「检索参数」
- * 里改，这里只把触发的那几条摆出来。没有告警时不留一块空白——空白的告警区比没有更让人不安。
+ * 全站用了多少、四本账各自消耗多少、谁在拖、有没有需要关注的事。
  */
 import { useQuery } from '@tanstack/vue-query'
 import { computed, ref } from 'vue'
@@ -14,10 +11,23 @@ import { useRouter } from 'vue-router'
 
 import PageHeader from '../../components/PageHeader.vue'
 import UsageChart from '../../components/UsageChart.vue'
+import {
+  SERIES_ACCENT,
+  SERIES_TEAL,
+  SERIES_VIOLET,
+  SERIES_WARM,
+} from '../../lib/charts'
 import { fetchSiteUsage, fetchTenantRanking, usageQueryKey } from '../../services/usageService'
 import { USAGE_WINDOWS, type UsageWindow } from '../../types/usage'
 import { errorText } from '../../utils/errorText'
-import { formatCount, formatMs, formatRatio, p95Label, sourceLabel } from '../../utils/usageFormat'
+import {
+  formatCount,
+  formatMs,
+  formatRatio,
+  formatTokens,
+  p95Label,
+  sourceLabel,
+} from '../../utils/usageFormat'
 
 const router = useRouter()
 const window = ref<UsageWindow>('1d')
@@ -38,98 +48,247 @@ const loadError = computed(() =>
 )
 const totals = computed(() => site.value?.totals ?? null)
 
-const alertType = (level: string): 'error' | 'warning' | 'info' =>
-  level === 'error' ? 'error' : level === 'warn' ? 'warning' : 'info'
+const isRefreshing = computed(
+  () => siteQuery.isFetching.value || rankingQuery.isFetching.value,
+)
+
+const ledgerItems = computed(() => {
+  const t = totals.value
+  return [
+    {
+      key: 'retrieve',
+      label: '检索',
+      color: SERIES_ACCENT,
+      value: t === null ? '—' : `${formatCount(t.meterR)} 次`,
+    },
+    {
+      key: 'rerank',
+      label: '重排',
+      color: SERIES_WARM,
+      value: t === null ? '—' : `${formatCount(t.meterRr)} 次`,
+    },
+    {
+      key: 'llm',
+      label: '大模型',
+      color: SERIES_VIOLET,
+      value: t === null ? '—' : `${formatCount(t.meterLlm)} 次`,
+    },
+    {
+      key: 'chunk',
+      label: '切块',
+      color: SERIES_TEAL,
+      value: t === null ? '—' : `${formatTokens(t.meterChunk)} tok`,
+    },
+  ]
+})
+
+function alertCalloutClass(level: string): string {
+  if (level === 'error') return 'callout--fail'
+  if (level === 'warn') return 'callout--warn'
+  return 'callout--info'
+}
+
+function successRateClass(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined) return 'text-muted'
+  if (rate >= 0.95) return 'text-ok font-medium'
+  if (rate >= 0.9) return 'text-indexing font-medium'
+  return 'text-fail font-medium'
+}
 
 function openTenant(tenantId: string): void {
   void router.push(`/admin/usage/${encodeURIComponent(tenantId)}`)
 }
+
+async function refreshAll(): Promise<void> {
+  await Promise.all([siteQuery.refetch(), rankingQuery.refetch()])
+}
 </script>
 
 <template>
-  <div class="space-y-6">
-    <PageHeader title="站点用量" subtitle="全站的调用量与租户排名。">
+  <section class="space-y-6">
+    <PageHeader title="站点用量" subtitle="全站调用量、四本账汇总与租户排名。">
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
             {{ item.label }}
           </el-radio-button>
         </el-radio-group>
+        <el-button size="small" :loading="isRefreshing" @click="refreshAll">
+          刷新
+        </el-button>
       </template>
     </PageHeader>
 
-    <p v-if="loadError !== ''" class="card card-body text-sm text-red-700">{{ loadError }}</p>
+    <div v-if="loadError !== ''" class="callout callout--fail space-y-2" role="alert">
+      <p>站点用量读取失败：{{ loadError }}</p>
+      <el-button size="small" @click="refreshAll">重试</el-button>
+    </div>
 
     <template v-else>
+      <!-- KPI 卡片 + 加载骨架 -->
       <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div class="card card-body">
-          <p class="metric-label">站点调用</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatCount(totals?.requests) }}</p>
-          <p class="mt-1 text-xs text-muted">失败 {{ formatCount(totals?.failed) }} 次</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">成功率</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatRatio(totals?.successRate) }}</p>
-          <p v-if="(totals?.unknownCode ?? 0) > 0" class="mt-1 text-xs text-muted">
-            其中 {{ formatCount(totals?.unknownCode) }} 次未统计
-          </p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">P50 耗时</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p50Ms) }}</p>
-        </div>
-        <div class="card card-body">
-          <p class="metric-label">{{ p95Label(site?.p95Source ?? 'exact') }}</p>
-          <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p95Ms) }}</p>
-        </div>
+        <template v-if="siteQuery.isPending.value">
+          <div v-for="n in 4" :key="n" class="card card-body space-y-2.5">
+            <div class="h-3.5 w-20 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-7 w-28 animate-pulse rounded bg-surface-sunken" />
+            <div class="h-3 w-24 animate-pulse rounded bg-surface-sunken" />
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="card card-body">
+            <p class="metric-label">站点调用</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatCount(totals?.requests) }}</p>
+            <p class="mt-1 text-xs tabular-nums text-muted">
+              <span :class="(totals?.failed ?? 0) > 0 ? 'text-fail' : 'text-muted'">
+                失败 {{ formatCount(totals?.failed) }} 次
+              </span>
+            </p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">成功率</p>
+            <p
+              class="metric-value mt-1 text-[26px]"
+              :class="successRateClass(totals?.successRate)"
+            >
+              {{ formatRatio(totals?.successRate) }}
+            </p>
+            <p v-if="(totals?.unknownCode ?? 0) > 0" class="mt-1 text-xs tabular-nums text-muted">
+              其中 {{ formatCount(totals?.unknownCode) }} 次未统计
+            </p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">P50 耗时</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p50Ms) }}</p>
+          </div>
+
+          <div class="card card-body">
+            <p class="metric-label">{{ p95Label(site?.p95Source ?? 'exact') }}</p>
+            <p class="metric-value mt-1 text-[26px]">{{ formatMs(totals?.p95Ms) }}</p>
+          </div>
+        </template>
       </div>
 
-      <section v-if="(site?.alerts.length ?? 0) > 0" class="card card-body space-y-2">
+      <!-- 需要看一眼（语义 callout 列表） -->
+      <section v-if="(site?.alerts.length ?? 0) > 0" class="card card-body space-y-2.5">
         <h2 class="section-title">需要看一眼</h2>
-        <el-alert
-          v-for="alert in site?.alerts ?? []"
-          :key="alert.kind + alert.message"
-          :type="alertType(alert.level)"
-          :title="alert.message"
-          :closable="false"
-          show-icon
-        />
+        <div class="space-y-2">
+          <div
+            v-for="alert in site?.alerts ?? []"
+            :key="alert.kind + alert.message"
+            class="callout"
+            :class="alertCalloutClass(alert.level)"
+          >
+            {{ alert.message }}
+          </div>
+        </div>
       </section>
 
-      <section class="card card-body">
-        <div class="flex items-baseline justify-between gap-2">
-          <h2 class="section-title">全站趋势</h2>
-          <span class="text-xs text-muted">{{ sourceLabel(site?.source ?? 'events') }} · 最后一桶未走完</span>
+      <!-- 全站趋势 + 四本账色点汇总条 -->
+      <section class="card card-body space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-baseline gap-2.5">
+            <h2 class="section-title">全站趋势</h2>
+            <span class="text-xs text-muted">
+              {{ sourceLabel(site?.source ?? 'events') }}<template v-if="site?.partialLastBucket">
+                · 最后一桶未走完</template
+              >
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              v-for="item in ledgerItems"
+              :key="item.key"
+              class="inline-flex items-center gap-1.5 whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2.5 py-0.5 text-xs tabular-nums"
+            >
+              <span
+                class="h-2 w-2 shrink-0 rounded-full"
+                :style="{ backgroundColor: item.color }"
+                aria-hidden="true"
+              />
+              <span class="text-muted">{{ item.label }}</span>
+              <span class="font-medium text-ink">{{ item.value }}</span>
+            </span>
+          </div>
         </div>
-        <div v-if="(site?.buckets.length ?? 0) === 0" class="py-10 text-center text-sm text-muted">
+
+        <div
+          v-if="siteQuery.isPending.value"
+          class="h-[240px] animate-pulse rounded-control bg-surface-sunken"
+        />
+        <div
+          v-else-if="(site?.buckets.length ?? 0) === 0"
+          class="py-12 text-center text-sm text-muted"
+        >
           这个窗口内全站没有调用记录。
         </div>
         <UsageChart v-else :buckets="site?.buckets ?? []" kind="stacked" :height="240" />
       </section>
 
-      <section class="card">
-        <div class="card-body flex items-baseline justify-between gap-2">
+      <!-- 租户排名表 -->
+      <section class="card overflow-hidden">
+        <div class="card-body flex flex-wrap items-baseline justify-between gap-2 pb-3">
           <h2 class="section-title">租户排名</h2>
-          <span class="text-xs text-muted">点一行下钻</span>
+          <span class="text-xs text-muted">点击任意一行下钻查看租户明细</span>
         </div>
-        <el-table
-          :data="ranking"
-          size="small"
-          empty-text="这个窗口内没有租户调用过"
-          @row-click="(row: { tenantId: string }) => openTenant(row.tenantId)"
-        >
-          <el-table-column prop="tenantId" label="租户" min-width="160" />
-          <el-table-column label="调用" width="100" align="right">
-            <template #default="{ row }">{{ formatCount(row.requests) }}</template>
-          </el-table-column>
-          <el-table-column label="成功率" width="110" align="right">
-            <template #default="{ row }">{{ formatRatio(row.successRate) }}</template>
-          </el-table-column>
-          <el-table-column label="P95" width="110" align="right">
-            <template #default="{ row }">{{ formatMs(row.p95Ms) }}</template>
-          </el-table-column>
-        </el-table>
+
+        <div v-if="rankingQuery.isPending.value" class="space-y-2.5 px-5 pb-5">
+          <div
+            v-for="n in 4"
+            :key="n"
+            class="h-9 animate-pulse rounded bg-surface-sunken"
+          />
+        </div>
+
+        <div v-else class="px-5 pb-5">
+          <el-table
+            :data="ranking"
+            size="small"
+            row-class-name="cursor-pointer"
+            empty-text="这个窗口内没有租户调用过"
+            @row-click="(row: { tenantId: string }) => openTenant(row.tenantId)"
+          >
+            <el-table-column label="租户" min-width="220">
+              <template #default="{ row }">
+                <span class="block truncate font-mono text-xs font-medium text-ink" :title="row.tenantId">
+                  {{ row.tenantId }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="调用" width="110" align="right">
+              <template #default="{ row }">
+                <span class="tabular-nums text-ink">{{ formatCount(row.requests) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="成功率" width="110" align="right">
+              <template #default="{ row }">
+                <span class="tabular-nums" :class="successRateClass(row.successRate)">
+                  {{ formatRatio(row.successRate) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="P95" width="110" align="right">
+              <template #default="{ row }">
+                <span class="tabular-nums text-muted">{{ formatMs(row.p95Ms) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="" width="88" align="right">
+              <template #default="{ row }">
+                <RouterLink
+                  :to="`/admin/usage/${encodeURIComponent(row.tenantId)}`"
+                  class="whitespace-nowrap text-xs font-medium text-accent hover:underline"
+                  @click.stop
+                >
+                  详情 →
+                </RouterLink>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
       </section>
     </template>
-  </div>
+  </section>
 </template>

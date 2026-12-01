@@ -368,9 +368,9 @@ const dialogMessage = computed(() => {
     // 重建 = 按当前设置重切整个库：全库重嵌入 + 重写 ES，代价是服务器时间与钱。这句必须说清，
     // 否则「一次误点」在用户心里只是一次刷新。
     return (
-      `按**当前切块设置**重切《${action.kb.name}》里的 ${count} 篇文档？` +
+      `按当前切块设置重切《${action.kb.name}》里的 ${count} 篇文档？` +
       '这会把这批文档逐篇重新排队重切（全库重嵌入，需要一段时间）；' +
-      '新产物逐篇建好后自动生效，重建期间检索仍用上一代产物，不受影响。'
+      '新产物逐篇建好后自动启用，重建期间检索仍用上一代产物，不受影响。'
     )
   }
   if (action.kind === 'deleteDoc') {
@@ -484,24 +484,10 @@ const reindexMutation = useMutation({
 })
 
 /**
- * 重建这个库（第 17 步·最后一批）：**按当前切块设置**把全库文档逐篇重新排队重切。
+ * 重建这个库（第 17 步·最后一批）：按当前切块设置把全库文档逐篇重新排队重切。
  *
- * ## 入口语义变了，按钮还是同一个
- *
- * 构建层退场前，这条接口会产出一个库级新版本并整版激活；现在它只做「按篇投递」——
- * 每篇文档各自推进自己的索引代（`documents.current_index_generation`），建好一篇生效一篇。
- * 所以这个按钮的语义从「重切整个库、等整版切换」变成「重切整个库、逐篇生效」，
- * 但对用户来说是同一个动作：让**当前切块设置**真正用到每一篇上。
- *
- * ## 为什么不能只让用户逐篇点「重建」
- *
- * 一个几百篇的库就是几百次点击。全库入口必须存在；逐篇入口（详情表的「重建」）服务的是
- * 「就这一篇有问题」的场景。
- *
- * ## 为什么只转被点的那个库
- *
- * 一次重建要跑完整个库（几十篇就是几十次嵌入）。`rebuildingKbId` 只让被点那张卡片的按钮
- * 转圈；用一个全页布尔量会让**所有**库的按钮一起转，用户会以为点了全部。
+ * 构建层退场后，接口按篇投递重切，每篇文档各自推进自己的索引代，建好一篇生效一篇，
+ * 让当前切块设置真正用到每一篇上。
  */
 const rebuildingKbId = ref<string | null>(null)
 
@@ -586,7 +572,7 @@ function goRetrieve(kbId: string): void {
       -->
       <div
         v-if="listMode === 'live'"
-        class="mb-4 flex items-center gap-2 rounded-control border border-[#f0dfae] bg-[#fff8e6] px-3 py-2 text-xs text-[#7a5b00]"
+        class="callout callout--warn mb-4 flex items-center gap-2 text-xs"
       >
         <el-icon class="is-loading"><Loading /></el-icon>
         <span v-if="listReason === 'running'">有文档在排队或索引中，正在自动刷新</span>
@@ -598,7 +584,8 @@ function goRetrieve(kbId: string): void {
       <!-- 读取失败不假装空列表：空列表会让人以为库被删了。 -->
       <div
         v-else-if="listError !== null"
-        class="rounded-control border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        role="alert"
+        class="callout callout--fail"
       >
         <p class="m-0">{{ errorText(listError) }}</p>
         <el-button class="mt-2" size="small" @click="refetchList()">重试</el-button>
@@ -606,6 +593,7 @@ function goRetrieve(kbId: string): void {
 
       <div v-else-if="kbs.length === 0" class="py-12 text-center">
         <p class="text-base font-semibold text-ink">还没有知识库</p>
+        <p class="mt-1 text-xs text-muted">创建知识库后即可上传语料并调试检索。</p>
         <el-button type="primary" class="!mt-5" @click="createOpen = true">新建知识库</el-button>
       </div>
 
@@ -615,19 +603,19 @@ function goRetrieve(kbId: string): void {
 
       <!--
         库列表用卡片而不是表格：知识库是「一个个实体」（各自的格式、窗口、文档量），
-        表格把它们压成一行行数字，个数少时整页空得慌。卡片还给「进详情」一个大的点击面。
+        卡片给「进详情」一个大的点击面。
       -->
       <div v-else class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
         <!--
-          外层用 div 而不是 button：卡片里还有「上传 / 检索 / 删除」三个按钮，button 套 button
-          是非法结构（浏览器会重排 DOM，点击行为变得难预测）。用 role+tabindex 保留键盘可达。
+          外层用 div 而不是 button：卡片里还有操作按钮，button 套 button 是非法结构。
+          用 role+tabindex 保留键盘可达。
         -->
         <div
           v-for="row in filteredKbs"
           :key="row.kb_id"
           role="button"
           tabindex="0"
-          class="group flex cursor-pointer flex-col gap-3 rounded-control border border-line bg-surface p-4 text-left transition-colors hover:border-line-strong hover:bg-surface-muted/60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-line-strong"
+          class="pressable-card group flex cursor-pointer flex-col gap-3 rounded-card border border-line bg-surface p-4 text-left hover:bg-surface-muted/50"
           @click="openDetail(row)"
           @keydown.enter="openDetail(row)"
           @keydown.space.prevent="openDetail(row)"
@@ -642,110 +630,73 @@ function goRetrieve(kbId: string): void {
             <span class="chip shrink-0">{{ SPLIT_LABELS[row.split_strategy] ?? row.split_strategy }}</span>
           </div>
 
-          <div class="flex items-end gap-5">
+          <div class="flex items-end gap-6">
             <div>
               <p class="metric-value">{{ row.document_count }}</p>
               <p class="metric-label">篇文档</p>
             </div>
             <div>
-              <!--
-                切片数是「当前代 × 当前稿」的合计（与检索口径一致）：没有生效版本这个概念之后，
-                0 就是真的 0 片——「这个库里现在检索得到的东西是 0 片」，不再是「还没建」的委婉说法。
-              -->
               <p class="metric-value">{{ row.chunk_count }}</p>
-              <p class="metric-label">个分块</p>
+              <p class="metric-label">分块数</p>
             </div>
-            <div>
-              <p class="metric-value">{{ row.chunk_size }}</p>
-              <p class="metric-label">token 窗口</p>
-            </div>
-            <div>
-              <p class="metric-value">{{ row.section_part_max_chars }}</p>
-              <p class="metric-label">节段上限</p>
+            <div class="ml-auto flex flex-wrap justify-end gap-1.5 pb-0.5">
+              <span class="chip text-[11px] tabular-nums">窗口 {{ row.chunk_size }}</span>
+              <span class="chip text-[11px] tabular-nums">节段 {{ row.section_part_max_chars }}</span>
             </div>
           </div>
 
-          <!--
-            容量条（第 17 步 #221 / 用户故事 #13）：用户在**上传之前**就该知道还剩多少空间。
-
-            `used` 是已落库的 token 合计——与容量硬拦同一个数。刻意不做「再加一篇会不会超」的
-            预测：那需要知道下一篇多大，而那是上传之后才有的事。这里只回答「现在装了多少」。
-
-            快满（≥90%）换成警示色、满了写「已满，需先删文档」：都是同一句话的两种语气，
-            而「已满」时的处置（删文档）与「额度用尽」时的处置（等明天）是两句话——混在一起
-            会让用户白删。
-          -->
           <div
             v-if="row.token_usage"
-            class="mt-2 flex items-center gap-2 text-xs"
-            :class="usagePercent(row) >= 100 ? 'text-amber-700' : 'text-slate-500'"
+            class="flex items-center gap-2 text-xs"
+            :class="usagePercent(row) >= 100 ? 'text-fail' : usagePercent(row) >= 90 ? 'text-indexing' : 'text-muted'"
           >
             <span class="shrink-0 tabular-nums">
               {{ formatTokens(row.token_usage.used) }} / {{ formatTokens(row.token_usage.limit) }}
               token
             </span>
-            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-100">
+            <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-surface-sunken">
               <div
-                class="h-full rounded-full"
-                :class="usagePercent(row) >= 100 ? 'bg-amber-500' : usagePercent(row) >= 90 ? 'bg-orange-400' : 'bg-sky-500'"
+                class="h-full rounded-full transition-[width] duration-200"
+                :class="usagePercent(row) >= 100 ? 'bg-fail' : usagePercent(row) >= 90 ? 'bg-indexing' : 'bg-accent'"
                 :style="{ width: `${Math.min(usagePercent(row), 100)}%` }"
               ></div>
             </div>
             <span v-if="usagePercent(row) >= 100" class="shrink-0 font-medium">已满，需先删文档</span>
-            <span v-else class="shrink-0">余 {{ formatTokens(row.token_usage.limit - row.token_usage.used) }}</span>
+            <span v-else class="shrink-0 tabular-nums">余 {{ formatTokens(row.token_usage.limit - row.token_usage.used) }}</span>
           </div>
 
           <!--
-            两条按篇可数的提示，**各自都是独立的 `v-if`**（不组成 v-if / v-else-if 链）：
-            链式条件里插一条会把后面那条挂到新条件上，「没有待更新篇」时失败提示就整条消失
-            ——而那正是最该被看见的一个。
+            两条按篇可数的提示，各自都是独立的 v-if（不组成 v-if / v-else-if 链）：
+            有失败就要能一眼看到，不能被其他提示顶掉。
           -->
-
-          <!-- 四态里最该被看见的那一个：有失败就要能一眼看到，而不是点进详情去数。 -->
           <p
             v-if="row.status_counts.failed > 0"
-            class="mt-1 text-xs text-red-600"
+            class="rounded-small border border-fail-border bg-fail-bg px-2.5 py-1.5 text-xs font-medium text-fail"
           >
-            {{ row.status_counts.failed }} 篇索引失败（点开详情看原因）
+            {{ row.status_counts.failed }} 篇索引失败（点开卡片看原因）
           </p>
 
-          <!-- 「N 篇待更新」（现场九·第三步）：按篇比设置指纹。这是构建层退场后**唯一**一句
-               库级「该重建了」的提示（库级需重建靠生效版本参数，随版本一起没了），也是这次
-               改造的对外读数。文案写「设置与产物不一致」而不是「设置改过」：判据里也包含
-               从没记过指纹的存量篇，那批不是「改过」。 -->
           <p
             v-if="row.stale_documents > 0"
-            class="mt-1 text-xs text-amber-700"
+            class="rounded-small border border-indexing-border bg-indexing-bg px-2.5 py-1.5 text-xs font-medium text-indexing"
             data-testid="kb-stale-documents"
           >
             {{ row.stale_documents }} 篇的设置与产物不一致，重建后生效
           </p>
 
-          <!-- 按钮要阻止冒泡，否则会顺带触发整卡的「详情」 -->
-          <div class="mt-1 flex flex-wrap items-center gap-1 border-t border-line pt-2.5" @click.stop>
+          <!-- 按钮阻止冒泡，否则顺带触发整卡打开抽屉 -->
+          <div class="mt-auto flex flex-wrap items-center gap-1 border-t border-line pt-2.5" @click.stop>
             <el-button link type="primary" size="small" @click="openUpload(row.kb_id)">上传</el-button>
             <el-button link type="primary" size="small" @click="goRetrieve(row.kb_id)">检索</el-button>
             <el-button link type="primary" size="small" @click="openSettings(row)">设置</el-button>
-            <!--
-              重建（第 17 步·最后一批）：按**当前**切块设置把全库文档逐篇重新排队重切。
-
-              它同时是「N 篇待更新」那条提示的配套动作——只有按当前设置重切一遍，那批篇的产物
-              才会与设置一致；逐篇点「重建」也能做到，但几百篇的库就是几百次点击。
-
-              空库时禁掉按钮是有意义的（后端会拒「没有可投递的文档」），正被点的那一次也不允许
-              再点（同一张卡片连点两次会发两次全库投递）。
-            -->
             <el-button
               link
               type="primary"
               size="small"
               :disabled="rebuildingKbId !== null || row.document_count === 0"
               :loading="rebuildingKbId === row.kb_id"
-              @click="askRebuild(row)"
-            >
-              重建
-            </el-button>
-            <el-button link type="danger" size="small" @click="askDeleteKb(row)">删除</el-button>
+              @click="askRebuild(row)">重建</el-button>
+            <el-button class="!ml-auto" link type="danger" size="small" @click="askDeleteKb(row)">删除</el-button>
           </div>
         </div>
       </div>
@@ -755,13 +706,11 @@ function goRetrieve(kbId: string): void {
     <el-card v-if="showResults" shadow="never">
       <template #header>
         <div class="flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <h2 class="section-title">本次上传</h2>
-          </div>
-          <div class="shrink-0 text-sm text-slate-600">
-            <span>成功 {{ succeededCount }}</span>
-            <span class="mx-2 text-slate-300">/</span>
-            <span>失败 {{ failedCount }}</span>
+          <h2 class="section-title">本次上传</h2>
+          <div class="shrink-0 text-sm tabular-nums text-muted">
+            <span class="text-ok">成功 {{ succeededCount }}</span>
+            <span class="mx-2 text-line-strong">/</span>
+            <span :class="failedCount > 0 ? 'text-fail font-medium' : ''">失败 {{ failedCount }}</span>
           </div>
         </div>
       </template>
@@ -769,65 +718,61 @@ function goRetrieve(kbId: string): void {
         <li v-for="row in results" :key="row.key" class="py-2.5">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span class="break-all text-sm font-medium text-ink">{{ row.fileName }}</span>
-            <span class="text-sm text-slate-600">{{ STATUS_TEXT[row.status] }}</span>
+            <span class="chip text-xs">{{ STATUS_TEXT[row.status] }}</span>
           </div>
-          <div class="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted">
-            <span class="break-all">document_id：{{ row.documentId ?? '—' }}</span>
-            <span>chunk_count：{{ row.chunkCount === null ? '—' : row.chunkCount }}</span>
+          <div class="mt-1 flex flex-wrap gap-x-6 gap-y-1 text-xs text-muted tabular-nums">
+            <span class="break-all">文档 ID：<code class="mono-tag">{{ row.documentId ?? '—' }}</code></span>
+            <span>分块数：{{ row.chunkCount === null ? '—' : row.chunkCount }}</span>
           </div>
-          <p v-if="row.errorMessage !== null" class="mt-1 break-words text-xs text-danger">
+          <p v-if="row.errorMessage !== null" class="mt-1 break-words text-xs text-fail">
             {{ rowErrorText(row) }}
           </p>
         </li>
       </ul>
     </el-card>
 
-    <!-- ───────── 详情：库内文档的增删查改（自己的查询、自己的节奏）───────── -->
-    <el-dialog
+    <!-- ───────── 详情：右侧抽屉工作区（自己的查询、自己的节奏）───────── -->
+    <el-drawer
       v-model="detailOpen"
       append-to-body
-      width="880px"
-      :close-on-click-modal="false"
+      size="min(960px, 92vw)"
       @closed="closeDetail"
     >
       <template #header>
-        <div class="flex flex-wrap items-start justify-between gap-3 pr-6">
+        <div class="flex flex-wrap items-start justify-between gap-3 pr-4">
           <div class="min-w-0">
-            <h2 class="text-[17px] font-semibold tracking-tight text-ink">
-              {{ detailKb?.name ?? '知识库详情' }}
-            </h2>
-            <p v-if="detailKb !== null" class="mt-0.5 text-xs text-muted">
-              {{ SPLIT_LABELS[detailKb.split_strategy] ?? detailKb.split_strategy }} ·
-              {{ detailKb.document_count }} 篇 / {{ detailKb.chunk_count }} 块
-              · 窗口 {{ detailKb.chunk_size }} token
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-[17px] font-semibold tracking-tight text-ink">
+                {{ detailKb?.name ?? '知识库详情' }}
+              </h2>
+              <span v-if="detailKb !== null" class="chip">
+                {{ SPLIT_LABELS[detailKb.split_strategy] ?? detailKb.split_strategy }}
+              </span>
+            </div>
+            <p v-if="detailKb !== null" class="mt-1 text-xs text-muted tabular-nums">
+              {{ detailKb.document_count }} 篇文档 · {{ detailKb.chunk_count }} 个分块
+              · 窗口 {{ detailKb.chunk_size }} token · 节段上限 {{ detailKb.section_part_max_chars }} 字
             </p>
-            <!--
-              弹窗里也必须有一句「数据更新于几点」：这个弹窗以前完全没有自己的请求，
-              读到的是列表页上一次轮询的快照，而列表页在「全终态」时会静默停掉轮询——
-              于是「已经刷新完了」与「停在十分钟前」在这屏长得一模一样，唯一出路是 F5。
-            -->
             <LiveStatus
-              class="mt-1"
+              class="mt-1.5"
               :updated-at="detailUpdatedAt"
               :mode="detailMode"
               :refreshing="detailFetching"
               @refresh="detailQuery.refetch()"
             />
           </div>
-          <el-button
-            v-if="detailKb !== null"
-            type="primary"
-            size="small"
-            @click="openUpload(detailKb.kb_id)"
-          >
-            上传文档
-          </el-button>
+          <div v-if="detailKb !== null" class="flex shrink-0 flex-wrap items-center gap-2">
+            <el-button size="small" @click="openSettings(detailKb)">切块设置</el-button>
+            <el-button type="primary" size="small" @click="openUpload(detailKb.kb_id)">
+              上传文档
+            </el-button>
+          </div>
         </div>
       </template>
 
-      <div class="space-y-3">
+      <div class="space-y-4">
         <div class="flex flex-wrap items-center gap-2">
-          <!-- 关键字交给**服务端**（库可能几千篇，前端只拿一页）：输入有 300ms 防抖。 -->
+          <!-- 关键字交给服务端（库可能几千篇，前端只拿一页）：输入有 300ms 防抖。 -->
           <el-input
             v-model="docKeyword"
             class="min-w-[200px] flex-1"
@@ -840,7 +785,7 @@ function goRetrieve(kbId: string): void {
           </el-input>
           <el-select
             v-model="detailStatus"
-            class="w-32"
+            class="w-36"
             placeholder="全部状态"
             clearable
           >
@@ -851,22 +796,22 @@ function goRetrieve(kbId: string): void {
           </el-select>
         </div>
 
-        <p v-if="detailError !== null" class="py-4 text-center text-sm text-red-600">
+        <div v-if="detailError !== null" role="alert" class="callout callout--fail">
           {{ errorText(detailError) }}
-        </p>
+        </div>
 
-        <p v-else-if="detailPending" class="py-6 text-center text-sm text-slate-500">
+        <p v-else-if="detailPending" class="py-8 text-center text-sm text-muted">
           正在读取文档…
         </p>
 
         <p
           v-else-if="detailKb !== null && detailKb.document_count === 0"
-          class="rounded-control border border-line px-3 py-6 text-center text-sm text-slate-500"
+          class="rounded-control border border-line bg-surface-muted px-3 py-8 text-center text-sm text-muted"
         >
-          这个库还没有文档。
+          这个库还没有文档，点击右上角「上传文档」开始入库。
         </p>
 
-        <p v-else-if="detailDocuments.length === 0" class="py-4 text-center text-sm text-slate-500">
+        <p v-else-if="detailDocuments.length === 0" class="py-6 text-center text-sm text-muted">
           没有匹配的文档。
         </p>
 
@@ -874,7 +819,7 @@ function goRetrieve(kbId: string): void {
           <el-table :data="detailDocuments" row-key="document_id" class="w-full">
             <el-table-column label="文档" min-width="220">
               <template #default="{ row }">
-                <span class="break-all text-sm text-ink">{{ row.title }}</span>
+                <span class="break-all text-sm font-medium text-ink">{{ row.title }}</span>
                 <p class="mt-0.5 text-xs text-muted">{{ row.source_type }}</p>
               </template>
             </el-table-column>
@@ -885,28 +830,22 @@ function goRetrieve(kbId: string): void {
               </template>
             </el-table-column>
 
-            <el-table-column label="分块数" width="90">
+            <el-table-column label="分块数" width="96" align="right" class-name="num-end">
               <template #default="{ row }">
-                <span class="text-sm text-slate-700">{{ row.chunk_count }} 块</span>
+                <span class="text-sm tabular-nums text-ink">{{ row.chunk_count }} 块</span>
               </template>
             </el-table-column>
 
-            <el-table-column label="操作" width="250">
+            <el-table-column label="操作" width="240" align="right">
               <template #default="{ row }">
-                <div class="flex flex-wrap items-center gap-1">
-                  <!-- 查看原文对排队中 / 索引中也可用：读不改状态。失败文档的原文恰恰是判断
-                       「为什么解析出错」的唯一依据，所以它不跟写操作一起被藏起来。 -->
+                <div class="inline-flex flex-wrap items-center justify-end gap-1">
                   <el-button link type="primary" size="small" @click="openContent(row)">
                     查看原文
                   </el-button>
-                  <!-- 版本列表同样只读：任何时候都能看「这篇文档改过几稿」。 -->
                   <el-button link type="primary" size="small" @click="openVersions(row)">
                     版本
                   </el-button>
-                  <!-- 索引中（3）没有任何写操作：此刻重建 / 删除都会回 20025（有人在写这篇的切片）。
-                       排队中（4）**可以删、可以重交**：那是撤回排队与替换排队（ADR-0034 决策一），
-                       按钮照给；失败与成功也在这一档。 -->
-                  <span v-if="isDocumentBusy(row.status)" class="text-xs text-slate-400">索引中</span>
+                  <span v-if="isDocumentBusy(row.status)" class="px-1.5 text-xs text-indexing">索引中</span>
                   <template v-else-if="row.status === 1 || row.status === 2 || row.status === 4">
                     <el-button link type="primary" size="small" @click="askReindex(row)">
                       重建
@@ -915,14 +854,12 @@ function goRetrieve(kbId: string): void {
                       删除
                     </el-button>
                   </template>
-                  <!-- 未知状态不提供任何写操作：后端将来新增状态时，宁可少一个入口也别乱删。 -->
-                  <span v-else class="text-xs text-slate-400">—</span>
+                  <span v-else class="px-1.5 text-xs text-faint">—</span>
                 </div>
               </template>
             </el-table-column>
           </el-table>
 
-          <!-- 分页：库可能几千篇，一次全取会把这个弹窗做成几 MB 的表格。 -->
           <el-pagination
             class="justify-end"
             layout="total, sizes, prev, pager, next"
@@ -937,9 +874,11 @@ function goRetrieve(kbId: string): void {
       </div>
 
       <template #footer>
-        <el-button @click="detailOpen = false">关闭</el-button>
+        <div class="flex justify-end">
+          <el-button @click="detailOpen = false">关闭</el-button>
+        </div>
       </template>
-    </el-dialog>
+    </el-drawer>
 
     <!-- ───────── 原文：只读，独立弹窗叠在详情之上 ───────── -->
     <el-dialog
@@ -953,7 +892,7 @@ function goRetrieve(kbId: string): void {
           <h2 class="text-[17px] font-semibold tracking-tight text-ink">
             {{ contentData?.title ?? '原文' }}
           </h2>
-          <p v-if="contentData !== null" class="mt-0.5 text-xs text-muted">
+          <p v-if="contentData !== null" class="mt-0.5 text-xs text-muted tabular-nums">
             {{ contentData.source_type }}
             <span v-if="contentData.source_filename"> · {{ contentData.source_filename }}</span>
             · 共 {{ contentData.length }} 字符
@@ -962,42 +901,35 @@ function goRetrieve(kbId: string): void {
       </template>
 
       <div class="space-y-3">
-        <p v-if="contentLoading" class="py-8 text-center text-sm text-slate-500">正在读取原文…</p>
+        <p v-if="contentLoading" class="py-8 text-center text-sm text-muted">正在读取原文…</p>
 
-        <!-- 读不出来也要说清是哪一步：20016 已删除 / 20023 没有解析器 / 20024 解析失败 -->
-        <div
-          v-else-if="contentError !== ''"
-          class="rounded-control border border-red-200 bg-red-50 px-3 py-3 text-sm text-red-700"
-        >
+        <div v-else-if="contentError !== ''" role="alert" class="callout callout--fail">
           <p class="m-0">{{ contentError }}</p>
         </div>
 
         <template v-else-if="contentData !== null">
-          <div
-            v-if="contentData.truncated"
-            class="rounded-control border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-          >
+          <div v-if="contentData.truncated" class="callout callout--warn text-xs">
             原文共 {{ contentData.length }} 字符，这里只显示前 {{ contentData.content.length }} 字符。
           </div>
 
           <div
             v-if="contentData.content.trim() === ''"
-            class="rounded-control border border-line px-3 py-6 text-center text-sm text-slate-500"
+            class="rounded-control border border-line bg-surface-muted px-3 py-6 text-center text-sm text-muted"
           >
             这份文档解析后没有可显示的正文。
           </div>
 
-          <!-- 用 pre 而不是渲染 Markdown：这段文字的价值是「原样」，渲染会引入第二套
-               解释（标题层级、表格），与切块实际吃到的文本反而不一致。 -->
           <pre
             v-else
-            class="max-h-[58vh] overflow-auto whitespace-pre-wrap break-words rounded-control border border-line bg-surface-muted p-4 font-mono text-[12.5px] leading-relaxed text-slate-700"
+            class="max-h-[58vh] overflow-auto whitespace-pre-wrap break-words rounded-control border border-line bg-surface-sunken p-4 font-mono text-[12.5px] leading-relaxed text-ink"
           >{{ contentData.content }}</pre>
         </template>
       </div>
 
       <template #footer>
-        <el-button @click="contentOpen = false">关闭</el-button>
+        <div class="flex justify-end">
+          <el-button @click="contentOpen = false">关闭</el-button>
+        </div>
       </template>
     </el-dialog>
 
@@ -1007,12 +939,12 @@ function goRetrieve(kbId: string): void {
       @continue-upload="continueUploadTo"
     />
 
-    <!-- 版本时间轴：列表只读，回滚要过「会影响所有调用方」的确认（票 #177）。 -->
+    <!-- 版本时间轴：列表只读，索引中禁用回滚（传入 busy 布尔）。 -->
     <DocumentVersionsDialog
       v-model="versionsOpen"
       :document-id="versionsDocId"
       :document-title="versionsDocTitle"
-      :document-status="versionsDocumentStatus"
+      :busy="versionsDocumentStatus !== null && isDocumentBusy(versionsDocumentStatus)"
       @rolled-back="afterRolledBack"
     />
 
@@ -1023,7 +955,11 @@ function goRetrieve(kbId: string): void {
       @upload="handleUpload"
     />
 
-    <KbSettingsDialog :kb-id="settingsKbId" @updated="afterWrite" />
+    <KbSettingsDialog
+      :kb-id="settingsKbId"
+      @updated="afterWrite"
+      @closed="settingsKbId = null"
+    />
 
     <ConfirmDialog
       v-model="confirmOpen"

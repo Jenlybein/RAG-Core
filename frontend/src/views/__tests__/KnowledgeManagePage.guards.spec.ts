@@ -268,3 +268,18 @@ describe('卡片上的「N 篇待更新」（第 17 步现场九·第三步）',
     expect(PAGE.slice(stale, stale + 300)).not.toContain('设置改过')
   })
 })
+
+describe('PR-B 回归守卫：版本弹窗 busy 传参、切块设置重开与文案清洁', () => {
+  it('DocumentVersionsDialog 传入 :busy= 而不是过时的 :document-status=，且页面与设置弹窗无字面 **', () => {
+    const start = PAGE.indexOf('<DocumentVersionsDialog')
+    expect(start).toBeGreaterThan(0)
+    const block = PAGE.slice(start, PAGE.indexOf('/>', start) + 2)
+    expect(block).toContain(':busy="')
+    expect(block).toContain('isDocumentBusy(versionsDocumentStatus)')
+    expect(block).not.toContain(':document-status=')
+
+    expect(PAGE).toContain('@closed="settingsKbId = null"')
+    expect(PAGE).not.toContain('**当前切块设置**')
+    expect(SETTINGS_DIALOG).not.toContain('**上限**')
+  })
+})

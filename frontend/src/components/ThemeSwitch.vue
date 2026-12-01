@@ -1,16 +1,11 @@
 <script setup lang="ts">
 /**
- * 主题三态开关：跟随 / 浅 / 深。
- *
- * 为什么是三个而不是一个「深色开关」：单开关表达不了「跟随系统」——用户在深色系统下
- * 想切浅色时，开关的「关」仍然是跟随（深色），点了没反应，看起来像坏了。
- *
- * 用 button 而不是 radio：这里已经有 JS，`aria-pressed` 比「视觉隐藏的 radio + label」
- * 更直接，键盘行为也由浏览器原生给。
+ * 主题三态开关：跟随系统 / 浅色 / 深色。
+ * 补齐 1.8px 统一描边与跨标签 storage 同步。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 
-import { readMode, setMode, type ThemeMode } from '../lib/theme'
+import { readMode, setMode, THEME_STORAGE_KEY, type ThemeMode } from '../lib/theme'
 
 const mode = ref<ThemeMode>(readMode())
 
@@ -30,6 +25,15 @@ function pick(next: ThemeMode): void {
   setMode(next)
 }
 
+function onStorage(event: StorageEvent): void {
+  if (event.key === THEME_STORAGE_KEY) {
+    mode.value = readMode()
+  }
+}
+
+onMounted(() => window.addEventListener('storage', onStorage))
+onBeforeUnmount(() => window.removeEventListener('storage', onStorage))
+
 const current = computed(() => options.find((option) => option.value === mode.value) ?? options[0])
 </script>
 
@@ -45,12 +49,12 @@ const current = computed(() => options.find((option) => option.value === mode.va
       :title="option.label"
       @click="pick(option.value)"
     >
-      <!-- 跟随：一个被对半填色的圆；浅：太阳；深：月亮。都用 1.8px 描边，同粗细。 -->
       <svg
         v-if="option.value === 'auto'"
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
+        stroke-width="1.8"
         aria-hidden="true"
       >
         <circle cx="12" cy="12" r="8" />
@@ -61,6 +65,7 @@ const current = computed(() => options.find((option) => option.value === mode.va
         viewBox="0 0 24 24"
         fill="none"
         stroke="currentColor"
+        stroke-width="1.8"
         stroke-linecap="round"
         aria-hidden="true"
       >
@@ -69,7 +74,16 @@ const current = computed(() => options.find((option) => option.value === mode.va
           d="M12 3v2.2M12 18.8V21M3 12h2.2M18.8 12H21M5.6 5.6l1.6 1.6M16.8 16.8l1.6 1.6M18.4 5.6l-1.6 1.6M7.2 16.8l-1.6 1.6"
         />
       </svg>
-      <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+      <svg
+        v-else
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.8"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
         <path d="M20 14.2A8.4 8.4 0 1 1 9.8 3.8 6.8 6.8 0 0 0 20 14.2z" />
       </svg>
     </button>

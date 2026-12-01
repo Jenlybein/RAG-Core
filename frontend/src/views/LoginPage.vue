@@ -1,45 +1,61 @@
 <script setup lang="ts">
 /**
- * 登录页：账号 + 口令换服务端会话（HttpOnly cookie，Path=/console）。
- *
- * 前端不存任何登录凭证、也不把角色记进 localStorage：刷新后的登录态只来自 cookie，
- * 每次进页面都由 `GET /console/me` 现问一次（这就是验收里「刷新后仍在」的实现方式）。
+ * 登录页：账号 + 口令换服务端 HttpOnly 会话。
+ * 登录成功后将 `/console/me` 写入共享 `queryClient` 缓存，避免跳转后壳层与守卫再发 2 次冗余请求。
  */
+import { useQueryClient } from '@tanstack/vue-query'
 import { computed, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
+import ThemeSwitch from '../components/ThemeSwitch.vue'
 import { ApiError } from '../lib/envelope'
-import { fetchMe, submitLogin } from '../services/console'
+import { CONSOLE_ME_QUERY_KEY, fetchMe, submitLogin } from '../services/console'
+import { homePathFor } from '../utils/access'
 
 const route = useRoute()
 const router = useRouter()
+const queryClient = useQueryClient()
 
 const username = ref('')
 const password = ref('')
 const busy = ref(false)
+const checking = ref(false)
 const errorText = ref('')
 
-/** 守卫在「拿不到业务码」时会把离线标记放进 query：掉线不是账号问题，必须分开提示。 */
 const backendOffline = computed(() => route.query.offline === '1')
 
-/**
- * 登录失败是「同码不同因」的典型：20010 在这里是账号/口令不对，在守卫那里才是会话过期；
- * 20005 是秒级限流，等一会儿就能成功。把码翻成这两句，避免用户去查根本不存在的登录态问题。
- */
 function failureText(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === 20010) return '账号或口令不对'
-    if (error.code === 20005) return '尝试过于频繁，稍后再试'
-    // 其它码（例如 20002）保留后端/统一文案原文，别让人只看到「登录失败」四个字。
+    if (error.code === 20005) return '尝试过于频繁，请稍后再试'
     return error.message
   }
   return error instanceof Error ? error.message : String(error)
 }
 
+async function retryConnectivity(): Promise<void> {
+  checking.value = true
+  errorText.value = ''
+  try {
+    const me = await fetchMe()
+    queryClient.setQueryData(CONSOLE_ME_QUERY_KEY, me)
+    await router.replace(homePathFor(me.account.role))
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 20010) {
+      // 后端已恢复连通，只是未登录：清掉 offline 标记
+      await router.replace({ path: '/login', query: {} })
+    } else {
+      errorText.value = `后端仍无法连接：${failureText(error)}`
+    }
+  } finally {
+    checking.value = false
+  }
+}
+
 async function submit(): Promise<void> {
   errorText.value = ''
   if (username.value.trim() === '' || password.value === '') {
-    errorText.value = '账号和口令都要填'
+    errorText.value = '请填写账号与口令'
     return
   }
 
@@ -53,10 +69,9 @@ async function submit(): Promise<void> {
   }
 
   try {
-    // 登录响应里其实也带了 MeData，但这里重查一次：确认 cookie 真的在浏览器里生效，
-    // 并让「按角色跳转」与守卫用同一个接口、同一份结论。
     const me = await fetchMe()
-    await router.replace(me.account.role === 'admin' ? '/admin/accounts' : '/knowledge-bases')
+    queryClient.setQueryData(CONSOLE_ME_QUERY_KEY, me)
+    await router.replace(homePathFor(me.account.role))
   } catch (error) {
     errorText.value = `登录已通过，但读取当前账号失败：${failureText(error)}`
   } finally {
@@ -66,71 +81,85 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <!--
-    登录页是一张「封面」：不套顶栏、垂直居中、四周留足空白。
-    它是整站第一印象，也是唯一一页可以不讲信息密度的地方——所以这里只给品牌标记、
-    大标题与表单本身，不写说明句：页面叫什么、要填什么，看布局就知道。
-  -->
-  <div class="mx-auto flex min-h-[70vh] w-full max-w-[380px] flex-col justify-center">
-    <div
-      v-if="backendOffline"
-      class="mb-4 rounded-control border border-danger/30 bg-danger/10 px-4 py-3 text-sm text-danger"
-    >
-      后端连不上
+  <div class="relative grid min-h-dvh place-items-center px-4 py-12">
+    <div class="fixed right-5 top-5 z-10">
+      <ThemeSwitch />
     </div>
 
-    <section class="card px-7 py-9">
-      <span
-        class="grid h-10 w-10 place-items-center rounded-[13px] bg-accent text-base font-semibold text-white shadow-[0_6px_16px_-6px_rgba(0,90,190,0.8)]"
-        aria-hidden="true"
-        >R</span
+    <div class="w-full max-w-[400px] space-y-4">
+      <div
+        v-if="backendOffline"
+        role="alert"
+        aria-live="assertive"
+        class="callout callout--fail flex items-center justify-between gap-3"
       >
-      <h1 class="mt-5 text-[28px] font-semibold leading-tight tracking-tightest text-ink">登录</h1>
+        <span>后端服务暂时无法连接，请确认 API 容器运行状态。</span>
+        <el-button size="small" :loading="checking" @click="retryConnectivity">重新检测</el-button>
+      </div>
 
-      <form class="mt-7 space-y-4" @submit.prevent="submit">
-        <label class="block">
-          <span class="field-label mb-1.5 block">账号</span>
-          <el-input
-            v-model="username"
+      <section class="card px-7 py-8 sm:px-8">
+        <div class="flex items-center gap-3">
+          <span
+            class="grid h-10 w-10 shrink-0 place-items-center rounded-[12px] bg-accent text-base font-semibold text-white shadow-sm"
+            aria-hidden="true"
+            >R</span
+          >
+          <div>
+            <p class="text-[15px] font-semibold tracking-tight text-ink">RAG-Core</p>
+            <p class="text-xs text-muted">检索与知识库控制台</p>
+          </div>
+        </div>
+
+        <h1 class="mt-6 text-[22px] font-semibold tracking-tight text-ink">登录工作台</h1>
+
+        <form class="mt-6 space-y-4" @submit.prevent="submit">
+          <label class="block">
+            <span class="field-label mb-1.5 block">账号</span>
+            <el-input
+              v-model="username"
+              size="large"
+              placeholder="请输入账号"
+              autocomplete="username"
+              autocapitalize="none"
+              autocorrect="off"
+              spellcheck="false"
+              :disabled="busy"
+            />
+          </label>
+
+          <label class="block">
+            <span class="field-label mb-1.5 block">口令</span>
+            <el-input
+              v-model="password"
+              size="large"
+              type="password"
+              show-password
+              placeholder="请输入口令"
+              autocomplete="current-password"
+              :disabled="busy"
+            />
+          </label>
+
+          <p
+            v-if="errorText !== ''"
+            role="alert"
+            aria-live="assertive"
+            class="callout callout--fail"
+          >
+            {{ errorText }}
+          </p>
+
+          <el-button
+            type="primary"
+            native-type="submit"
             size="large"
-            placeholder="username"
-            autocomplete="username"
-            autocapitalize="none"
-            autocorrect="off"
-            spellcheck="false"
-            :disabled="busy"
-          />
-        </label>
-        <label class="block">
-          <span class="field-label mb-1.5 block">口令</span>
-          <el-input
-            v-model="password"
-            size="large"
-            type="password"
-            show-password
-            placeholder="password"
-            autocomplete="current-password"
-            :disabled="busy"
-          />
-        </label>
-
-        <p
-          v-if="errorText !== ''"
-          class="rounded-control border border-danger/30 bg-danger/10 px-3 py-2 text-sm leading-relaxed text-danger"
-        >
-          {{ errorText }}
-        </p>
-
-        <el-button
-          type="primary"
-          native-type="submit"
-          size="large"
-          class="!mt-6 w-full"
-          :loading="busy"
-        >
-          登录
-        </el-button>
-      </form>
-    </section>
+            class="!mt-6 w-full"
+            :loading="busy"
+          >
+            登录
+          </el-button>
+        </form>
+      </section>
+    </div>
   </div>
 </template>

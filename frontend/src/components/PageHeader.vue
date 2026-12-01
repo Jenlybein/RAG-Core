@@ -1,25 +1,50 @@
 <script setup lang="ts">
 /**
- * 页面头：大字标题 + 一行说明，右侧可选放操作。
- *
- * 单独做成组件而不是每页写一遍 `<h1 class="...">`：标题的字号/字距/间距是这套观感
- * 最吃紧的一处，散在 10 个页面里必然有一页写成 20px、另一页写成 18px。
+ * 页面头：可选上级面包屑 + 24px 精密工程标题 + 一行说明 + 右侧操作槽。
  */
+export interface PageBreadcrumb {
+  label: string
+  to?: string
+}
+
 defineProps<{
   title: string
-  /** 一两句话说明这一页在干什么；不传则不留空白行。 */
   subtitle?: string
+  breadcrumbs?: readonly PageBreadcrumb[]
 }>()
 </script>
 
 <template>
-  <div class="flex flex-wrap items-end justify-between gap-4 pb-1">
-    <div>
-      <h1 class="page-title">{{ title }}</h1>
-      <p v-if="subtitle" class="page-subtitle">{{ subtitle }}</p>
-    </div>
-    <div v-if="$slots.actions" class="flex flex-wrap items-center gap-2">
-      <slot name="actions" />
+  <div class="space-y-2 pb-1">
+    <nav
+      v-if="breadcrumbs && breadcrumbs.length > 0"
+      aria-label="面包屑导航"
+      class="flex flex-wrap items-center gap-1.5 text-xs text-muted"
+    >
+      <template v-for="(crumb, index) in breadcrumbs" :key="`${crumb.label}-${index}`">
+        <span v-if="index > 0" class="text-faint" aria-hidden="true">/</span>
+        <RouterLink
+          v-if="crumb.to"
+          :to="crumb.to"
+          class="inline-flex items-center gap-1 transition-colors duration-150 hover:text-accent"
+        >
+          {{ crumb.label }}
+        </RouterLink>
+        <span v-else class="font-medium text-ink">{{ crumb.label }}</span>
+      </template>
+    </nav>
+
+    <div class="flex flex-wrap items-end justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h1 class="page-title">{{ title }}</h1>
+          <slot name="badge" />
+        </div>
+        <p v-if="subtitle" class="page-subtitle">{{ subtitle }}</p>
+      </div>
+      <div v-if="$slots.actions" class="flex shrink-0 flex-wrap items-center gap-2">
+        <slot name="actions" />
+      </div>
     </div>
   </div>
 </template>

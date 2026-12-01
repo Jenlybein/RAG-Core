@@ -52,6 +52,9 @@ describe('renderMarkdown：报告正文', () => {
     expect(inline).toContain('AUTH_ENABLED=true')
     expect(fence).toContain('<pre')
     expect(fence).toContain('uv run pytest')
+    // 禁止使用会在暗黑下反白成亮底的 bg-slate-900
+    expect(fence).not.toContain('bg-slate-900')
+    expect(fence).toContain('bg-surface-sunken')
     // 代码块里的尖括号同样要转义。
     expect(fence).toContain('&lt;x&gt;')
   })

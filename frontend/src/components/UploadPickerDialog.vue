@@ -1,12 +1,6 @@
 <script setup lang="ts">
 /**
- * 「上传文档」弹窗：**只负责选**（选库 + 选文件），上传交给调用方。
- *
- * 为什么拆成这样：上传进度与逐行回执属于页面（那是结果，不该被一个关掉的弹窗带走），
- * 而「选哪些文件」是弹窗自己的临时状态。分开之后，页面在弹窗 `upload` 事件里拿一批
- * 文件就能开跑，不必让弹窗持有业务的编排。
- *
- * 库是从下拉里选的，不是手填 ID：UUID 不是人能记住的东西。
+ * 「上传文档」弹窗：只负责选（选库 + 选文件/拖拽），上传编排交给调用方。
  */
 import { computed, ref, watch } from 'vue'
 
@@ -41,8 +35,9 @@ const fileInput = ref<HTMLInputElement | null>(null)
 const folderInput = ref<HTMLInputElement | null>(null)
 const pendingFiles = ref<UploadFileItem[]>([])
 const filteredCount = ref(0)
+const dragging = ref(false)
 
-/** 预选的库优先；没预选且只有一个库时直接选上（省掉一次没有信息量的点击）。 */
+/** 预选的库优先；没预选且只有一个库时直接选上。 */
 function syncSelection(): void {
   const preset = props.presetKbId?.trim() ?? ''
   if (preset !== '') {
@@ -54,10 +49,6 @@ function syncSelection(): void {
   }
 }
 
-/**
- * 选项里要包含「预选但不在清单中」的库：深链带来一个已被删掉的 kb_id 时，
- * 下拉若不含它就会显示空值，用户以为没选——其实他选的是一个不存在的库。
- */
 const options = computed<KbOption[]>(() => {
   const list = [...props.kbOptions]
   const current = kbId.value.trim()
@@ -67,33 +58,80 @@ const options = computed<KbOption[]>(() => {
   return list
 })
 
-// 每次打开都重置「这一批文件」：留着会让下一次上传悄悄带上上一批的选择。
 watch(open, (value) => {
   if (!value) {
     pendingFiles.value = []
     filteredCount.value = 0
+    dragging.value = false
     return
   }
   filteredCount.value = 0
   pendingFiles.value = []
+  dragging.value = false
   syncSelection()
 })
 
 function fileNameOf(file: File): string {
-  // 选文件夹时相对路径才能区分不同子目录下的同名文件。
   return file.webkitRelativePath || file.name
+}
+
+function fileExtBadge(name: string): string {
+  const idx = name.lastIndexOf('.')
+  if (idx < 0) return 'FILE'
+  return name.slice(idx + 1).toUpperCase().slice(0, 6)
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function applyPickedFiles(picked: File[], mode: 'replace' | 'append'): void {
+  const supported = picked.filter(isSupportedUploadFile)
+  filteredCount.value = picked.length - supported.length
+  const next = supported.map((file) => ({ file, fileName: fileNameOf(file) }))
+  if (mode === 'replace') {
+    pendingFiles.value = next
+    return
+  }
+  const existing = new Set(pendingFiles.value.map((item) => item.fileName))
+  const merged = [...pendingFiles.value]
+  for (const item of next) {
+    if (!existing.has(item.fileName)) {
+      merged.push(item)
+      existing.add(item.fileName)
+    }
+  }
+  pendingFiles.value = merged
 }
 
 function onPickFiles(event: Event): void {
   const input = event.target as HTMLInputElement
-  const picked = Array.from(input.files ?? [])
-  const supported = picked.filter(isSupportedUploadFile)
-  filteredCount.value = picked.length - supported.length
-  // 每次选择替换整批而不是追加：选错目录时重新选一次就能撤回，不必逐个删。
-  pendingFiles.value = supported.map((file) => ({ file, fileName: fileNameOf(file) }))
-  // 同一批文件再选一次不会触发 change，除非先清空 value。
+  applyPickedFiles(Array.from(input.files ?? []), 'replace')
   input.value = ''
 }
+
+function onDropFiles(event: DragEvent): void {
+  dragging.value = false
+  const files = Array.from(event.dataTransfer?.files ?? [])
+  if (files.length === 0) return
+  applyPickedFiles(files, 'append')
+}
+
+function removeFile(index: number): void {
+  pendingFiles.value = pendingFiles.value.filter((_, idx) => idx !== index)
+}
+
+function clearFiles(): void {
+  pendingFiles.value = []
+  filteredCount.value = 0
+}
+
+const totalSize = computed(() =>
+  pendingFiles.value.reduce((sum, item) => sum + (item.file.size || 0), 0),
+)
 
 const canSubmit = computed(() => kbId.value.trim() !== '' && pendingFiles.value.length > 0)
 
@@ -106,12 +144,7 @@ function start(): void {
 }
 
 /**
- * 目录选择是浏览器扩展属性，类型里没有；用原生 API 打上，不为此引依赖。
- *
- * **这里必须同时把元素写进 `folderInput`**。原来只设置了属性、没赋值，而按钮写的是
- * `@click="folderInput?.click()"` —— ref 恒为 `null`，可选链把这次点击悄悄吞掉，
- * 界面上就是「点了没反应」，控制台连报错都没有。函数 ref 与模板 ref 是两份东西：
- * 用了 `:ref="fn"` 就不会再自动填 `ref="name"` 对应的那个 ref。
+ * 目录选择是浏览器扩展属性，函数 ref 必须同时写进 `folderInput`。
  */
 function bindFolderInput(element: unknown): void {
   const input = element instanceof HTMLInputElement ? element : null
@@ -128,11 +161,16 @@ function bindFolderInput(element: unknown): void {
     width="640px"
     :close-on-click-modal="false"
   >
-    <div class="space-y-5">
+    <div class="space-y-4">
       <div>
-        <label class="mb-1.5 block text-[12px] font-medium text-slate-600">上传到哪个知识库</label>
+        <label class="field-label mb-1.5 block">上传到哪个知识库</label>
         <el-select v-model="kbId" filterable placeholder="选一个知识库" class="w-full">
-          <el-option v-for="option in options" :key="option.value" :label="option.label" :value="option.value" />
+          <el-option
+            v-for="option in options"
+            :key="option.value"
+            :label="option.label"
+            :value="option.value"
+          />
         </el-select>
         <p class="mt-1.5 text-xs text-muted">
           文档必须落在一个已存在的知识库里；清单里没有的库不可以传。
@@ -140,11 +178,27 @@ function bindFolderInput(element: unknown): void {
       </div>
 
       <div>
-        <label class="mb-1.5 block text-[12px] font-medium text-slate-600">选择语料</label>
-        <div class="flex flex-wrap items-center gap-2">
-          <el-button @click="fileInput?.click()">选择文件</el-button>
-          <el-button @click="folderInput?.click()">选择文件夹</el-button>
-          <span class="text-xs text-muted">支持 .md / .markdown / .txt / .docx / .pdf / .html / .htm</span>
+        <label class="field-label mb-1.5 block">选择语料</label>
+        <div
+          class="rounded-control border-2 border-dashed p-5 text-center transition-colors duration-150"
+          :class="
+            dragging
+              ? 'border-accent bg-accent-soft/50'
+              : 'border-line bg-surface-muted/70'
+          "
+          @dragover.prevent="dragging = true"
+          @dragenter.prevent="dragging = true"
+          @dragleave.prevent="dragging = false"
+          @drop.prevent="onDropFiles"
+        >
+          <p class="text-sm font-medium text-ink">拖拽文件到此处，或从本地选取</p>
+          <p class="mt-1 text-xs text-muted">
+            支持 .md / .markdown / .txt / .docx / .pdf / .html / .htm
+          </p>
+          <div class="mt-3 flex flex-wrap items-center justify-center gap-2">
+            <el-button @click="fileInput?.click()">选择文件</el-button>
+            <el-button @click="folderInput?.click()">选择文件夹</el-button>
+          </div>
         </div>
         <input
           ref="fileInput"
@@ -164,38 +218,62 @@ function bindFolderInput(element: unknown): void {
         />
       </div>
 
-      <div
-        v-if="filteredCount > 0"
-        class="rounded-control border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800"
-      >
+      <div v-if="filteredCount > 0" class="callout callout--warn text-xs">
         已过滤 {{ filteredCount }} 个文件（隐藏文件，或扩展名不在支持列表）
       </div>
 
-      <div class="rounded-control border border-line">
-        <div class="flex items-center justify-between border-b border-line px-3 py-2">
-          <span class="text-sm font-medium text-slate-700">待上传清单</span>
-          <span class="text-xs text-muted">共 {{ pendingFiles.length }} 个</span>
+      <div class="overflow-hidden rounded-control border border-line bg-surface">
+        <div class="flex items-center justify-between border-b border-line bg-surface-muted px-3 py-2">
+          <span class="text-xs font-semibold text-ink">待上传清单</span>
+          <div class="flex items-center gap-3 text-xs text-muted tabular-nums">
+            <span>共 {{ pendingFiles.length }} 个</span>
+            <span v-if="pendingFiles.length > 0">{{ formatBytes(totalSize) }}</span>
+            <button
+              v-if="pendingFiles.length > 0"
+              type="button"
+              class="pressable text-xs text-fail hover:underline"
+              @click="clearFiles"
+            >
+              清空
+            </button>
+          </div>
         </div>
         <ul v-if="pendingFiles.length > 0" class="max-h-52 divide-y divide-line overflow-auto">
           <li
             v-for="(item, index) in pendingFiles"
             :key="`${index}-${item.fileName}`"
-            class="px-3 py-1.5 text-sm text-slate-700"
+            class="flex items-center justify-between gap-2 px-3 py-2 text-sm text-ink"
           >
-            {{ item.fileName }}
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="mono-tag shrink-0 text-[10.5px]">{{ fileExtBadge(item.fileName) }}</span>
+              <span class="truncate">{{ item.fileName }}</span>
+            </div>
+            <div class="flex shrink-0 items-center gap-3">
+              <span class="text-xs text-muted tabular-nums">{{ formatBytes(item.file.size) }}</span>
+              <button
+                type="button"
+                class="pressable rounded-small px-1.5 py-0.5 text-xs text-muted transition-colors duration-150 hover:bg-fail-bg hover:text-fail"
+                :aria-label="`移除 ${item.fileName}`"
+                @click="removeFile(index)"
+              >
+                移除
+              </button>
+            </div>
           </li>
         </ul>
-        <p v-else class="px-3 py-4 text-sm text-slate-400">
-          还没选择文件。选文件夹时隐藏文件会被过滤掉。
+        <p v-else class="px-3 py-4 text-center text-xs text-faint">
+          还没选择文件。选文件夹时隐藏文件会被自动过滤。
         </p>
       </div>
     </div>
 
     <template #footer>
-      <el-button @click="open = false">取消</el-button>
-      <el-button type="primary" :disabled="!canSubmit" @click="start">
-        开始上传（{{ pendingFiles.length }} 个）
-      </el-button>
+      <div class="flex justify-end gap-2">
+        <el-button @click="open = false">取消</el-button>
+        <el-button type="primary" :disabled="!canSubmit" @click="start">
+          开始上传（{{ pendingFiles.length }} 个）
+        </el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
