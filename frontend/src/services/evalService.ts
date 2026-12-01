@@ -109,6 +109,45 @@ export interface StageResearchMetrics {
   avg_model_calls: number | null
 }
 
+export interface StageTrapReport {
+  total?: number
+  trap_at_1_count?: number
+  trap_at_1_rate?: number | null
+  trap_in_top_k_count?: number
+  trap_in_top_k_rate?: number | null
+}
+
+export interface StageAbsentReport {
+  total?: number
+  empty_count?: number
+  false_positive_count?: number
+  false_positive_rate?: number | null
+}
+
+export interface StageIntentGateReport {
+  valid_total?: number
+  no_content_total?: number
+  no_content_blocked?: number
+  no_content_block_rate?: number | null
+  valid_false_refusal?: number
+  valid_false_refusal_rate?: number | null
+}
+
+export interface StageSliceMetrics {
+  count?: number
+  hit_at_1?: number | null
+  hit_at_k?: number | null
+  mrr?: number | null
+  ndcg_at_k?: number | null
+  recall_at_k?: number | null
+  full_hit_at_k?: number | null
+  cp_at_k?: number | null
+  cr_at_k?: number | null
+  avg_delivered_chars?: number | null
+  avg_delivered_tokens?: number | null
+  absent_false_positive_rate?: number | null
+}
+
 export interface StageSummaryDetail {
   stage: string
   stage_name: string
@@ -124,6 +163,12 @@ export interface StageSummaryDetail {
       avg_delivered_tokens: number | null
       full_hit_per_1k_tokens?: number | null
     }
+    by_slice?: Record<string, StageSliceMetrics> | null
+    by_type?: Record<string, StageSliceMetrics> | null
+    trap_report?: StageTrapReport | null
+    absent_report?: StageAbsentReport | null
+    intent_gate_report?: StageIntentGateReport | null
+    excluded_counts?: Record<string, number> | null
   }
   operational: {
     p50_ms: number | null
@@ -131,6 +176,7 @@ export interface StageSummaryDetail {
     avg_ms: number | null
     degraded_count: number
     degraded_rate: number
+    error_count?: number
     model_calls: {
       embedding: number
       rerank: number
@@ -138,6 +184,7 @@ export interface StageSummaryDetail {
     }
     estimated_cost_usd: number
     research_metrics?: StageResearchMetrics | null
+    intent_gate_report?: StageIntentGateReport | null
   }
   delivered_summary?: StageSummaryDetail['summary'] | null
   delivered_metrics?: Record<string, number | null> | null
@@ -240,6 +287,7 @@ export interface EvalCompareStageDelta {
   target: Record<string, number | null>
   delta: Record<string, number | null>
   by_type_delta: Record<string, Record<string, number | null>>
+  by_slice_delta?: Record<string, Record<string, number | null>>
 }
 
 export interface EvalCompareResult {
@@ -257,6 +305,7 @@ export interface EvalCompareResult {
   target_summary?: EvalCompareSummarySide | null
   overall_delta?: Record<string, number | null> | null
   by_type_delta: Record<string, Record<string, number | null>>
+  by_slice_delta?: Record<string, Record<string, number | null>>
   stage_deltas: EvalCompareStageDelta[]
 }
 

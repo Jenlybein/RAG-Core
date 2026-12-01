@@ -28,7 +28,9 @@ import {
   type EvalCompareResult,
   type EvalDatasetItem,
   type EvalRunItem,
+  type StageIntentGateReport,
   type StageResearchMetrics,
+  type StageSliceMetrics,
   type StageSummaryDetail,
 } from '../services/evalService'
 import {
@@ -115,7 +117,24 @@ function fmtDelta(val: number | null | undefined, digits = 4): string {
 }
 
 function isLowerBetterMetric(metricKey: string): boolean {
-  return /ms|latency|cost|usd|chars|tokens|degraded|false_gap|unknown|invalid/i.test(metricKey)
+  return /ms|latency|cost|usd|chars|tokens|degraded|false_gap|false_positive|false_refusal|trap|error|unknown|invalid/i.test(
+    metricKey,
+  )
+}
+
+const SLICE_LABELS: Record<string, string> = {
+  overall: '全量有效题 (overall)',
+  rewrite_target: '查询改写专项 (rewrite_target)',
+  decompose_target: '问题分解专项 (decompose_target)',
+  sequential_multihop: '多跳补证专项 (sequential_multihop)',
+  negative_guard: '负例防御专项 (negative_guard)',
+  rerank_target: '重排专项 (rerank_target)',
+  table_target: '表格专项 (table_target)',
+  section_target: '章节展开专项 (section_target)',
+}
+
+function formatSliceLabel(key: string): string {
+  return SLICE_LABELS[key] ?? key
 }
 
 function deltaBadgeClass(val: number | null | undefined, metricKey: string): string {
@@ -472,6 +491,16 @@ const compareByTypeRows = computed(() => {
   }))
 })
 
+const compareBySliceRows = computed(() => {
+  if (!compareResult.value?.comparable) return []
+  const bySlice = compareResult.value.by_slice_delta ?? {}
+  return Object.entries(bySlice).map(([sliceKey, metrics]) => ({
+    slice: sliceKey,
+    label: formatSliceLabel(sliceKey),
+    ...metrics,
+  }))
+})
+
 async function handleCompareRuns(): Promise<void> {
   if (!compareBaseRunId.value || !compareTargetRunId.value || compareLoading.value) return
   compareLoading.value = true
@@ -584,12 +613,16 @@ const drawerOpen = ref(false)
 const drawerSource = ref<'eval' | 'side-evidence'>('eval')
 const drawerMode = ref<'metrics' | 'report'>('metrics')
 const detailRun = ref<EvalRunItem | null>(null)
+const detailSideEvidenceRun = ref<SideEvidenceRun | null>(null)
 const metricPerspective = ref<'ranking' | 'delivered'>('ranking')
+const selectedBreakdownStage = ref<string>('')
+const breakdownPerspective = ref<'slice' | 'type'>('slice')
 
 const reportRunId = ref<string | null>(null)
 const reportText = ref<string | null>(null)
 const reportLoading = ref(false)
 const reportError = ref<string | null>(null)
+const copiedRepro = ref(false)
 
 const renderedReport = computed(() => renderMarkdown(reportText.value))
 
@@ -616,7 +649,10 @@ function stageMetricSummary(row: StageSummaryDetail): StageSummaryDetail['summar
   return row.summary
 }
 
-function stageRowMetric(row: StageSummaryDetail, field: 'hit1' | 'hitK' | 'mrr' | 'recallK' | 'cpK' | 'crK'): number | null | undefined {
+function stageRowMetric(
+  row: StageSummaryDetail,
+  field: 'hit1' | 'hitK' | 'mrr' | 'ndcgK' | 'fullHitK' | 'recallK' | 'cpK' | 'crK',
+): number | null | undefined {
   const s = stageMetricSummary(row)
   const k = s.k
   const lookup = (key: string): number | null | undefined => {
@@ -634,12 +670,120 @@ function stageRowMetric(row: StageSummaryDetail, field: 'hit1' | 'hitK' | 'mrr' 
       return lookup(`hit_at_${k}`) ?? lookup('hit_at_k')
     case 'mrr':
       return lookup('mrr')
+    case 'ndcgK':
+      return lookup(`ndcg_at_${k}`) ?? lookup('ndcg_at_k')
+    case 'fullHitK':
+      return lookup(`full_hit_at_${k}`) ?? lookup('full_hit_at_k')
     case 'recallK':
       return lookup(`recall_at_${k}`) ?? lookup('recall_at_k')
     case 'cpK':
-      return lookup(`cp_at_${k}`)
+      return lookup(`cp_at_${k}`) ?? lookup('cp_at_k')
     case 'crK':
-      return lookup(`cr_at_${k}`)
+      return lookup(`cr_at_${k}`) ?? lookup('cr_at_k')
+  }
+}
+
+function stageIntentGate(row: StageSummaryDetail): StageIntentGateReport | null {
+  return row.summary?.intent_gate_report ?? row.operational?.intent_gate_report ?? null
+}
+
+const hasSafetyReports = computed(() =>
+  detailStages.value.some(
+    (s) => Boolean(s.summary?.trap_report || s.summary?.absent_report || stageIntentGate(s)),
+  ),
+)
+
+const activeBreakdownStage = computed<StageSummaryDetail | null>(() => {
+  const stages = detailStages.value
+  if (!stages.length) return null
+  const matched = stages.find((s) => s.stage === selectedBreakdownStage.value)
+  return matched ?? stages[stages.length - 1]
+})
+
+const hasBreakdownSlices = computed(() => {
+  const s = activeBreakdownStage.value
+  return Boolean(s && Object.keys(stageMetricSummary(s).by_slice ?? {}).length > 0)
+})
+
+const hasBreakdownTypes = computed(() => {
+  const s = activeBreakdownStage.value
+  return Boolean(s && Object.keys(stageMetricSummary(s).by_type ?? {}).length > 0)
+})
+
+const hasAnyBreakdown = computed(() => hasBreakdownSlices.value || hasBreakdownTypes.value)
+
+interface BreakdownDisplayRow extends StageSliceMetrics {
+  key: string
+  label: string
+}
+
+const activeBreakdownRows = computed<BreakdownDisplayRow[]>(() => {
+  const s = activeBreakdownStage.value
+  if (!s) return []
+  const summary = stageMetricSummary(s)
+  const useSlice =
+    breakdownPerspective.value === 'slice' ? hasBreakdownSlices.value : !hasBreakdownTypes.value
+  const source = useSlice ? summary.by_slice ?? {} : summary.by_type ?? {}
+  return Object.entries(source).map(([key, metrics]) => ({
+    key,
+    label: useSlice ? formatSliceLabel(key) : key,
+    ...(metrics ?? {}),
+  }))
+})
+
+interface ParsedSideEvidenceTypeRow {
+  type: string
+  cp: string
+  cr: string
+  scored: string
+}
+
+/** 从历史旁证 Markdown 报告里解析分题型表格，让抽屉「可视化与指标」视图结构化呈现。 */
+const parsedSideEvidenceByType = computed<ParsedSideEvidenceTypeRow[]>(() => {
+  if (drawerSource.value !== 'side-evidence' || !reportText.value) return []
+  const lines = reportText.value.split(/\r?\n/)
+  const rows: ParsedSideEvidenceTypeRow[] = []
+  let inTypeSection = false
+  for (const raw of lines) {
+    const line = raw.trim()
+    if (/^##\s+分题型/.test(line)) {
+      inTypeSection = true
+      continue
+    }
+    if (inTypeSection && /^##\s+/.test(line)) break
+    if (!inTypeSection || !line.startsWith('|')) continue
+    const cells = line
+      .split('|')
+      .map((c) => c.trim())
+      .filter((c) => c.length > 0)
+    if (cells.length < 4) continue
+    if (cells[0] === '题型' || /^[-:]+$/.test(cells[0])) continue
+    rows.push({ type: cells[0], cp: cells[1], cr: cells[2], scored: cells[3] })
+  }
+  return rows
+})
+
+const parsedSideEvidenceJudgeFromReport = computed<string | null>(() => {
+  if (!reportText.value) return null
+  const m = /裁判模型[：:]\s*`([^`]+)`/.exec(reportText.value)
+  return m ? m[1] : null
+})
+
+const parsedSideEvidenceReproCmd = computed<string | null>(() => {
+  if (drawerSource.value !== 'side-evidence' || !reportText.value) return null
+  const m = /```[^\n]*\r?\n([\s\S]*?)```/.exec(reportText.value)
+  return m ? m[1].trim() : null
+})
+
+async function copyReproCmd(cmd: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(cmd)
+    copiedRepro.value = true
+    setTimeout(() => {
+      copiedRepro.value = false
+    }, 1800)
+  } catch {
+    copiedRepro.value = false
   }
 }
 
@@ -665,10 +809,38 @@ async function loadEvalReportInDrawer(runId: string): Promise<void> {
   }
 }
 
+async function loadSideEvidenceReportInDrawer(runId: string): Promise<void> {
+  if (reportRunId.value === runId && reportText.value !== null && reportError.value === null) {
+    return
+  }
+  reportRunId.value = runId
+  reportText.value = null
+  reportError.value = null
+  reportLoading.value = true
+  try {
+    const payload = await fetchSideEvidenceReport(runId)
+    if (reportRunId.value !== runId) return
+    reportText.value = payload.report
+  } catch (error) {
+    if (reportRunId.value !== runId) return
+    reportError.value = errorText(error)
+  } finally {
+    if (reportRunId.value === runId) {
+      reportLoading.value = false
+    }
+  }
+}
+
 async function openRunDrawer(run: EvalRunItem, initialMode: 'metrics' | 'report' = 'metrics'): Promise<void> {
   drawerSource.value = 'eval'
   detailRun.value = run
+  detailSideEvidenceRun.value = null
   metricPerspective.value = 'ranking'
+  const stages = run.summary_metrics?.stages_detail ?? []
+  selectedBreakdownStage.value = stages.length ? stages[stages.length - 1].stage : ''
+  const lastSummary = stages.length ? stages[stages.length - 1].summary : null
+  breakdownPerspective.value =
+    Object.keys(lastSummary?.by_slice ?? {}).length > 0 ? 'slice' : 'type'
   drawerMode.value = initialMode
   if (reportRunId.value !== run.id) {
     reportRunId.value = null
@@ -681,33 +853,68 @@ async function openRunDrawer(run: EvalRunItem, initialMode: 'metrics' | 'report'
   }
 }
 
+async function openSideEvidenceDrawer(
+  run: SideEvidenceRun,
+  initialMode: 'metrics' | 'report' = 'metrics',
+): Promise<void> {
+  drawerSource.value = 'side-evidence'
+  detailRun.value = null
+  detailSideEvidenceRun.value = run
+  drawerMode.value = initialMode
+  if (reportRunId.value !== run.run_id) {
+    reportRunId.value = null
+    reportText.value = null
+    reportError.value = null
+  }
+  drawerOpen.value = true
+  if (run.has_report) {
+    await loadSideEvidenceReportInDrawer(run.run_id)
+  }
+}
+
 function switchDrawerMode(mode: 'metrics' | 'report'): void {
   drawerMode.value = mode
   if (mode === 'report' && drawerSource.value === 'eval' && detailRun.value) {
     void loadEvalReportInDrawer(detailRun.value.id)
+  } else if (
+    mode === 'report' &&
+    drawerSource.value === 'side-evidence' &&
+    detailSideEvidenceRun.value?.has_report
+  ) {
+    void loadSideEvidenceReportInDrawer(detailSideEvidenceRun.value.run_id)
   }
 }
 
-async function openSideEvidenceReportDrawer(runId: string): Promise<void> {
-  drawerSource.value = 'side-evidence'
-  detailRun.value = null
-  drawerMode.value = 'report'
-  reportRunId.value = runId
-  reportText.value = null
-  reportError.value = null
-  reportLoading.value = true
-  drawerOpen.value = true
+async function handleDownloadSideEvidenceReport(runId: string): Promise<void> {
+  if (reportDownloadingId.value) return
+  reportDownloadingId.value = runId
+  sideEvidenceRunsError.value = null
   try {
     const payload = await fetchSideEvidenceReport(runId)
-    if (reportRunId.value !== runId) return
-    reportText.value = payload.report
+    if (!payload.report) return
+    const blob = new Blob([payload.report], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `side-evidence-${runId}.md`
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
   } catch (error) {
-    if (reportRunId.value !== runId) return
-    reportError.value = errorText(error)
+    sideEvidenceRunsError.value = errorText(error)
   } finally {
-    if (reportRunId.value === runId) {
-      reportLoading.value = false
-    }
+    reportDownloadingId.value = null
+  }
+}
+
+type SideEvidenceMenuCommand = 'report' | 'download'
+
+function handleSideEvidenceCommand(run: SideEvidenceRun, cmd: SideEvidenceMenuCommand): void {
+  if (cmd === 'report') {
+    void openSideEvidenceDrawer(run, 'report')
+  } else if (cmd === 'download') {
+    void handleDownloadSideEvidenceReport(run.run_id)
   }
 }
 
@@ -855,15 +1062,9 @@ onUnmounted(() => {
           <el-button @click="feedbackDialogOpen = true">导出低分反馈草稿</el-button>
           <el-button type="primary" @click="importDialogOpen = true">导入评测集</el-button>
         </template>
-        <el-button
-          v-else
-          type="primary"
-          :loading="sideEvidenceStarting"
-          :disabled="sideEvidenceStatus === 'running' || sideEvidenceStatus === 'queued'"
-          @click="startSideEvidence"
-        >
-          触发一次评测
-        </el-button>
+        <template v-else>
+          <el-button :loading="sideEvidenceRunsLoading" @click="loadSideEvidenceRuns">刷新列表</el-button>
+        </template>
       </template>
     </PageHeader>
 
@@ -1295,11 +1496,11 @@ onUnmounted(() => {
                 </el-table-column>
               </el-table>
 
-              <div v-if="compareByTypeRows.length > 0" class="space-y-2">
-                <h3 class="text-xs font-medium text-muted">分题型指标 Δ</h3>
-                <el-table :data="compareByTypeRows" size="small">
-                  <el-table-column prop="type" label="题型" min-width="110" fixed="left" />
-                  <el-table-column label="Δ hit@1" width="96" align="right">
+              <div v-if="compareBySliceRows.length > 0" class="space-y-2">
+                <h3 class="text-xs font-medium text-muted">分切片指标 Δ (by_slice)</h3>
+                <el-table :data="compareBySliceRows" size="small">
+                  <el-table-column prop="label" label="诊断切片" min-width="170" fixed="left" />
+                  <el-table-column label="Δ hit@1" width="90" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1309,7 +1510,7 @@ onUnmounted(() => {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="Δ MRR" width="96" align="right">
+                  <el-table-column label="Δ MRR" width="90" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1319,7 +1520,27 @@ onUnmounted(() => {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="Δ R@K" width="96" align="right">
+                  <el-table-column label="Δ NDCG" width="90" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.ndcg_at_k, 'ndcg_at_k')"
+                      >
+                        {{ fmtDelta(row.ndcg_at_k) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ Full-Hit" width="96" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.full_hit_at_k, 'full_hit_at_k')"
+                      >
+                        {{ fmtDelta(row.full_hit_at_k) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ R@K" width="90" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1329,7 +1550,74 @@ onUnmounted(() => {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="Δ CP@K" width="96" align="right">
+                  <el-table-column label="Δ Token" width="92" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.avg_delivered_tokens, 'avg_delivered_tokens')"
+                      >
+                        {{ fmtDelta(row.avg_delivered_tokens, 1) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                </el-table>
+              </div>
+
+              <div v-if="compareByTypeRows.length > 0" class="space-y-2">
+                <h3 class="text-xs font-medium text-muted">分题型指标 Δ (by_type)</h3>
+                <el-table :data="compareByTypeRows" size="small">
+                  <el-table-column prop="type" label="题型" min-width="120" fixed="left" />
+                  <el-table-column label="Δ hit@1" width="90" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.hit_at_1, 'hit_at_1')"
+                      >
+                        {{ fmtDelta(row.hit_at_1) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ MRR" width="90" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.mrr, 'mrr')"
+                      >
+                        {{ fmtDelta(row.mrr) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ NDCG" width="90" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.ndcg_at_k, 'ndcg_at_k')"
+                      >
+                        {{ fmtDelta(row.ndcg_at_k) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ Full-Hit" width="96" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.full_hit_at_k, 'full_hit_at_k')"
+                      >
+                        {{ fmtDelta(row.full_hit_at_k) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ R@K" width="90" align="right">
+                    <template #default="{ row }">
+                      <span
+                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
+                        :class="deltaBadgeClass(row.recall_at_k, 'recall_at_k')"
+                      >
+                        {{ fmtDelta(row.recall_at_k) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="Δ CP@K" width="90" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1339,7 +1627,7 @@ onUnmounted(() => {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="Δ CR@K" width="96" align="right">
+                  <el-table-column label="Δ CR@K" width="90" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1349,17 +1637,7 @@ onUnmounted(() => {
                       </span>
                     </template>
                   </el-table-column>
-                  <el-table-column label="Δ 字符" width="96" align="right">
-                    <template #default="{ row }">
-                      <span
-                        class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
-                        :class="deltaBadgeClass(row.avg_delivered_chars, 'avg_delivered_chars')"
-                      >
-                        {{ fmtDelta(row.avg_delivered_chars, 1) }}
-                      </span>
-                    </template>
-                  </el-table-column>
-                  <el-table-column label="Δ Token" width="96" align="right">
+                  <el-table-column label="Δ Token" width="92" align="right">
                     <template #default="{ row }">
                       <span
                         class="inline-flex rounded-pill border px-1.5 py-0.5 font-mono text-[11px] tabular-nums"
@@ -1435,90 +1713,125 @@ onUnmounted(() => {
 
       <!-- ════════════════════════════════ Tab 3: 语义旁证 (LLM) ════════════════════════════════ -->
       <el-tab-pane label="语义旁证 (LLM)" name="side-evidence">
-        <div class="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_400px]">
-          <!-- 当前这一轮 -->
-          <section class="card card-body space-y-4">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 class="section-title">当前这一轮</h2>
-              <span class="text-xs text-muted">LLM 裁判抽检 · 仅提示、不阻断门禁</span>
+        <div class="space-y-5">
+          <!-- 与 Tab 1 统一的顶部紧凑命令条 + 实时进度横幅 -->
+          <section class="card px-4 py-3.5 sm:px-5">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="chip font-medium text-ink">LLM 裁判抽检</span>
+              <span class="text-xs text-muted">
+                仅提示、不阻断发布门禁 · 使用当前默认 LLM 裁判评估上下文精确率 (CP) 与召回率 (CR)
+              </span>
+              <span v-if="sideEvidenceJudgeModel" class="mono-tag text-[11px]">
+                {{ sideEvidenceJudgeModel }}
+              </span>
+
+              <div class="flex-1" />
+
+              <el-button
+                type="primary"
+                :loading="sideEvidenceStarting"
+                :disabled="sideEvidenceStatus === 'running' || sideEvidenceStatus === 'queued'"
+                @click="startSideEvidence"
+              >
+                触发一次评测
+              </el-button>
             </div>
 
-            <p v-if="sideEvidenceError !== null" class="callout callout--fail">
+            <p v-if="sideEvidenceError !== null" class="callout callout--fail mt-3 text-xs">
               {{ sideEvidenceError }}
             </p>
 
-            <p v-else-if="sideEvidenceRunId === null" class="text-sm text-muted">
-              还没有触发过，可点击右上角「触发一次评测」发起一轮 LLM 裁判旁证。
-            </p>
-
-            <div v-else class="space-y-4">
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-                <span class="font-mono text-xs text-ink">{{ sideEvidenceRunId }}</span>
+            <!-- 实时在跑 / 排队横幅（与 Tab 1 视觉完全一致） -->
+            <div
+              v-if="sideEvidenceRunId !== null && !SIDE_EVIDENCE_TERMINAL.has(sideEvidenceStatus)"
+              class="mt-3.5 flex flex-wrap items-center gap-x-4 gap-y-2.5 rounded-control border border-indexing-border bg-indexing-bg/50 px-3.5 py-2.5"
+            >
+              <div class="flex flex-wrap items-center gap-2.5 text-xs">
                 <span
                   class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
                   :class="statusPillMeta(sideEvidenceStatus).cls"
                 >
                   {{ statusPillMeta(sideEvidenceStatus).label }}
                 </span>
-                <el-button
-                  v-if="SIDE_EVIDENCE_TERMINAL.has(sideEvidenceStatus)"
-                  link
-                  type="primary"
-                  size="small"
-                  @click="openSideEvidenceReportDrawer(sideEvidenceRunId!)"
-                >
-                  查看 Markdown 报告
-                </el-button>
+                <span class="font-mono text-ink">{{ sideEvidenceRunId }}</span>
+                <span v-if="sideEvidenceJudgeModel" class="text-muted">
+                  裁判 <span class="font-mono text-ink">{{ sideEvidenceJudgeModel }}</span>
+                </span>
               </div>
 
-              <p v-if="sideEvidenceJudgeModel" class="text-xs text-muted">
-                裁判模型 <span class="mono-tag ml-1">{{ sideEvidenceJudgeModel }}</span>
-              </p>
-
-              <div v-if="sideEvidenceStatus === 'running' && sideEvidenceProgress !== null" class="space-y-1.5">
-                <p class="text-xs tabular-nums text-muted">
-                  已完成 {{ sideEvidenceProgress.done }} / {{ sideEvidenceProgress.total }} 题
-                </p>
+              <div
+                v-if="sideEvidenceStatus === 'running' && sideEvidenceProgress !== null"
+                class="flex min-w-[160px] flex-1 items-center gap-2.5"
+              >
                 <el-progress
+                  class="flex-1"
                   :percentage="Math.round((sideEvidenceProgress.done / Math.max(1, sideEvidenceProgress.total)) * 100)"
                   :stroke-width="6"
                   :show-text="false"
                 />
+                <span class="shrink-0 font-mono text-xs tabular-nums text-muted">
+                  {{ sideEvidenceProgress.done }} / {{ sideEvidenceProgress.total }}
+                </span>
               </div>
-
-              <!-- 分数块 -->
-              <div v-if="sideEvidenceSummary" class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div class="rounded-control border border-line bg-surface-muted p-3">
-                  <p class="metric-value">{{ formatPercent(sideEvidenceSummary.context_precision) }}</p>
-                  <p class="metric-label mt-1">CP 上下文精确率</p>
-                </div>
-                <div class="rounded-control border border-line bg-surface-muted p-3">
-                  <p class="metric-value">{{ formatPercent(sideEvidenceSummary.context_recall) }}</p>
-                  <p class="metric-label mt-1">CR 上下文召回率</p>
-                </div>
-                <div class="rounded-control border border-line bg-surface-muted p-3">
-                  <p class="metric-value">{{ sideEvidenceSummary.scored ?? '—' }}</p>
-                  <p class="metric-label mt-1">已评分</p>
-                </div>
-                <div class="rounded-control border border-line bg-surface-muted p-3">
-                  <p class="metric-value">{{ sideEvidenceSummary.unscored ?? '—' }}</p>
-                  <p class="metric-label mt-1">未评分</p>
-                </div>
-              </div>
-
-              <p v-if="sideEvidenceRunError" class="callout callout--warn text-xs">
-                {{ sideEvidenceRunError }}
-              </p>
-              <p v-if="sideEvidenceQueueHint" class="callout callout--warn text-xs">
-                {{ sideEvidenceQueueHint }}
-              </p>
             </div>
+
+            <!-- 刚结束且带摘要的紧凑回执条 -->
+            <div
+              v-else-if="sideEvidenceRunId !== null && sideEvidenceSummary"
+              class="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-control border border-line bg-surface-muted px-3.5 py-2.5 text-xs"
+            >
+              <div class="flex flex-wrap items-center gap-3">
+                <span
+                  class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+                  :class="statusPillMeta(sideEvidenceStatus).cls"
+                >
+                  {{ statusPillMeta(sideEvidenceStatus).label }}
+                </span>
+                <span class="font-mono text-ink">{{ sideEvidenceRunId }}</span>
+                <span class="font-mono tabular-nums text-muted">
+                  CP <strong class="text-ink">{{ formatPercent(sideEvidenceSummary.context_precision) }}</strong> ·
+                  CR <strong class="text-ink">{{ formatPercent(sideEvidenceSummary.context_recall) }}</strong> ·
+                  已评 {{ sideEvidenceSummary.scored ?? 0 }} / 未评 {{ sideEvidenceSummary.unscored ?? 0 }}
+                </span>
+              </div>
+              <el-button
+                size="small"
+                type="primary"
+                plain
+                @click="
+                  openSideEvidenceDrawer(
+                    {
+                      run_id: sideEvidenceRunId,
+                      status: sideEvidenceStatus,
+                      judge_model: sideEvidenceJudgeModel,
+                      error: sideEvidenceRunError,
+                      summary: sideEvidenceSummary,
+                      has_report: true,
+                    },
+                    'metrics',
+                  )
+                "
+              >
+                查看详情
+              </el-button>
+            </div>
+
+            <p v-if="sideEvidenceRunError" class="callout callout--warn mt-3 text-xs">
+              {{ sideEvidenceRunError }}
+            </p>
+            <p v-if="sideEvidenceQueueHint" class="callout callout--warn mt-3 text-xs">
+              {{ sideEvidenceQueueHint }}
+            </p>
           </section>
 
-          <!-- 最近几轮 -->
-          <section class="card card-body space-y-3">
-            <div class="flex items-baseline justify-between gap-2">
-              <h2 class="section-title">最近几轮</h2>
+          <!-- 旁证历史表（与 Tab 1 跑批历史表完全统一风格） -->
+          <section class="card card-body space-y-3.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <h2 class="section-title">旁证历史</h2>
+                <span class="chip tabular-nums">{{ sideEvidenceRuns.length }} 条</span>
+                <span class="text-xs text-muted">换裁判等于换尺子，不同裁判模型的分数不可直接横向对比</span>
+              </div>
               <el-button link size="small" :loading="sideEvidenceRunsLoading" @click="loadSideEvidenceRuns">
                 刷新
               </el-button>
@@ -1527,39 +1840,111 @@ onUnmounted(() => {
             <p v-if="sideEvidenceRunsError !== null" class="callout callout--fail text-xs">
               {{ sideEvidenceRunsError }}
             </p>
-            <p v-else-if="sideEvidenceRuns.length === 0" class="text-sm text-muted">
-              还没有跑批记录。
+            <p v-else-if="sideEvidenceRuns.length === 0" class="py-6 text-center text-sm text-muted">
+              还没有旁证跑批记录，可点击上方「触发一次评测」发起一轮 LLM 裁判旁证。
             </p>
-            <ul v-else class="divide-y divide-line">
-              <li v-for="run in sideEvidenceRuns" :key="run.run_id" class="py-3 first:pt-1 last:pb-0">
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="font-mono text-xs text-ink">{{ run.run_id }}</span>
+
+            <el-table v-else :data="sideEvidenceRuns" size="small" class="w-full">
+              <el-table-column label="Run ID" min-width="180">
+                <template #default="{ row }">
+                  <button
+                    type="button"
+                    class="pressable font-mono text-xs text-ink hover:text-accent"
+                    @click="openSideEvidenceDrawer(row as SideEvidenceRun, 'metrics')"
+                  >
+                    {{ row.run_id }}
+                  </button>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="裁判模型" min-width="170" show-overflow-tooltip>
+                <template #default="{ row }">
+                  <span class="font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="CP" width="88" align="right">
+                <template #default="{ row }">
+                  <span class="font-mono text-xs tabular-nums text-ink">
+                    {{ row.summary ? formatPercent(row.summary.context_precision) : '—' }}
+                  </span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="CR" width="88" align="right">
+                <template #default="{ row }">
+                  <span class="font-mono text-xs tabular-nums text-ink">
+                    {{ row.summary ? formatPercent(row.summary.context_recall) : '—' }}
+                  </span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="已评 / 未评" width="108" align="right">
+                <template #default="{ row }">
+                  <span v-if="row.summary" class="font-mono text-xs tabular-nums text-muted">
+                    {{ row.summary.scored ?? 0 }} / {{ row.summary.unscored ?? 0 }}
+                  </span>
+                  <span v-else class="text-xs text-muted">—</span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="状态" width="112">
+                <template #default="{ row }">
                   <span
-                    class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
-                    :class="statusPillMeta(run.status).cls"
+                    class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
+                    :class="statusPillMeta(row.status).cls"
                   >
-                    {{ statusPillMeta(run.status).label }}
+                    {{ statusPillMeta(row.status).label }}
                   </span>
-                </div>
-                <div class="mt-1.5 flex flex-wrap items-center justify-between gap-2">
-                  <span v-if="run.summary" class="font-mono text-xs tabular-nums text-muted">
-                    CP {{ formatPercent(run.summary.context_precision) }} ·
-                    CR {{ formatPercent(run.summary.context_recall) }} ·
-                    {{ run.summary.scored }}/{{ run.summary.unscored }}
-                  </span>
-                  <span v-else class="text-xs text-muted">无分数</span>
-                  <el-button
-                    v-if="run.has_report"
-                    link
-                    type="primary"
-                    size="small"
-                    @click="openSideEvidenceReportDrawer(run.run_id)"
-                  >
-                    看报告
-                  </el-button>
-                </div>
-              </li>
-            </ul>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="操作" width="148" fixed="right" align="right">
+                <template #default="{ row }">
+                  <div class="inline-flex items-center justify-end gap-1.5">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      plain
+                      @click="openSideEvidenceDrawer(row as SideEvidenceRun, 'metrics')"
+                    >
+                      详情
+                    </el-button>
+
+                    <el-dropdown
+                      trigger="click"
+                      placement="bottom-end"
+                      @command="(cmd: SideEvidenceMenuCommand) => handleSideEvidenceCommand(row as SideEvidenceRun, cmd)"
+                    >
+                      <button
+                        type="button"
+                        class="pressable inline-flex h-7 w-7 items-center justify-center rounded-small border border-line bg-surface-muted text-muted hover:border-line-strong hover:text-ink"
+                        :aria-label="`更多操作：${row.run_id}`"
+                      >
+                        <svg class="h-4 w-4" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+                          <circle cx="4.5" cy="10" r="1.5" />
+                          <circle cx="10" cy="10" r="1.5" />
+                          <circle cx="15.5" cy="10" r="1.5" />
+                        </svg>
+                      </button>
+                      <template #dropdown>
+                        <el-dropdown-menu>
+                          <el-dropdown-item command="report" :disabled="!row.has_report">
+                            Markdown 报告
+                          </el-dropdown-item>
+                          <el-dropdown-item
+                            command="download"
+                            :disabled="!row.has_report || reportDownloadingId === row.run_id"
+                          >
+                            下载 .md
+                          </el-dropdown-item>
+                        </el-dropdown-menu>
+                      </template>
+                    </el-dropdown>
+                  </div>
+                </template>
+              </el-table-column>
+            </el-table>
           </section>
         </div>
       </el-tab-pane>
@@ -1596,12 +1981,24 @@ onUnmounted(() => {
               进度 {{ detailRun.progress.done }} / {{ detailRun.progress.total }}
             </span>
           </div>
-          <div v-else class="flex min-w-0 flex-wrap items-center gap-2.5">
-            <span class="text-sm font-semibold text-ink">语义旁证报告</span>
-            <span v-if="reportRunId" class="chip font-mono text-[11px]">{{ reportRunId }}</span>
+          <div v-else-if="detailSideEvidenceRun" class="flex min-w-0 flex-wrap items-center gap-2.5">
+            <span class="font-mono text-sm font-semibold text-ink">{{ detailSideEvidenceRun.run_id }}</span>
+            <span class="chip text-[11px]">LLM 语义旁证</span>
+            <span
+              class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+              :class="statusPillMeta(detailSideEvidenceRun.status).cls"
+            >
+              {{ statusPillMeta(detailSideEvidenceRun.status).label }}
+            </span>
+            <span
+              v-if="detailSideEvidenceRun.judge_model || parsedSideEvidenceJudgeFromReport"
+              class="chip font-mono text-[11px]"
+            >
+              {{ detailSideEvidenceRun.judge_model || parsedSideEvidenceJudgeFromReport }}
+            </span>
           </div>
 
-          <!-- 抽屉右侧：分段视图切换 + 动作 -->
+          <!-- 抽屉右侧：分段视图切换 + 动作（阶梯评测与语义旁证完全统一） -->
           <div v-if="drawerSource === 'eval' && detailRun" class="flex flex-wrap items-center gap-2">
             <div
               class="inline-flex items-center rounded-control border border-line bg-surface-sunken p-0.5"
@@ -1660,11 +2057,167 @@ onUnmounted(() => {
               下载 .md
             </el-button>
           </div>
+
+          <div
+            v-else-if="drawerSource === 'side-evidence' && detailSideEvidenceRun"
+            class="flex flex-wrap items-center gap-2"
+          >
+            <div
+              class="inline-flex items-center rounded-control border border-line bg-surface-sunken p-0.5"
+              role="tablist"
+              aria-label="旁证详情视图切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerMode === 'metrics'"
+                class="pressable rounded-small px-3 py-1 text-xs font-medium transition-colors"
+                :class="
+                  drawerMode === 'metrics'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="switchDrawerMode('metrics')"
+              >
+                可视化与指标
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerMode === 'report'"
+                :disabled="!detailSideEvidenceRun.has_report"
+                class="pressable rounded-small px-3 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45"
+                :class="
+                  drawerMode === 'report'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="switchDrawerMode('report')"
+              >
+                Markdown 报告
+              </button>
+            </div>
+
+            <el-button
+              size="small"
+              type="primary"
+              plain
+              :disabled="!detailSideEvidenceRun.has_report"
+              :loading="reportDownloadingId === detailSideEvidenceRun.run_id"
+              @click="handleDownloadSideEvidenceReport(detailSideEvidenceRun.run_id)"
+            >
+              下载 .md
+            </el-button>
+          </div>
         </div>
       </template>
 
-      <!-- 视图 1：可视化与指标 -->
-      <div v-if="drawerSource === 'eval' && detailRun && drawerMode === 'metrics'" class="space-y-5">
+      <!-- 视图 1A：语义旁证可视化与指标（与跑批与分析同款卡片/表格语言） -->
+      <div
+        v-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'metrics'"
+        class="space-y-5"
+      >
+        <p v-if="detailSideEvidenceRun.error" class="callout callout--fail text-xs">
+          {{ detailSideEvidenceRun.error }}
+        </p>
+
+        <div class="callout callout--info text-xs">
+          旁证指标仅作提示、不阻断发布门禁；裁判模型为
+          <code class="mono-tag mx-0.5">
+            {{ detailSideEvidenceRun.judge_model || parsedSideEvidenceJudgeFromReport || '默认模型' }}
+          </code>
+          ，换裁判即换尺子，不同模型得分不可直接横向对比。
+        </div>
+
+        <!-- 4 项 KPI 卡 -->
+        <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div class="rounded-control border border-line bg-surface-muted p-3.5">
+            <div class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-accent" />
+              <p class="text-[11px] text-muted">Context Precision (CP)</p>
+            </div>
+            <p class="metric-value mt-1.5">
+              {{ detailSideEvidenceRun.summary ? formatPercent(detailSideEvidenceRun.summary.context_precision) : '—' }}
+            </p>
+            <p class="mt-1 text-[11px] text-muted">上下文精确率</p>
+          </div>
+          <div class="rounded-control border border-line bg-surface-muted p-3.5">
+            <div class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-[#30b0c7]" />
+              <p class="text-[11px] text-muted">Context Recall (CR)</p>
+            </div>
+            <p class="metric-value mt-1.5">
+              {{ detailSideEvidenceRun.summary ? formatPercent(detailSideEvidenceRun.summary.context_recall) : '—' }}
+            </p>
+            <p class="mt-1 text-[11px] text-muted">上下文召回率</p>
+          </div>
+          <div class="rounded-control border border-line bg-surface-muted p-3.5">
+            <div class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-ok" />
+              <p class="text-[11px] text-muted">已评分题数</p>
+            </div>
+            <p class="metric-value mt-1.5">{{ detailSideEvidenceRun.summary?.scored ?? '—' }}</p>
+            <p class="mt-1 text-[11px] text-muted">成功产出裁判打分</p>
+          </div>
+          <div class="rounded-control border border-line bg-surface-muted p-3.5">
+            <div class="flex items-center gap-1.5">
+              <span class="h-1.5 w-1.5 rounded-full bg-indexing" />
+              <p class="text-[11px] text-muted">未评分题数</p>
+            </div>
+            <p class="metric-value mt-1.5">{{ detailSideEvidenceRun.summary?.unscored ?? '—' }}</p>
+            <p class="mt-1 text-[11px] text-muted">跳过或裁判解析失败</p>
+          </div>
+        </div>
+
+        <!-- 结构化分题型明细 -->
+        <div class="space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-ink">分题型旁证指标</h3>
+            <span v-if="reportLoading" class="text-xs text-muted">正在解析报告明细…</span>
+          </div>
+
+          <el-skeleton v-if="reportLoading && parsedSideEvidenceByType.length === 0" :rows="3" animated />
+          <el-table v-else-if="parsedSideEvidenceByType.length > 0" :data="parsedSideEvidenceByType" size="small" class="w-full">
+            <el-table-column prop="type" label="题型" min-width="160">
+              <template #default="{ row }">
+                <span class="font-mono text-xs text-ink">{{ row.type }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="cp" label="CP" width="120" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ row.cp }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="cr" label="CR" width="120" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ row.cr }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column prop="scored" label="已评分" width="100" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-muted">{{ row.scored }}</span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <p v-else class="rounded-control border border-dashed border-line py-6 text-center text-xs text-muted">
+            本轮暂无分题型统计明细，可切换至「Markdown 报告」查看完整原始输出。
+          </p>
+        </div>
+
+        <!-- 复现命令 -->
+        <div v-if="parsedSideEvidenceReproCmd" class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-ink">复现命令</h3>
+            <el-button size="small" link type="primary" @click="copyReproCmd(parsedSideEvidenceReproCmd)">
+              {{ copiedRepro ? '已复制' : '复制命令' }}
+            </el-button>
+          </div>
+          <pre class="overflow-x-auto rounded-control border border-line bg-surface-sunken px-3.5 py-2.5 font-mono text-xs text-ink"><code>{{ parsedSideEvidenceReproCmd }}</code></pre>
+        </div>
+      </div>
+
+      <!-- 视图 1B：阶梯评测可视化与指标 -->
+      <div v-else-if="drawerSource === 'eval' && detailRun && drawerMode === 'metrics'" class="space-y-5">
         <p v-if="detailRun.error" class="callout callout--fail text-xs">
           {{ detailRun.error }}
         </p>
@@ -1793,7 +2346,7 @@ onUnmounted(() => {
           </div>
 
           <el-table :data="detailStages" size="small" class="w-full">
-            <el-table-column width="112" fixed="left">
+            <el-table-column width="108" fixed="left">
               <template #header>
                 <span>阶段 / 切块</span>
               </template>
@@ -1805,7 +2358,7 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="首条即命中金标答案单元的题目占比（越高越好）"
@@ -1822,7 +2375,7 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="Top-K 内至少命中 1 个金标答案单元的题目占比（Top-K 命中率）"
@@ -1839,7 +2392,7 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="首个命中位置的倒数均值（第 1 名=1.0，第 2 名=0.5，越高越好）"
@@ -1856,7 +2409,41 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="72" align="right">
+              <template #header>
+                <el-tooltip
+                  content="归一化折损累计增益 NDCG@K（兼顾命中的数量与靠前排序质量）"
+                  placement="top"
+                  :show-after="200"
+                >
+                  <span class="cursor-help border-b border-dashed border-muted/50">NDCG@K</span>
+                </el-tooltip>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ fmtMetric(stageRowMetric(row as StageSummaryDetail, 'ndcgK')) }}
+                </span>
+              </template>
+            </el-table-column>
+
+            <el-table-column width="80" align="right">
+              <template #header>
+                <el-tooltip
+                  content="Top-K 同时命齐该题全部金标答案单元的题目占比（多跳/多要点完整性关键指标）"
+                  placement="top"
+                  :show-after="200"
+                >
+                  <span class="cursor-help border-b border-dashed border-muted/50">Full-Hit@K</span>
+                </el-tooltip>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ fmtMetric(stageRowMetric(row as StageSummaryDetail, 'fullHitK')) }}
+                </span>
+              </template>
+            </el-table-column>
+
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="前 K 条召回的金标答案单元数 / 标注单元总数（答案单元召回率）"
@@ -1873,7 +2460,7 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="集合门禁精确率：命中标注的返回去重片数 / 返回条数（因每题通常仅 1~2 条金标，Top-5 上限约 0.24，请勿与 hit@K 混淆）"
@@ -1890,7 +2477,7 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="68" align="right">
+            <el-table-column width="66" align="right">
               <template #header>
                 <el-tooltip
                   content="集合门禁召回率：命中的金标答案单元数 / 标注答案单元总数"
@@ -1907,32 +2494,36 @@ onUnmounted(() => {
               </template>
             </el-table-column>
 
-            <el-table-column width="108" align="right">
+            <el-table-column width="124" align="right">
               <template #header>
                 <el-tooltip
-                  content="单次请求最终交付给下游切片的平均总字符数 / 总 Token 数（用于量化 small2big 膨胀代价）"
+                  content="单次请求最终交付的平均字符数 / Token 数，及每千 Token 完整命中效率（Full-Hit / 1k tok）"
                   placement="top"
                   :show-after="200"
                 >
-                  <span class="cursor-help border-b border-dashed border-muted/50">交付量</span>
+                  <span class="cursor-help border-b border-dashed border-muted/50">交付量 & 效率</span>
                 </el-tooltip>
               </template>
               <template #default="{ row }">
                 <div class="font-mono text-xs leading-tight tabular-nums">
                   <div class="text-ink">
-                    {{ fmtMetric(stageMetricSummary(row as StageSummaryDetail).delivered_volume?.avg_delivered_chars, 0) }} 字
-                  </div>
-                  <div class="mt-0.5 text-[11px] text-muted">
+                    {{ fmtMetric(stageMetricSummary(row as StageSummaryDetail).delivered_volume?.avg_delivered_chars, 0) }} 字 ·
                     {{ fmtMetric(stageMetricSummary(row as StageSummaryDetail).delivered_volume?.avg_delivered_tokens, 0) }} tok
+                  </div>
+                  <div
+                    v-if="stageMetricSummary(row as StageSummaryDetail).delivered_volume?.full_hit_per_1k_tokens != null"
+                    class="mt-0.5 text-[11px] text-muted"
+                  >
+                    {{ fmtMetric(stageMetricSummary(row as StageSummaryDetail).delivered_volume?.full_hit_per_1k_tokens, 3) }} /1k tok
                   </div>
                 </div>
               </template>
             </el-table-column>
 
-            <el-table-column width="116" align="right">
+            <el-table-column width="114" align="right">
               <template #header>
                 <el-tooltip
-                  content="端到端检索耗时第 50 / 第 95 百分位（毫秒）"
+                  content="端到端检索耗时 P50 / P95（毫秒），异常时显示降级率与报错数"
                   placement="top"
                   :show-after="200"
                 >
@@ -1944,25 +2535,215 @@ onUnmounted(() => {
                   <div class="text-ink">
                     {{ fmtMetric(row.operational?.p50_ms, 1) }} / {{ fmtMetric(row.operational?.p95_ms, 1) }}
                   </div>
-                  <div class="mt-0.5 text-[11px] text-muted">ms</div>
+                  <div
+                    v-if="(row.operational?.degraded_rate ?? 0) > 0 || (row.operational?.error_count ?? 0) > 0"
+                    class="mt-0.5 text-[11px] text-indexing"
+                  >
+                    降级 {{ formatPercent(row.operational?.degraded_rate) }}
+                    <span v-if="(row.operational?.error_count ?? 0) > 0">· 错 {{ row.operational?.error_count }}</span>
+                  </div>
+                  <div v-else class="mt-0.5 text-[11px] text-muted">ms · 0 降级</div>
                 </div>
               </template>
             </el-table-column>
 
-            <el-table-column width="90" align="right">
+            <el-table-column width="118" align="right">
               <template #header>
                 <el-tooltip
-                  content="本阶段全题库按实际 Embedding / Rerank / LLM 调用次数估算的总费用（美元）"
+                  content="按实际 Embedding (E) / Rerank (R) / LLM (L) 调用次数估算的总费用（美元）"
                   placement="top"
                   :show-after="200"
                 >
-                  <span class="cursor-help border-b border-dashed border-muted/50">成本</span>
+                  <span class="cursor-help border-b border-dashed border-muted/50">调用 & 成本</span>
                 </el-tooltip>
               </template>
               <template #default="{ row }">
-                <span class="font-mono text-xs tabular-nums text-ink">
-                  ${{ fmtMetric(row.operational?.estimated_cost_usd, 5) }}
+                <div class="font-mono text-xs leading-tight tabular-nums">
+                  <div class="text-ink">${{ fmtMetric(row.operational?.estimated_cost_usd, 5) }}</div>
+                  <div v-if="row.operational?.model_calls" class="mt-0.5 text-[11px] text-muted">
+                    E{{ row.operational.model_calls.embedding }} · R{{ row.operational.model_calls.rerank }} · L{{ row.operational.model_calls.llm }}
+                  </div>
+                </div>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <!-- 专项风控与鲁棒性明细（对抗陷阱 / 无答案误报 / 意图门禁） -->
+        <div v-if="hasSafetyReports" class="space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-ink">专项风控与鲁棒性（对抗陷阱 · 无答案拒答 · 意图门禁）</h3>
+            <span class="text-[11px] text-muted">Trap@1、无答案误报率与正常问误拒率越低越好</span>
+          </div>
+
+          <el-table :data="detailStages" size="small" class="w-full">
+            <el-table-column label="阶段" width="96" fixed="left">
+              <template #default="{ row }">
+                <span class="font-mono text-xs font-semibold text-ink">{{ row.stage }}</span>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="对抗陷阱 Trap@1" min-width="150" align="right">
+              <template #default="{ row }">
+                <span v-if="row.summary?.trap_report" class="font-mono text-xs tabular-nums text-ink">
+                  {{ formatPercent(row.summary.trap_report.trap_at_1_rate) }}
+                  <span class="text-[11px] text-muted">
+                    ({{ row.summary.trap_report.trap_at_1_count ?? 0 }} 题 · Top-K {{ row.summary.trap_report.trap_in_top_k_count ?? 0 }})
+                  </span>
                 </span>
+                <span v-else class="text-xs text-muted">—</span>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="无答案误报率 (FP)" min-width="150" align="right">
+              <template #default="{ row }">
+                <span v-if="row.summary?.absent_report" class="font-mono text-xs tabular-nums text-ink">
+                  {{ formatPercent(row.summary.absent_report.false_positive_rate) }}
+                  <span class="text-[11px] text-muted">
+                    ({{ row.summary.absent_report.false_positive_count ?? 0 }}/{{ row.summary.absent_report.total ?? 0 }} · 空 {{ row.summary.absent_report.empty_count ?? 0 }})
+                  </span>
+                </span>
+                <span v-else class="text-xs text-muted">—</span>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="无效问拦截率" min-width="136" align="right">
+              <template #default="{ row }">
+                <span v-if="stageIntentGate(row as StageSummaryDetail)" class="font-mono text-xs tabular-nums text-ink">
+                  {{ formatPercent(stageIntentGate(row as StageSummaryDetail)?.no_content_block_rate) }}
+                  <span class="text-[11px] text-muted">
+                    ({{ stageIntentGate(row as StageSummaryDetail)?.no_content_blocked ?? 0 }}/{{ stageIntentGate(row as StageSummaryDetail)?.no_content_total ?? 0 }})
+                  </span>
+                </span>
+                <span v-else class="text-xs text-muted">—</span>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="正常问误拒率" min-width="136" align="right">
+              <template #default="{ row }">
+                <span v-if="stageIntentGate(row as StageSummaryDetail)" class="font-mono text-xs tabular-nums text-ink">
+                  {{ formatPercent(stageIntentGate(row as StageSummaryDetail)?.valid_false_refusal_rate) }}
+                  <span class="text-[11px] text-muted">
+                    ({{ stageIntentGate(row as StageSummaryDetail)?.valid_false_refusal ?? 0 }}/{{ stageIntentGate(row as StageSummaryDetail)?.valid_total ?? 0 }})
+                  </span>
+                </span>
+                <span v-else class="text-xs text-muted">—</span>
+              </template>
+            </el-table-column>
+          </el-table>
+        </div>
+
+        <!-- 分切片 / 分题型深度诊断明细 -->
+        <div v-if="hasAnyBreakdown && activeBreakdownStage" class="space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="text-xs font-semibold text-ink">分切片 / 分题型诊断明细</h3>
+              <!-- 阶段切换胶囊 -->
+              <div class="inline-flex flex-wrap items-center gap-1">
+                <button
+                  v-for="s in detailStages"
+                  :key="`bd-${s.stage}`"
+                  type="button"
+                  class="pressable rounded-pill border px-2 py-0.5 font-mono text-[11px] transition-colors"
+                  :class="
+                    activeBreakdownStage.stage === s.stage
+                      ? 'border-accent bg-accent-soft font-medium text-accent'
+                      : 'border-line bg-surface-muted text-muted hover:text-ink'
+                  "
+                  @click="selectedBreakdownStage = s.stage"
+                >
+                  {{ shortStageToken(s.stage) }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="hasBreakdownSlices && hasBreakdownTypes"
+              class="inline-flex items-center rounded-control border border-line bg-surface-sunken p-0.5"
+            >
+              <button
+                type="button"
+                class="pressable rounded-small px-2.5 py-0.5 text-[11px] font-medium"
+                :class="
+                  breakdownPerspective === 'slice'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="breakdownPerspective = 'slice'"
+              >
+                分切片 (by_slice)
+              </button>
+              <button
+                type="button"
+                class="pressable rounded-small px-2.5 py-0.5 text-[11px] font-medium"
+                :class="
+                  breakdownPerspective === 'type'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="breakdownPerspective = 'type'"
+              >
+                分题型 (by_type)
+              </button>
+            </div>
+          </div>
+
+          <el-table :data="activeBreakdownRows" size="small" class="w-full">
+            <el-table-column prop="label" label="切片 / 题型" min-width="180" fixed="left">
+              <template #default="{ row }">
+                <span class="font-mono text-xs text-ink">{{ row.label }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="题数" width="60" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-muted">{{ row.count ?? '—' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="hit@1" width="68" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.hit_at_1) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="hit@K" width="68" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.hit_at_k) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="MRR" width="68" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.mrr) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="NDCG@K" width="74" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.ndcg_at_k) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="Full-Hit" width="76" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.full_hit_at_k) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="R@K" width="68" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">{{ fmtMetric(row.recall_at_k) }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="CP / CR" width="112" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-muted">
+                  {{ fmtMetric(row.cp_at_k) }} / {{ fmtMetric(row.cr_at_k) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="交付 Token / 误报" width="124" align="right">
+              <template #default="{ row }">
+                <div class="font-mono text-xs leading-tight tabular-nums">
+                  <div class="text-ink">{{ fmtMetric(row.avg_delivered_tokens, 0) }} tok</div>
+                  <div v-if="row.absent_false_positive_rate != null" class="mt-0.5 text-[11px] text-indexing">
+                    FP {{ formatPercent(row.absent_false_positive_rate) }}
+                  </div>
+                </div>
               </template>
             </el-table-column>
           </el-table>
