@@ -13,8 +13,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from app.core.config import settings
 from app.eval._helpers import format_metric, normalize_stage_key
+from app.providers.upstream_errors import (
+    CAPABILITY_EMBEDDING,
+    CAPABILITY_LLM,
+    CAPABILITY_RERANK,
+    UpstreamErrorInfo,
+    extract_upstream_error,
+    is_fatal_upstream_error,
+)
 from app.eval.budget import estimate_cost_from_calls
 from app.eval.dataset import EvalDataset, compute_corpus_hash, derive_heading_spans
 from app.eval.isolation import (
@@ -47,6 +57,16 @@ from app.services.retrieval_options import (
     MODE_VECTOR,
     RetrievalOptions,
 )
+
+
+logger = structlog.get_logger(__name__)
+
+
+def _format_abort_reason(info: UpstreamErrorInfo) -> str:
+    """生成完全脱敏的评测熔断原因串（不含 Key、问句或切片正文）。"""
+
+    detail = info.upstream_code or (f"HTTP_{info.status_code}" if info.status_code else "fatal")
+    return f"upstream_{info.category}:{info.provider}/{info.capability}:{detail}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -685,23 +705,40 @@ def render_stage_report(
         f"- **隔离空间**：租户 `{environment.get('tenant_id', '')}` · 知识库 `{environment.get('kb_id', '')}` · 索引 `{environment.get('index_name', '')}`",
         f"- **切块配置**：`{spec.split_strategy}`（`chunk_size={spec.chunk_size}`, `overlap={spec.chunk_overlap}`）",
         f"- **检索配置**：`mode={spec.mode}`, `top_k={k}`, `rerank={spec.rerank}`, `fold_to_sections={spec.fold_to_sections}`, `query_variant={spec.query_variant}`, `decompose={spec.decompose}`",
-        "",
-        "## 核心指标",
-        "",
-        "| 类别 | 指标 | 数值 | 说明 |",
-        "| --- | --- | --- | --- |",
-        f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
-        f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
-        f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
-        f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
-        f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
-        f"| 直观排序指标 | `NDCG@{k}` | {format_metric(summary.ndcg_at_k)} | 去重二元归一化折损累计增益 |",
-        f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
-        f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
-        f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
-        f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
-        f"| 交付上下文体积 | `full_hit_per_1k_tokens` | {format_metric(summary.full_hit_per_1k_tokens)} | 每千交付 token 全要点覆盖效率 |",
     ]
+    if operational.get("aborted"):
+        lines.extend(
+            [
+                "",
+                "## 熔断中止说明",
+                "",
+                "- **状态**：已触发不可重试上游账务/鉴权致命错熔断（`aborted=True`），已立刻停止剩余题目请求并避免将故障空跑计为 `0.0000`",
+                f"- **中止原因**：`{operational.get('aborted_reason') or '-'}`",
+                f"- **故障供应商**：`{operational.get('fault_provider') or '-'}`",
+                f"- **故障能力位**：`{operational.get('fault_capability') or '-'}`",
+                f"- **上游错误码**：`{operational.get('upstream_code') or '-'}`",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## 核心指标",
+            "",
+            "| 类别 | 指标 | 数值 | 说明 |",
+            "| --- | --- | --- | --- |",
+            f"| 直观排序指标 | `hit@1` | {format_metric(summary.hit_at_1)} | 首条命中率 |",
+            f"| 直观排序指标 | `hit@{k}` | {format_metric(summary.hit_at_k)} | Top-{k} 命中率 |",
+            f"| 直观排序指标 | `full_hit@{k}` | {format_metric(summary.full_hit_at_k)} | 全要点完整覆盖率 |",
+            f"| 直观排序指标 | `MRR` | {format_metric(summary.mrr)} | 首个命中倒数均值 |",
+            f"| 直观排序指标 | `R@{k}` | {format_metric(summary.recall_at_k)} | 答案单元召回率 |",
+            f"| 直观排序指标 | `NDCG@{k}` | {format_metric(summary.ndcg_at_k)} | 去重二元归一化折损累计增益 |",
+            f"| 集合门禁指标 | `CP@{k}` | {format_metric(summary.cp_at_k)} | 分母：`{summary.cp_denominator_note}` |",
+            f"| 集合门禁指标 | `CR@{k}` | {format_metric(summary.cr_at_k)} | 分母：`{summary.cr_denominator_note}` |",
+            f"| 交付上下文体积 | `avg_delivered_chars` | {format_metric(summary.avg_delivered_chars, digits=1)} | 平均交付字符数 |",
+            f"| 交付上下文体积 | `avg_delivered_tokens` | {format_metric(summary.avg_delivered_tokens, digits=1)} | 平均交付 token 数 |",
+            f"| 交付上下文体积 | `full_hit_per_1k_tokens` | {format_metric(summary.full_hit_per_1k_tokens)} | 每千交付 token 全要点覆盖效率 |",
+        ]
+    )
 
     if delivered_summary is not None:
         lines.append("")
@@ -969,6 +1006,11 @@ async def run_stage(
     embedding_calls = 0
     rerank_calls = 0
     llm_calls = 0
+    aborted = False
+    aborted_reason: str | None = None
+    fault_provider: str | None = None
+    fault_capability: str | None = None
+    fault_upstream_code: str | None = None
 
     from app.core.exceptions import AppError
 
@@ -1005,6 +1047,47 @@ async def run_stage(
                 )
         except AppError as exc:
             case_error_code = int(exc.code)
+            upstream = extract_upstream_error(exc)
+            if upstream is not None and is_fatal_upstream_error(upstream):
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                latencies_ms.append(elapsed_ms)
+                error_count += 1
+                if upstream.capability == CAPABILITY_LLM:
+                    llm_calls += 1
+                elif upstream.capability == CAPABILITY_EMBEDDING:
+                    embedding_calls += 1
+                elif upstream.capability == CAPABILITY_RERANK:
+                    rerank_calls += 1
+                aborted = True
+                aborted_reason = _format_abort_reason(upstream)
+                fault_provider = upstream.provider
+                fault_capability = upstream.capability
+                fault_upstream_code = upstream.upstream_code
+                logger.warning(
+                    "eval stage aborted by fatal upstream error",
+                    stage=spec.stage,
+                    dataset_id=dataset_id,
+                    completed_questions=q_idx - 1,
+                    total_questions=total_questions,
+                    aborted_reason=aborted_reason,
+                    **upstream.log_fields(),
+                )
+                case_records.append(
+                    {
+                        "id": question.id,
+                        "type": question.type,
+                        "slice": question.slice,
+                        "latency_ms": round(elapsed_ms, 2),
+                        "degraded": False,
+                        "error": f"{exc.code}: {exc.msg}",
+                        "error_code": case_error_code,
+                        "intent_gate_blocked": False,
+                        "aborted": True,
+                        "upstream": upstream.to_dict(),
+                        "returned": [],
+                    }
+                )
+                break
             if case_error_code == INTENT_GATE_ERROR_CODE and question.type == "no_content":
                 intent_gate_blocked = True
             else:
@@ -1157,6 +1240,11 @@ async def run_stage(
         "degraded_count": degraded_count,
         "degraded_rate": (degraded_count / total_q) if total_q else 0.0,
         "error_count": error_count,
+        "aborted": aborted,
+        "aborted_reason": aborted_reason,
+        "fault_provider": fault_provider,
+        "fault_capability": fault_capability,
+        "upstream_code": fault_upstream_code,
         "intent_gate_report": summary.intent_gate_report,
         "model_calls": {
             "embedding": embedding_calls,
@@ -1210,6 +1298,12 @@ async def run_stage(
             "operational": operational,
             "cases": case_records,
         }
+        if aborted:
+            results_payload["aborted"] = aborted
+            results_payload["aborted_reason"] = aborted_reason
+            results_payload["fault_provider"] = fault_provider
+            results_payload["fault_capability"] = fault_capability
+            results_payload["upstream_code"] = fault_upstream_code
         if delivered_summary is not None:
             results_payload["delivered_summary"] = delivered_summary.to_dict()
         if delivered_metrics is not None:

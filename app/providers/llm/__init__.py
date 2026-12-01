@@ -65,6 +65,7 @@ from app.providers.langchain_runtime import apply_framework_telemetry_switches
 from app.providers.llm.base import LLMProvider
 from app.providers.llm.langchain_llm import LangChainLLMProvider
 from app.providers.llm.noop import NoopLLMProvider
+from app.providers.upstream_errors import infer_provider_name
 
 logger = structlog.get_logger(__name__)
 
@@ -297,10 +298,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
 def _ark_thinking_disabled(vendor: _Vendor) -> bool:
     """Ark 供应商在思考强度处于关闭集合时，需显式下发禁用隐藏思考参数（#239）。"""
 
-    return (
-        vendor.name == "ark"
-        and settings.LLM_REASONING_EFFORT.strip().lower() in _REASONING_OFF
-    )
+    return vendor.name == "ark" and settings.LLM_REASONING_EFFORT.strip().lower() in _REASONING_OFF
 
 
 def _assembly_key(
@@ -322,6 +320,7 @@ def _assembly_key(
     return (
         "llm",
         role,
+        vendor.name,
         vendor.chat_provider,
         resolved_base_url,
         model_name,
@@ -400,7 +399,12 @@ def _assemble(
             kwargs.update(model_traffic_client_options())
         return _init_chat_model(model_name, model_provider=vendor.chat_provider, **kwargs)
 
-    return LangChainLLMProvider(chat_model_factory=_build_chat_model, model_name=model_name)
+    return LangChainLLMProvider(
+        chat_model_factory=_build_chat_model,
+        model_name=model_name,
+        provider_name=infer_provider_name(provider=vendor.name, base_url=resolved_base_url),
+        base_url=resolved_base_url,
+    )
 
 
 __all__ = [

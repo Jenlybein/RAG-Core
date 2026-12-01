@@ -35,7 +35,15 @@ from typing import Any
 import httpx
 
 from app.core import http_clients
+from app.core.exceptions import AppError, ErrorCode
 from app.providers.rerank.base import RerankProvider
+from app.providers.upstream_errors import (
+    CAPABILITY_RERANK,
+    classify_upstream_error,
+    format_sanitized_upstream_message,
+    infer_provider_name,
+    upstream_error_data,
+)
 
 # 契约字段的唯一填充点在 ``app/utils``：它不依赖 app 内任何其它层，因此 Provider 可以
 # 放心 import——Provider 仍只认识自己的 ABC 与这个纯函数。
@@ -156,6 +164,7 @@ class Qwen3RerankProvider(RerankProvider):
 
         # 路径段是**端点自己的**：embedding 走 ``compatible-mode/v1``，重排走
         # ``compatible-api/v1``，两者不能互相顶替（见 .env.example）。
+        self._base_url = base_url
         self._url = base_url.rstrip("/") + "/reranks"
         self._api_key = api_key
         self._model = model
@@ -165,6 +174,7 @@ class Qwen3RerankProvider(RerankProvider):
         self._chunk_max_chars = min(chunk_max_chars, MAX_CHARS_PER_DOC)
         self._timeout_seconds = timeout_seconds
         self._client = client
+        self._upstream_provider = infer_provider_name(provider="qwen3", base_url=base_url)
 
     @property
     def provider_name(self) -> str:
@@ -195,7 +205,22 @@ class Qwen3RerankProvider(RerankProvider):
             "instruct": INSTRUCT,
         }
 
-        data = await asyncio.wait_for(self._post(payload), timeout=self._timeout_seconds)
+        try:
+            data = await asyncio.wait_for(self._post(payload), timeout=self._timeout_seconds)
+        except AppError:
+            raise
+        except (TimeoutError, httpx.HTTPError, ConnectionError) as exc:
+            info = classify_upstream_error(
+                exc,
+                provider=self._upstream_provider,
+                capability=CAPABILITY_RERANK,
+                base_url=self._base_url,
+            )
+            raise AppError(
+                ErrorCode.RERANK_FAILED,
+                format_sanitized_upstream_message(info),
+                data=upstream_error_data(info),
+            ) from exc
         scores = _scores_by_index(data, count=len(candidates))
 
         ordered = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
