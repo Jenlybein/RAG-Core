@@ -652,18 +652,19 @@ async def keys_of_tenant(
     out: list[dict[str, Any]] = []
     for row in rows:
         mapping = row._mapping
-        key = keys.get(mapping["key_id"] or "")
+        key_id = mapping["key_id"] or ""
+        key = keys.get(key_id) if key_id else None
         requests = int(mapping["requests"] or 0)
         ok = int(mapping["ok"] or 0)
         unknown = int(mapping["unknown"] or 0)
         known = requests - unknown
         out.append(
             {
-                "key_id": mapping["key_id"] or "",
-                # 对不上的就是「历史」：名字与掩码留空，页面显示「已删除」。
+                "key_id": key_id,
+                # 对不上的就是「历史」：名字与掩码留空，页面显示「已删除」；无 key_id 属于非 Key 调用。
                 "label": key.label if key is not None else None,
                 "masked": f"rc_live_…{key.key_tail}" if key is not None and key.key_tail else None,
-                "deleted": key is None,
+                "deleted": bool(key_id) and key is None,
                 "requests": requests,
                 "ok": ok,
                 "unknown": unknown,

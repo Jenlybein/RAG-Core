@@ -289,7 +289,9 @@ onBeforeUnmount(() => {
             <el-table-column label="Key" min-width="220">
               <template #default="{ row }">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-medium text-ink">{{ row.label ?? '（未命名）' }}</span>
+                  <span class="font-medium" :class="row.keyId ? 'text-ink' : 'text-muted'">
+                    {{ row.keyId ? (row.label ?? '（未命名）') : '非 Key 调用（开发/内部）' }}
+                  </span>
                   <span v-if="row.masked" class="mono-tag">{{ row.masked }}</span>
                 </div>
               </template>
@@ -311,12 +313,12 @@ onBeforeUnmount(() => {
                 <span
                   class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium"
                   :class="
-                    row.deleted
+                    !row.keyId || row.deleted
                       ? 'border-line bg-unknown-bg text-unknown'
                       : 'border-ok-border bg-ok-bg text-ok'
                   "
                 >
-                  {{ row.deleted ? '已删除（历史）' : '在用' }}
+                  {{ !row.keyId ? '无 Key' : row.deleted ? '已删除（历史）' : '在用' }}
                 </span>
               </template>
             </el-table-column>
