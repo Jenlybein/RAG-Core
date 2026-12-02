@@ -44,8 +44,11 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/console/knowledge-bases/{kb_id}/documents"),
     ("POST", "/console/documents/{document_id}/reindex"),
     ("DELETE", "/console/documents/{document_id}"),
-    # 回滚（#177）：切指针 + 写一条 doc.rollback 账本，必须一笔提交——面板上一次点击
-    # 要么整体生效、要么完全不生效。
+    # 更新文档（#284）：创建待生效文档版本 + 写一条 document.version.create 审计，同一笔事务提交。
+    ("POST", "/console/documents/{document_id}/versions"),
+    # 取消失败的待生效文档版本草稿 + 写一条 document.pending_version.discard 审计，同一笔事务提交。
+    ("DELETE", "/console/documents/{document_id}/pending-version"),
+    # 回滚（#177 / #284）：登记待生效回滚目标 + 写一条 doc.rollback 账本，同一笔提交。
     ("POST", "/console/documents/{document_id}/versions/{version}/rollback"),
     ("POST", "/console/keys"),
     ("DELETE", "/console/keys/{key_id}"),

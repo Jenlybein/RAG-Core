@@ -29,6 +29,7 @@ const { default: DataPlanePanel } = await import('../DataPlanePanel.vue')
 
 const STUBS = {
   'el-button': { template: '<button type="button"><slot /></button>' },
+  InfoHint: { template: '<span class="stub-info-hint"><slot /></span>' },
 }
 
 function mountPanel(props: { kbId: string | null; hasKey: boolean }) {
@@ -48,8 +49,8 @@ function rowOf(wrapper: ReturnType<typeof mountPanel>, path: string) {
 }
 
 describe('DataPlanePanel：清单与试跑', () => {
-  it('列出全部 12 条数据面接口（第 13 步新增三条检索能力）', () => {
-    expect(rows(mountPanel({ kbId: 'kb-a', hasKey: true }))).toHaveLength(12)
+  it('列出全部 16 条数据面接口（含文档版本管理接口）', () => {
+    expect(rows(mountPanel({ kbId: 'kb-a', hasKey: true }))).toHaveLength(16)
   })
 
   it('写操作只列出，不给「试一下」', () => {

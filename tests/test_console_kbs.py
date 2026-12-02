@@ -600,9 +600,11 @@ def test_tree_returns_all_kbs_with_documents_and_grouped_chunk_counts(
     assert set(populated) == {
         "kb_id",
         "name",
+        "description",
         "split_strategy",
         "allowed_formats",
         "chunk_size",
+        "chunk_overlap",
         # 第 16 步 #207：切块设置的回显。
         "section_part_max_chars",
         # 现场九·第三步：「N 篇待更新」——库级唯一还活着的「该重建」信号。
@@ -614,6 +616,7 @@ def test_tree_returns_all_kbs_with_documents_and_grouped_chunk_counts(
     assert populated["split_strategy"] == "structure"
     assert populated["allowed_formats"] == ["markdown"]
     assert populated["chunk_size"] == 512
+    assert populated["chunk_overlap"] == 50
     assert populated["section_part_max_chars"] == 2000
     # 夹具的计数替身回 0（它不模拟 settings_hash 比较）；判据本身在真 SQL 用例
     # ``test_console_kb_read_model_sql.py`` 与 ``test_index_generation_stale.py`` 里验。
@@ -702,6 +705,7 @@ def test_create_kb_uses_the_session_tenant_and_writes_one_audit(kbs: _Harness) -
         "split_strategy": "structure",
         "allowed_formats": ["markdown", "text", "docx", "pdf", "html"],
         "chunk_size": 300,
+        "chunk_overlap": 50,
         # 第 16 步 #207：切块参数也是「改了就必然要重建」的那一类，进审计快照。
         "section_part_max_chars": 2000,
     }
@@ -774,6 +778,7 @@ def test_delete_empty_kb_removes_it_and_audits_before_only(kbs: _Harness) -> Non
         "split_strategy": "structure",
         "allowed_formats": ["markdown"],
         "chunk_size": 512,
+        "chunk_overlap": 50,
         "section_part_max_chars": 2000,
     }
     assert entry.after_snapshot is None
@@ -1076,8 +1081,77 @@ def test_rebuild_with_no_stale_documents_is_nothing_to_rebuild(kbs: _Harness) ->
     body = response.json()
     assert body["code"] == ErrorCode.KB_NOTHING_TO_REBUILD
     assert "没有需要重建" in body["msg"], "错误码之外还要给出一句「为什么、下一步」"
+    assert "索引版本" in body["msg"]
+    assert "产物" not in body["msg"]
     assert kbs.enqueued == [], "没有落后篇就一篇都不投"
     assert kbs.audit_entries() == [], "一次没投出去的点击不写 kb.rebuild 账本"
+
+
+SETTINGS_PATH = f"{CREATE_PATH}/{{kb_id}}/settings"
+SETTINGS_PREVIEW_PATH = f"{SETTINGS_PATH}/preview"
+
+
+def test_patch_kb_settings_allows_basic_info_without_confirm_and_rejects_unconfirmed_split_change(
+    kbs: _Harness,
+) -> None:
+    """HTTP 接缝：改基础信息免 confirm 且不触发重建；改切块参数未 confirm 返 20015。"""
+
+    assert kbs.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    # 1. 仅改基础信息（含清空 description、修改 allowed_formats）不需要 confirm=true
+    resp = kbs.client.patch(
+        SETTINGS_PATH.format(kb_id=KB_ALPHA_ONE),
+        json={
+            "name": "重命名后的知识库",
+            "description": "新简介",
+            "allowed_formats": ["markdown", "pdf"],
+            "confirm": False,
+        },
+        headers=WRITE_HEADERS,
+    )
+    data = kbs.data(resp)
+    assert data["name"] == "重命名后的知识库"
+    assert data["description"] == "新简介"
+    assert data["allowed_formats"] == ["markdown", "pdf"]
+    assert data["chunk_overlap"] == 50
+    assert (data["documents_dispatched"], data["documents_total"]) == (0, 0)
+    assert kbs.enqueued == []
+
+    # 2. 清空 description（显式传空串或 null）生效
+    clear_resp = kbs.client.patch(
+        SETTINGS_PATH.format(kb_id=KB_ALPHA_ONE),
+        json={"description": None},
+        headers=WRITE_HEADERS,
+    )
+    assert kbs.data(clear_resp)["description"] is None
+
+    # 3. 改切块重叠未确认 -> 20015 (PARAM_ERROR)
+    rejected = kbs.client.patch(
+        SETTINGS_PATH.format(kb_id=KB_ALPHA_ONE),
+        json={"chunk_overlap": 100, "confirm": False},
+        headers=WRITE_HEADERS,
+    )
+    assert rejected.json()["code"] == ErrorCode.PARAM_ERROR
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "chunk_size=10",
+        "chunk_size=99999",
+        "chunk_overlap=-1",
+        "section_part_max_chars=10",
+        "split_strategy=invalid",
+        "chunk_size=250&chunk_overlap=250",
+    ],
+)
+def test_settings_preview_validates_query_param_bounds(kbs: _Harness, query: str) -> None:
+    """settings/preview 校验查询参数范围与 chunk_overlap < chunk_size。"""
+
+    assert kbs.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    resp = kbs.client.get(f"{SETTINGS_PREVIEW_PATH.format(kb_id=KB_ALPHA_ONE)}?{query}")
+    assert resp.json()["code"] in (ErrorCode.REQUEST_VALIDATION_ERROR, ErrorCode.PARAM_ERROR)
 
 
 # ─────────────────────────────────────────────────────────────────────── 删除文档

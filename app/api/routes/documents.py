@@ -85,6 +85,11 @@ from app.services import (
     version_search,
 )
 from app.services.chunk_store import build_chunk_stores
+from app.services.console_events import (
+    EVENT_DOCUMENT_DELETED,
+    EVENT_DOCUMENT_QUEUED,
+    schedule_console_event,
+)
 from app.services.data_scope import ensure_kb_scope
 from app.services.document_storage import remove_document_file
 from app.services.knowledge_base_access import ensure_visible
@@ -269,6 +274,11 @@ async def reindex_document(
     if not prepared:
         raise AppError(ErrorCode.DOCUMENT_IS_PROCESSING)
 
+    target_version = (
+        doc.pending_version
+        if getattr(doc, "pending_version", None) is not None
+        else doc.current_version
+    )
     after_commit(
         db,
         lambda: enqueue_document_after_commit(
@@ -278,10 +288,17 @@ async def reindex_document(
             kb_id=doc.kb_id,
             request_id=submitted_request_id(request),
             reparse=reparse,
-            # 稿号在**这里**从指针取下来、随任务走（#173）：Worker 不再读指针，所以
-            # 这次重建算哪一稿在投递那一刻就定了。指针之后被回滚改动也不影响它。
-            doc_version=doc.current_version,
+            # 待生效版本失败时重试瞄准 pending_version，否则瞄准当前在线版本。
+            doc_version=target_version,
         ),
+    )
+    schedule_console_event(
+        db,
+        tenant_id=key.tenant_id,
+        event_type=EVENT_DOCUMENT_QUEUED,
+        kb_id=doc.kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
     )
     logger.info(
         "document reindex accepted",
@@ -343,6 +360,13 @@ async def delete_document(
         remove_document_file(version_file)
     await document_version_repository.delete_for_document(db, document_id)
     await db.delete(doc)
+    schedule_console_event(
+        db,
+        tenant_id=key.tenant_id,
+        event_type=EVENT_DOCUMENT_DELETED,
+        kb_id=doc.kb_id,
+        document_id=document_id,
+    )
 
     logger.info(
         "document deleted",

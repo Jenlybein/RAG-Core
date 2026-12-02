@@ -262,7 +262,20 @@ services:
     image: rag-core-app:local
     container_name: rag-api
     # 容器内 0.0.0.0 才能被 nginx 与宿主机端口映射访问；127.0.0.1 只在本容器内可见。
-    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--log-level", "info"]
+    # --timeout-graceful-shutdown 5：为在途 SSE 长连接兜底，防止停机阶段无限等待。
+    command:
+      [
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--log-level",
+        "info",
+        "--timeout-graceful-shutdown",
+        "5",
+      ]
     env_file: ../.env
     environment:
       # `.env` 里写的是 localhost（给宿主机直连用）。容器内 localhost 指向容器自己，

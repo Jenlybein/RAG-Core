@@ -95,11 +95,21 @@ export interface DocumentVersionItem {
   content: string | null
 }
 
-/** 一篇文档的全部保留稿次（按稿号倒序）+ 当前稿指针。 */
+/** 一篇文档的全部保留版本（按版本号倒序）+ 当前在线版本与待生效版本指针。 */
 export interface DocumentVersionList {
   document_id: string
   current_version: number
+  pending_version?: number | null
   items: DocumentVersionItem[]
+}
+
+/** 创建新文档版本的受理回执（零中断构建中，旧在线版本持续服务检索）。 */
+export interface DocumentVersionCreateReceipt {
+  document_id: string
+  version: number
+  previous_version: number
+  checksum: string
+  status: number
 }
 
 /**
@@ -110,5 +120,13 @@ export interface DocumentRollbackReceipt {
   document_id: string
   version: number
   previous_version: number
+  status: number
+}
+
+/** 取消失败的待生效版本草稿回执：文档恢复为当前在线版本的成功态。 */
+export interface DocumentPendingVersionDiscardReceipt {
+  document_id: string
+  discarded_version: number
+  current_version: number
   status: number
 }

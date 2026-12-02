@@ -132,28 +132,63 @@ def console() -> Iterator[_Harness]:
 def _stub_repositories(
     monkeypatch: pytest.MonkeyPatch, *, rows: list[UsageEvent], scores: dict[str, int]
 ) -> dict[str, Any]:
-    """把两个仓储换成记录参数的桩：这一层要验的是「路由怎么调仓储」，不是 SQL。
-
-    桩是 ``async def``：两个读法已经换到 ``AsyncSession`` 上（票 #128 起），同步桩会被
-    路由 ``await`` 到但永远拿不到结果——那样失败的是「没 await」，不是这张票要守的行为。
-    """
+    """把仓储换成记录参数的桩：这一层要验的是「路由怎么调仓储」，不是 SQL。"""
 
     trace_repo = importlib.import_module("app.repositories.retrieval_trace_repository")
-    feedback_repo = importlib.import_module("app.repositories.retrieval_feedback_repository")
     seen: dict[str, Any] = {}
 
-    async def _list_recent(db: Any, *, tenant_id: str, limit: int) -> list[UsageEvent]:
+    async def _search_for_tenant(db: Any, *, tenant_id: str, filters: Any) -> Any:
         seen["tenant_id"] = tenant_id
-        seen["limit"] = limit
-        return rows
+        seen["limit"] = filters.page_size
+        seen["filters"] = filters
+        search_rows = [
+            trace_repo.TraceSearchRow(
+                event=row,
+                score=scores.get(row.id),
+                comment=None,
+            )
+            for row in rows
+        ]
+        rated_count = sum(1 for entry in search_rows if entry.score is not None)
+        abnormal_count = sum(
+            1
+            for entry in search_rows
+            if (entry.event.code is not None and entry.event.code != 0)
+            or entry.event.degraded_reason
+            or entry.event.empty_reason
+        )
+        latencies = [
+            entry.event.latency_ms for entry in search_rows if entry.event.latency_ms is not None
+        ]
+        avg_latency = round(sum(latencies) / len(latencies)) if latencies else None
+        return trace_repo.TraceSearchPage(
+            rows=search_rows,
+            total=len(search_rows),
+            page=filters.page,
+            page_size=filters.page_size,
+            summary=trace_repo.TraceSearchSummary(
+                total=len(search_rows),
+                abnormal_count=abnormal_count,
+                rated_count=rated_count,
+                avg_latency_ms=avg_latency,
+            ),
+        )
 
-    async def _scores(db: Any, log_ids: Any, *, tenant_id: str) -> dict[str, int]:
-        seen["score_tenant_id"] = tenant_id
-        seen["score_log_ids"] = list(log_ids)
-        return scores
+    async def _resolve_key_labels(
+        db: Any, key_ids: Any, *, tenant_id: str | None = None
+    ) -> dict[str, str | None]:
+        seen["key_tenant_id"] = tenant_id
+        return {}
 
-    monkeypatch.setattr(trace_repo, "list_recent_for_tenant", _list_recent)
-    monkeypatch.setattr(feedback_repo, "scores_for_log_ids", _scores)
+    async def _resolve_kb_names(
+        db: Any, kb_ids: Any, *, tenant_id: str | None = None
+    ) -> dict[str, str]:
+        seen["kb_tenant_id"] = tenant_id
+        return {}
+
+    monkeypatch.setattr(trace_repo, "search_for_tenant", _search_for_tenant)
+    monkeypatch.setattr(trace_repo, "resolve_key_labels", _resolve_key_labels)
+    monkeypatch.setattr(trace_repo, "resolve_kb_names", _resolve_kb_names)
     return seen
 
 
@@ -170,8 +205,8 @@ def test_recent_lists_only_the_callers_tenant_with_its_scores(
     # 租户只来自会话：路由把会话里的 tenant_id 交给仓储，不读请求参数。
     assert seen["tenant_id"] == TENANT_ALPHA
     assert seen["limit"] == 5
-    assert seen["score_tenant_id"] == TENANT_ALPHA
-    assert seen["score_log_ids"] == ["log-alpha-0001"]
+    assert seen["key_tenant_id"] == TENANT_ALPHA
+    assert seen["kb_tenant_id"] == TENANT_ALPHA
 
     item = body["data"]["items"][0]
     assert item["log_id"] == "log-alpha-0001"

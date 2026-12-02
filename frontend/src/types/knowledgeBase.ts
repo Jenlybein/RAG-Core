@@ -33,6 +33,10 @@ export const KB_CHUNK_SIZE_MIN = 200
 export const KB_CHUNK_SIZE_MAX = 2000
 export const KB_CHUNK_SIZE_DEFAULT = 512
 
+/** 切块重叠范围与默认值（单位 token，须满足 0 <= chunk_overlap < chunk_size）。 */
+export const KB_CHUNK_OVERLAP_MIN = 0
+export const KB_CHUNK_OVERLAP_DEFAULT = 50
+
 /** 节段阈值范围与默认值（单位字符，第 16 步 #207）。与后端 `knowledge_base.py` 同源。 */
 export const KB_SECTION_PART_MIN = 500
 export const KB_SECTION_PART_MAX = 10000
@@ -45,6 +49,8 @@ export interface CreateKnowledgeBaseRequest {
   split_strategy: KbSplitStrategy
   allowed_formats?: KbFormat[]
   chunk_size?: number
+  /** 切块重叠：可选，缺省 50，须小于 chunk_size。 */
+  chunk_overlap?: number
   /** 节段阈值：可选，缺省 2000。 */
   section_part_max_chars?: number
 }
@@ -57,6 +63,7 @@ export interface CreatedKnowledgeBase {
   split_strategy: string
   allowed_formats: string[]
   chunk_size: number
+  chunk_overlap?: number
   section_part_max_chars: number
   created_at: string
 }
@@ -64,65 +71,67 @@ export interface CreatedKnowledgeBase {
 /** `PATCH /console/knowledge-bases/{kb_id}/settings` 的请求体。 */
 export interface UpdateKbSettingsRequest {
   name?: string
-  description?: string
+  description?: string | null
+  allowed_formats?: KbFormat[]
   split_strategy?: KbSplitStrategy
   chunk_size?: number
+  chunk_overlap?: number
   section_part_max_chars?: number
-  /** 显式二次确认：这次改动会触发整库重建。后端缺它即 20002。 */
-  confirm: boolean
+  /**
+   * 显式二次确认：仅改动切块参数（策略/窗口/重叠/节段上限）时必须传 true，否则后端返回 20015；
+   * 仅修改基础信息（名称/描述/允许上传格式）免确认、不触发重建。
+   */
+  confirm?: boolean
 }
 
 /**
  * 重建一个库的回执。
  *
- * 语义已经不是「起一个构建」而是**按篇投递**：后端不做整库构建账本了，也没有单次请求
- * 无上限地投整个库——超过上限时分批，回执里两个数告诉你「这批投了多少、还有多少篇落后」，
- * 两者不等只表示这次没投完（撞上限或 CAS 抢不到），再点一次会接着投剩下的落后篇。
+ * 语义是**按篇投递**待更新文档：单次有批量上限，回执里的 `documents_total` 是索引版本待更新的
+ * 篇数（不是全库文档总数）；`documents_dispatched < documents_total` 表示本次未全部投完，
+ * 可再次点击继续投递。
  */
 export interface RebuildKbReceipt {
   kb_id: string
   /** 本次真的投进队列的篇数（抢不到的篇不计）。 */
   documents_dispatched: number
-  /** 产物落后的篇数；大于 `documents_dispatched` 只表示这次没投完（撞上限或抢不到），再点一次会接着投剩下的落后篇。 */
+  /** 索引版本待更新的篇数；大于 `documents_dispatched` 时可再次点击继续投递。 */
   documents_total: number
 }
 
 /**
  * 改设置的回执：新设置 + 这次按篇投递了多少篇。
- *
- * 以前这里带 `build_id` / `build_version`（那次改设置起的整库构建）；构建层退场后
- * 改设置的效果也是「按篇重切」，回执只说投递量，别再让界面念一个不存在的版本号。
  */
 export interface UpdateKbSettingsReceipt {
   kb_id: string
   name: string
+  description?: string | null
   split_strategy: string
   allowed_formats: string[]
   chunk_size: number
+  chunk_overlap: number
   section_part_max_chars: number
-  /** 本次真的投进队列的篇数。 */
+  /** 本次真的投进队列的篇数（仅改基础信息时为 0）。 */
   documents_dispatched: number
-  /** 库里可重建的总篇数；大于 `documents_dispatched` 说明要再点一次继续。 */
+  /** 索引版本待更新的总篇数（仅改基础信息时为 0）；大于 `documents_dispatched` 时可再次点重建继续。 */
   documents_total: number
 }
 
 /**
  * 确认弹窗读的那份事实（`GET .../settings/preview`）。
- *
- * 只剩「当前设置」与「这次要重切多少」——`live_params` / `live_version` / `needs_rebuild`
- * 那一组是「库级生效版本」的读数，随构建层一起退场；`build_running` 同理（按篇投递之后
- * 没有「整库构建正在跑」这种东西可等）。
  */
 export interface KbSettingsPreview {
   kb_id: string
   name: string
+  description?: string | null
   split_strategy: string
   allowed_formats: string[]
   chunk_size: number
+  chunk_overlap: number
   section_part_max_chars: number
-  /** 这次会重切多少篇（起跑量，不是进度）。 */
+  /** 这次会重建多少篇索引版本待更新的文档。 */
   documents_to_rebuild: number
-  /** 这次会重写多少片（同上，让人知道代价的量纲）。 */
+  /** 这次会重写多少片（让人知道代价的量纲）。 */
   chunks_to_rebuild: number
 }
 
@@ -145,38 +154,24 @@ export interface KnowledgeBaseDeleteReceipt {
 export interface KnowledgeBaseNode {
   kb_id: string
   name: string
+  description?: string | null
   split_strategy: string
   allowed_formats: string[]
   chunk_size: number
+  chunk_overlap: number
   /** 节段阈值（第 16 步 #207）：超过就在片边界把一节切成几段。改它必须重建索引。 */
   section_part_max_chars: number
   /**
    * 「N 篇待更新」（现场九·第三步）：按篇比设置指纹得出的篇数。0 = 全部最新。
-   *
-   * 这是**这次改造的对外读数**：构建层退场之后，「要不要重建」只剩这一个按篇可数的数
-   * （库级那句「需重建」靠生效版本参数，随版本一起没了）。
    */
   stale_documents: number
   /**
    * 库级 token 容量占用（第 17 步 #221 / 用户故事 #13）；`null` = 容量读不到的降级路径。
-   *
-   * `used` 是**已落库**的 `token_count` 合计——与容量硬拦同一个数，所以进度条不会与
-   * 「传上去被拒」自相矛盾。
    */
   token_usage?: { used: number; limit: number } | null
   documents: DocumentListItem[]
 }
 
-/**
- * 控制面树接口（`GET /console/knowledge-bases/tree`）的响应 data。
- *
- * 与 `KnowledgeBaseNode` 是同一形状——这正是 #89 只换实现、不动页面的前提
- * （`app/schemas/console_kbs.py` 的 `KnowledgeBaseTreeData` 照着前端类型定的）。
- *
- * 数组与 `error_message` 标成可选，是因为下面两个类型同时是**映射层的入参**：
- * 后端契约里它们恒在，但映射是页面渲染前最后一个能给安全默认的地方，
- * 老缓存或半截负载缺字段时宁可给 `[]`/`null`，也别让页面读到 `undefined`。
- */
 export type ConsoleTreeDocument = Omit<DocumentListItem, 'error_message'> & {
   /** 后端恒在；只有失败文档有文案，其余是 `null`。 */
   error_message?: string | null
@@ -184,10 +179,11 @@ export type ConsoleTreeDocument = Omit<DocumentListItem, 'error_message'> & {
 
 export type ConsoleTreeKnowledgeBase = Omit<
   KnowledgeBaseNode,
-  'allowed_formats' | 'documents' | 'section_part_max_chars' | 'stale_documents'
+  'allowed_formats' | 'documents' | 'chunk_overlap' | 'section_part_max_chars' | 'stale_documents'
 > & {
   allowed_formats?: string[]
   documents?: ConsoleTreeDocument[]
+  chunk_overlap?: number
   /** 第 16 步 #207：老缓存 / 半截负载可能没有这两项，映射层给安全默认。 */
   section_part_max_chars?: number
   /** 「N 篇待更新」：老缓存里没有时映射层按 0（= 都是最新的）。 */
@@ -208,28 +204,21 @@ export interface DocumentStatusCounts {
 
 /**
  * **库摘要**：卡片网格与详情 header 用的那一份，**不含文档数组**。
- *
- * 为什么从 `KnowledgeBaseNode` 里拆出来：树接口一次把整个租户的所有文档读出来，
- * 一个 5000 篇的库就是 5000 行；而卡片只显示四个数字。拆开之后「看库」与「看库里的
- * 文档」是两个请求、两种刷新节奏——详情因此才可能有「打开即取」这个动作。
  */
 export interface KbSummary {
   kb_id: string
   name: string
+  description?: string | null
   split_strategy: string
   allowed_formats: string[]
   chunk_size: number
+  chunk_overlap: number
   section_part_max_chars: number
   document_count: number
   status_counts: DocumentStatusCounts
-  /** 这个库**当前代 × 当前稿**的切片总数（与检索口径一致，不是留存版本之和）。 */
+  /** 这个库当前索引版本 × 当前文档版本的切片总数（与检索口径一致）。 */
   chunk_count: number
-  /**
-   * 「N 篇待更新」（现场九·第三步）：按篇比设置指纹得出的篇数。0 = 全部最新。
-   *
-   * 构建层退场后这是**唯一**一句「该重建了」的库级提示：它按篇可数，所以能直接说
-   * 差几篇；原来那句「库级需重建」靠生效版本的参数快照，随版本一起没了。
-   */
+  /** 索引版本待更新的篇数。0 = 全部最新。 */
   stale_documents: number
   token_usage: { used: number; limit: number } | null
 }
@@ -251,6 +240,14 @@ export interface KbDocumentRow {
   token_count: number
   error_message: string | null
   current_version: number
+  /** 待生效文档版本号（正在排队/索引或最近一次构建失败的目标版本）。 */
+  pending_version?: number | null
+  /** 当前在线索引版本号（null 表示尚未生成索引版本）。 */
+  current_index_generation?: number | null
+  /** 索引版本是否落后于知识库当前切块设置。 */
+  is_stale?: boolean
+  /** 当前保留的历史文档版本总数。 */
+  version_count?: number
   /** 这份文档落库的时刻（上传时写的）；刷新策略拿它判「最近一次写入」。 */
   created_at: string | null
 }

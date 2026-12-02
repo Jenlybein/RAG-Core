@@ -148,6 +148,9 @@ def test_structure_can_narrow_its_whitelist(client: Any) -> None:
         {"split_strategy": "char"},
         {"split_strategy": SPLIT_STRUCTURE, "chunk_size": 100},
         {"split_strategy": SPLIT_STRUCTURE, "chunk_size": 5000},
+        {"split_strategy": SPLIT_STRUCTURE, "chunk_size": 300, "chunk_overlap": -1},
+        {"split_strategy": SPLIT_STRUCTURE, "chunk_size": 300, "chunk_overlap": 300},
+        {"split_strategy": SPLIT_STRUCTURE, "chunk_size": 300, "chunk_overlap": 400},
         # 格式名拼错：白名单是枚举，不许自由文本
         {"split_strategy": SPLIT_STRUCTURE, "allowed_formats": ["markdown", "word"]},
         # 空白名单等于这个库什么都不收，与「建库」的目的矛盾
@@ -165,12 +168,16 @@ def test_invalid_split_config_is_rejected(client: Any, payload: dict[str, Any]) 
 def test_config_is_persisted_on_the_knowledge_base_row(client: Any) -> None:
     """配置真的落进了知识库行：策略与白名单是独立列，数值进 settings。"""
 
-    _create(client, split_strategy="size", chunk_size=400)
+    _create(client, split_strategy="size", chunk_size=400, chunk_overlap=80)
 
     stored = client.fake_session.added[0]  # type: ignore[attr-defined]
     assert stored.split_strategy == "size"
     assert stored.allowed_formats == list(ALL_FORMATS)
-    assert stored.settings == {"chunk_size": 400, "section_part_max_chars": 2000}
+    assert stored.settings == {
+        "chunk_size": 400,
+        "chunk_overlap": 80,
+        "section_part_max_chars": 2000,
+    }
 
 
 def test_list_shows_split_strategy_and_window(client: Any, monkeypatch) -> None:
@@ -253,11 +260,38 @@ def test_unknown_strategy_falls_back_to_structure() -> None:
 def test_settings_out_of_range_falls_back_to_defaults() -> None:
     """settings 里的越界数值回落默认，不让脏数据毁掉整条索引链路。"""
 
-    kb = SimpleNamespace(settings={"chunk_size": 99999})
+    kb = SimpleNamespace(settings={"chunk_size": 99999, "chunk_overlap": 99999})
 
     values = settings_of(kb)
 
-    assert values == {"chunk_size": DEFAULT_CHUNK_SIZE, "section_part_max_chars": 2000}
+    assert values == {
+        "chunk_size": DEFAULT_CHUNK_SIZE,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
+
+
+def test_chunk_overlap_must_be_strictly_smaller_than_chunk_size_or_falls_back() -> None:
+    """chunk_overlap 合法范围 [0, chunk_size)：越界或负数回落默认 50，0 本身合法。"""
+
+    assert settings_of(SimpleNamespace(settings={"chunk_size": 300, "chunk_overlap": 0})) == {
+        "chunk_size": 300,
+        "chunk_overlap": 0,
+        "section_part_max_chars": 2000,
+    }
+    assert settings_of(SimpleNamespace(settings={"chunk_size": 300, "chunk_overlap": 299})) == {
+        "chunk_size": 300,
+        "chunk_overlap": 299,
+        "section_part_max_chars": 2000,
+    }
+    # 等于或大于 chunk_size、负数、布尔值均回落默认 50。
+    for bad in (-1, 300, 500, True):
+        assert (
+            settings_of(SimpleNamespace(settings={"chunk_size": 300, "chunk_overlap": bad}))[
+                "chunk_overlap"
+            ]
+            == 50
+        )
 
 
 def test_legacy_merge_threshold_key_is_ignored() -> None:
@@ -269,23 +303,31 @@ def test_legacy_merge_threshold_key_is_ignored() -> None:
 
     kb = SimpleNamespace(settings={"chunk_size": 800, "merge_threshold": 150})
 
-    assert settings_of(kb) == {"chunk_size": 800, "section_part_max_chars": 2000}
+    assert settings_of(kb) == {
+        "chunk_size": 800,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
 
 
 def test_missing_kb_settings_yields_defaults() -> None:
     """库不存在时取配置回落默认，把「库不存在」留给后续流程去报。"""
 
-    assert settings_of(None) == {"chunk_size": DEFAULT_CHUNK_SIZE, "section_part_max_chars": 2000}
+    assert settings_of(None) == {
+        "chunk_size": DEFAULT_CHUNK_SIZE,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
 
 
 def test_indexing_service_builds_splitter_from_the_kb_config(monkeypatch) -> None:
-    """索引期按文档所属知识库的配置选切块器，而不是全局配置。"""
+    """索引期按文档所属知识库的配置选切块器（含 chunk_overlap），而不是全局配置。"""
 
     service_module = importlib.import_module("app.services.indexing_service")
     repo = importlib.import_module("app.repositories.knowledge_base_repository")
 
     async def _split_config(_db, _kb_id, *, tenant_id: str):
-        return SPLIT_SIZE, 400, 2000
+        return SPLIT_SIZE, 400, 96, 2000
 
     # 票 #132 起索引流水线走异步会话，库级切块配置读的是异步孪生。
     monkeypatch.setattr(repo, "get_split_config", _split_config)
@@ -304,6 +346,7 @@ def test_indexing_service_builds_splitter_from_the_kb_config(monkeypatch) -> Non
     assert strategy == SPLIT_SIZE
     assert isinstance(splitter, WindowTextSplitter)
     assert splitter.chunk_size == 400
+    assert splitter.chunk_overlap == 96
 
 
 def test_injected_splitter_wins_over_kb_config(monkeypatch) -> None:

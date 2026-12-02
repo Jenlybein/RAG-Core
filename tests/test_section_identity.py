@@ -301,8 +301,8 @@ def _index_one_document(
     async def _holds_index_claim(*_args: Any, **_kwargs: Any) -> bool:
         return True
 
-    async def _split_config(*_args: Any, **_kwargs: Any) -> tuple[str, int]:
-        return SPLIT_STRUCTURE, 800, 2000
+    async def _split_config(*_args: Any, **_kwargs: Any) -> tuple[str, int, int, int]:
+        return SPLIT_STRUCTURE, 800, 50, 2000
 
     monkeypatch.setattr(indexing_service, "build_splitter", _recording_build_splitter)
     monkeypatch.setattr(document_repository, "try_claim_for_indexing_async", _claim)

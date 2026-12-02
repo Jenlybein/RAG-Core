@@ -1,3 +1,5 @@
+import type { UsageSeries } from '../types/usage'
+
 /**
  * 用量看板的显示格式（第 14 步 #203）。
  *
@@ -53,4 +55,82 @@ export function formatTokens(value: number): string {
   if (value >= 100_000_000) return `${(value / 100_000_000).toFixed(1)} 亿`
   if (value >= 10_000) return `${(value / 10_000).toFixed(1)} 万`
   return String(value)
+}
+
+/** P95 右轴刻度格式化：`0` / `424 ms` / `1.5 s` / `2 s`。 */
+export function formatLatencyAxis(value: number): string {
+  if (value <= 0) return '0'
+  if (value >= 1000) {
+    const seconds = Number((value / 1000).toFixed(1))
+    return `${seconds} s`
+  }
+  return `${Math.round(value)} ms`
+}
+
+function dateParts(date: Date, timeZone?: string): Record<string, string> {
+  const formatter = new Intl.DateTimeFormat('en-CA', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    ...(timeZone ? { timeZone } : {}),
+  })
+  const parts: Record<string, string> = {}
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type !== 'literal') {
+      parts[part.type] = part.value
+    }
+  }
+  return parts
+}
+
+function parseUtcIso(raw: string | undefined): Date | null {
+  if (!raw) return null
+  const date = new Date(raw)
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+/** 将后端 UTC `bucket_start` 渲染为横轴刻度标签：`1d` 固定 UTC 日历日（对齐 `usage_daily.day`），`1h`/`10m` 走浏览器本地时区。 */
+export function formatBucketLabel(
+  bucketStart: string | undefined,
+  bucketWidth: string,
+  fallback: string,
+  timeZone?: string,
+): string {
+  const date = parseUtcIso(bucketStart)
+  if (date === null) return fallback
+  if (bucketWidth === '1d') {
+    const p = dateParts(date, 'UTC')
+    return `${p.month}-${p.day}`
+  }
+  const p = dateParts(date, timeZone)
+  if (bucketWidth === '1h') {
+    return `${p.hour}:00`
+  }
+  return `${p.hour}:${p.minute}`
+}
+
+/** 将后端 UTC `bucket_start` 渲染为 Tooltip 标题时间：`1d` 固定 UTC 日历日，`1h`/`10m` 走浏览器本地时区。 */
+export function formatBucketTooltipTime(
+  bucketStart: string | undefined,
+  bucketWidth: string,
+  fallback: string,
+  timeZone?: string,
+): string {
+  const date = parseUtcIso(bucketStart)
+  if (date === null) return fallback
+  if (bucketWidth === '1d') {
+    const p = dateParts(date, 'UTC')
+    return `${p.year}-${p.month}-${p.day}`
+  }
+  const p = dateParts(date, timeZone)
+  return `${p.month}-${p.day} ${p.hour}:${p.minute}`
+}
+
+/** 窗口内是否存在真实用量（请求或切块 token）；不能用 `buckets.length > 0`（后端始终补齐桶）。 */
+export function hasUsageActivity(data: UsageSeries | null | undefined): boolean {
+  if (!data) return false
+  return data.totals.requests > 0 || data.totals.meterChunk > 0
 }

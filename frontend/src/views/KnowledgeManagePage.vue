@@ -25,11 +25,13 @@ import { ElMessage } from 'element-plus'
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
-import KbSettingsDialog from '../components/KbSettingsDialog.vue'
 import CreateKbDialog from '../components/CreateKbDialog.vue'
 import DocumentVersionsDialog from '../components/DocumentVersionsDialog.vue'
+import InfoHint from '../components/InfoHint.vue'
+import KbSettingsDialog from '../components/KbSettingsDialog.vue'
 import PageHeader from '../components/PageHeader.vue'
 import StatusBadge from '../components/StatusBadge.vue'
+import UpdateDocumentDialog from '../components/UpdateDocumentDialog.vue'
 import UploadPickerDialog from '../components/UploadPickerDialog.vue'
 import {
   useUploadDocuments,
@@ -38,6 +40,10 @@ import {
   type UploadRowStatus,
 } from '../composables/useUploadDocuments'
 import LiveStatus from '../components/LiveStatus.vue'
+import {
+  useConsoleEvents,
+  type ConsoleEventPayload,
+} from '../composables/useConsoleEvents'
 import {
   PAGE_SIZE_OPTIONS,
   useKbDocumentsFilter,
@@ -103,16 +109,25 @@ const queryClient = useQueryClient()
  * 不必按库分开（而且分开也不会改变任何一次请求）。
  */
 const lastWriteAt = ref<number | null>(null)
+const versionsRefreshSeq = ref(0)
+
+// 租户级 SSE 实时推送：仅在本页且标签页可见时建连，收到事件按 kb_id 精准失效缓存。
+const { connectionState: sseState } = useConsoleEvents({
+  onEvent: (event: ConsoleEventPayload) => {
+    if (event.document_id && event.document_id === versionsDocId.value) {
+      versionsRefreshSeq.value += 1
+    }
+  },
+})
 
 /**
- * 列表与详情是**两条查询、两种节奏**（第 17 步 #227）：
+ * 列表与详情是**两条查询、两种节奏**（第 17 步 #227，#285 升级为 SSE 优先 + 零空闲轮询）：
  *
- * - 列表只读库摘要（篇数 / 切片数 / 待更新数 + 四态计数），空闲时 60 秒慢查一次；
- * - 详情只在弹窗打开时启用，**打开即取**——它以前没有自己的请求，只能读列表上一次轮询的
- *   快照，于是「进详情总要按 F5 才看到真状态」。
+ * - SSE 已连接时零周期轮询，状态变更由服务端实时推送；
+ * - SSE 断线时仅对在途文档 / 近期写入降级 3 秒按需轮询，空闲期零请求。
  */
 const { query: listQuery, items: kbs, mode: listMode, updatedAt: listUpdatedAt } =
-  useKbListQuery(lastWriteAt)
+  useKbListQuery(lastWriteAt, sseState)
 /**
  * 为什么此刻在快刷。横幅按它写话——**不能写死一句台词**：`recent`（刚写完，再跟几轮）
  * 与 `running`（真有文档在跑）是两种事实，念同一句话就会出现「卡片都写着成功，顶上还说
@@ -177,7 +192,7 @@ const {
   payload: detailPayload,
   mode: detailMode,
   updatedAt: detailUpdatedAt,
-} = useKbDocumentsQuery(detailKbId, detailFilter, lastWriteAt)
+} = useKbDocumentsQuery(detailKbId, detailFilter, lastWriteAt, sseState)
 
 /**
  * 四个筛选参数单独拆出来给模板用：`useKbDocumentsFilter()` 返回的是装在普通对象里的 ref，
@@ -246,35 +261,71 @@ async function openContent(row: unknown): Promise<void> {
   }
 }
 
-// ───────── 版本列表与回滚 ─────────
+// ───────── 版本历史抽屉与更新文档弹窗（响应式跟随轮询）─────────
 const versionsOpen = ref(false)
 const versionsDocId = ref<string | null>(null)
-const versionsDocTitle = ref('')
-/**
- * 打开版本弹窗时那一行的状态（四态原值，不是布尔）。
- *
- * 弹窗自己按 `isDocumentBusy` 判「给不给回滚」：只有索引中（3）可能真在跑。把它折成布尔
- * 交给弹窗，就等于让「三种状态压成两种」发生在页面里，而压错的代价是一个本该能点的按钮消失。
- */
-const versionsDocumentStatus = ref<number | null>(null)
+const versionsFallbackTitle = ref('')
+const versionsFallbackStatus = ref<number | null>(null)
 
-/**
- * 版本弹窗认 `document_id`（不是整行）：详情每 3 秒被轮询替换，存下来的行会是一份旧快照
- * ——「刚回滚完，弹窗里还是旧的当前稿」正是那种只在轮询窗口里出现的假象。
- *
- * 状态取的是点击那一刻的行状态；文档在后端开始重建后行会变成排队中（4），而排队中仍然
- * 允许回滚（后端守卫只看租约），所以这里不需要再跟着树刷新。
- */
+const versionsDoc = computed<KbDocumentRow | null>(
+  () => detailDocuments.value.find((doc) => doc.document_id === versionsDocId.value) ?? null,
+)
+const versionsDocTitle = computed(() => versionsDoc.value?.title ?? versionsFallbackTitle.value)
+const versionsDocumentStatus = computed<number | null>(
+  () => versionsDoc.value?.status ?? versionsFallbackStatus.value,
+)
+const versionsDocPendingVersion = computed<number | null>(
+  () => versionsDoc.value?.pending_version ?? null,
+)
+const versionsDocError = computed<string | null>(
+  () => versionsDoc.value?.error_message ?? null,
+)
+const versionsDocHasOnlineIndex = computed<boolean>(() =>
+  versionsDoc.value === null ? true : versionsDoc.value.current_index_generation !== null,
+)
+
 function openVersions(row: unknown): void {
   if (!isDocRow(row)) return
   versionsDocId.value = row.document_id
-  versionsDocTitle.value = row.title
-  versionsDocumentStatus.value = row.status
+  versionsFallbackTitle.value = row.title
+  versionsFallbackStatus.value = row.status
   versionsOpen.value = true
 }
 
 function afterRolledBack(): void {
-  // 回滚只是**受理**（回执 status=4 排队中），切块要重建成新的一代；终态靠轮询看到。
+  void afterWrite()
+}
+
+// ───────── 更新文档弹窗（文档行按钮 + 版本抽屉顶部按钮双入口）─────────
+const updateDocOpen = ref(false)
+const updateDocId = ref<string | null>(null)
+const updateDocTitle = ref('')
+
+function openUpdateDocument(row: unknown): void {
+  if (!isDocRow(row)) return
+  updateDocId.value = row.document_id
+  updateDocTitle.value = row.title
+  updateDocOpen.value = true
+}
+
+function openUpdateFromVersionsDrawer(): void {
+  if (versionsDocId.value === null) return
+  updateDocId.value = versionsDocId.value
+  updateDocTitle.value = versionsDocTitle.value
+  updateDocOpen.value = true
+}
+
+function afterDocumentUpdated(): void {
+  void afterWrite()
+}
+
+function retryPendingFromVersionsDrawer(): void {
+  const doc = versionsDoc.value
+  if (doc === null) return
+  reindexMutation.mutate({ document: doc, reparse: false })
+}
+
+function afterPendingDiscarded(): void {
   void afterWrite()
 }
 
@@ -337,7 +388,7 @@ function rowErrorText(row: UploadResultRow): string {
 type PendingAction =
   | { kind: 'deleteKb'; kb: KbSummary }
   | { kind: 'deleteDoc'; document: KbDocumentRow }
-  | { kind: 'reindex'; document: KbDocumentRow }
+  | { kind: 'reindex'; document: KbDocumentRow; reparse: boolean }
   | { kind: 'rebuild'; kb: KbSummary }
 
 const pendingAction = ref<PendingAction | null>(null)
@@ -349,9 +400,9 @@ const dialogTitle = computed(() => {
   if (action.kind === 'deleteKb') return '删除知识库'
   if (action.kind === 'deleteDoc') return '删除文档'
   if (action.kind === 'rebuild') return '重建这个知识库'
-  // 排队中不是「重试」（没有失败过），而是「替换排队」——换一份内容或换一次解析。
+  if (action.reparse) return '重新解析原文件并重建索引'
   if (action.document.status === DOCUMENT_STATUS.QUEUED) return '重新提交（替换排队）'
-  return action.document.status === DOCUMENT_STATUS.SUCCESS ? '重建索引（覆盖现有索引）' : '重试索引'
+  return action.document.status === DOCUMENT_STATUS.SUCCESS ? '重新索引文档' : '重试索引'
 })
 
 const dialogMessage = computed(() => {
@@ -360,35 +411,37 @@ const dialogMessage = computed(() => {
   if (action.kind === 'deleteKb') {
     const count = action.kb.document_count
     if (count === 0) return `确认删除空知识库《${action.kb.name}》？删除后无法恢复。`
-    // 非空库后端会拒绝；提前说清规则与做法，比让用户撞一次 20015 更好。
     return `《${action.kb.name}》里还有 ${count} 篇文档，删不掉。先在这个库的详情里把文档删空，再删库。`
   }
   if (action.kind === 'rebuild') {
-    const count = action.kb.document_count
-    // 重建 = 按当前设置重切整个库：全库重嵌入 + 重写 ES，代价是服务器时间与钱。这句必须说清，
-    // 否则「一次误点」在用户心里只是一次刷新。
+    const count = action.kb.stale_documents
     return (
-      `按当前切块设置重切《${action.kb.name}》里的 ${count} 篇文档？` +
-      '这会把这批文档逐篇重新排队重切（全库重嵌入，需要一段时间）；' +
-      '新产物逐篇建好后自动启用，重建期间检索仍用上一代产物，不受影响。'
+      `按当前切块设置重建《${action.kb.name}》中 ${count} 篇待更新索引的文档？` +
+      '这批文档会逐篇重新排队切块与向量化；' +
+      '新索引版本逐篇建好后自动切换生效，重建期间检索仍使用当前在线的索引版本，不受影响。'
     )
   }
   if (action.kind === 'deleteDoc') {
-    // 排队中删除 = 撤回排队：说清楚「迟到的任务不会再切」，否则用户会担心删除删不干净。
     if (action.document.status === DOCUMENT_STATUS.QUEUED) {
       return `确认撤回《${action.document.title}》的排队？它会连同已落库的记录一起被清掉，后台不会再为它切块。`
     }
-    return `确认删除《${action.document.title}》？后端会清除切片、删除原文与记录，无法撤销。`
+    return `确认删除《${action.document.title}》？后端会清除切片、删除原文与所有历史版本文件，无法撤销。`
   }
-  // 成功的文档已有可用索引：force=true 会丢掉它，语义要说清。
+  if (action.reparse) {
+    return (
+      `确认重新解析《${action.document.title}》的原始文件并构建新的索引版本？` +
+      '系统会重新读取落盘原文件并生成新索引版本，建好后自动无感切换，重建期间不影响检索。'
+    )
+  }
   if (action.document.status === DOCUMENT_STATUS.SUCCESS) {
-    return `《${action.document.title}》已经有可用索引。重建会用新的切块结果覆盖它（旧索引会被丢弃），确认继续？`
+    return (
+      `确认重新索引《${action.document.title}》？` +
+      '系统将按当前切块设置生成新的索引版本，建好后自动无感切换生效，重建期间当前在线版本仍可正常检索。'
+    )
   }
-  // 排队中的文档还没被 Worker 接走，重新提交只是替换这一次排队，不会两个任务同时跑。
   if (action.document.status === DOCUMENT_STATUS.QUEUED) {
     return `《${action.document.title}》正在排队中。重新提交会替换掉当前这次排队（旧任务不会再切一遍），确认继续？`
   }
-  // 重建回执恒为 status=4（排队中）：说清楚「只是重新排队」，别让用户以为点完就恢复成功。
   return `重新提交《${action.document.title}》的索引任务？提交后状态回到「排队中」，由后台接着处理。`
 })
 
@@ -397,8 +450,9 @@ const dialogConfirmText = computed(() => {
   if (action === null) return '确认'
   if (action.kind === 'rebuild') return '开始重建'
   if (action.kind === 'reindex') {
+    if (action.reparse) return '重新解析'
     if (action.document.status === DOCUMENT_STATUS.QUEUED) return '替换排队'
-    return action.document.status === DOCUMENT_STATUS.SUCCESS ? '覆盖重建' : '重试'
+    return action.document.status === DOCUMENT_STATUS.SUCCESS ? '开始重建' : '重试'
   }
   return '删除'
 })
@@ -430,10 +484,19 @@ function askRebuild(row: unknown): void {
   confirmOpen.value = true
 }
 
-function askReindex(row: unknown): void {
+function askReindex(row: unknown, options: { reparse?: boolean } = {}): void {
   if (!isDocRow(row)) return
-  pendingAction.value = { kind: 'reindex', document: row }
+  pendingAction.value = { kind: 'reindex', document: row, reparse: options.reparse ?? false }
   confirmOpen.value = true
+}
+
+function handleDocMenuCommand(row: unknown, command: string): void {
+  if (!isDocRow(row)) return
+  if (command === 'content') openContent(row)
+  else if (command === 'versions') openVersions(row)
+  else if (command === 'reindex') askReindex(row, { reparse: false })
+  else if (command === 'reparse') askReindex(row, { reparse: true })
+  else if (command === 'delete') askDeleteDoc(row)
 }
 
 function closeDialog(): void {
@@ -467,14 +530,13 @@ const deleteDocMutation = useMutation({
 })
 
 const reindexMutation = useMutation({
-  mutationFn: (document: KbDocumentRow) =>
-    // 已成功的文档必须显式 force：后端否则回 20027，替用户保住还能用的索引。
-    // 排队中 / 失败 / 索引中（租约已过期那种）都不带 force——它们本来就在可重建那一档。
+  mutationFn: ({ document, reparse }: { document: KbDocumentRow; reparse: boolean }) =>
     reindexDocumentConsole(document.document_id, {
+      reparse,
       force: document.status === DOCUMENT_STATUS.SUCCESS,
     }),
   onSuccess: () => {
-    ElMessage.success('已重新提交索引，稍后自动刷新')
+    ElMessage.success('已提交重建任务，新索引版本建好后将自动无感切换')
     closeDialog()
     void afterWrite()
   },
@@ -484,10 +546,8 @@ const reindexMutation = useMutation({
 })
 
 /**
- * 重建这个库（第 17 步·最后一批）：按当前切块设置把全库文档逐篇重新排队重切。
- *
- * 构建层退场后，接口按篇投递重切，每篇文档各自推进自己的索引代，建好一篇生效一篇，
- * 让当前切块设置真正用到每一篇上。
+ * 重建这个库：按当前切块设置把索引版本落后的文档逐篇重新排队重切。
+ * 每篇文档各自推进自己的索引版本，建好一篇无感生效一篇。
  */
 const rebuildingKbId = ref<string | null>(null)
 
@@ -501,11 +561,11 @@ async function rebuildKb(kb: KbSummary): Promise<void> {
     // 「还差几次」。所以说清「再点一次会接着投剩下的落后篇」，否则用户会以为漏了一部分文档。
     const dispatchedNote =
       receipt.documents_dispatched < receipt.documents_total
-        ? `（这次没投完，再点一次会接着投剩下的落后篇）`
+        ? '（本次达到单批上限，可再次点击「重建」继续投递剩余待更新文档）'
         : ''
     ElMessage.success(
-      `已开始重建：这次投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇，` +
-        `逐篇建好后生效${dispatchedNote}`,
+      `已开始重建：本次投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇待更新文档，` +
+        `新索引版本逐篇建好后自动切换${dispatchedNote}`,
     )
     void afterWrite()
   } catch (error) {
@@ -528,10 +588,9 @@ function confirmAction(): void {
   if (action.kind === 'deleteKb') deleteKbMutation.mutate(action.kb)
   else if (action.kind === 'deleteDoc') deleteDocMutation.mutate(action.document)
   else if (action.kind === 'rebuild') {
-    // 整库重建要过确认框：它一次覆盖全库（上一稿会被归档，重建这一稿后按当前代生效（旧代按保留策略留着供对比））。
     closeDialog()
     void rebuildKb(action.kb)
-  } else reindexMutation.mutate(action.document)
+  } else reindexMutation.mutate({ document: action.document, reparse: action.reparse })
 }
 
 function goRetrieve(kbId: string): void {
@@ -554,6 +613,7 @@ function goRetrieve(kbId: string): void {
           <LiveStatus
             :updated-at="listUpdatedAt"
             :mode="listMode"
+            :sse-state="sseState"
             :refreshing="listQuery.isFetching.value"
             @refresh="refresh()"
           />
@@ -566,17 +626,15 @@ function goRetrieve(kbId: string): void {
       </template>
 
       <!--
-        快刷提示：**只在真的快刷时出现**，且按**真实理由**写话。
-        这里曾经写死一句台词，于是「刚写完、再跟几轮」那一档也念同一句话——而卡片上都
-        写着成功。状态对了、解释错了。
+        在途提示：按真实理由显示；SSE 已连接且无在途文档时不闪多余横幅。
       -->
       <div
-        v-if="listMode === 'live'"
+        v-if="listReason === 'running' || (listReason === 'recent' && sseState !== 'connected')"
         class="callout callout--warn mb-4 flex items-center gap-2 text-xs"
       >
         <el-icon class="is-loading"><Loading /></el-icon>
-        <span v-if="listReason === 'running'">有文档在排队或索引中，正在自动刷新</span>
-        <span v-else>刚有写入，正在再跟几轮确认（约 30 秒后回到每 60 秒慢查）</span>
+        <span v-if="listReason === 'running'">有文档在排队或索引中，状态将自动同步</span>
+        <span v-else>刚有写入，正在短暂确认最新状态</span>
       </div>
 
       <p v-if="listPending" class="py-8 text-center text-sm text-muted">正在读取知识库…</p>
@@ -641,6 +699,7 @@ function goRetrieve(kbId: string): void {
             </div>
             <div class="ml-auto flex flex-wrap justify-end gap-1.5 pb-0.5">
               <span class="chip text-[11px] tabular-nums">窗口 {{ row.chunk_size }}</span>
+              <span class="chip text-[11px] tabular-nums">重叠 {{ row.chunk_overlap }}</span>
               <span class="chip text-[11px] tabular-nums">节段 {{ row.section_part_max_chars }}</span>
             </div>
           </div>
@@ -681,7 +740,7 @@ function goRetrieve(kbId: string): void {
             class="rounded-small border border-indexing-border bg-indexing-bg px-2.5 py-1.5 text-xs font-medium text-indexing"
             data-testid="kb-stale-documents"
           >
-            {{ row.stale_documents }} 篇的设置与产物不一致，重建后生效
+            {{ row.stale_documents }} 篇文档的索引版本待更新，重建后生效
           </p>
 
           <!-- 按钮阻止冒泡，否则顺带触发整卡打开抽屉 -->
@@ -689,13 +748,24 @@ function goRetrieve(kbId: string): void {
             <el-button link type="primary" size="small" @click="openUpload(row.kb_id)">上传</el-button>
             <el-button link type="primary" size="small" @click="goRetrieve(row.kb_id)">检索</el-button>
             <el-button link type="primary" size="small" @click="openSettings(row)">设置</el-button>
-            <el-button
-              link
-              type="primary"
-              size="small"
-              :disabled="rebuildingKbId !== null || row.document_count === 0"
-              :loading="rebuildingKbId === row.kb_id"
-              @click="askRebuild(row)">重建</el-button>
+            <el-tooltip
+              :disabled="row.stale_documents > 0"
+              content="索引版本已全部最新"
+              placement="top"
+            >
+              <span class="inline-flex">
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="rebuildingKbId !== null || row.stale_documents === 0"
+                  :loading="rebuildingKbId === row.kb_id"
+                  @click="askRebuild(row)"
+                >
+                  {{ row.stale_documents > 0 ? `重建 (${row.stale_documents})` : '重建' }}
+                </el-button>
+              </span>
+            </el-tooltip>
             <el-button class="!ml-auto" link type="danger" size="small" @click="askDeleteKb(row)">删除</el-button>
           </div>
         </div>
@@ -751,18 +821,39 @@ function goRetrieve(kbId: string): void {
             </div>
             <p v-if="detailKb !== null" class="mt-1 text-xs text-muted tabular-nums">
               {{ detailKb.document_count }} 篇文档 · {{ detailKb.chunk_count }} 个分块
-              · 窗口 {{ detailKb.chunk_size }} token · 节段上限 {{ detailKb.section_part_max_chars }} 字
+              · 窗口 {{ detailKb.chunk_size }} token · 重叠 {{ detailKb.chunk_overlap }} token · 节段上限 {{ detailKb.section_part_max_chars }} 字
+              <span v-if="detailKb.stale_documents > 0" class="ml-1.5 font-medium text-indexing">
+                · {{ detailKb.stale_documents }} 篇待更新索引
+              </span>
             </p>
             <LiveStatus
               class="mt-1.5"
               :updated-at="detailUpdatedAt"
               :mode="detailMode"
+              :sse-state="sseState"
               :refreshing="detailFetching"
               @refresh="detailQuery.refetch()"
             />
           </div>
           <div v-if="detailKb !== null" class="flex shrink-0 flex-wrap items-center gap-2">
-            <el-button size="small" @click="openSettings(detailKb)">切块设置</el-button>
+            <el-tooltip
+              :disabled="detailKb.stale_documents > 0"
+              content="索引版本已全部最新"
+              placement="top"
+            >
+              <span class="inline-flex">
+                <el-button
+                  size="small"
+                  data-testid="detail-rebuild-btn"
+                  :disabled="rebuildingKbId !== null || detailKb.stale_documents === 0"
+                  :loading="rebuildingKbId === detailKb.kb_id"
+                  @click="askRebuild(detailKb)"
+                >
+                  {{ detailKb.stale_documents > 0 ? `重建待更新 (${detailKb.stale_documents})` : '重建索引' }}
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-button size="small" @click="openSettings(detailKb)">知识库设置</el-button>
             <el-button type="primary" size="small" @click="openUpload(detailKb.kb_id)">
               上传文档
             </el-button>
@@ -817,44 +908,152 @@ function goRetrieve(kbId: string): void {
 
         <template v-else>
           <el-table :data="detailDocuments" row-key="document_id" class="w-full">
-            <el-table-column label="文档" min-width="220">
+            <el-table-column label="文档" min-width="200">
               <template #default="{ row }">
                 <span class="break-all text-sm font-medium text-ink">{{ row.title }}</span>
                 <p class="mt-0.5 text-xs text-muted">{{ row.source_type }}</p>
               </template>
             </el-table-column>
 
-            <el-table-column label="状态" width="110">
+            <el-table-column label="文档版本" width="132">
+              <template #default="{ row }">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="doc-version-pill"
+                    class="inline-flex cursor-pointer items-center rounded-pill border border-line bg-surface-muted px-2 py-0.5 font-mono text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent tabular-nums"
+                    @click="openVersions(row)"
+                  >
+                    v{{ row.current_version }}
+                  </button>
+                  <span
+                    v-if="row.pending_version != null && row.status === 2"
+                    data-testid="doc-pending-failed-badge"
+                    class="inline-flex items-center rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 font-mono text-[10px] font-medium text-fail tabular-nums"
+                  >
+                    v{{ row.pending_version }} 失败
+                  </span>
+                  <span
+                    v-else-if="row.pending_version != null"
+                    data-testid="doc-pending-building-badge"
+                    class="inline-flex items-center rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 font-mono text-[10px] font-medium text-indexing tabular-nums"
+                  >
+                    → v{{ row.pending_version }}
+                  </span>
+                </div>
+              </template>
+            </el-table-column>
+
+            <el-table-column width="152">
+              <template #header>
+                <span class="inline-flex items-center gap-1">
+                  <span>索引版本</span>
+                  <InfoHint
+                    text="每次切块设置变更或重新索引都会生成新的索引版本；构建期间旧索引版本继续在线服务检索，建好后自动无感切换。"
+                    label="索引版本说明"
+                  />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span
+                  v-if="row.current_index_generation == null"
+                  class="text-xs text-muted"
+                >
+                  暂无索引
+                </span>
+                <span
+                  v-else-if="row.is_stale"
+                  data-testid="doc-index-stale"
+                  class="inline-flex items-center gap-1.5 text-xs font-medium text-indexing tabular-nums"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full bg-indexing" aria-hidden="true" />
+                  #{{ row.current_index_generation }} · 待更新索引
+                </span>
+                <span
+                  v-else
+                  data-testid="doc-index-fresh"
+                  class="inline-flex items-center gap-1.5 text-xs text-muted tabular-nums"
+                >
+                  <span class="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
+                  #{{ row.current_index_generation }} · 最新
+                </span>
+              </template>
+            </el-table-column>
+
+            <el-table-column label="状态" width="104">
               <template #default="{ row }">
                 <StatusBadge :status="row.status" :error-message="row.error_message" />
               </template>
             </el-table-column>
 
-            <el-table-column label="分块数" width="96" align="right" class-name="num-end">
+            <el-table-column label="分块数" width="84" align="right" class-name="num-end">
               <template #default="{ row }">
                 <span class="text-sm tabular-nums text-ink">{{ row.chunk_count }} 块</span>
               </template>
             </el-table-column>
 
-            <el-table-column label="操作" width="240" align="right">
+            <el-table-column label="操作" width="210" align="right">
               <template #default="{ row }">
-                <div class="inline-flex flex-wrap items-center justify-end gap-1">
-                  <el-button link type="primary" size="small" @click="openContent(row)">
-                    查看原文
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                  <el-button
+                    link
+                    type="primary"
+                    size="small"
+                    data-testid="row-update-doc-btn"
+                    :disabled="isDocumentBusy(row.status)"
+                    @click="openUpdateDocument(row)"
+                  >
+                    更新文档
                   </el-button>
-                  <el-button link type="primary" size="small" @click="openVersions(row)">
-                    版本
+
+                  <span v-if="isDocumentBusy(row.status)" class="px-1 text-xs text-indexing">
+                    索引中
+                  </span>
+                  <el-button
+                    v-else-if="row.status === 1 || row.status === 2 || row.status === 4"
+                    link
+                    :type="row.is_stale || row.status === 2 ? 'warning' : 'primary'"
+                    size="small"
+                    data-testid="row-reindex-btn"
+                    @click="askReindex(row, { reparse: false })"
+                  >
+                    {{ row.status === 2 ? '重试' : '重建' }}
                   </el-button>
-                  <span v-if="isDocumentBusy(row.status)" class="px-1.5 text-xs text-indexing">索引中</span>
-                  <template v-else-if="row.status === 1 || row.status === 2 || row.status === 4">
-                    <el-button link type="primary" size="small" @click="askReindex(row)">
-                      重建
+
+                  <el-dropdown
+                    trigger="click"
+                    @command="(cmd: string) => handleDocMenuCommand(row, cmd)"
+                  >
+                    <el-button link size="small" data-testid="row-more-btn">
+                      更多 ▾
                     </el-button>
-                    <el-button link type="danger" size="small" @click="askDeleteDoc(row)">
-                      删除
-                    </el-button>
-                  </template>
-                  <span v-else class="px-1.5 text-xs text-faint">—</span>
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="content">查看原文</el-dropdown-item>
+                        <el-dropdown-item command="versions">版本历史</el-dropdown-item>
+                        <el-dropdown-item
+                          command="reindex"
+                          :disabled="isDocumentBusy(row.status)"
+                        >
+                          重新索引
+                        </el-dropdown-item>
+                        <el-dropdown-item
+                          command="reparse"
+                          data-testid="menu-reparse-item"
+                          :disabled="isDocumentBusy(row.status)"
+                        >
+                          重新解析原文件
+                        </el-dropdown-item>
+                        <el-dropdown-item
+                          divided
+                          command="delete"
+                          :disabled="isDocumentBusy(row.status)"
+                        >
+                          <span class="text-fail">删除文档</span>
+                        </el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
                 </div>
               </template>
             </el-table-column>
@@ -939,13 +1138,30 @@ function goRetrieve(kbId: string): void {
       @continue-upload="continueUploadTo"
     />
 
-    <!-- 版本时间轴：列表只读，索引中禁用回滚（传入 busy 布尔）。 -->
+    <!-- 版本历史右侧抽屉：状态响应式跟随轮询，支持预览/Diff/回滚/新建版本/失败重试。 -->
     <DocumentVersionsDialog
       v-model="versionsOpen"
       :document-id="versionsDocId"
       :document-title="versionsDocTitle"
       :busy="versionsDocumentStatus !== null && isDocumentBusy(versionsDocumentStatus)"
+      :live-status="versionsDocumentStatus"
+      :pending-version="versionsDocPendingVersion"
+      :error-message="versionsDocError"
+      :refresh-seq="versionsRefreshSeq"
+      :has-online-index="versionsDocHasOnlineIndex"
       @rolled-back="afterRolledBack"
+      @upload-new-version="openUpdateFromVersionsDrawer"
+      @retry-pending="retryPendingFromVersionsDrawer"
+      @pending-discarded="afterPendingDiscarded"
+    />
+
+    <!-- 更新文档弹窗：支持上传新文件与在线编辑正文双 Tab。 -->
+    <UpdateDocumentDialog
+      v-model="updateDocOpen"
+      :document-id="updateDocId"
+      :document-title="updateDocTitle"
+      :allowed-formats="detailKb?.allowed_formats ?? []"
+      @updated="afterDocumentUpdated"
     />
 
     <UploadPickerDialog

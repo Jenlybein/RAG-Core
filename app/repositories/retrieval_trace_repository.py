@@ -2,22 +2,40 @@
 
 **检索链路只写不读**。写侧只 ``flush`` 不 ``commit``（事务由 Service 收口，与其它仓储一致）。
 
-读侧只有一处，而且**必须带租户**：控制台按 ``log_id`` 读回瀑布之前，先要证明「这一行
-属于当前租户」（#103）；反馈提交前的归属校验也走它（#105）——那条路径要判的三件事
-（存在 / ``trace_id`` 对得上 / 是当前租户的）本来就要在同一行上读完，分成两次查只会让
-「跨租户」多一次泄露的机会。回读**不进检索链路**：链路一旦开始读这张表，旁路就变回主链
-路的依赖，而这张表的意义正是「链路不需要它也能跑完」。
+读侧分两类边界：
+- **租户侧读法必须带租户**（ADR-0006）：按 ``log_id`` / ``trace_id`` 点查以及租户列表搜索均把
+  ``tenant_id`` 作为强制参数，跨租户与不存在同口径处理；
+- **管理员只读读法**（``*_for_admin``）：仅由管理员路由（``get_console_admin`` 门禁）调用，
+  用于全站检索记录搜索与跨租户只读瀑布排障。
 
-**读写都只有异步一种**（第 11 步）：三个读法在票 #128 换成 ``AsyncSession``，写侧
-:func:`create` 随检索链路在票 #127 一起搬过来——同一条路径不许有两种写法，所以那个
-「异步读 + 同步写」的过渡态没有留下来。
+**读写都只有异步一种**（第 11 步）：所有读法与写入均走 ``AsyncSession``。
 """
 
-from typing import Final
+from __future__ import annotations
 
-from sqlalchemy import select
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Final
+
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    case,
+    exists,
+    func,
+    literal,
+    literal_column,
+    or_,
+    select,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.api_key import ApiKey
+from app.models.knowledge_base import KnowledgeBase
+from app.models.retrieval_feedback import RetrievalFeedback
+from app.models.tenant import Tenant
 from app.models.usage_event import UsageEvent
 
 #: 切片计量行的端点标记（与 `chunk_ledger.INDEX_ENDPOINT` 同一个字面量）。
@@ -25,14 +43,111 @@ from app.models.usage_event import UsageEvent
 #: 而它们的取值由一条用例钉住（`tests/test_trace_recent_listing.py`）。
 INDEX_ENDPOINT: Final[str] = "index"
 
+ALLOWED_ENDPOINTS: Final[frozenset[str]] = frozenset(
+    {"retrieve", "rewrite", "decompose", "research"}
+)
+ALLOWED_OUTCOMES: Final[frozenset[str]] = frozenset(
+    {"ok", "error", "degraded", "empty", "abnormal"}
+)
+ALLOWED_RATINGS: Final[frozenset[str]] = frozenset(
+    {"rated", "unrated", "low", "1", "2", "3", "4", "5"}
+)
+ALLOWED_SORTS: Final[frozenset[str]] = frozenset({"created_desc", "latency_desc", "score_asc"})
+
+
+@dataclass(frozen=True)
+class TraceSearchFilter:
+    """检索记录多维搜索条件（租户与管理员共用同一份筛选契约）。"""
+
+    q: str | None = None
+    endpoint: str | None = None
+    outcome: str | None = None
+    code: int | None = None
+    kb_id: str | None = None
+    key_id: str | None = None
+    rating: str | None = None
+    since: datetime | None = None
+    until: datetime | None = None
+    min_latency_ms: int | None = None
+    sort: str = "created_desc"
+    page: int = 1
+    page_size: int = 20
+
+
+@dataclass(frozen=True)
+class TraceSearchRow:
+    """单条检索记录与其人工评分/备注的联查行。"""
+
+    event: UsageEvent
+    score: int | None
+    comment: str | None
+
+
+@dataclass(frozen=True)
+class TraceSearchSummary:
+    """命中全集（非仅当前页）的汇总统计。"""
+
+    total: int
+    abnormal_count: int
+    rated_count: int
+    avg_latency_ms: int | None
+
+
+@dataclass(frozen=True)
+class TraceSearchPage:
+    """分页结果与命中集汇总。"""
+
+    rows: list[TraceSearchRow]
+    total: int
+    page: int
+    page_size: int
+    summary: TraceSearchSummary
+
+
+def _excludes_index_endpoint() -> ColumnElement[bool]:
+    """排除切片计量行（``endpoint = 'index'``），同时保留 ``endpoint IS NULL`` 的历史行。"""
+
+    return or_(UsageEvent.endpoint.is_(None), UsageEvent.endpoint != INDEX_ENDPOINT)
+
+
+def _error_expr() -> ColumnElement[bool]:
+    """业务失败判据：``code`` 已知且非 0（历史 ``code IS NULL`` 不算失败）。"""
+
+    return and_(UsageEvent.code.is_not(None), UsageEvent.code != 0)
+
+
+def _degraded_expr() -> ColumnElement[bool]:
+    return and_(UsageEvent.degraded_reason.is_not(None), UsageEvent.degraded_reason != "")
+
+
+def _empty_expr() -> ColumnElement[bool]:
+    return and_(UsageEvent.empty_reason.is_not(None), UsageEvent.empty_reason != "")
+
+
+def _abnormal_expr() -> ColumnElement[bool]:
+    return or_(_error_expr(), _degraded_expr(), _empty_expr())
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _kb_id_condition(db: AsyncSession, kb_id: str) -> ColumnElement[bool]:
+    """按知识库 ID 匹配 ``usage_events.kb_ids`` 数组包含：PG 用 JSONB ``@>``，SQLite 用 ``json_each``。"""
+
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "sqlite":
+        return exists(
+            select(literal(1))
+            .select_from(func.json_each(func.coalesce(UsageEvent.kb_ids, "[]")))
+            .where(literal_column("json_each.value") == kb_id)
+        )
+    return UsageEvent.kb_ids.contains([kb_id])
+
 
 async def create(db: AsyncSession, trace: UsageEvent) -> UsageEvent:
-    """写入一行归属索引：只 ``add`` + ``flush``，**不提交**（提交点是 ``app.db.transaction``）。
-
-    ``add`` 是同步的（真 ``AsyncSession.add`` 也是同步），``flush`` 才要 ``await``——
-    写成 ``await db.add(...)`` 会在真会话上当场 TypeError，而假替身若替它兜底就永远
-    暴露不出来（见 ``tests/fake_db.py`` 里 ``AsyncRecordingSession`` 的说明）。
-    """
+    """写入一行归属索引：只 ``add`` + ``flush``，**不提交**（提交点是 ``app.db.transaction``）。"""
 
     db.add(trace)
     await db.flush()
@@ -42,18 +157,7 @@ async def create(db: AsyncSession, trace: UsageEvent) -> UsageEvent:
 async def get_by_id_for_tenant(
     db: AsyncSession, log_id: str, *, tenant_id: str
 ) -> UsageEvent | None:
-    """按 ``id``（对外即 ``log_id``）**且** ``tenant_id`` 取一行；缺失与跨租户都返回 ``None``。
-
-    租户是**强制参数、不是可选过滤器**：调用方拿到 ``None`` 一律按「不存在」处理，
-    可区分的拒绝会泄露「这个 log_id 在别人那儿存在」。这条口径与
-    ``document_repository.get_by_id_for_tenant`` 逐字同构，是 ADR-0006 的隔离精神在控制面
-    这一侧的落地；无租户的按 id 读取本模块**不提供**（那张表的读者只有控制台与反馈）。
-
-    实现上先按主键取、再在**这里**判租户，而不是把条件拼进一条 ``select``：主键查询走
-    会话的 identity map，少一次 SQL 往返；而「不属于你就当不存在」是**这一层**的结论，
-    拼不拼进 SQL 都得出同一个答案——放在一处，跨租户的口径就只有一份。真库与离线替身
-    （``AsyncRecordingSession.get``）走的也是同一条路径。
-    """
+    """按 ``id``（对外即 ``log_id``）**且** ``tenant_id`` 取一行；缺失与跨租户都返回 ``None``。"""
 
     row = await db.get(UsageEvent, log_id)
     if row is None or row.tenant_id != tenant_id:
@@ -61,18 +165,16 @@ async def get_by_id_for_tenant(
     return row
 
 
+async def get_by_id_for_admin(db: AsyncSession, log_id: str) -> UsageEvent | None:
+    """管理员只读按 ``log_id`` 取一行（不限租户，仅允许管理员门禁端点调用）。"""
+
+    return await db.get(UsageEvent, log_id)
+
+
 async def get_by_trace_id_for_tenant(
     db: AsyncSession, trace_id: str, *, tenant_id: str
 ) -> UsageEvent | None:
-    """按 ``trace_id`` 且 ``tenant_id`` 取一行（#106 的反查）。
-
-    **为什么需要反查**：检索响应里只有 ``metadata.trace_id``（ADR-0010 第五次修订的红线：
-    除该字段外逐字节不变），反馈与瀑布要的却是 ``log_id``；而 ``trace_id`` 是 ``log_id``
-    的单向派生（sha256 前 32 位），**推不回去**。于是在控制面开一个只读反查，把「这根线」
-    翻回「那一行」，而不是往数据面响应里加字段。
-
-    租户同样是强制参数：跨租户与不存在一律 ``None``，与 ``get_by_id_for_tenant`` 同一口径。
-    """
+    """按 ``trace_id`` 且 ``tenant_id`` 取一行（#106 的反查）。"""
 
     statement = select(UsageEvent).where(
         UsageEvent.trace_id == trace_id, UsageEvent.tenant_id == tenant_id
@@ -83,33 +185,252 @@ async def get_by_trace_id_for_tenant(
 async def list_recent_for_tenant(
     db: AsyncSession, *, tenant_id: str, limit: int = 20
 ) -> list[UsageEvent]:
-    """按时间倒序取本租户最近若干条归属索引（控制台「最近检索」列表）。
-
-    **这是本模块唯一的「列表」读法，也是唯一一处不按 id 点查的地方**——所以它必须自带
-    ``limit``：没有上限的列表查询在表长大之后会变成一次全表扫，而控制台只是让人「看最近
-    几次」。上限由路由层的 query 参数给，默认 20、最大 100。
-
-    只返回结构字段（`id` / `trace_id` / 时间 / 耗时 / 结局），**没有任何原文**：这张表本来
-    就没有原文可返回（ADR-0021 决策 1），列表页因此不需要额外脱敏。
-
-    ## 为什么排除 ``endpoint = "index"`` 的行
-
-    这张表里还躺着**切片计量行**（`chunk_ledger` 在每次索引成功时记一条，用来算「今日切块
-    额度」）。它们不是一次检索，语义上终端是 ``index``：``top_k=0``、``latency_ms=0``、
-    ``kb_ids=[]``（那三列是检索侧的读数，在索引行上「不成立」，所以填 0/空，理由写在
-    `chunk_ledger` 里）。把它们列进「最近检索」，界面上就是一片「0 库 / 0 ms」——
-
-    真实撞见过：一次批量重建之后，检索记录页被十条计量行刷满，人以为检索全坏了。用量页读
-    的是另一套聚合（`console_usage`），少这几行不影响任何口径。
-    """
+    """按时间倒序取本租户最近若干条归属索引（排除 ``endpoint = 'index'``，保留 ``NULL``）。"""
 
     statement = (
         select(UsageEvent)
         .where(
             UsageEvent.tenant_id == tenant_id,
-            UsageEvent.endpoint != INDEX_ENDPOINT,
+            _excludes_index_endpoint(),
         )
         .order_by(UsageEvent.created_at.desc())
         .limit(limit)
     )
     return list((await db.execute(statement)).scalars().all())
+
+
+def _apply_filters(
+    statement: Select[Any],
+    db: AsyncSession,
+    *,
+    tenant_id: str | None,
+    filters: TraceSearchFilter,
+) -> Select[Any]:
+    conditions: list[ColumnElement[bool]] = [_excludes_index_endpoint()]
+    if tenant_id is not None:
+        conditions.append(UsageEvent.tenant_id == tenant_id)
+
+    keyword = (filters.q or "").strip()
+    if keyword:
+        escaped = _escape_like(keyword.lower())
+        prefix_pattern = f"{escaped}%"
+        contains_pattern = f"%{escaped}%"
+        conditions.append(
+            or_(
+                func.lower(UsageEvent.trace_id).like(prefix_pattern, escape="\\"),
+                func.lower(UsageEvent.id).like(prefix_pattern, escape="\\"),
+                func.lower(RetrievalFeedback.comment).like(contains_pattern, escape="\\"),
+            )
+        )
+
+    endpoint = (filters.endpoint or "").strip().lower()
+    if endpoint and endpoint != "all" and endpoint in ALLOWED_ENDPOINTS:
+        conditions.append(UsageEvent.endpoint == endpoint)
+
+    outcome = (filters.outcome or "").strip().lower()
+    if outcome == "ok":
+        conditions.append(and_(~_error_expr(), ~_degraded_expr(), ~_empty_expr()))
+    elif outcome == "error":
+        conditions.append(_error_expr())
+    elif outcome == "degraded":
+        conditions.append(_degraded_expr())
+    elif outcome == "empty":
+        conditions.append(_empty_expr())
+    elif outcome == "abnormal":
+        conditions.append(_abnormal_expr())
+
+    if filters.code is not None:
+        conditions.append(UsageEvent.code == filters.code)
+
+    kb_id = (filters.kb_id or "").strip()
+    if kb_id:
+        conditions.append(_kb_id_condition(db, kb_id))
+
+    key_id = (filters.key_id or "").strip()
+    if key_id:
+        conditions.append(UsageEvent.key_id == key_id)
+
+    rating = (filters.rating or "").strip().lower()
+    if rating == "rated":
+        conditions.append(RetrievalFeedback.score.is_not(None))
+    elif rating == "unrated":
+        conditions.append(RetrievalFeedback.score.is_(None))
+    elif rating == "low":
+        conditions.append(RetrievalFeedback.score.in_([1, 2]))
+    elif rating in {"1", "2", "3", "4", "5"}:
+        conditions.append(RetrievalFeedback.score == int(rating))
+
+    if filters.since is not None:
+        conditions.append(UsageEvent.created_at >= filters.since)
+    if filters.until is not None:
+        conditions.append(UsageEvent.created_at <= filters.until)
+    if filters.min_latency_ms is not None:
+        conditions.append(UsageEvent.latency_ms >= filters.min_latency_ms)
+
+    return statement.where(*conditions)
+
+
+def _join_feedback(statement: Select[Any], *, tenant_id: str | None) -> Select[Any]:
+    join_cond: ColumnElement[bool] = RetrievalFeedback.log_id == UsageEvent.id
+    if tenant_id is not None:
+        join_cond = and_(join_cond, RetrievalFeedback.tenant_id == tenant_id)
+    return statement.outerjoin(RetrievalFeedback, join_cond)
+
+
+def _order_by_clauses(sort: str) -> tuple[Any, ...]:
+    if sort == "latency_desc":
+        return (UsageEvent.latency_ms.desc(), UsageEvent.created_at.desc(), UsageEvent.id.desc())
+    if sort == "score_asc":
+        unrated_last = case((RetrievalFeedback.score.is_(None), 1), else_=0).asc()
+        return (
+            unrated_last,
+            RetrievalFeedback.score.asc(),
+            UsageEvent.created_at.desc(),
+            UsageEvent.id.desc(),
+        )
+    return (UsageEvent.created_at.desc(), UsageEvent.id.desc())
+
+
+async def _search(
+    db: AsyncSession,
+    *,
+    tenant_id: str | None,
+    filters: TraceSearchFilter,
+) -> TraceSearchPage:
+    summary_stmt = _apply_filters(
+        _join_feedback(
+            select(
+                func.count(UsageEvent.id).label("total"),
+                func.coalesce(func.sum(case((_abnormal_expr(), 1), else_=0)), 0).label(
+                    "abnormal_count"
+                ),
+                func.count(RetrievalFeedback.score).label("rated_count"),
+                func.avg(UsageEvent.latency_ms).label("avg_latency_ms"),
+            ).select_from(UsageEvent),
+            tenant_id=tenant_id,
+        ),
+        db,
+        tenant_id=tenant_id,
+        filters=filters,
+    )
+    summary_row = (await db.execute(summary_stmt)).one()._mapping
+    total = int(summary_row["total"] or 0)
+    abnormal_count = int(summary_row["abnormal_count"] or 0)
+    rated_count = int(summary_row["rated_count"] or 0)
+    avg_raw = summary_row["avg_latency_ms"]
+    avg_latency_ms = round(float(avg_raw)) if avg_raw is not None else None
+    summary = TraceSearchSummary(
+        total=total,
+        abnormal_count=abnormal_count,
+        rated_count=rated_count,
+        avg_latency_ms=avg_latency_ms,
+    )
+
+    if total == 0:
+        return TraceSearchPage(
+            rows=[],
+            total=0,
+            page=filters.page,
+            page_size=filters.page_size,
+            summary=summary,
+        )
+
+    offset = (filters.page - 1) * filters.page_size
+    rows_stmt = (
+        _apply_filters(
+            _join_feedback(
+                select(
+                    UsageEvent,
+                    RetrievalFeedback.score,
+                    RetrievalFeedback.comment,
+                ).select_from(UsageEvent),
+                tenant_id=tenant_id,
+            ),
+            db,
+            tenant_id=tenant_id,
+            filters=filters,
+        )
+        .order_by(*_order_by_clauses(filters.sort))
+        .offset(offset)
+        .limit(filters.page_size)
+    )
+    result_rows = (await db.execute(rows_stmt)).all()
+    rows = [
+        TraceSearchRow(event=event, score=score, comment=comment)
+        for event, score, comment in result_rows
+    ]
+    return TraceSearchPage(
+        rows=rows,
+        total=total,
+        page=filters.page,
+        page_size=filters.page_size,
+        summary=summary,
+    )
+
+
+async def search_for_tenant(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    filters: TraceSearchFilter,
+) -> TraceSearchPage:
+    """租户视角的多维搜索与真分页（强制租户隔离）。"""
+
+    return await _search(db, tenant_id=tenant_id, filters=filters)
+
+
+async def search_for_admin(
+    db: AsyncSession,
+    *,
+    tenant_id: str | None = None,
+    filters: TraceSearchFilter,
+) -> TraceSearchPage:
+    """管理员只读全站检索记录搜索（可选按 ``tenant_id`` 筛选）。"""
+
+    normalized_tenant = tenant_id.strip() if tenant_id else None
+    return await _search(
+        db,
+        tenant_id=normalized_tenant or None,
+        filters=filters,
+    )
+
+
+async def resolve_key_labels(
+    db: AsyncSession,
+    key_ids: Iterable[str],
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, str | None]:
+    unique_ids = sorted({item for item in key_ids if item})
+    if not unique_ids:
+        return {}
+    stmt = select(ApiKey.id, ApiKey.label).where(ApiKey.id.in_(unique_ids))
+    if tenant_id is not None:
+        stmt = stmt.where(ApiKey.tenant_id == tenant_id)
+    return {row_id: label for row_id, label in (await db.execute(stmt)).all()}
+
+
+async def resolve_kb_names(
+    db: AsyncSession,
+    kb_ids: Iterable[str],
+    *,
+    tenant_id: str | None = None,
+) -> dict[str, str]:
+    unique_ids = sorted({item for item in kb_ids if item})
+    if not unique_ids:
+        return {}
+    stmt = select(KnowledgeBase.id, KnowledgeBase.name).where(KnowledgeBase.id.in_(unique_ids))
+    if tenant_id is not None:
+        stmt = stmt.where(KnowledgeBase.tenant_id == tenant_id)
+    return {row_id: name for row_id, name in (await db.execute(stmt)).all()}
+
+
+async def resolve_tenant_names(
+    db: AsyncSession,
+    tenant_ids: Iterable[str],
+) -> dict[str, str]:
+    unique_ids = sorted({item for item in tenant_ids if item})
+    if not unique_ids:
+        return {}
+    stmt = select(Tenant.id, Tenant.name).where(Tenant.id.in_(unique_ids))
+    return {row_id: name for row_id, name in (await db.execute(stmt)).all()}

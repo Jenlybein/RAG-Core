@@ -115,6 +115,32 @@ export const DATA_PLANE_ENDPOINTS: readonly DataPlaneEndpoint[] = [
     gate: '写：不可撤销',
     write: true,
   },
+  {
+    method: 'GET',
+    path: '/documents/{id}/versions',
+    purpose: '列出文档保留的历史版本（按版本号倒序，正文按需返回）',
+    gate: '租户隔离 + 白名单（按文档所属知识库判定）',
+  },
+  {
+    method: 'POST',
+    path: '/documents/{id}/versions',
+    purpose: '提交新文档版本（文件上传或 JSON 正文），零中断后台构建并切换',
+    gate: '写：格式白名单、大小上限、内容未变 20031、处理中 20025',
+    write: true,
+  },
+  {
+    method: 'POST',
+    path: '/documents/{id}/versions/{version}/rollback',
+    purpose: '回滚文档至指定历史版本（零中断后台重建并切换）',
+    gate: '写：处理中 20025、版本不存在 20030、已是当前版本 20032',
+    write: true,
+  },
+  {
+    method: 'POST',
+    path: '/documents/{id}/versions/{version}/search',
+    purpose: '在指定历史文档版本上只读向量直查（不改在线指针）',
+    gate: '只读：租户隔离 + 白名单，不计入主检索反馈，仅走向量通道',
+  },
 ]
 
 /**

@@ -54,7 +54,10 @@ HTTP 由 ``app/api/deps.py`` 取请求，MCP 由 ``app/mcp_server.py`` 取请求
 ``app.core.auth`` 与 ``app.services.data_scope`` 里，各只有一份。
 """
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+import signal
+import threading
+from typing import Any
 
 import structlog
 from fastapi import FastAPI
@@ -62,10 +65,14 @@ from fastapi import FastAPI
 from app.api.error_handlers import install_handlers
 from app.api.router import api_router
 from app.api.routes.console import router as console_router
+from app.api.routes.console_events import router as console_events_router
 from app.api.routes.console_kbs import router as console_kbs_router
 from app.api.routes.console_keys import router as console_keys_router
 from app.api.routes.console_models import router as console_models_router
 from app.api.routes.console_settings import router as console_settings_router
+from app.api.routes.console_traces import (
+    admin_router as console_traces_admin_router,
+)
 from app.api.routes.console_traces import router as console_traces_router
 from app.api.routes.console_eval import router as console_eval_router
 from app.api.routes.console_observability import (
@@ -85,7 +92,7 @@ from app.db.async_session import AsyncSessionLocal
 from app.providers.llm import set_role_resolver
 from app.providers.keyword_search import aclose_keyword_search_provider
 from app.repositories import knowledge_base_repository
-from app.services import model_config_service, rag_service
+from app.services import console_events, model_config_service, rag_service
 
 # ── T2: 结构化日志（模块级幂等初始化，不进 lifespan）──
 from app.core.logging import setup_logging
@@ -101,6 +108,47 @@ logger = structlog.get_logger(__name__)
 # Worker 是另一个进程、不走 app.main，在 ``app/tasks/indexing.py`` 里再注入一次。
 set_role_resolver(model_config_service.role_endpoint)
 # ── #94/#82 结束 ──
+
+
+def _install_shutdown_signal_handlers() -> list[tuple[signal.Signals, Any]]:
+    """在主线程注册 SIGINT/SIGTERM 钩子：在 uvicorn 等待在途请求前立刻广播 SSE 停机信号。
+
+    仅在主线程且平台支持对应信号时生效，并链式调用先前已注册的处理器（如 uvicorn 的
+    ``Server.handle_exit``），退出 lifespan 时由调用方按原样恢复。
+    """
+
+    if threading.current_thread() is not threading.main_thread():
+        return []
+
+    previous: list[tuple[signal.Signals, Any]] = []
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            prev_handler = signal.getsignal(sig)
+
+            def _make_handler(chained: Any) -> Any:
+                def _on_signal(signum: int, frame: Any) -> None:
+                    console_events.signal_shutdown()
+                    if callable(chained):
+                        chained(signum, frame)
+
+                return _on_signal
+
+            signal.signal(sig, _make_handler(prev_handler))
+            previous.append((sig, prev_handler))
+        except (OSError, ValueError):
+            continue
+    return previous
+
+
+def _restore_shutdown_signal_handlers(previous: list[tuple[signal.Signals, Any]]) -> None:
+    """恢复进入 ``app_lifespan`` 之前保存的进程信号处理器。"""
+
+    for sig, prev_handler in previous:
+        with suppress(OSError, ValueError):
+            signal.signal(sig, prev_handler)
 
 
 @asynccontextmanager
@@ -134,9 +182,17 @@ async def app_lifespan(app: FastAPI):
         await embedding_warmer.embed_query("warmup")
     except Exception as exc:  # noqa: BLE001 - 预热失败不该让服务起不来
         logger.warning("embedding warmup skipped", error=type(exc).__name__)
+    # 重置控制面 SSE 停机信号，确保多轮 lifespan（如测试或重启）以未置位状态启动。
+    console_events.reset_shutdown_event()
+    # 在 uvicorn 收到 SIGINT/SIGTERM 后、等待在途 HTTP 连接结束之前就广播停机信号，
+    # 彻底打断「uvicorn 等 SSE 结束 → lifespan finally 才置位」的优雅停机遇锁。
+    previous_signal_handlers = _install_shutdown_signal_handlers()
     try:
         yield
     finally:
+        # 优先广播停机信号，让在途 SSE 长连接立即退出，避免 uvicorn 优雅停机挂起。
+        console_events.signal_shutdown()
+        _restore_shutdown_signal_handlers(previous_signal_handlers)
         # 关**当前 loop** 名下的客户端：API 进程的主循环是这一个，别的进程（Worker）
         # 有自己的一套，绝不能把这里的客户端带过去。
         await aclose_http_client()
@@ -173,7 +229,7 @@ from app.api.runtime_settings_middleware import RuntimeSettingsRefreshMiddleware
 app.add_middleware(RuntimeSettingsRefreshMiddleware)
 # ── #93 结束 ──
 
-# ── T3: 请求关联标识（BaseHTTPMiddleware，本项目无流式响应）──
+# ── T3 / #285: 请求关联标识（纯 ASGI 中间件，零缓冲透传 SSE 流式响应）──
 from app.core.request_context import RequestContextMiddleware  # noqa: E402
 
 app.add_middleware(RequestContextMiddleware)
@@ -184,6 +240,8 @@ app.include_router(api_router)
 # 控制面不进 /api/v1：它是「人」的门，与数据面共用响应壳但不共用鉴权依赖。
 # 票 #91 的 Key / 密钥配置接口与 #93 的配置中台各走自己的路由模块，与共用文件平级挂载。
 app.include_router(console_router)
+# 控制面实时事件流（#285）：只读 SSE，按租户隔离推送知识库与文档状态变更。
+app.include_router(console_events_router)
 # 管库管文档的六条单独成模块（并行票各自 include，不把别人的路由挤进 console.py）。
 app.include_router(console_kbs_router)
 app.include_router(console_keys_router)
@@ -191,8 +249,9 @@ app.include_router(console_keys_router)
 app.include_router(console_settings_router)
 # 多模型配置（#94）同样自带前缀：六条接口与配置中台平级挂载。
 app.include_router(console_models_router)
-# 瀑布图（#103）：按 log_id 读回六段耗时，先本地记录、后观测服务。
+# 瀑布图与双端检索记录搜索（#103 / #283）：租户与管理员各挂一套只读路由。
 app.include_router(console_traces_router)
+app.include_router(console_traces_admin_router)
 # 语义旁证（#109）：触发一次旁证跑批并读它的状态。
 app.include_router(console_eval_router)
 # 观测总览（管理端，跨租户只读）：本地事实 + 观测栈聚合。

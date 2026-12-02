@@ -15,17 +15,21 @@
 from __future__ import annotations
 
 from starlette.concurrency import run_in_threadpool
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.services import runtime_settings
 
 
-class RuntimeSettingsRefreshMiddleware(BaseHTTPMiddleware):
-    """每次请求前调用一次 :func:`app.services.runtime_settings.ensure_runtime_overrides`。"""
+class RuntimeSettingsRefreshMiddleware:
+    """每次 HTTP 请求前调用一次 :func:`app.services.runtime_settings.ensure_runtime_overrides`（纯 ASGI）。"""
 
-    async def dispatch(self, request: Request, call_next) -> Response:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
         # 刷新永不带病阻塞请求：ensure 内部吞掉一切异常并保留上一份好值。
         await run_in_threadpool(runtime_settings.ensure_runtime_overrides)
-        return await call_next(request)
+        await self.app(scope, receive, send)

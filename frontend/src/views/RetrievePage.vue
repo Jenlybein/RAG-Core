@@ -1,27 +1,33 @@
 <script setup lang="ts">
 /**
- * 检索调试台：应用 Key → 勾库 → 选能力提问 → 双栏 IDE 工作区（左：结果 / 对比 / 接口，右：摘要 / 瀑布 / JSON / 评分）。
+ * 检索调试台：顶栏极简状态胶囊 → 一体化命令条 → 双栏工作区（左：四能力专属结果 / 对比 / 数据面接口，右：可折叠吸顶检视器）。
  *
  * 工程边界：
  * 1. 请求体只有 `kb_ids` + `query`；
  * 2. 运行摘要只读响应 `metadata`；
- * 3. 本页不拉 `GET /console/keys`，身份以主面板常驻 Key 输入框 + 服务端 `GET /api/v1/knowledge-bases` 为准。
+ * 3. 本页不拉 `GET /console/keys`，身份以顶栏 Key 胶囊应用 + 服务端 `GET /api/v1/knowledge-bases` 为准。
  */
 import { useMutation, useQuery } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import ComparePanel from '../components/ComparePanel.vue'
 import DataPlanePanel from '../components/DataPlanePanel.vue'
 import DecomposeResultView from '../components/DecomposeResultView.vue'
+import InfoHint from '../components/InfoHint.vue'
 import PageHeader from '../components/PageHeader.vue'
+import ResearchResultCard from '../components/ResearchResultCard.vue'
 import ResponseFields from '../components/ResponseFields.vue'
 import RetrievedChunkCard from '../components/RetrievedChunkCard.vue'
 import RunSummary from '../components/RunSummary.vue'
 import StageWaterfall from '../components/StageWaterfall.vue'
-import { readRetrieveApiKey, writeRetrieveApiKey } from '../lib/apiKeySession'
 import { keyIdOf } from '../lib/apiKey'
+import {
+  clearRetrieveApiKey,
+  readRetrieveApiKey,
+  writeRetrieveApiKey,
+} from '../lib/apiKeySession'
 import { ApiError } from '../lib/envelope'
 import { fetchWaterfall, resolveLogId } from '../services/consoleTraces'
 import { submitFeedback } from '../services/feedbackService'
@@ -39,8 +45,14 @@ import type { RetrievalWaterfall } from '../types/traceWaterfall'
 import { DATA_PLANE_ENDPOINTS } from '../utils/dataPlaneEndpoints'
 import { feedbackErrorCopy, isValidScore } from '../utils/feedback'
 import { describeEmptyReason } from '../utils/format'
-import { pushHistory, type CompareHistoryEntry } from '../utils/retrieveCompare'
+import {
+  pushHistory,
+  researchToCompareData,
+  type CompareHistoryEntry,
+  type RetrieveCapability,
+} from '../utils/retrieveCompare'
 import { selectedKbSummary } from '../utils/retrieveSelection'
+import { extractRewriteSummary, maskApiKey } from '../utils/retrieveView'
 
 const route = useRoute()
 const router = useRouter()
@@ -58,13 +70,19 @@ function backendErrorText(error: unknown): string {
   return errorText(error)
 }
 
-// —— ① 应用 Key 与检索范围 ——
+const isMac =
+  typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)
+const shortcutLabel = isMac ? '⌘↵' : 'Ctrl↵'
+
+// —— ① API Key 顶栏胶囊与检索范围 ——
 
 const initialStoredKey = readRetrieveApiKey()
 const keyInput = ref(initialStoredKey ?? '')
 const keyApplied = ref(false)
 const lastAppliedValue = ref<string | null>(null)
 const applySerial = ref(0)
+const keyPopoverOpen = ref(false)
+const pendingClosePopover = ref(false)
 
 function applyKey(options: { silent?: boolean } = {}): void {
   const raw = keyInput.value.trim()
@@ -81,9 +99,28 @@ function applyKey(options: { silent?: boolean } = {}): void {
   keyApplied.value = true
   applySerial.value += 1
 
-  if (options.silent !== true && (changed || hadSelection)) {
-    ElMessage.info('Key 已更换，请重新选库')
+  if (options.silent !== true) {
+    pendingClosePopover.value = true
+    if (changed || hadSelection) {
+      ElMessage.info('Key 已更换，请重新选库')
+    }
   }
+}
+
+function clearAppliedKey(): void {
+  keyInput.value = ''
+  keyApplied.value = false
+  lastAppliedValue.value = null
+  pendingClosePopover.value = false
+  store.clearKey()
+  store.clear()
+  clearRetrieveApiKey()
+  keyPopoverOpen.value = false
+}
+
+function goToKeysPage(): void {
+  keyPopoverOpen.value = false
+  void router.push('/keys')
 }
 
 if (initialStoredKey !== null) applyKey({ silent: true })
@@ -126,6 +163,25 @@ const keyVerified = computed<boolean>(() => keyApplied.value && myKbsQuery.isSuc
 const keyVerifying = computed<boolean>(() => keyApplied.value && myKbsQuery.isPending.value)
 const pickerDisabled = computed<boolean>(() => !keyVerified.value)
 const availableKbIds = computed(() => new Set(kbs.value.map((kb) => kb.kb_id)))
+const maskedAppliedKey = computed(() =>
+  lastAppliedValue.value === null ? '' : maskApiKey(lastAppliedValue.value),
+)
+
+watch(
+  [keyVerified, pendingClosePopover],
+  ([verified, shouldClose]) => {
+    if (verified && shouldClose) {
+      keyPopoverOpen.value = false
+      pendingClosePopover.value = false
+    }
+  },
+)
+
+watch(keyApplyError, (err) => {
+  if (err !== '') {
+    pendingClosePopover.value = false
+  }
+})
 
 const firstSelectedKbId = computed<string | null>(() => store.selectedKbIds[0] ?? null)
 const trialableCount = computed(
@@ -169,9 +225,9 @@ function onSelectionChange(values: Array<string | number | boolean>): void {
   dialogSelection.value = values.filter((value): value is string => typeof value === 'string')
 }
 
-// —— ② 能力选择与提问 ——
+// —— ② 能力分段器与提问 ——
 
-type Capability = 'retrieve' | 'rewrite' | 'decompose' | 'research'
+type Capability = RetrieveCapability
 
 interface CapabilityOption {
   key: Capability
@@ -181,9 +237,9 @@ interface CapabilityOption {
 
 const CAPABILITY_OPTIONS: readonly CapabilityOption[] = [
   { key: 'retrieve', label: '检索', hint: '原句直查，零模型调用' },
-  { key: 'rewrite', label: '改写后检索', hint: '一次改写，原句与改写句并池' },
-  { key: 'decompose', label: '分解后检索', hint: '拆子问题，各查一次再合并' },
-  { key: 'research', label: '研究模式', hint: '多轮补证 + 引用块，最贵' },
+  { key: 'rewrite', label: '改写', hint: '改写后双路并池召回' },
+  { key: 'decompose', label: '分解', hint: '拆子问题并行检索合并' },
+  { key: 'research', label: '研究', hint: '多轮补证 + 引用核验' },
 ]
 
 const runCapability = ref<Capability>('retrieve')
@@ -209,29 +265,70 @@ const queryText = ref('')
 const trimmedQuery = computed(() => queryText.value.trim())
 
 const blockReason = computed(() => {
-  if (!keyApplied.value) return '还没应用 Key —— 在上面粘贴 API Key 后点「应用」'
-  if (keyVerifying.value) return '正在验证这把 Key 能查哪些库…'
-  if (keyApplyError.value !== '') return 'Key 不可用 —— 看输入框下面那句报错'
-  if (store.selectedCount === 0) return '还没选库 —— 点「选择知识库」勾选至少一个知识库'
-  if (trimmedQuery.value === '') return '先写要检索的问题（全空白不算问题）'
+  if (!keyApplied.value) return '请先在顶栏配置 API Key'
+  if (keyVerifying.value) return '正在验证 API Key…'
+  if (keyApplyError.value !== '') return '当前 API Key 不可用'
+  if (store.selectedCount === 0) return '请先选择至少一个知识库'
+  if (trimmedQuery.value === '') return '请输入要检索的问题'
   return ''
 })
 
-// —— ③ 工作区 Tab 状态与结果 ——
+// —— ③ 工作区 Tab 状态、右栏折叠与结果 ——
 
 type MainTab = 'results' | 'compare' | 'endpoints'
 type InspectorTab = 'summary' | 'waterfall' | 'raw' | 'rating'
 
 const mainTab = ref<MainTab>('results')
 const inspectorTab = ref<InspectorTab>('summary')
+const inspectorOpen = ref(true)
 
 const result = ref<RetrieveData | null>(null)
 const decomposeResult = ref<DecomposeData | null>(null)
 const researchResult = ref<ResearchData | null>(null)
 const runError = ref<{ message: string; limitHint: boolean } | null>(null)
 
-/** 统一判据：覆盖直查、改写、分解与受控 Research 四种能力，修复 Research 下评分与条数丢失。 */
+/** 统一判据：覆盖直查、改写、分解与受控 Research 四种能力，保证评分与条数一致。 */
 const activeRunResult = computed(() => researchResult.value ?? decomposeResult.value ?? result.value)
+
+const rewriteSummary = computed(() => extractRewriteSummary(result.value))
+
+// Research 证据联动（悬停预览 + 点击平滑滚动与高亮）
+const resultsRootRef = ref<HTMLElement | null>(null)
+const hoveredEvidenceId = ref<string | null>(null)
+const selectedEvidenceId = ref<string | null>(null)
+const highlightedEvidenceId = computed(() => hoveredEvidenceId.value ?? selectedEvidenceId.value)
+let evidenceHighlightTimer: ReturnType<typeof setTimeout> | null = null
+
+function scrollToEvidence(evidenceId: string): void {
+  selectedEvidenceId.value = evidenceId
+  if (evidenceHighlightTimer !== null) {
+    clearTimeout(evidenceHighlightTimer)
+  }
+  evidenceHighlightTimer = setTimeout(() => {
+    if (selectedEvidenceId.value === evidenceId) {
+      selectedEvidenceId.value = null
+    }
+  }, 2400)
+
+  const selector = `[data-evidence-card="${evidenceId}"]`
+  const target = resultsRootRef.value?.querySelector(selector) ?? document.querySelector(selector)
+  if (target instanceof HTMLElement && typeof target.scrollIntoView === 'function') {
+    const prefersReduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    target.scrollIntoView({
+      behavior: prefersReduced ? 'auto' : 'smooth',
+      block: 'center',
+    })
+  }
+}
+
+onBeforeUnmount(() => {
+  if (evidenceHighlightTimer !== null) {
+    clearTimeout(evidenceHighlightTimer)
+  }
+})
 
 const history = ref<CompareHistoryEntry[]>([])
 const pinnedSeq = ref<number | null>(null)
@@ -261,6 +358,8 @@ const { mutate, isPending: running } = useMutation<
     waterfall.value = null
     waterfallError.value = null
     lastLoadedWaterfallLogId.value = null
+    hoveredEvidenceId.value = null
+    selectedEvidenceId.value = null
     mainTab.value = 'results'
   },
   onSuccess: (data, vars) => {
@@ -270,9 +369,18 @@ const { mutate, isPending: running } = useMutation<
     researchResult.value = null
     expandedChunks.value = new Set()
 
+    const seq = nextSeq
+    nextSeq += 1
+
     if (vars.capability === 'research') {
       const researchData = data as ResearchData
       researchResult.value = researchData
+      history.value = pushHistory(history.value, {
+        seq,
+        at: new Date().toISOString(),
+        capability: 'research',
+        data: researchToCompareData(researchData),
+      })
       void prepareRating(researchData.metadata.trace_id)
       return
     }
@@ -284,11 +392,10 @@ const { mutate, isPending: running } = useMutation<
 
     const retrieveData = data as RetrieveData
     result.value = retrieveData
-    const seq = nextSeq
-    nextSeq += 1
     history.value = pushHistory(history.value, {
       seq,
       at: new Date().toISOString(),
+      capability: vars.capability,
       data: retrieveData,
     })
     void prepareRating(retrieveData.metadata.trace_id)
@@ -346,10 +453,29 @@ async function copyResponseJson(): Promise<void> {
   if (responseJson.value === '') return
   try {
     await navigator.clipboard.writeText(responseJson.value)
-    ElMessage.success('已复制完整响应的 JSON')
+    ElMessage.success('已复制完整响应 JSON')
   } catch {
-    ElMessage.error('浏览器没有授予剪贴板权限，没能复制')
+    ElMessage.error('浏览器没有授予剪贴板权限，未能复制')
   }
+}
+
+const researchTraceCopied = ref(false)
+async function copyResearchTraceId(traceId: string): Promise<void> {
+  if (!traceId) return
+  try {
+    await navigator.clipboard.writeText(traceId)
+    researchTraceCopied.value = true
+    ElMessage.success('已复制 trace_id')
+    setTimeout(() => {
+      researchTraceCopied.value = false
+    }, 1500)
+  } catch {
+    ElMessage.error('浏览器没有授予剪贴板权限，未能复制')
+  }
+}
+
+function shortTrace(traceId: string): string {
+  return traceId.length > 12 ? `${traceId.slice(0, 8)}…${traceId.slice(-4)}` : traceId
 }
 
 const expandedChunks = ref<Set<string>>(new Set())
@@ -374,7 +500,7 @@ const emptyCopy = computed(() =>
     : null,
 )
 
-// —— ④ 六段耗时（切换至瀑布流标签时自动拉取） ——
+// —— ④ 六段耗时（切换至耗时标签时自动拉取） ——
 
 const logIdInput = ref('')
 const waterfall = ref<RetrievalWaterfall | null>(null)
@@ -427,7 +553,6 @@ const ratingDisabledCopy = computed(() => {
   return ''
 })
 
-// 切换到「六段耗时」且已有本次检索 log_id 时自动拉取一次。
 watch(
   [inspectorTab, ratingLogId],
   ([tab, logId]) => {
@@ -491,124 +616,270 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
 </script>
 
 <template>
-  <section class="space-y-5">
-    <PageHeader
-      title="调试台"
-      subtitle="粘贴数据面 API Key，实测四种检索能力并查看运行摘要、六段耗时与原始响应"
-    />
-
-    <!-- ① 顶部紧凑会话条 + 提问编排区 -->
-    <el-card shadow="never">
-      <div
-        v-if="authDisabled"
-        class="callout callout--warn mb-4 flex flex-wrap items-center gap-2 text-xs"
-      >
-        <span>
-          当前是开发身份模式：这里填任何值都能看到全部知识库，检索不会按它的白名单或额度过滤。
-        </span>
-        <el-tooltip
-          content="把 AUTH_ENABLED 设为 true 并重启 API，控制台签发的 Key 才会生效"
-          placement="top"
-          :show-after="200"
-        >
-          <span class="cursor-help underline decoration-dotted underline-offset-2">怎么改</span>
-        </el-tooltip>
-      </div>
-
-      <!-- 紧凑会话条：Key + 选库 -->
-      <div class="flex flex-wrap items-center gap-2">
-        <el-input
-          v-model="keyInput"
-          type="password"
-          show-password
-          autocomplete="off"
-          spellcheck="false"
-          placeholder="粘贴 API Key（rc_live_…）"
-          class="w-full max-w-sm font-mono"
-          @keyup.enter="applyKey()"
-        />
-        <el-button :loading="keyVerifying" @click="applyKey()">应用</el-button>
+  <section class="space-y-4">
+    <!-- 极简顶栏：统一标题 + 开发模式紧凑胶囊 + API Key 状态胶囊 -->
+    <PageHeader title="检索调试台">
+      <template #badge>
         <span
-          v-if="keyVerified"
-          class="inline-flex items-center rounded-pill border border-ok-border bg-ok-bg px-2 py-0.5 text-xs font-medium text-ok"
+          v-if="authDisabled"
+          data-testid="dev-auth-pill"
+          class="inline-flex items-center gap-1 rounded-pill border border-indexing-border bg-indexing-bg px-2.5 py-0.5 text-xs font-medium text-indexing"
         >
-          已应用
+          <span>开发模式</span>
+          <InfoHint
+            text="当前是开发身份模式（AUTH_ENABLED=false）：填任何值都能看到全部知识库，检索不按白名单或额度过滤。开启鉴权请将 AUTH_ENABLED 设为 true 并重启 API。"
+            label="开发模式说明"
+            placement="bottom"
+          />
         </span>
-        <button
-          type="button"
-          class="pressable text-xs text-accent underline underline-offset-2 transition-colors duration-150 hover:text-ink"
-          @click="router.push('/keys')"
+      </template>
+
+      <template #actions>
+        <el-popover
+          v-model:visible="keyPopoverOpen"
+          placement="bottom-end"
+          :width="360"
+          trigger="click"
+          :teleported="true"
         >
-          去 API Key 页获取
-        </button>
+          <template #reference>
+            <button
+              type="button"
+              data-testid="api-key-pill"
+              class="pressable inline-flex h-8 items-center gap-1.5 rounded-pill border px-3 text-xs font-medium transition-colors duration-150"
+              :class="
+                keyApplyError !== ''
+                  ? 'border-fail-border bg-fail-bg text-fail'
+                  : keyVerified
+                    ? 'border-line bg-surface text-ink hover:border-line-strong'
+                    : 'border-accent/40 bg-accent-soft text-accent hover:border-accent'
+              "
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.35" />
+                <path
+                  d="M8.5 8H14.5M12 8V10.2M14 8V9.6"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                />
+              </svg>
 
-        <span class="hidden h-4 w-px bg-line sm:inline-block" aria-hidden="true" />
+              <template v-if="keyVerifying">
+                <span>验证 Key…</span>
+              </template>
+              <template v-else-if="keyApplyError !== ''">
+                <span>Key 无效</span>
+                <span class="opacity-65">▾</span>
+              </template>
+              <template v-else-if="keyVerified">
+                <span class="font-mono text-[11.5px]">{{ maskedAppliedKey }}</span>
+                <span class="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />
+                <span class="text-ok">有效</span>
+                <span class="text-faint">▾</span>
+              </template>
+              <template v-else>
+                <span>配置 API Key</span>
+                <span class="opacity-70">▾</span>
+              </template>
+            </button>
+          </template>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <el-button size="small" :disabled="pickerDisabled" @click="openKbDialog">
-            选择知识库
-          </el-button>
-          <span class="text-xs text-muted">{{ selectedKbSummary(store.selectedCount) }}</span>
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-ink">数据面 API Key</span>
+              <button
+                type="button"
+                class="pressable text-xs text-accent transition-colors duration-150 hover:underline"
+                @click="goToKeysPage"
+              >
+                去 API Key 页获取
+              </button>
+            </div>
+
+            <el-input
+              v-model="keyInput"
+              type="password"
+              show-password
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="粘贴 API Key（rc_live_…）"
+              class="font-mono"
+              @keyup.enter="applyKey()"
+            />
+
+            <p v-if="keyApplyError !== ''" role="alert" class="text-xs leading-relaxed text-fail">
+              {{ keyApplyError }}
+            </p>
+
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <el-button
+                v-if="keyApplied || keyInput.trim() !== ''"
+                size="small"
+                data-testid="clear-key-btn"
+                @click="clearAppliedKey"
+              >
+                清除
+              </el-button>
+              <span v-else />
+              <el-button
+                size="small"
+                type="primary"
+                data-testid="apply-key-btn"
+                :loading="keyVerifying"
+                @click="applyKey()"
+              >
+                应用
+              </el-button>
+            </div>
+          </div>
+        </el-popover>
+      </template>
+    </PageHeader>
+
+    <!-- ① 一体化命令工作台 -->
+    <div class="card overflow-hidden">
+      <div
+        class="flex flex-wrap items-center justify-between gap-2.5 border-b border-line/65 bg-surface-muted/45 px-4 py-2.5"
+      >
+        <div class="flex flex-wrap items-center gap-2.5">
+          <!-- 知识库胶囊选择器 -->
+          <button
+            type="button"
+            data-testid="kb-picker-trigger"
+            :disabled="pickerDisabled"
+            class="pressable inline-flex h-8 items-center gap-1.5 rounded-pill border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="
+              store.selectedCount > 0
+                ? 'border-accent/35 bg-accent-soft/75 text-accent'
+                : 'border-line bg-surface text-ink hover:border-line-strong'
+            "
+            @click="openKbDialog"
+          >
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M2.5 4.2C2.5 3.26 4.96 2.5 8 2.5C11.04 2.5 13.5 3.26 13.5 4.2V11.8C13.5 12.74 11.04 13.5 8 13.5C4.96 13.5 2.5 12.74 2.5 11.8V4.2Z"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M2.5 4.2C2.5 5.14 4.96 5.9 8 5.9C11.04 5.9 13.5 5.14 13.5 4.2M2.5 8C2.5 8.94 4.96 9.7 8 9.7C11.04 9.7 13.5 8.94 13.5 8"
+                stroke="currentColor"
+                stroke-width="1.2"
+              />
+            </svg>
+            <span class="tabular-nums">
+              {{ store.selectedCount > 0 ? selectedKbSummary(store.selectedCount) : '选择知识库' }}
+            </span>
+            <span class="opacity-65">▾</span>
+          </button>
+
+          <span class="hidden h-4 w-px bg-line sm:inline-block" aria-hidden="true" />
+
+          <!-- 四模式 Apple 风格分段控件 -->
+          <div
+            role="radiogroup"
+            aria-label="检索能力"
+            class="inline-flex items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
+          >
+            <el-tooltip
+              v-for="option in CAPABILITY_OPTIONS"
+              :key="option.key"
+              :content="option.hint"
+              placement="top"
+              :show-after="200"
+            >
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="runCapability === option.key"
+                :data-testid="`mode-${option.key}`"
+                class="pressable rounded-[6px] px-3 py-1 font-medium transition-colors duration-150"
+                :class="
+                  runCapability === option.key
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="runCapability = option.key"
+              >
+                {{ option.label }}
+              </button>
+            </el-tooltip>
+          </div>
+        </div>
+
+        <!-- 轻量内联就绪提示（无啰嗦整句） -->
+        <div class="flex items-center gap-2 text-xs">
+          <button
+            v-if="keyApplyError !== ''"
+            type="button"
+            class="pressable rounded-pill border border-fail-border bg-fail-bg px-2.5 py-0.5 font-medium text-fail"
+            @click="keyPopoverOpen = true"
+          >
+            Key 校验失败 · 查看
+          </button>
+          <button
+            v-else-if="!keyApplied"
+            type="button"
+            class="pressable text-muted transition-colors duration-150 hover:text-accent"
+            @click="keyPopoverOpen = true"
+          >
+            先配置 API Key
+          </button>
+          <span v-else-if="keyVerifying" class="text-faint">正在验证 Key…</span>
+          <button
+            v-else-if="store.selectedCount === 0"
+            type="button"
+            class="pressable text-muted transition-colors duration-150 hover:text-accent"
+            @click="openKbDialog"
+          >
+            {{ selectedKbSummary(store.selectedCount) }} · 点击选库
+          </button>
         </div>
       </div>
 
-      <p v-if="keyApplyError !== ''" role="alert" class="mt-2 text-xs leading-relaxed text-fail">
-        {{ keyApplyError }}
-      </p>
+      <form class="px-4 py-3" @submit.prevent="submitRetrieve">
+        <div class="flex flex-col gap-3 sm:flex-row sm:items-end">
+          <el-input
+            v-model="queryText"
+            data-testid="query-input"
+            type="textarea"
+            :autosize="{ minRows: 1, maxRows: 4 }"
+            maxlength="2000"
+            resize="none"
+            placeholder="输入要检索的问题…"
+            class="command-textarea flex-1"
+            @keydown.meta.enter.prevent="submitRetrieve"
+            @keydown.ctrl.enter.prevent="submitRetrieve"
+          />
 
-      <!-- 能力选择 + 提问输入 -->
-      <div class="mt-4 border-t border-line pt-4">
-        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2.5">
-            <span class="field-label">检索能力</span>
-            <el-radio-group v-model="runCapability" size="small">
-              <el-tooltip
-                v-for="option in CAPABILITY_OPTIONS"
-                :key="option.key"
-                :content="option.hint"
-                placement="top"
-                :show-after="200"
-              >
-                <span class="inline-flex">
-                  <el-radio-button :value="option.key">
-                    {{ option.label }}
-                  </el-radio-button>
-                </span>
-              </el-tooltip>
-            </el-radio-group>
-          </div>
-          <span class="hidden text-xs text-faint sm:inline">⌘ / Ctrl + Enter 发起检索</span>
-        </div>
-
-        <el-form label-position="top" @submit.prevent="submitRetrieve">
-          <el-form-item class="!mb-3">
-            <el-input
-              v-model="queryText"
-              type="textarea"
-              :rows="3"
-              maxlength="2000"
-              show-word-limit
-              placeholder="输入要检索的问题（可多行）· 例如：退款申请提交后，一般几天能到账？"
-              @keydown.meta.enter.prevent="submitRetrieve"
-              @keydown.ctrl.enter.prevent="submitRetrieve"
-            />
-          </el-form-item>
-          <div class="flex flex-wrap items-center justify-end gap-2">
-            <span v-if="blockReason !== ''" class="mr-auto text-xs text-muted">
-              {{ blockReason }}
+          <div class="flex shrink-0 items-center justify-end gap-2.5">
+            <span
+              v-if="queryText.length > 0"
+              class="text-[11px] tabular-nums text-faint"
+            >
+              {{ queryText.length }}/2000
             </span>
+
             <el-button
+              data-testid="submit-retrieve"
               type="primary"
               native-type="submit"
               :disabled="blockReason !== '' || running"
               :loading="running"
+              :title="blockReason || undefined"
             >
-              检索
+              <span>检索</span>
+              <kbd
+                class="ml-1.5 inline-flex items-center rounded border border-white/25 bg-white/15 px-1.5 py-0.5 font-mono text-[10.5px] leading-none"
+              >
+                {{ shortcutLabel }}
+              </kbd>
             </el-button>
           </div>
-        </el-form>
-      </div>
-    </el-card>
+        </div>
+      </form>
+    </div>
 
     <!-- 选择知识库弹窗 -->
     <el-dialog
@@ -624,7 +895,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             已选 {{ dialogSelection.length }} / 共 {{ kbs.length }}
           </span>
         </div>
-        <p v-if="!keyApplied" class="text-xs text-muted">先在上面粘贴并应用一把 Key</p>
+        <p v-if="!keyApplied" class="text-xs text-muted">请先在顶栏配置 API Key</p>
         <p v-else-if="treePending" class="text-xs text-muted">
           正在问服务端：这把 Key 能查哪些库…
         </p>
@@ -662,7 +933,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
           v-if="treeLoaded && unpickableSelected.length > 0"
           class="callout callout--warn text-xs"
         >
-          <p class="m-0">这些已选库不在这把 Key 的可用范围内，带它们检索大概率会失败：</p>
+          <p class="m-0">以下已选库不在这把 Key 的可用范围内：</p>
           <p class="mt-1 font-mono text-ink">{{ unpickableSelected.join('、') }}</p>
           <el-button class="mt-2" size="small" @click="dropUnpickable">移除这些选择</el-button>
         </div>
@@ -676,8 +947,11 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
       </template>
     </el-dialog>
 
-    <!-- ② IDE 双栏工作区：左主区（召回结果 / 对比面板 / 数据面接口），右检查器（运行摘要 / 六段耗时 / 原始 JSON / 评分） -->
-    <div class="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_400px]">
+    <!-- ② 双栏工作区：左主区（召回结果 / 对比面板 / 数据面接口），右 360px 可折叠吸顶检视器 -->
+    <div
+      class="grid items-start gap-5"
+      :class="inspectorOpen ? 'lg:grid-cols-[minmax(0,1fr)_360px]' : 'grid-cols-1'"
+    >
       <!-- 左栏 -->
       <el-card shadow="never" class="min-w-0">
         <template #header>
@@ -685,11 +959,12 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             <div
               role="tablist"
               aria-label="主工作区视图"
-              class="inline-flex flex-wrap items-center gap-1 rounded-small border border-line bg-surface-sunken p-0.5 text-xs"
+              class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
             >
               <button
                 type="button"
                 role="tab"
+                data-testid="tab-results"
                 :aria-selected="mainTab === 'results'"
                 class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
                 :class="
@@ -707,6 +982,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
               <button
                 type="button"
                 role="tab"
+                data-testid="tab-compare"
                 :aria-selected="mainTab === 'compare'"
                 class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
                 :class="
@@ -716,12 +992,13 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                 "
                 @click="mainTab = 'compare'"
               >
-                对比面板
+                对比
                 <span class="ml-1 tabular-nums text-faint">({{ history.length }})</span>
               </button>
               <button
                 type="button"
                 role="tab"
+                data-testid="tab-endpoints"
                 :aria-selected="mainTab === 'endpoints'"
                 class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
                 :class="
@@ -731,93 +1008,138 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                 "
                 @click="mainTab = 'endpoints'"
               >
-                数据面接口
+                接口调试
                 <span class="ml-1 tabular-nums text-faint">({{ DATA_PLANE_ENDPOINTS.length }})</span>
               </button>
             </div>
 
-            <span v-if="mainTab === 'results' && activeRunResult !== null" class="text-xs tabular-nums text-muted">
-              共 {{ chunks.length }} 条
-            </span>
-            <span v-else-if="mainTab === 'endpoints'" class="chip text-[11px]">
-              只读 {{ trialableCount }} 条可试
-            </span>
+            <div class="flex items-center gap-2">
+              <span
+                v-if="mainTab === 'results' && activeRunResult !== null"
+                class="text-xs tabular-nums text-muted"
+              >
+                共 {{ chunks.length }} 条
+              </span>
+              <span v-else-if="mainTab === 'endpoints'" class="chip text-[11px]">
+                只读 {{ trialableCount }} 条可试
+              </span>
+
+              <button
+                v-if="!inspectorOpen"
+                type="button"
+                data-testid="expand-inspector"
+                class="pressable inline-flex items-center gap-1 rounded-small border border-line bg-surface px-2.5 py-1 text-xs font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:text-ink"
+                @click="inspectorOpen = true"
+              >
+                <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.3" />
+                  <path d="M10 2.5V13.5" stroke="currentColor" stroke-width="1.3" />
+                </svg>
+                <span>检视器</span>
+              </button>
+            </div>
           </div>
         </template>
 
         <!-- 左 Tab 1：召回结果 -->
-        <div v-if="mainTab === 'results'">
-          <p v-if="running" class="py-8 text-center text-sm text-muted">正在检索…</p>
+        <div v-if="mainTab === 'results'" ref="resultsRootRef">
+          <p v-if="running" class="py-10 text-center text-sm text-muted">正在检索…</p>
 
           <div v-else-if="runError !== null" role="alert" class="callout callout--fail">
             <p class="m-0 text-sm">{{ runError.message }}</p>
             <p v-if="runError.limitHint" class="mt-1 text-xs">
-              这次要查的库数 / 能力超出限制：少勾几个库再试，或去 Key 管理页调整密钥配置。
+              本次库数或能力超出限制，可减少勾选知识库或前往 Key 管理页调整策略。
             </p>
           </div>
 
-          <p v-else-if="activeRunResult === null" class="py-10 text-center text-sm text-faint">
-            还没发起检索：先应用 Key、选择知识库、输入问题后点击「检索」。
+          <p v-else-if="activeRunResult === null" class="py-12 text-center text-sm text-faint">
+            选择知识库并输入问题，按 {{ shortcutLabel }} 开始调试。
           </p>
 
-          <!-- Research 引用块输出 -->
-          <div
-            v-if="researchResult !== null"
-            class="mb-4 rounded-control border border-line bg-surface-muted px-4 py-3"
-          >
-            <p class="text-xs text-muted">
-              停止原因
-              <code class="mono-tag ml-1">{{ researchResult.metadata.stop_reason }}</code>
-              · 子检索 <span class="tabular-nums text-ink">{{ researchResult.rounds.searches }}</span> 次
-              · 证据
-              <code class="mono-tag ml-1">{{ researchResult.metadata.evidence_state }}</code>
-            </p>
-            <p v-if="researchResult.answer === null" class="mt-2 text-sm text-muted">
-              没有通过校验的引用块，<code class="mono-tag">answer</code> 为空。
-            </p>
-            <p v-else class="mt-2 whitespace-pre-wrap break-words text-sm leading-[1.8] text-ink">
-              {{ researchResult.answer }}
-            </p>
-            <p
-              v-if="researchResult.coverage.gaps.length > 0"
-              class="callout callout--warn mt-2.5 text-xs"
+          <template v-else>
+            <!-- rewrite 专属：1 行查询优化对比条 -->
+            <div
+              v-if="rewriteSummary !== null"
+              data-testid="rewrite-diff-strip"
+              class="mb-3.5 flex flex-wrap items-center gap-2 rounded-control border border-line/80 bg-surface-muted/75 px-3 py-2 text-xs"
             >
-              未覆盖的要点：{{ researchResult.coverage.gaps.join('、') }}
-            </p>
-          </div>
+              <template v-if="rewriteSummary.kept">
+                <span
+                  class="shrink-0 rounded-pill border border-ok-border bg-ok-bg px-2 py-0.5 text-[11px] font-medium text-ok"
+                >
+                  保持原句
+                </span>
+                <span class="min-w-0 break-words text-muted">{{ rewriteSummary.originalQuery }}</span>
+              </template>
+              <template v-else>
+                <span
+                  class="shrink-0 rounded-pill border border-accent/30 bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent"
+                >
+                  已改写
+                </span>
+                <span
+                  v-if="rewriteSummary.action === 'denoise'"
+                  class="shrink-0 rounded-pill border border-line bg-surface px-1.5 py-0.5 text-[10.5px] text-muted"
+                >
+                  去噪
+                </span>
+                <span class="min-w-0 break-words text-muted">{{ rewriteSummary.originalQuery }}</span>
+                <span class="shrink-0 text-faint" aria-hidden="true">→</span>
+                <span class="min-w-0 break-words font-medium text-ink">
+                  {{ rewriteSummary.rewrittenQuery }}
+                </span>
+              </template>
+            </div>
 
-          <!-- 诚实空提示 -->
-          <div
-            v-else-if="emptyCopy !== null"
-            class="rounded-control border border-line bg-surface-muted px-4 py-3"
-          >
-            <p class="text-sm font-semibold text-ink">{{ emptyCopy.title }}</p>
-            <p class="mt-1 text-sm text-muted">{{ emptyCopy.hint }}</p>
-            <p class="mt-2 text-xs text-faint">
-              metadata.retrieval.empty_reason =
-              <code class="mono-tag">{{ emptyReason ?? '—' }}</code>
-            </p>
-          </div>
-
-          <DecomposeResultView
-            v-if="decomposeResult !== null"
-            :class="{ 'mt-4': emptyCopy !== null }"
-            :data="decomposeResult"
-          />
-
-          <ul v-else-if="chunks.length > 0" class="divide-y divide-line">
-            <RetrievedChunkCard
-              v-for="(chunk, index) in chunks"
-              :key="chunk.chunk_id"
-              :chunk="chunk"
-              :index="index"
-              :expanded="expandedChunks.has(chunk.chunk_id)"
-              @toggle-fields="toggleChunkFields(chunk.chunk_id)"
+            <!-- research 专属：综合回答卡片（[E#] 悬停预览 / 点击定位 + 缺口要点解析） -->
+            <ResearchResultCard
+              v-if="researchResult !== null"
+              :data="researchResult"
+              :active-evidence-id="highlightedEvidenceId"
+              @select-evidence="scrollToEvidence"
+              @hover-evidence="hoveredEvidenceId = $event"
             />
-          </ul>
+
+            <!-- 诚实空提示 -->
+            <div
+              v-else-if="emptyCopy !== null"
+              class="rounded-control border border-line bg-surface-muted px-4 py-3"
+            >
+              <p class="text-sm font-semibold text-ink">{{ emptyCopy.title }}</p>
+              <p class="mt-1 text-sm text-muted">{{ emptyCopy.hint }}</p>
+              <p class="mt-2 text-xs text-faint">
+                metadata.retrieval.empty_reason =
+                <code class="mono-tag">{{ emptyReason ?? '—' }}</code>
+              </p>
+            </div>
+
+            <!-- decompose 专属双视图（空结果时不隐藏） -->
+            <DecomposeResultView
+              v-if="decomposeResult !== null"
+              :class="{ 'mt-4': emptyCopy !== null }"
+              :data="decomposeResult"
+            />
+
+            <!-- 召回切片 / Research 证据列表（带 E1..En 角标） -->
+            <ul
+              v-else-if="chunks.length > 0"
+              class="divide-y divide-line/70"
+            >
+              <RetrievedChunkCard
+                v-for="(chunk, index) in chunks"
+                :key="chunk.chunk_id"
+                :chunk="chunk"
+                :index="index"
+                :expanded="expandedChunks.has(chunk.chunk_id)"
+                :evidence-id="researchResult !== null ? `E${index + 1}` : null"
+                :highlighted="researchResult !== null && highlightedEvidenceId === `E${index + 1}`"
+                @toggle-fields="toggleChunkFields(chunk.chunk_id)"
+              />
+            </ul>
+          </template>
         </div>
 
-        <!-- 左 Tab 2：对比面板 -->
+        <!-- 左 Tab 2：对比面板（无多余嵌套卡片） -->
         <div v-else-if="mainTab === 'compare'">
           <ComparePanel
             v-if="history.length > 0"
@@ -827,7 +1149,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             @unpin="unpinBase"
           />
           <p v-else class="py-10 text-center text-sm text-faint">
-            还没有对比记录：运行检索、改写或分解后会自动记录最近 5 次结果用于并排 diff。
+            暂无对比记录：运行任意检索能力后自动记录最近 5 次结果用于并排对比。
           </p>
         </div>
 
@@ -835,68 +1157,99 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
         <DataPlanePanel v-else :kb-id="firstSelectedKbId" :has-key="keyApplied" />
       </el-card>
 
-      <!-- 右栏：诊断检查器 -->
-      <section class="card min-w-0 p-4">
-        <div
-          role="tablist"
-          aria-label="诊断检查器"
-          class="grid grid-cols-4 gap-1 rounded-small border border-line bg-surface-sunken p-0.5 text-xs"
-        >
+      <!-- 右栏：360px 吸顶可折叠检视器 -->
+      <aside
+        v-if="inspectorOpen"
+        data-testid="right-inspector"
+        class="card min-w-0 p-4 lg:sticky lg:top-[76px]"
+      >
+        <div class="flex items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="诊断检查器"
+            class="grid flex-1 grid-cols-4 gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inspectorTab === 'summary'"
+              class="pressable rounded-[6px] px-1.5 py-1.5 text-center font-medium transition-colors duration-150"
+              :class="
+                inspectorTab === 'summary'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="inspectorTab = 'summary'"
+            >
+              摘要
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inspectorTab === 'waterfall'"
+              class="pressable rounded-[6px] px-1.5 py-1.5 text-center font-medium transition-colors duration-150"
+              :class="
+                inspectorTab === 'waterfall'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="inspectorTab = 'waterfall'"
+            >
+              耗时
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inspectorTab === 'raw'"
+              class="pressable rounded-[6px] px-1.5 py-1.5 text-center font-medium transition-colors duration-150"
+              :class="
+                inspectorTab === 'raw'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="inspectorTab = 'raw'"
+            >
+              JSON
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inspectorTab === 'rating'"
+              class="pressable rounded-[6px] px-1.5 py-1.5 text-center font-medium transition-colors duration-150"
+              :class="
+                inspectorTab === 'rating'
+                  ? 'bg-surface text-ink shadow-sm'
+                  : 'text-muted hover:text-ink'
+              "
+              @click="inspectorTab = 'rating'"
+            >
+              评分
+            </button>
+          </div>
+
           <button
             type="button"
-            role="tab"
-            :aria-selected="inspectorTab === 'summary'"
-            class="pressable rounded-[6px] px-2 py-1.5 text-center font-medium transition-colors duration-150"
-            :class="
-              inspectorTab === 'summary'
-                ? 'bg-surface text-ink shadow-sm'
-                : 'text-muted hover:text-ink'
-            "
-            @click="inspectorTab = 'summary'"
+            data-testid="toggle-inspector"
+            aria-label="收起检视器"
+            title="收起检视器"
+            class="pressable inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-small border border-line/80 bg-surface text-muted transition-colors duration-150 hover:border-line-strong hover:text-ink"
+            @click="inspectorOpen = false"
           >
-            运行摘要
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="inspectorTab === 'waterfall'"
-            class="pressable rounded-[6px] px-2 py-1.5 text-center font-medium transition-colors duration-150"
-            :class="
-              inspectorTab === 'waterfall'
-                ? 'bg-surface text-ink shadow-sm'
-                : 'text-muted hover:text-ink'
-            "
-            @click="inspectorTab = 'waterfall'"
-          >
-            六段耗时
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="inspectorTab === 'raw'"
-            class="pressable rounded-[6px] px-2 py-1.5 text-center font-medium transition-colors duration-150"
-            :class="
-              inspectorTab === 'raw'
-                ? 'bg-surface text-ink shadow-sm'
-                : 'text-muted hover:text-ink'
-            "
-            @click="inspectorTab = 'raw'"
-          >
-            原始 JSON
-          </button>
-          <button
-            type="button"
-            role="tab"
-            :aria-selected="inspectorTab === 'rating'"
-            class="pressable rounded-[6px] px-2 py-1.5 text-center font-medium transition-colors duration-150"
-            :class="
-              inspectorTab === 'rating'
-                ? 'bg-surface text-ink shadow-sm'
-                : 'text-muted hover:text-ink'
-            "
-            @click="inspectorTab = 'rating'"
-          >
-            评分
+            <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6.5 4L10.5 8L6.5 12"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+              <path
+                d="M12.5 3.5V12.5"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+              />
+            </svg>
           </button>
         </div>
 
@@ -905,14 +1258,47 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
           <div v-if="inspectorTab === 'summary'">
             <RunSummary v-if="result !== null" :metadata="result.metadata" />
 
-            <!-- Research 专属运行摘要 -->
+            <!-- Research 专属运行摘要（含 trace_id 复制与链路直达） -->
             <div v-else-if="researchResult !== null" class="space-y-3">
+              <div
+                v-if="researchResult.metadata.trace_id"
+                class="flex items-center justify-between gap-2 rounded-control border border-line/80 bg-surface-muted/80 px-2.5 py-2 text-xs"
+              >
+                <div class="flex min-w-0 items-center gap-1.5">
+                  <span class="shrink-0 text-muted">trace_id</span>
+                  <code
+                    class="truncate font-mono text-[11.5px] text-ink tabular-nums"
+                    :title="researchResult.metadata.trace_id"
+                  >
+                    {{ shortTrace(researchResult.metadata.trace_id) }}
+                  </code>
+                </div>
+                <div class="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="copy-trace-id"
+                    class="pressable rounded-small border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:text-ink"
+                    @click="copyResearchTraceId(researchResult.metadata.trace_id)"
+                  >
+                    {{ researchTraceCopied ? '已复制' : '复制' }}
+                  </button>
+                  <RouterLink
+                    data-testid="trace-link"
+                    :to="{ path: '/traces', query: { trace_id: researchResult.metadata.trace_id } }"
+                    class="pressable inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent transition-colors duration-150 hover:underline"
+                  >
+                    链路 ↗
+                  </RouterLink>
+                </div>
+              </div>
+
               <div
                 v-if="researchResult.metadata.sub_search_degraded_reasons.length > 0"
                 class="callout callout--warn text-xs"
               >
                 子检索存在降级：{{ researchResult.metadata.sub_search_degraded_reasons.join('、') }}
               </div>
+
               <dl class="text-xs">
                 <div class="flex items-baseline justify-between gap-2 border-b border-line/70 py-1.5">
                   <dt class="text-muted">停止原因 <code class="mono-tag text-[11px]">stop_reason</code></dt>
@@ -939,7 +1325,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                   class="flex items-baseline justify-between gap-2 py-1.5"
                 >
                   <dt class="text-muted">套餐与模式</dt>
-                  <dd class="font-mono text-ink">
+                  <dd class="font-mono tabular-nums text-ink">
                     {{ researchResult.metadata.tenant_policy.plan }} ·
                     {{ researchResult.metadata.tenant_policy.mode }} · top_k
                     {{ researchResult.metadata.tenant_policy.top_k }}
@@ -949,7 +1335,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             </div>
 
             <p v-else class="py-6 text-center text-xs text-faint">
-              跑一次检索后显示本次实际生效的策略与元数据。
+              运行一次检索后显示生效策略与元数据。
             </p>
           </div>
 
@@ -958,23 +1344,20 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             <template v-if="ratingLogId !== null">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <span class="text-xs text-muted">
-                  当前记录 <code class="mono-tag">{{ ratingLogId.slice(0, 8) }}…</code>
+                  记录 <code class="mono-tag">{{ ratingLogId.slice(0, 8) }}…</code>
                 </span>
                 <el-button size="small" :loading="waterfallLoading" @click="loadWaterfall">
-                  重新加载
+                  刷新
                 </el-button>
               </div>
             </template>
             <template v-else>
-              <p class="text-xs text-muted">
-                手填 <code class="mono-tag">log_id</code> 查询单次检索的六段耗时：
-              </p>
               <div class="flex items-center gap-2">
                 <el-input
                   v-model="logIdInput"
                   size="small"
                   clearable
-                  placeholder="log_id（36 位 UUID）"
+                  placeholder="输入 log_id 查询耗时瀑布"
                   @keyup.enter="loadWaterfall"
                 />
                 <el-button
@@ -996,7 +1379,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             </p>
             <StageWaterfall v-else-if="waterfall !== null" :data="waterfall" />
             <p v-else class="py-4 text-center text-xs text-faint">
-              发起检索后将自动展示本次六段耗时，或手动输入 log_id 查询。
+              检索后自动加载六段耗时，或手动输入 log_id 查询。
             </p>
           </div>
 
@@ -1006,21 +1389,21 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
               <div class="mb-2.5 flex flex-wrap items-center justify-end gap-3 text-xs">
                 <button
                   type="button"
-                  class="pressable text-muted underline underline-offset-2 transition-colors duration-150 hover:text-ink"
+                  class="pressable text-muted transition-colors duration-150 hover:text-ink"
                   @click="expandTree(true)"
                 >
                   全部展开
                 </button>
                 <button
                   type="button"
-                  class="pressable text-muted underline underline-offset-2 transition-colors duration-150 hover:text-ink"
+                  class="pressable text-muted transition-colors duration-150 hover:text-ink"
                   @click="expandTree(false)"
                 >
                   全部收起
                 </button>
                 <button
                   type="button"
-                  class="pressable text-accent underline underline-offset-2 transition-colors duration-150 hover:text-ink"
+                  class="pressable font-medium text-accent transition-colors duration-150 hover:underline"
                   @click="copyResponseJson"
                 >
                   复制 JSON
@@ -1036,7 +1419,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
               </div>
             </template>
             <p v-else class="py-6 text-center text-xs text-faint">
-              跑一次检索后显示完整响应结构与 JSON 复制入口。
+              运行一次检索后查看完整响应结构。
             </p>
           </div>
 
@@ -1047,7 +1430,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             </p>
             <template v-else>
               <div>
-                <p class="field-label mb-2">为本次检索质量打分（1–5 星）</p>
+                <p class="field-label mb-2">结果评分（1–5 星）</p>
                 <div
                   class="flex flex-wrap items-center gap-1"
                   @mouseleave="hoverRating = 0"
@@ -1081,7 +1464,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                 :rows="2"
                 maxlength="512"
                 show-word-limit
-                placeholder="一句话说明（可不填）"
+                placeholder="补充备注（可选）"
               />
 
               <div class="flex flex-wrap items-center gap-2">
@@ -1095,7 +1478,7 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                   提交评分
                 </el-button>
                 <span v-if="ratingSaved !== null" class="text-xs font-medium text-ok">
-                  已评 {{ ratingSaved }} 分（再提交一次可改分）
+                  已评 {{ ratingSaved }} 分
                 </span>
               </div>
 
@@ -1105,7 +1488,24 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
             </template>
           </div>
         </div>
-      </section>
+      </aside>
     </div>
   </section>
 </template>
+
+<style scoped>
+.command-textarea :deep(.el-textarea__inner) {
+  border-radius: var(--r-control);
+  box-shadow: inset 0 0 0 1px rgb(var(--c-line) / 0.75);
+  background-color: rgb(var(--c-surface-muted) / 0.65);
+  padding: 9px 12px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: rgb(var(--c-ink));
+}
+
+.command-textarea :deep(.el-textarea__inner:focus) {
+  box-shadow: inset 0 0 0 1.5px rgb(var(--c-accent));
+  background-color: rgb(var(--c-surface));
+}
+</style>

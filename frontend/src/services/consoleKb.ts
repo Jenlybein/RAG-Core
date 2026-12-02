@@ -3,12 +3,14 @@ import type {
   DocumentContent,
   DocumentDeleteReceipt,
   DocumentListItem,
+  DocumentPendingVersionDiscardReceipt,
   DocumentReindexReceipt,
   DocumentRollbackReceipt,
   DocumentUploadReceipt,
+  DocumentVersionCreateReceipt,
   DocumentVersionList,
 } from '../types/document'
-import { KB_SECTION_PART_DEFAULT } from '../types/knowledgeBase'
+import { KB_CHUNK_OVERLAP_DEFAULT, KB_SECTION_PART_DEFAULT } from '../types/knowledgeBase'
 import type {
   ConsoleTreeData,
   KbDocumentsPayload,
@@ -59,6 +61,7 @@ export function fetchKbSettingsPreview(
   proposed?: {
     split_strategy?: string
     chunk_size?: number
+    chunk_overlap?: number
     section_part_max_chars?: number
   },
 ): Promise<KbSettingsPreview> {
@@ -69,6 +72,9 @@ export function fetchKbSettingsPreview(
   if (proposed?.chunk_size !== undefined) {
     query.push(`chunk_size=${proposed.chunk_size}`)
   }
+  if (proposed?.chunk_overlap !== undefined) {
+    query.push(`chunk_overlap=${proposed.chunk_overlap}`)
+  }
   if (proposed?.section_part_max_chars !== undefined) {
     query.push(`section_part_max_chars=${proposed.section_part_max_chars}`)
   }
@@ -76,7 +82,7 @@ export function fetchKbSettingsPreview(
   return consoleHttp.get<KbSettingsPreview>(`${kbSettingsPath(kbId)}/preview${suffix}`)
 }
 
-/** 改设置并自动重建。`confirm=false` 时后端回 20002（不确认就不动）。 */
+/** 改设置：仅改基础信息免 confirm 不重建；改切块参数时 `confirm=false` 后端回 20015。 */
 export function updateKbSettingsConsole(
   kbId: string,
   payload: UpdateKbSettingsRequest,
@@ -88,7 +94,7 @@ export function updateKbSettingsConsole(
  * 按**当前**切块设置重建整个库。
  *
  * 语义是「整库范围内按篇投递」：后端不再起一个库级构建，而是把每篇文档按其当前设置
- * 重新排队重切（每篇各自推进自己的索引代）。所以回执里没有构建行，只有投了多少篇
+ * 重新排队重切（每篇各自推进自己的索引版本）。所以回执里没有构建行，只有投了多少篇
  * （见 :type:`RebuildKbReceipt`）。
  *
  * 这不是「逐篇点重建」的替代品：它是一次全库操作，代价仍是全库重嵌入。
@@ -106,10 +112,12 @@ export function rebuildKbConsole(kbId: string): Promise<RebuildKbReceipt> {
  */
 export const KB_LIST_QUERY_KEY = ['knowledge-bases', 'list'] as const
 export const KB_DOCUMENTS_QUERY_KEY = ['knowledge-bases', 'documents'] as const
+export const DOC_VERSIONS_QUERY_KEY = ['knowledge-bases', 'doc-versions'] as const
 /** 所有知识库读模型共同的前缀（失效用）。 */
 export const KB_QUERY_PREFIX = ['knowledge-bases'] as const
 
 export const KB_LIST_PATH = '/console/knowledge-bases'
+export const CONSOLE_EVENTS_PATH = '/console/events'
 
 /** 库列表（卡片网格）：只有摘要，不读文档行。 */
 export function fetchKbList(): Promise<KbListPayload> {
@@ -263,14 +271,34 @@ export function fetchDocumentVersionsConsole(
   })
 }
 
+/** 控制面更新文档（新建版本）的两种形态：上传新文件或在线编辑正文。 */
+export type CreateDocumentVersionPayload =
+  | { document_id: string; content: string }
+  | { document_id: string; file: File }
+
 /**
- * 回滚到某一稿。**会影响所有调用方**：面板上一次点击就会改掉整个租户检索到的内容，
- * 所以调用方必须先二次确认（`DocumentVersionsDialog` 的确认框写的就是这句话）。
+ * 提交文档新版本（`POST /console/documents/{id}/versions`）。
  *
- * 回执 `status` 恒为 4（排队中）：后端切指针 + 置排队中 + 投递重建，「已受理」不等于「已经能
- * 检索到旧内容」；终态要等树轮询看到成功。
+ * 后端以零中断方式落盘新版本并入队索引：构建期间旧在线版本持续服务检索，成功后原子切换。
+ */
+export function createDocumentVersionConsole(
+  payload: CreateDocumentVersionPayload,
+): Promise<DocumentVersionCreateReceipt> {
+  const url = `/console/documents/${payload.document_id}/versions`
+  if ('file' in payload) {
+    const form = new FormData()
+    form.append('file', payload.file)
+    return consoleHttp.post<DocumentVersionCreateReceipt>(url, form)
+  }
+  return consoleHttp.post<DocumentVersionCreateReceipt>(url, { content: payload.content })
+}
+
+/**
+ * 回滚到某一版本。**会影响所有调用方**：构建完成后会自动无感切换生效。
  *
- * 三种拒绝与数据面同码：20025 处理中 / 20030 这一稿不存在 / 20032 已经是当前稿。
+ * 回执 `status` 恒为 4（排队中）：构建期间当前在线版本保持可检索，终态由详情轮询反映。
+ *
+ * 三种拒绝与数据面同码：20025 处理中 / 20030 该版本不存在 / 20032 已是当前在线版本。
  */
 export function rollbackDocumentVersionConsole(
   documentId: string,
@@ -278,6 +306,18 @@ export function rollbackDocumentVersionConsole(
 ): Promise<DocumentRollbackReceipt> {
   return consoleHttp.post<DocumentRollbackReceipt>(
     `/console/documents/${documentId}/versions/${version}/rollback`,
+  )
+}
+
+/**
+ * 取消失败的待生效版本草稿（`DELETE /console/documents/{id}/pending-version`）。
+ * 仅在文档已有健康在线索引版本且待生效版本构建失败时允许，取消后文档恢复成功态。
+ */
+export function discardPendingVersionConsole(
+  documentId: string,
+): Promise<DocumentPendingVersionDiscardReceipt> {
+  return consoleHttp.delete<DocumentPendingVersionDiscardReceipt>(
+    `/console/documents/${documentId}/pending-version`,
   )
 }
 
@@ -294,9 +334,11 @@ export function toKnowledgeBaseNodes(data: ConsoleTreeData): KnowledgeBaseNode[]
   return data.knowledge_bases.map((node) => ({
     kb_id: node.kb_id,
     name: node.name,
+    description: node.description ?? null,
     split_strategy: node.split_strategy,
     allowed_formats: node.allowed_formats ?? [],
     chunk_size: node.chunk_size,
+    chunk_overlap: node.chunk_overlap ?? KB_CHUNK_OVERLAP_DEFAULT,
     // 第 16 步 #207：老缓存里没有这一项时给安全默认。
     section_part_max_chars: node.section_part_max_chars ?? KB_SECTION_PART_DEFAULT,
     token_usage: node.token_usage ?? null,

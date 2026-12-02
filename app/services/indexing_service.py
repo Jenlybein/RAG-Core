@@ -94,9 +94,14 @@ from app.core.exceptions import AppError, ErrorCode
 from app.db.transaction import async_commit_now, async_rollback_now
 from app.models.document import Document
 from app.models.document_version import DOCUMENT_VERSION_CURRENT, DocumentVersion
-from app.models.knowledge_base import SPLIT_SIZE, SPLIT_STRUCTURE, SplitStrategy
+from app.models.knowledge_base import (
+    FORMAT_MARKDOWN,
+    SPLIT_SIZE,
+    SPLIT_STRUCTURE,
+    SplitStrategy,
+)
 from app.providers.embedding import EmbeddingProvider, get_embedding_provider
-from app.services.index_generation import next_generation
+from app.services.index_generation import next_generation, settings_fingerprint
 from app.providers.keyword_search import get_keyword_search_provider
 from app.providers.parsers.base import ParsedDocument
 from app.providers.vectorstores import get_vector_store
@@ -109,11 +114,17 @@ from app.repositories import (
 )
 from app.services import chunk_ledger, plan_service, static_quota
 from app.services.chunk_store import ChunkStore, build_chunk_stores
+from app.services.console_events import (
+    EVENT_DOCUMENT_INDEXED,
+    EVENT_DOCUMENT_PROCESSING,
+    publish_console_event,
+)
 from app.services.document_ingestion import (
     content_from_version,
     parse_source_file,
     prepare_document_content,
 )
+from app.services.document_storage import source_type_of
 from app.services.section_context import summarize_sections
 from app.utils.checksum import checksum_of
 from app.utils.tokenizer import token_count
@@ -187,6 +198,21 @@ class _ContentSource(NamedTuple):
     parsed: ParsedDocument
     version_row: DocumentVersion | None = None
     reparsed: bool = False
+
+
+def _version_source_type(
+    version_row: DocumentVersion, *, doc: Document, is_promoting: bool
+) -> str:
+    """推导版本行对应的 ``source_type``：有源文件按扩展名解析，无源文件在版本切换时归为 markdown。"""
+
+    if version_row.source_file_path:
+        try:
+            return source_type_of(version_row.source_file_path)
+        except AppError:
+            return doc.source_type
+    if is_promoting:
+        return FORMAT_MARKDOWN
+    return doc.source_type
 
 
 def _reparse_source(doc: Document, version_row: DocumentVersion | None) -> ParsedDocument:
@@ -308,14 +334,25 @@ class IndexingService:
         return await plan_service.resolve_plan(db, tenant.plan_id)
 
     async def _resolve_splitter(self, db: AsyncSession, doc: Document) -> tuple[TextSplitter, str]:
-        """按文档所属知识库的配置构造切块器，返回 (切块器, 策略名)。
+        """按文档所属知识库的配置构造切块器，返回 (切块器, 策略名)。"""
 
-        策略与窗口必须来自知识库而不是全局配置：同一个库里混用两种切法会让片长
-        分布不一致，检索时「片长」会变成与内容无关的排序因素。
+        if self._splitter is not None:
+            injected: SplitStrategy = (
+                SPLIT_SIZE if isinstance(self._splitter, WindowTextSplitter) else SPLIT_STRUCTURE
+            )
+            return self._splitter, injected
+        splitter, strategy, _ = await self._resolve_split_snapshot(db, doc)
+        return splitter, strategy
 
-        **文档 id 一定要带下去**（#143）：节的身份证是 ``stable_hash(文档 id : 标题路径)``，
-        少了它，两份文档的「退款 > 流程」会算出同一个 ``section_id``，跨文档一对就串。
-        切块器自己看不见文档行，所以这个参数只能由这里给。
+    async def _resolve_split_snapshot(
+        self, db: AsyncSession, doc: Document
+    ) -> tuple[TextSplitter, str, str | None]:
+        """切块前一次性锁定知识库配置快照，返回 ``(切块器, 策略名, 配置指纹)``（#281）。
+
+        消除 TOCTOU 竞态：嵌入可能耗时数十秒，如果等到 Tx2 再回查 ``knowledge_bases`` 计算
+        ``settings_hash``，并发修改切块参数会让旧切块被错标为新设置指纹、永久跳过重建。
+        在切块前锁定参数并由该快照计算指纹，可保证 ``settings_hash`` 严格反映本次切块实际
+        使用的参数。
         """
 
         if self._splitter is not None:
@@ -324,19 +361,32 @@ class IndexingService:
             injected: SplitStrategy = (
                 SPLIT_SIZE if isinstance(self._splitter, WindowTextSplitter) else SPLIT_STRUCTURE
             )
-            return self._splitter, injected
+            fingerprint = await knowledge_base_repository.get_settings_fingerprint(
+                db, doc.kb_id, tenant_id=doc.tenant_id
+            )
+            return self._splitter, injected, fingerprint
         (
             strategy,
             chunk_size,
+            chunk_overlap,
             section_part_max_chars,
         ) = await knowledge_base_repository.get_split_config(db, doc.kb_id, tenant_id=doc.tenant_id)
         splitter = build_splitter(
             strategy,
             chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
             document_id=str(doc.id),
             section_part_max_chars=section_part_max_chars,
         )
-        return splitter, strategy
+        fingerprint = settings_fingerprint(
+            {
+                "split_strategy": strategy,
+                "chunk_size": chunk_size,
+                "chunk_overlap": chunk_overlap,
+                "section_part_max_chars": section_part_max_chars,
+            }
+        )
+        return splitter, strategy, fingerprint
 
     async def _content_of(
         self,
@@ -346,29 +396,9 @@ class IndexingService:
         draft: int,
         requested_draft: int | None,
         reparse: bool,
+        is_promoting: bool = False,
     ) -> _ContentSource:
-        """这次索引的正文从哪来：**版本表优先**，读不到才谈回落（#173 / ADR-0005 D6）。
-
-        三个分支，顺序是契约：
-
-        1. ``reparse=True`` → 读源文件重解析。重解析的全部意义就是「再解析一遍」，
-           版本行里那份正文正是上一次解析的产物，读它等于没重解析；**产物写回这一稿的
-           版本行**（#182），于是「同一份原始文件换个解析器」不会把正文真值撕成两份；
-        2. 版本表里有这一稿 → 用它。**正文的真值在版本表**，``documents.content``
-           只是热路径快照（D6）。指针刚切过时这两份会不一致，而错的那一份恰好是
-           文档行：拿它切块会写出「标着第 N 稿、装着别的稿正文」的切片；
-        3. 版本表里没有这一稿：
-           * 调用方**显式指定**了一个不是当前指针的稿号 → 拒绝。这是迟到任务的现场：
-             它算的是旧稿，指针已经前移，文档行里装的是别的稿。这时回落去读文档行
-             会静默写错；错误码是 20030「稿不存在」（``DOCUMENT_VERSION_NOT_FOUND``），
-             不是 20016「文档不存在」——文档在，没有的是那一稿（ADR-0007：一个含义一个码）；
-           * 否则回落文档行 / 磁盘（``prepare_document_content``）。建版本的写路径
-             落地（#175）之前，库里本来就没有版本行；老数据与兜底脚本都靠这条路，
-             缺了它一篇历史文档会永远索引不了。
-
-        版本行在**分支 1 也要读**（尽管不用它的正文）：它决定重解析的产物写回哪一行，
-        也决定读哪一份源文件。少了这次读，重解析就只能盲写文档行——那正是 #182 的洞。
-        """
+        """这次索引的正文从哪来：**版本表优先**，读不到才谈回落（#173 / ADR-0005 D6）。"""
 
         version_row = await document_version_repository.get_by_version(db, str(doc.id), draft)
 
@@ -382,15 +412,16 @@ class IndexingService:
 
         if version_row is not None:
             # 分支 2：正文真值在版本表。
+            effective_source_type = _version_source_type(
+                version_row, doc=doc, is_promoting=is_promoting
+            )
             return _ContentSource(
-                parsed=content_from_version(version_row, source_type=doc.source_type),
+                parsed=content_from_version(version_row, source_type=effective_source_type),
                 version_row=version_row,
             )
 
         # 分支 3：没有版本行。
         if requested_draft is not None and requested_draft != doc.current_version:
-            # 「这一稿不存在」，不是「这篇文档不存在」：回 20016 会让调用方去查一份它手里
-            # 有 id 的文档为什么「不存在」，而真因是那一稿被保留策略清掉了（#178）。
             raise AppError(
                 ErrorCode.DOCUMENT_VERSION_NOT_FOUND,
                 "要重建的稿次不存在",
@@ -437,8 +468,26 @@ class IndexingService:
         if doc is None:
             raise AppError(ErrorCode.NOT_FOUND, "document not found")
 
-        # 这次索引写的是哪一稿：调用方给的优先（迟到任务不许改口），否则读指针。
-        draft = doc_version if doc_version is not None else doc.current_version
+        pending = getattr(doc, "pending_version", None)
+        # 若存在新的待生效版本且本次任务携带的是已被取代的旧排队版本号，直接跳过避免提前写 SUCCESS。
+        if pending is not None and doc_version is not None and doc_version != pending:
+            logger.info(
+                "indexing skipped, superseded pending version",
+                document_id=document_id,
+                tenant_id=doc.tenant_id,
+                kb_id=doc.kb_id,
+                doc_version=doc_version,
+                pending_version=pending,
+            )
+            return 0
+
+        # 这次索引写的是哪一版：显式载荷优先，否则优先取待生效版本，再回落当前在线版本。
+        draft = (
+            doc_version
+            if doc_version is not None
+            else (pending if pending is not None else doc.current_version)
+        )
+        is_promoting = pending is not None and draft == pending
 
         # Tx1：抢占后立刻提交，只持锁一瞬间。抢不到说明另一个 Worker 已经在跑
         # 这份文档（重复投递 / 重试），直接跳过，绝不重复向量化。
@@ -457,23 +506,23 @@ class IndexingService:
                 kb_id=doc.kb_id,
             )
             return 0
+        await publish_console_event(
+            tenant_id=doc.tenant_id,
+            event_type=EVENT_DOCUMENT_PROCESSING,
+            kb_id=doc.kb_id,
+            document_id=document_id,
+            status=int(DocumentStatus.PROCESSING),
+        )
 
         source = await self._content_of(
-            db, doc, draft=draft, requested_draft=doc_version, reparse=reparse
+            db,
+            doc,
+            draft=draft,
+            requested_draft=doc_version,
+            reparse=reparse,
+            is_promoting=is_promoting,
         )
         parsed = source.parsed
-
-        # 正文回写（#170）：解析成功后把全文写进文档行，此后**不带「重解析」的重建
-        # 直接读库内正文**（``prepare_document_content`` 的分支 A），不再回磁盘。
-        # 回写不单独提交：它与 purge、写入新切片、状态回写同属下面那笔 Tx2，任何一步
-        # 失败都由任务体整笔撤销，不会留下「正文是新的、切片还是旧的」这种半份状态。
-        #
-        # **只在这一稿就是当前稿时回写**（#182）：迟到的重解析任务算的是旧稿，它解析
-        # 出来的正文不是文档行该显示的那一稿，照写就会让「文档正文 == 当前稿正文」
-        # 这条对账口径当场不成立。旧稿的产物落到**它自己那一行**版本记录上（见下面的
-        # ``_record_version_content``），一个字都不丢。
-        if draft == doc.current_version:
-            doc.content = parsed.content
 
         # ── 单库 token 容量硬拦（#220 / ADR-0035 决策四）────────────────────
         #
@@ -510,9 +559,8 @@ class IndexingService:
             incoming=tokens,
         )
 
-        # 切块器按**所属知识库**的配置现建：策略与窗口是库级属性，同一个库里
-        # 混用两种切法会让片长不可比。
-        splitter, split_strategy = await self._resolve_splitter(db, doc)
+        # 切块器与设置指纹快照在切块前一次性锁定（#281）：防止嵌入期间并发改库设置导致 TOCTOU。
+        splitter, split_strategy, used_settings_hash = await self._resolve_split_snapshot(db, doc)
         pieces = splitter.split(parsed.content)
         if not pieces:
             raise AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "切块之后没有可用切片")
@@ -684,11 +732,33 @@ class IndexingService:
         for store in self._stores:
             await store.add_chunks(db, chunks)
 
-        # 版本行：这一稿已有就按需要改写它（重解析，#182），没有就补当前稿那一条（#175）。
+        # 版本记录：这一版已有就按需要改写它（重解析，#182），没有就补当前版本那一条（#175）。
         # 与切片、正文回写、状态同一笔事务。
         await self._record_version_content(
             db, doc, draft=draft, source=source, content=parsed.content
         )
+
+        # 原子切换在线文档版本（#284）：待生效版本在 Tx2 内翻转版本状态并推进 current_version、
+        # 清空 pending_version、同步正文/源文件/来源类型；普通同版本重建或重解析同步回写 doc.content。
+        if is_promoting:
+            await document_version_repository.archive_current_except(db, document_id, keep=draft)
+            await document_version_repository.mark_current(db, document_id, version=draft)
+            promoted_file_path = (
+                source.version_row.source_file_path
+                if source.version_row is not None
+                else doc.source_file_path
+            )
+            await document_repository.promote_pending_version(
+                db,
+                document_id,
+                tenant_id=doc.tenant_id,
+                version=draft,
+                content=parsed.content,
+                source_file_path=promoted_file_path,
+                source_type=parsed.source_type,
+            )
+        elif draft == doc.current_version:
+            doc.content = parsed.content
 
         # 状态回写走一条显式 UPDATE（#212），并**检查它影响了几行**：库里这一行若已被删
         # （或租户对不上），写得「成功」而实际一行没动正是本票要堵的那类静默失效。
@@ -697,16 +767,13 @@ class IndexingService:
         await document_repository.update_token_count(
             db, document_id, tenant_id=doc.tenant_id, token_count=tokens
         )
-        # 指针推进与指纹回写必须与切片同一笔事务：分开写会出现「切片已经是第 3 代、文档还
-        # 指着第 2 代」的中间态，而那段时间这一篇在检索里是**查不到的**（按代数对齐不上）。
+        # 指针推进与指纹回写必须与切片同一笔事务：指纹取切块前锁定的快照，不在此处重查库设置。
         await document_repository.advance_index_generation(
             db,
             document_id,
             tenant_id=doc.tenant_id,
             generation=generation,
-            settings_hash=await knowledge_base_repository.get_settings_fingerprint(
-                db, doc.kb_id, tenant_id=doc.tenant_id
-            ),
+            settings_hash=used_settings_hash,
         )
         written = await document_repository.update_status(db, doc, DocumentStatus.SUCCESS)
         if written != 1:
@@ -718,6 +785,21 @@ class IndexingService:
                 written=written,
             )
         await async_commit_now(db)
+        if is_promoting:
+            from app.services.keyword_draft import flip_current_draft_after_commit
+
+            await flip_current_draft_after_commit(
+                document_id=document_id,
+                tenant_id=doc.tenant_id,
+                doc_version=draft,
+            )
+        await publish_console_event(
+            tenant_id=doc.tenant_id,
+            event_type=EVENT_DOCUMENT_INDEXED,
+            kb_id=doc.kb_id,
+            document_id=document_id,
+            status=int(DocumentStatus.SUCCESS),
+        )
         logger.info(
             "document indexed",
             document_id=document_id,
@@ -726,6 +808,8 @@ class IndexingService:
             chunk_count=len(chunks),
             token_count=tokens,
             generation=generation,
+            doc_version=draft,
+            promoted=is_promoting,
         )
         return len(chunks)
 

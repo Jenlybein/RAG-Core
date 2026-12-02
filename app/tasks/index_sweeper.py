@@ -47,6 +47,7 @@ Out of Scope 正面冲突（「不引入 Celery beat / 新的调度基础设施�
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -61,9 +62,10 @@ from app.db.session_factory import async_session_factory
 from app.db.transaction import async_commit_now, async_transaction
 from app.db.worker_loop import run_in_worker_loop
 from app.repositories import document_repository
-from app.services import generation_sweep, retention
+from app.services import console_events, generation_sweep, retention
 from app.services.index_dispatch import enqueue_document
 from app.services.usage_rollup import days_missing_rollup, rollup_day
+from app.utils.status import DocumentStatus
 
 logger = structlog.get_logger(__name__)
 
@@ -87,6 +89,10 @@ SWEEP_LOCK_TTL_SECONDS: Final[int] = SWEEP_INTERVAL_SECONDS * 2
 #: 节流 5 分钟：汇总本身幂等（同一天的格会被覆写），没必要每 60 秒扫一遍今天的明细。
 ROLLUP_LOCK_KEY: Final[str] = "lock:usage:rollup"
 ROLLUP_INTERVAL_SECONDS: Final[int] = 300
+
+#: 代落后扫描的进程内单调时钟节流周期（秒）：避免每 60 秒清扫周期都无条件扫全库。
+GENERATION_SWEEP_INTERVAL_SECONDS: Final[int] = 300
+_last_generation_sweep_at: float | None = None
 
 #: 补射窗口：最近多少天里「有明细、没汇总格」的日子要顺手补。30 天与看板最长的窗口一致——
 #: 比它更早的洞补了也看不见，只会白做一次聚合。
@@ -305,20 +311,25 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
     用进程级工厂——一个兜底任务的会话来源不该是可配置的。
     """
 
+    global _last_generation_sweep_at
     factory = session_factory or async_session_factory
     async with factory()() as db:
         revived = 0
 
-        # ── 1) 代落后：产物不是最新一代的篇，按篇重投（现场九·第七步）────────
-        stale_redispatched = await generation_sweep.redispatch_stale_documents(db)
-        if stale_redispatched:
-            logger.info(
-                "sweeper requeued documents whose generation is behind",
-                count=stale_redispatched,
-            )
+        # ── 1) 代落后：产物不是最新一代的篇，按篇准备重投（单调时钟节流 300 秒）────────
+        monotonic_now = time.monotonic()
+        stale_dispatches: list[generation_sweep.StaleDocumentDispatch] = []
+        if (
+            _last_generation_sweep_at is None
+            or (monotonic_now - _last_generation_sweep_at) >= GENERATION_SWEEP_INTERVAL_SECONDS
+        ):
+            stale_dispatches = await generation_sweep.redispatch_stale_documents(db)
+            _last_generation_sweep_at = monotonic_now
 
-        # ── 2) 单篇租约过期：清掉租约再重投（spec 的「接了之后没声了」）────────
+        # ── 2) 单篇租约过期：清掉租约，提交后再重投（spec 的「接了之后没声了」）────────
         stale_before = now() - timedelta(seconds=LEASE_GRACE_SECONDS)
+        revived_dispatches: list[tuple[str, str, str, int, int]] = []
+        failed_docs: list[tuple[str, str, str]] = []
         for document in await document_repository.list_stale_claims(
             db, claimed_before=stale_before
         ):
@@ -328,6 +339,7 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
                 await document_repository.mark_stale_as_failed(
                     db, document.id, tenant_id=str(document.tenant_id)
                 )
+                failed_docs.append((str(document.id), str(document.tenant_id), str(document.kb_id)))
                 logger.warning(
                     "sweeper gave up on a document whose lease kept expiring",
                     document_id=document.id,
@@ -336,34 +348,95 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
                     attempts=attempts,
                 )
                 continue
-            # 先清租约再投：不清的话新任务 CAS 会看到「仍然新鲜的租约」而抢不到，
-            # 重投变成一次静默 no-op（症状与「清扫器没跑」一模一样）。
+            # 先清租约、暂存投递载荷，待事务提交后再发布任务，防止 Worker 抢先看到旧租约（#281）。
             await document_repository.clear_stale_claim(
                 db, document.id, tenant_id=str(document.tenant_id)
             )
+            pending_ver = getattr(document, "pending_version", None)
+            target_ver = (
+                int(pending_ver)
+                if pending_ver is not None
+                else int(getattr(document, "current_version", 1) or 1)
+            )
+            revived_dispatches.append(
+                (
+                    str(document.id),
+                    str(document.tenant_id),
+                    str(document.kb_id),
+                    target_ver,
+                    attempts,
+                )
+            )
+
+        # **必须先提交再投递与广播 SSE**：不提交的话，「置排队中 / 清租约 / 标失败」尚未可见，
+        # Worker 抢早了会看到旧租约直接跳过，前端也会查到旧状态。
+        await async_commit_now(db)
+
+        stale_redispatched = 0
+        for dispatch in stale_dispatches:
             enqueue_document(
-                document_id=str(document.id),
-                tenant_id=str(document.tenant_id),
-                kb_id=str(document.kb_id),
+                document_id=dispatch.document_id,
+                tenant_id=dispatch.tenant_id,
+                kb_id=dispatch.kb_id,
                 request_id=None,
+                doc_version=dispatch.doc_version,
+                queue=generation_sweep.REBUILD_QUEUE,
+            )
+            await console_events.publish_console_event(
+                tenant_id=dispatch.tenant_id,
+                event_type=console_events.EVENT_DOCUMENT_QUEUED,
+                kb_id=dispatch.kb_id,
+                document_id=dispatch.document_id,
+                status=int(DocumentStatus.QUEUED),
+            )
+            stale_redispatched += 1
+            logger.info(
+                "sweeper requeued a document whose generation is behind",
+                document_id=dispatch.document_id,
+                tenant_id=dispatch.tenant_id,
+                kb_id=dispatch.kb_id,
+                doc_version=dispatch.doc_version,
+            )
+        if stale_redispatched:
+            logger.info(
+                "sweeper requeued documents whose generation is behind",
+                count=stale_redispatched,
+            )
+
+        for document_id, tenant_id, kb_id in failed_docs:
+            await console_events.publish_console_event(
+                tenant_id=tenant_id,
+                event_type=console_events.EVENT_DOCUMENT_FAILED,
+                kb_id=kb_id,
+                document_id=document_id,
+                status=int(DocumentStatus.FAILED),
+            )
+
+        for document_id, tenant_id, kb_id, doc_version, attempts in revived_dispatches:
+            enqueue_document(
+                document_id=document_id,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                request_id=None,
+                doc_version=doc_version,
+                queue=generation_sweep.REBUILD_QUEUE,
+            )
+            await console_events.publish_console_event(
+                tenant_id=tenant_id,
+                event_type=console_events.EVENT_DOCUMENT_QUEUED,
+                kb_id=kb_id,
+                document_id=document_id,
+                status=int(DocumentStatus.QUEUED),
             )
             revived += 1
             logger.info(
                 "sweeper requeued a document whose worker never reported",
-                document_id=document.id,
-                tenant_id=str(document.tenant_id),
-                kb_id=str(document.kb_id),
+                document_id=document_id,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_version=doc_version,
                 attempts=attempts,
             )
-
-        # 两步的写都在这一笔事务里（代落后的置排队中也在同一笔）。
-        # **必须提交**：不提交的话，「清租约 + 回排队中」与「重投次数加一」会随会话关闭被
-        # 回滚——症状是清扫器日志说有动作、库里一行没变，与「清扫器没跑」一模一样。
-        #
-        # 走 ``async_commit_now`` 而不是直接提交会话：提交点必须集中在一处（结构守卫见
-        # ``tests/test_transaction.py``）。清扫器是「非请求边界」的那一类调用方，与失败留痕、
-        # 心跳同一种形状。
-        await async_commit_now(db)
 
         if stale_redispatched or revived:
             logger.info(
@@ -459,6 +532,7 @@ def stop_sweeper_thread(*, grace: float = 5.0) -> None:
 
 
 __all__ = [
+    "GENERATION_SWEEP_INTERVAL_SECONDS",
     "LEASE_GRACE_SECONDS",
     "MAX_LEASE_REDISPATCH",
     "SWEEP_INTERVAL_SECONDS",

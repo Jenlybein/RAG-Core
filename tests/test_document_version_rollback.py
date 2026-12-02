@@ -135,7 +135,7 @@ async def _rollback(
 async def test_rollback_moves_the_pointer_back_and_reopens_the_document(
     env: SimpleNamespace,
 ) -> None:
-    """回滚到第 1 稿：两稿身份调换、指针回到 1、文档正文与源文件随目标稿、状态置处理中。"""
+    """回滚到第 1 版（零中断原子切换）：入队期旧在线 v3 保持不动，pending_version=1 且置 QUEUED。"""
 
     result = await _rollback(env, 1)
 
@@ -145,39 +145,36 @@ async def test_rollback_moves_the_pointer_back_and_reopens_the_document(
 
     rows = await _rows(env.db)
     assert [(row.version, row.status) for row in rows] == [
-        (1, "current"),
+        (1, "archived"),
         (2, "archived"),
-        (3, "archived"),
+        (3, "current"),
     ]
 
     doc = await env.db.get(Document, DOC_ID)
-    assert doc.current_version == 1, "当前稿指针必须回到 1"
-    assert doc.content == CONTENTS[1], "文档行是当前稿的热路径快照"
-    assert doc.status == DocumentStatus.QUEUED, "旧稿的切片要重建，所以置排队中（等 Worker 接走）"
+    assert doc.current_version == 3, "构建完成前当前在线指针保持 v3（零中断）"
+    assert doc.pending_version == 1, "待生效目标版本记在 pending_version 上"
+    assert doc.content == CONTENTS[3], "构建完成前文档热路径快照保持 v3 正文"
+    assert doc.status == DocumentStatus.QUEUED, "目标版本切片要重建，置排队中（等 Worker 接走）"
     assert doc.index_claimed_at is None, "排队不盖租约：Worker 才是唯一抢占者"
     assert doc.error_message is None
-    assert doc.source_file_path == "tenant-a/doc-1.v1.md", (
-        "源文件跟着当前稿走：不换的话重解析会读到第 3 稿的字节"
+    assert doc.source_file_path == "tenant-a/doc-1.v3.md", (
+        "构建完成前源文件路径保持旧在线版本，待 Worker Tx2 原子切换"
     )
-    assert doc.source_filename == "v3.md", "文件名只是原始上传的名字，不参与稿次语义"
+    assert doc.source_filename == "v3.md", "文件名只是原始上传的名字，不参与版本切换语义"
 
 
 @pytest.mark.asyncio
 async def test_the_target_draft_without_a_source_file_clears_the_document_one(
     env: SimpleNamespace,
 ) -> None:
-    """目标稿是 JSON 提交（没有源文件）→ 文档行的源文件路径也清掉，不留上一稿的。
-
-    留着比清掉更坏：``reparse`` 会读到**另一稿**的字节，而那份字节看起来完全正常。
-
-    ``source_filename`` **不跟着变**：它是文档级别的「原始上传时叫什么」，版本行只记路径，
-    没有可回填的真值。它是展示用的名字，不参与「读哪份字节」。
-    """
+    """回滚至无源文件的 JSON 版本：入队期暂留旧源文件路径，pending_version=2 待 Tx2 原子清空。"""
 
     await _rollback(env, 2)
 
     doc = await env.db.get(Document, DOC_ID)
-    assert doc.source_file_path is None
+    assert doc.pending_version == 2
+    assert doc.current_version == 3
+    assert doc.source_file_path == "tenant-a/doc-1.v3.md"
     assert doc.source_filename == "v3.md"
 
 
@@ -206,11 +203,7 @@ async def test_rollback_queues_a_rebuild_for_the_target_draft_after_commit(
 async def test_rollback_flips_the_keyword_current_draft_mark_after_commit(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """关键词索引的「当前稿」标记翻到目标稿：复用 #175 的既有方法，不另写一套。
-
-    ``is_current`` 是派生视图（库里的指针才是真值），所以这一件同样排在提交之后、
-    且失败只降级——这两点都由 ``app.services.keyword_draft`` 保证，这里只钉「翻到了哪一稿」。
-    """
+    """零中断回滚（#284）：入队阶段绝不提前翻转 ES ``is_current``，留待 Worker Tx2 提交后翻转。"""
 
     flipped: list[dict[str, Any]] = []
 
@@ -221,7 +214,7 @@ async def test_rollback_flips_the_keyword_current_draft_mark_after_commit(
 
     await _rollback(env, 1)
 
-    assert flipped == [{"document_id": DOC_ID, "tenant_id": TENANT_ID, "doc_version": 1}]
+    assert flipped == []
 
 
 # ── 守卫：已是当前稿 / 处理中 / 稿不存在 / 跨租户 ──

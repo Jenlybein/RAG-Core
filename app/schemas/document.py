@@ -127,10 +127,11 @@ class DocumentVersionItem(BaseModel):
 
 
 class DocumentVersionListData(BaseModel):
-    """列版本的出参：按稿号**倒序**（现在这一稿在最前），加上当前稿指针。"""
+    """列版本的出参：按版本号**倒序**（最新在最前），加上当前在线版本指针与待生效版本指针。"""
 
     document_id: str
     current_version: int
+    pending_version: int | None = None
     items: list[DocumentVersionItem]
 
 
@@ -148,6 +149,15 @@ class RollbackDocumentVersionData(BaseModel):
     document_id: str
     version: int
     previous_version: int
+    status: int
+
+
+class DiscardPendingVersionData(BaseModel):
+    """取消失败的待生效版本草稿回执：清掉待生效指针与错误，恢复当前在线版本的成功态。"""
+
+    document_id: str
+    discarded_version: int
+    current_version: int
     status: int
 
 

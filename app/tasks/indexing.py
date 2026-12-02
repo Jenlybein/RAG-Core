@@ -47,6 +47,7 @@ from app.db.worker_loop import run_in_worker_loop
 from app.providers.llm import set_role_resolver
 from app.providers.upstream_errors import extract_upstream_error
 from app.repositories import document_repository
+from app.services.console_events import EVENT_DOCUMENT_FAILED, publish_console_event
 from app.services.indexing_service import INDEXING_FAILED_MESSAGE, IndexingService
 from app.services import model_config_service, runtime_settings
 from app.utils.status import DocumentStatus
@@ -135,6 +136,13 @@ async def _mark_failed(
     # 失败终态同样不保留租约：下一次重建 / 重试不能看到一份「新鲜的失败租约」。
     await document_repository.release_index_claim_async(db, document_id, tenant_id=doc.tenant_id)
     await async_commit_now(db)
+    await publish_console_event(
+        tenant_id=doc.tenant_id,
+        event_type=EVENT_DOCUMENT_FAILED,
+        kb_id=doc.kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.FAILED),
+    )
 
 
 class _RetryRequested(Exception):

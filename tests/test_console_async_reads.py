@@ -33,6 +33,7 @@ from app.core.redis_client import (
 #: 本票搬的只读端点：密钥 / 套餐 / 运行时设置 / 审计 / traces 的列表与详情。
 #: 第 13 步：档位预设端点随 profile_presets 表一起删除。
 READ_PATHS: tuple[str, ...] = (
+    "/console/events",
     "/console/keys",
     "/console/plans",
     "/console/settings",
@@ -40,6 +41,8 @@ READ_PATHS: tuple[str, ...] = (
     "/console/retrieval-traces",
     "/console/retrieval-traces/recent",
     "/console/retrieval-traces/{log_id}/waterfall",
+    "/console/admin/retrieval-traces/recent",
+    "/console/admin/retrieval-traces/{log_id}/waterfall",
 )
 
 #: 写入路径由 ``test_console_async_writes.py`` 守着：它们也必须只在异步栈上（票 #130）。

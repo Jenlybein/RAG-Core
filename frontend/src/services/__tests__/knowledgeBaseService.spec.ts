@@ -67,9 +67,11 @@ describe('fetchTree', () => {
       {
         kb_id: 'kb_1',
         name: '产品手册',
+        description: null,
         split_strategy: 'structure',
         allowed_formats: ['markdown'],
         chunk_size: 512,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,
@@ -89,9 +91,11 @@ describe('fetchTree', () => {
       {
         kb_id: 'kb_2',
         name: '空库',
+        description: null,
         split_strategy: 'size',
         allowed_formats: ['text'],
         chunk_size: 1024,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,

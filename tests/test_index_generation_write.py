@@ -121,3 +121,134 @@ def test_the_statement_targets_only_the_generation_columns() -> None:
         "current_index_generation",
         "settings_hash",
     }
+
+
+@pytest.mark.asyncio
+async def test_concurrent_kb_settings_change_during_embedding_stamps_old_snapshot_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """切块后、嵌入期间知识库设置被并发修改：Tx2 写入的 settings_hash 必须是切块前快照的指纹。
+
+    否则旧切片会被错标成新设置的指纹，文档在界面上显示「最新」却永远不会被重建（TOCTOU）。
+    """
+
+    from types import SimpleNamespace
+
+    from app.core.config import settings
+    from app.db.base import now
+    from app.models.knowledge_base import SPLIT_STRUCTURE
+    from app.models.plan import PLAN_FREE, PLAN_PRESETS
+    from app.repositories import document_version_repository, knowledge_base_repository
+    from app.services import chunk_ledger, indexing_service, static_quota
+    from app.services.index_generation import settings_fingerprint
+    from tests.fake_db import AsyncRecordingSession
+
+    old_params = {
+        "split_strategy": SPLIT_STRUCTURE,
+        "chunk_size": 512,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
+    new_params = {
+        "split_strategy": SPLIT_STRUCTURE,
+        "chunk_size": 800,
+        "chunk_overlap": 120,
+        "section_part_max_chars": 2000,
+    }
+    current_kb_params = dict(old_params)
+
+    doc = SimpleNamespace(
+        id="doc-toctou",
+        tenant_id="tenant-a",
+        kb_id="kb-1",
+        title="TOCTOU.md",
+        content="# 章节\n\n这是一段用于验证并发改配置快照指纹的正文内容。",
+        source_type="markdown",
+        source_file_path=None,
+        source_filename="TOCTOU.md",
+        status=4,
+        current_version=1,
+        current_index_generation=1,
+        settings_hash=None,
+    )
+
+    class _MutatingEmbeddings:
+        async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            # 模拟嵌入耗时期间管理员并发修改了知识库切块参数。
+            current_kb_params.update(new_params)
+            return [[0.1, 0.2] for _ in texts]
+
+    class _MemoryStore:
+        async def delete_by_document_id(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        async def add_chunks(self, *_args: Any, **_kwargs: Any) -> None:
+            return None
+
+    recorded_hashes: list[str | None] = []
+
+    async def _get_doc(_db: Any, _doc_id: str) -> Any:
+        return doc
+
+    async def _claim(*_args: Any, **_kwargs: Any) -> Any:
+        return now()
+
+    async def _holds(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    async def _get_split_config(*_args: Any, **_kwargs: Any) -> tuple[str, int, int, int]:
+        return (
+            str(current_kb_params["split_strategy"]),
+            int(current_kb_params["chunk_size"]),
+            int(current_kb_params["chunk_overlap"]),
+            int(current_kb_params["section_part_max_chars"]),
+        )
+
+    async def _get_fingerprint(*_args: Any, **_kwargs: Any) -> str | None:
+        return settings_fingerprint(current_kb_params)
+
+    async def _advance(
+        _db: Any, _doc_id: str, *, tenant_id: str, generation: int, settings_hash: str | None
+    ) -> None:
+        recorded_hashes.append(settings_hash)
+
+    async def _update_status(*_args: Any, **_kwargs: Any) -> int:
+        return 1
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(document_repository, "get_by_id", _get_doc)
+    monkeypatch.setattr(document_repository, "try_claim_for_indexing_async", _claim)
+    monkeypatch.setattr(document_repository, "holds_index_claim_async", _holds)
+    monkeypatch.setattr(document_repository, "update_token_count", _noop)
+    monkeypatch.setattr(document_repository, "advance_index_generation", _advance)
+    monkeypatch.setattr(document_repository, "update_status", _update_status)
+    monkeypatch.setattr(document_version_repository, "get_by_version", _noop)
+    monkeypatch.setattr(document_version_repository, "create", _noop)
+    monkeypatch.setattr(knowledge_base_repository, "get_split_config", _get_split_config)
+    monkeypatch.setattr(knowledge_base_repository, "get_settings_fingerprint", _get_fingerprint)
+    monkeypatch.setattr(static_quota, "ensure_kb_token_quota", _noop)
+    monkeypatch.setattr(chunk_ledger, "charge_chunk_tokens", _noop)
+    monkeypatch.setattr(settings, "SECTION_CONTEXT_ENABLED", False)
+
+    service = indexing_service.IndexingService(
+        splitter=None,
+        embeddings=_MutatingEmbeddings(),
+        stores=[_MemoryStore()],
+    )
+    monkeypatch.setattr(service, "_heartbeat", _noop)
+    monkeypatch.setattr(service, "_plan_of", lambda *_a, **_kw: _async_val(PLAN_PRESETS[PLAN_FREE]))
+
+    await service.index_existing_document(AsyncRecordingSession(), doc.id)  # type: ignore[arg-type]
+
+    expected_old = settings_fingerprint(old_params)
+    expected_new = settings_fingerprint(new_params)
+    assert expected_old != expected_new
+    assert recorded_hashes == [expected_old], (
+        "Tx2 必须写入切块前快照计算出的旧指纹，绝不能在嵌入完成后重查新设置导致误标最新"
+    )
+
+
+async def _async_val(val: Any) -> Any:
+    return val

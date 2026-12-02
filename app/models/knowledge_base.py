@@ -53,6 +53,11 @@ DEFAULT_CHUNK_SIZE = 512
 MIN_CHUNK_SIZE = 200
 MAX_CHUNK_SIZE = 2000
 
+#: 知识库级切块重叠长度（token）的缺省值与下界。上界由 ``chunk_size`` 决定
+#: （必须严格满足 ``0 <= chunk_overlap < chunk_size``，避免窗口无法前进）。
+DEFAULT_CHUNK_OVERLAP = 50
+MIN_CHUNK_OVERLAP = 0
+
 #: 一个**节段**的字数上限（第 16 步 #207）：超长章节（h1～h3）会在片边界被切成若干段。
 #: 下界 500 是为了不让一个「段」比几片还短（那样等于关掉折叠）；上界 10000
 #: 是「再大就没有意义」的界线——它已经超过检索期那条硬上限的常识取值。
@@ -131,10 +136,10 @@ def formats_of(kb: KnowledgeBase | None) -> list[str]:
 
 
 def build_params_of(kb: KnowledgeBase | None) -> dict[str, int | str]:
-    """这一版索引**用哪些切块参数**构出来的（第 16 步 #207）。
+    """这一版索引**用哪些切块参数**构出来的（第 16 步 #207，#281 增补 ``chunk_overlap``）。
 
-    只收「改了就必然要让索引重建」的那几项：策略、片大小、节段上限。名称 / 描述 / 格式
-    不进——它们不影响切片产物，把它们算进去会让每个库永远显示「需重建」。
+    只收「改了就必然要让索引重建」的那几项：策略、片大小、切块重叠、节段上限。名称 / 描述 / 格式
+    不进——它们不影响切片产物，把它们算进去会让每个库永远显示「待更新索引」。
 
     形状与 :func:`settings_of` 共用同一份口径（越界回落），因为比较的是「旧版参数 vs
     当前设置」，两边口径一旦不同，一次误报就会让人学会忽略这个提示。
@@ -145,8 +150,24 @@ def build_params_of(kb: KnowledgeBase | None) -> dict[str, int | str]:
         "split_strategy": (kb.split_strategy if kb is not None else SPLIT_STRUCTURE)
         or SPLIT_STRUCTURE,
         "chunk_size": values["chunk_size"],
+        "chunk_overlap": values["chunk_overlap"],
         "section_part_max_chars": values["section_part_max_chars"],
     }
+
+
+def _default_chunk_overlap(chunk_size: int) -> int:
+    """回落默认切块重叠：优先取全局 ``settings.CHUNK_OVERLAP``，非法或 >= chunk_size 时保底。"""
+
+    from app.core.config import settings
+
+    fallback = settings.CHUNK_OVERLAP
+    if (
+        isinstance(fallback, bool)
+        or not isinstance(fallback, int)
+        or not (MIN_CHUNK_OVERLAP <= fallback < chunk_size)
+    ):
+        fallback = DEFAULT_CHUNK_OVERLAP
+    return fallback if MIN_CHUNK_OVERLAP <= fallback < chunk_size else 0
 
 
 def settings_of(kb: KnowledgeBase | None) -> dict[str, int]:
@@ -155,18 +176,39 @@ def settings_of(kb: KnowledgeBase | None) -> dict[str, int]:
     越界值回落而不是抛错：正常路径上这些值由 Pydantic 挡住，能读到越界值只可能
     是手工改库或历史数据。带着默认值继续索引，好过让文档永远进不了库。
 
+    ``chunk_overlap`` 下沉为知识库级配置（#281）：合法范围 ``[0, chunk_size)``，缺失或越界
+    回落全局 ``settings.CHUNK_OVERLAP``（默认 50）。
+
     ``section_part_max_chars``（第 16 步 #207）是**节段**的字数上限：超过就在片边界
     把这一节切成若干段，段与段是不同的节。它是「一条结果不会上万字」的根。
     """
 
     raw = (kb.settings if kb is not None else None) or {}
     chunk_size = raw.get("chunk_size", DEFAULT_CHUNK_SIZE)
-    if not isinstance(chunk_size, int) or not MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE:
+    if (
+        isinstance(chunk_size, bool)
+        or not isinstance(chunk_size, int)
+        or not MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE
+    ):
         chunk_size = DEFAULT_CHUNK_SIZE
+    raw_overlap = raw.get("chunk_overlap")
+    if (
+        isinstance(raw_overlap, bool)
+        or not isinstance(raw_overlap, int)
+        or not (MIN_CHUNK_OVERLAP <= raw_overlap < chunk_size)
+    ):
+        chunk_overlap = _default_chunk_overlap(chunk_size)
+    else:
+        chunk_overlap = raw_overlap
     part_max = raw.get("section_part_max_chars", DEFAULT_SECTION_PART_MAX_CHARS)
     if (
-        not isinstance(part_max, int)
+        isinstance(part_max, bool)
+        or not isinstance(part_max, int)
         or not MIN_SECTION_PART_MAX_CHARS <= part_max <= MAX_SECTION_PART_MAX_CHARS
     ):
         part_max = DEFAULT_SECTION_PART_MAX_CHARS
-    return {"chunk_size": chunk_size, "section_part_max_chars": part_max}
+    return {
+        "chunk_size": chunk_size,
+        "chunk_overlap": chunk_overlap,
+        "section_part_max_chars": part_max,
+    }

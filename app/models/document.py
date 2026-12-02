@@ -40,7 +40,7 @@ class Document(Base):
     # 三态时代这里默认 3，于是「没有租约的 3」成了新行的常态，把「在排队」与「在跑」
     # 混成了同一个字面值。真正写状态的是入队侧与 Worker（它们都显式给值），这只是兜底。
     status: Mapped[int] = mapped_column(Integer, default=DocumentStatus.QUEUED)
-    # 当前稿指针（指向第几稿）。与索引代（第几次重建）正交，见 ADR-0005。
+    # 当前稿指针（指向第几稿）。与索引版本（第几次重建）正交，见 ADR-0005。
     # 名字与「稿号」分开：切片的 ``chunks.doc_version`` 才是「这一片属于第几稿」，
     # 这里只说文档行现在指着哪一稿。自 #174 起它是**检索的范围条件**：向量 / 折叠 /
     # 计数 / 溯源四条 SQL 都用 :func:`app.models.chunk.current_draft_filter` 与
@@ -48,6 +48,10 @@ class Document(Base):
     # 应用层不缓存它——缓存里的指针过期只在切稿那一瞬间成立，而那种 bug 只表现为
     # 「多召回一份旧稿」。
     current_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # 待生效文档版本号（#284 零中断原子切换）：记录正在排队/索引中或最近一次构建失败的目标文档版本。
+    # 在 Worker 第二段事务写完新切片并提交前，``current_version`` 始终保持指向旧在线版本，
+    # 保证更新文档与回滚期间检索零中断；构建成功后在 Tx2 内原子切换 ``current_version`` 并清零本列。
+    pending_version: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     # 这一篇现在生效的是第几代**索引产物**（第 17 步现场九）。
     #
     # 与上面的 ``current_version`` 是两根正交的轴：那个管「正文改过几次」，这个管「索引

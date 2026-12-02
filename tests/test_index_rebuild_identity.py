@@ -185,8 +185,8 @@ def _patch_pipeline(monkeypatch: pytest.MonkeyPatch, *, documents: dict[str, Doc
     async def _holds_index_claim(*_args: Any, **_kwargs: Any) -> bool:
         return True
 
-    async def _split_config(*_args: Any, **_kwargs: Any) -> tuple[str, int, int]:
-        return SPLIT_STRUCTURE, 800, 2000
+    async def _split_config(*_args: Any, **_kwargs: Any) -> tuple[str, int, int, int]:
+        return SPLIT_STRUCTURE, 800, 50, 2000
 
     async def _advance_generation(
         _db: Any, document_id: str, *, tenant_id: str, generation: int, settings_hash: str | None

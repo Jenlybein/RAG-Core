@@ -46,6 +46,8 @@ async def create_knowledge_base(
         split_strategy=payload.split_strategy,
         plan=key.plan,
         chunk_size=payload.chunk_size,
+        chunk_overlap=payload.chunk_overlap,
+        section_part_max_chars=payload.section_part_max_chars,
         allowed_formats=payload.allowed_formats,
     )
     return ok(CreateKBData.model_validate(data))

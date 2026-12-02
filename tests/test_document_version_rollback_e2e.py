@@ -203,6 +203,7 @@ def _read_state(database_path: Path) -> SimpleNamespace:
             ]
             return SimpleNamespace(
                 pointer=doc.current_version,
+                pending=doc.pending_version,
                 status=doc.status,
                 content=doc.content,
                 versions=versions,
@@ -223,24 +224,31 @@ async def _run_worker_pipeline(service: IndexingService, database_path: Path) ->
 
 
 def test_after_rolling_back_to_draft_one_every_retrievable_slice_is_draft_one(
-    rollback_env: SimpleNamespace,
+    rollback_env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """回滚到第 1 稿 → 重建 → 指针、切片稿号、检索谓词三者对齐。
+    """回滚到第 1 版 → 入队期 v3 保持在线 → Worker Tx2 原子切换至 v1 并翻转 ES is_current。"""
 
-    「检索非空」= 写入的切片数 > 0；「稿号全为 1」= 每片 ``doc_version`` 都是 1 且
-    ``is_current`` 为真（关键词路的召回标记）；两者都与 ``documents.current_version``
-    相等，而检索谓词正是这条列与列的比较。
-    """
+    from app.services import keyword_draft
+
+    flips: list[dict[str, Any]] = []
+
+    async def _record_flip(**kwargs: Any) -> None:
+        flips.append(dict(kwargs))
+
+    monkeypatch.setattr(keyword_draft, "flip_current_draft_after_commit", _record_flip)
 
     response = rollback_env.client.post(f"/api/v1/documents/{DOC_ID}/versions/1/rollback")
     body = response.json()
     assert body["code"] == 0, body
 
+    # 入队期：旧在线版本 v3 持续可检索，pending_version=1 排队等待 Worker
     state = _read_state(rollback_env.database_path)
-    assert state.pointer == 1
+    assert state.pointer == 3
+    assert state.pending == 1
     assert state.status == DocumentStatus.QUEUED, "回滚之后要先重建，所以置排队中"
-    assert state.content == CONTENTS[1], "文档行先同步成目标稿正文（热路径快照）"
-    assert state.versions == [(1, "current"), (2, "archived"), (3, "archived")]
+    assert state.content == CONTENTS[3], "构建完成前文档热路径快照仍保持旧在线 v3"
+    assert state.versions == [(1, "archived"), (2, "archived"), (3, "current")]
+    assert flips == [], "入队期绝不提前翻转 ES is_current"
 
     writer = rollback_env.store
     service = IndexingService(
@@ -256,7 +264,6 @@ def test_after_rolling_back_to_draft_one_every_retrievable_slice_is_draft_one(
         {
             "document_id": DOC_ID,
             "tenant_id": TENANT_ID,
-            # 清除按「这一稿」收窄：第 3 稿的切片一个字节都不动（#173）。
             "doc_version": 1,
         }
     ]
@@ -264,14 +271,15 @@ def test_after_rolling_back_to_draft_one_every_retrievable_slice_is_draft_one(
     written = writer.written[0]
     state = _read_state(rollback_env.database_path)
     assert state.status == DocumentStatus.SUCCESS
-    assert state.pointer == 1, "Worker 不回读指针、也不改指针"
+    assert state.pointer == 1, "Tx2 成功后原子切换在线指针到 v1"
+    assert state.pending is None, "Tx2 成功后清空 pending_version"
+    assert state.content == CONTENTS[1]
+    assert state.versions == [(1, "current"), (2, "archived"), (3, "archived")]
 
-    assert {row["doc_version"] for row in written} == {1}, "检索谓词按稿号筛，写错稿就查不到"
-    assert {row["is_current"] for row in written} == {True}, (
-        "关键词路按 is_current 召回：写入侧必须把它算成「属于当前稿」"
+    assert {row["doc_version"] for row in written} == {1}, "检索谓词按版本号筛，写错版本就查不到"
+    assert flips == [{"document_id": DOC_ID, "tenant_id": TENANT_ID, "doc_version": 1}], (
+        "Tx2 提交后翻转 ES is_current 到 v1"
     )
-    # 检索谓词本身（唯一一处「当前稿」判定）就是这条列与列的比较——两边一合，
-    # 「刚写出的这一批全部命中谓词」= 检索非空且稿号全为指针那一稿。
     predicate = str(
         select(Chunk.id)
         .join(Document, Document.id == Chunk.document_id)

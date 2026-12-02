@@ -48,7 +48,12 @@ CREATE TABLE documents (
 """
 
 CURRENT = settings_fingerprint(
-    {"split_strategy": "structure", "chunk_size": 512, "section_part_max_chars": 2000}
+    {
+        "split_strategy": "structure",
+        "chunk_size": 512,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
 )
 
 

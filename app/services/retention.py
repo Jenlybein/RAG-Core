@@ -1,5 +1,5 @@
 """保留期清理（第 17 步现场八）：两个**人工脚本**转成每晚自动跑一次；现场九又加了第三件
-（索引代回收）。
+（索引版本回收）。
 
 改造前这些事都要人记得敲命令：
 
@@ -188,7 +188,7 @@ async def purge_versions(
 
 @dataclass
 class GenerationRetentionOutcome:
-    """一轮索引代回收的读数。
+    """一轮索引版本回收的读数。
 
     字段名 = 数值单位，别混：``documents`` 是**被回收的篇数**，``purged_chunks`` 是**删掉
     的切片数**。清扫器的 ``generation_chunks_purged`` 取后者（⚠️ 是片，不是代——一个读数
@@ -258,11 +258,16 @@ async def purge_generations(
     if keep < 1:
         raise ValueError("keep 至少是 1：0 会把当前代也删掉")
 
-    over_window = (
+    over_window_pairs = (
         select(Chunk.document_id)
-        .group_by(Chunk.document_id)
+        .group_by(Chunk.document_id, Chunk.doc_version)
         .having(func.count(func.distinct(Chunk.generation)) > keep)
-        .order_by(Chunk.document_id)
+        .subquery()
+    )
+    over_window = (
+        select(over_window_pairs.c.document_id)
+        .distinct()
+        .order_by(over_window_pairs.c.document_id)
     )
     if limit is not None:
         over_window = over_window.limit(limit)
@@ -271,11 +276,16 @@ async def purge_generations(
         # 稳态：什么也不删，也不发第二条语句。
         return GenerationRetentionOutcome()
 
+    # 按 (document_id, doc_version) 独立分区排名（#281）：保留窗口内的历史文档版本各自保留
+    # 最近 keep 个索引版本，不因新文档版本多次重建而误删历史文档版本的切片。
     ranked = (
         select(
             Chunk.id.label("id"),
             func.dense_rank()
-            .over(partition_by=Chunk.document_id, order_by=Chunk.generation.desc())
+            .over(
+                partition_by=(Chunk.document_id, Chunk.doc_version),
+                order_by=Chunk.generation.desc(),
+            )
             .label("rank"),
         )
         .where(Chunk.document_id.in_(document_ids))

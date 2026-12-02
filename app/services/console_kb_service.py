@@ -68,6 +68,7 @@ from app.models.knowledge_base import (
     build_params_of,
     MAX_CHUNK_SIZE,
     MAX_SECTION_PART_MAX_CHARS,
+    MIN_CHUNK_OVERLAP,
     MIN_CHUNK_SIZE,
     MIN_SECTION_PART_MAX_CHARS,
     KnowledgeBase,
@@ -94,6 +95,14 @@ from app.services import (
 )
 from app.services import chunk_ledger, static_quota
 from app.services.chunk_store import build_chunk_stores
+from app.services.console_events import (
+    EVENT_DOCUMENT_DELETED,
+    EVENT_DOCUMENT_QUEUED,
+    EVENT_KB_DELETED,
+    EVENT_KB_REBUILT,
+    EVENT_KB_UPDATED,
+    schedule_console_event,
+)
 from app.repositories.document_repository import stale_documents_filter
 from app.services.index_generation import settings_fingerprint
 from app.services.console_service import append_audit
@@ -124,6 +133,10 @@ ACTION_KB_REBUILD: Final[str] = "kb.rebuild"
 ACTION_DOC_UPLOAD: Final[str] = "doc.upload"
 ACTION_DOC_REINDEX: Final[str] = "doc.reindex"
 ACTION_DOC_DELETE: Final[str] = "doc.delete"
+#: 提交新文档版本（上传新文件 / 在线编辑正文）：账本只记结构化版本号与校验和，不记正文（#284）。
+ACTION_DOC_VERSION_CREATE: Final[str] = "document.version.create"
+#: 取消失败的待生效版本草稿，恢复当前在线版本的健康状态。
+ACTION_DOC_PENDING_VERSION_DISCARD: Final[str] = "document.pending_version.discard"
 #: 回滚是一次指针改动（不产生新稿次）：账本里要能看出「从哪一稿退到哪一稿」（#177）。
 ACTION_DOC_ROLLBACK: Final[str] = "doc.rollback"
 
@@ -140,6 +153,9 @@ MSG_KB_SETTINGS_NEEDS_CONFIRM: Final[str] = (
 #: 账号的租户行不存在（数据被改坏）时的提示。它不是「没权限」——会话里的账号指向了
 #: 一个不存在的租户，按未授权处理，前端该重新登录。
 MSG_TENANT_NOT_FOUND: Final[str] = "console tenant not found"
+
+#: 区分「未传字段（保持原值）」与「显式传 ``None``（清空该可空字段，如 ``description``）」。
+UNSET: Final[object] = object()
 
 
 @dataclass(frozen=True)
@@ -169,6 +185,8 @@ class TreeKnowledgeBase:
     #: 节段阈值（第 16 步 #207）：前端要能回显，否则「改设置」的弹窗只能显示默认值。
     section_part_max_chars: int
     documents: list[TreeDocument]
+    description: str | None = None
+    chunk_overlap: int = 50
     #: 「N 篇待更新」：按篇比设置指纹得出的篇数（现场九·第三步）。0 = 全部最新。
     #: 放在 ``documents`` 之后是因为 dataclass 的「带默认值的字段必须在后」。
     stale_documents: int = 0
@@ -195,14 +213,17 @@ async def list_tree(db: AsyncSession, *, tenant_id: str) -> list[TreeKnowledgeBa
             [document.id for document in documents],
             tenant_id=tenant_id,
         )
+        values = settings_of(kb)
         nodes.append(
             TreeKnowledgeBase(
                 kb_id=kb.id,
                 name=kb.name,
+                description=kb.description,
                 split_strategy=kb.split_strategy,
                 allowed_formats=formats_of(kb),
-                chunk_size=settings_of(kb)["chunk_size"],
-                section_part_max_chars=settings_of(kb)["section_part_max_chars"],
+                chunk_size=values["chunk_size"],
+                chunk_overlap=values["chunk_overlap"],
+                section_part_max_chars=values["section_part_max_chars"],
                 stale_documents=await _stale_documents_of(db, kb, tenant_id=tenant_id),
                 token_usage=await _token_usage_of(db, kb_id=kb.id, tenant_id=tenant_id, plan=plan),
                 documents=[
@@ -271,13 +292,16 @@ async def _summary_of(
     counts = await document_repository.count_by_kb_by_status(
         db, str(kb.id), tenant_id=tenant_id
     )
+    values = settings_of(kb)
     return KnowledgeBaseSummaryData(
         kb_id=str(kb.id),
         name=kb.name,
+        description=kb.description,
         split_strategy=kb.split_strategy,
         allowed_formats=formats_of(kb),
-        chunk_size=settings_of(kb)["chunk_size"],
-        section_part_max_chars=settings_of(kb)["section_part_max_chars"],
+        chunk_size=values["chunk_size"],
+        chunk_overlap=values["chunk_overlap"],
+        section_part_max_chars=values["section_part_max_chars"],
         # 总数取状态分组之和：再单独调一次 `count_by_kb` 就是**两套总数口径**，
         # 而它们只会在「有一篇状态是我们不认识的」时候分叉——那时两个数都「对」，
         # 谁也不报错，用户看到的是「4 篇文档、状态加起来 3 篇」。
@@ -359,27 +383,41 @@ async def list_documents_page(
         status=status,
         keyword=keyword,
     )
+    doc_ids = [str(document.id) for document in documents]
     counts = await chunk_repository.count_by_document_ids(
         db,
-        [str(document.id) for document in documents],
+        doc_ids,
         tenant_id=tenant_id,
     )
+    version_counts = await document_version_repository.count_by_document_ids(db, doc_ids)
+    kb_fingerprint = settings_fingerprint(build_params_of(kb))
+
+    def _row_data(document: Document) -> KbDocumentRowData:
+        doc_id = str(document.id)
+        doc_gen = getattr(document, "current_index_generation", None)
+        doc_hash = getattr(document, "settings_hash", None)
+        doc_is_stale = int(document.status) == int(DocumentStatus.SUCCESS) and (
+            doc_gen is None or doc_hash is None or doc_hash != kb_fingerprint
+        )
+        return KbDocumentRowData(
+            document_id=doc_id,
+            title=document.title,
+            source_type=document.source_type,
+            status=int(document.status),
+            chunk_count=counts.get(doc_id, 0),
+            token_count=int(getattr(document, "token_count", 0) or 0),
+            error_message=document.error_message,
+            current_version=int(getattr(document, "current_version", 1) or 1),
+            pending_version=getattr(document, "pending_version", None),
+            current_index_generation=int(doc_gen) if doc_gen is not None else None,
+            is_stale=doc_is_stale,
+            version_count=version_counts.get(doc_id, 0),
+            created_at=_isoformat(document.created_at),
+        )
+
     return {
         "kb": summary,
-        "documents": [
-            KbDocumentRowData(
-                document_id=str(document.id),
-                title=document.title,
-                source_type=document.source_type,
-                status=int(document.status),
-                chunk_count=counts.get(str(document.id), 0),
-                token_count=int(getattr(document, "token_count", 0) or 0),
-                error_message=document.error_message,
-                current_version=int(getattr(document, "current_version", 1) or 1),
-                created_at=_isoformat(document.created_at),
-            )
-            for document in documents
-        ],
+        "documents": [_row_data(document) for document in documents],
         "total": await document_repository.count_by_kb_filtered(
             db, kb_id, tenant_id=tenant_id, status=status, keyword=keyword
         ),
@@ -401,6 +439,7 @@ async def create_kb(
     chunk_size: int,
     section_part_max_chars: int,
     allowed_formats: Sequence[str] | None,
+    chunk_overlap: int | None = None,
 ) -> dict[str, Any]:
     """建库：套餐校验与落库复用 ``knowledge_base_service``，审计与写入同一个事务。
 
@@ -416,6 +455,7 @@ async def create_kb(
         split_strategy=split_strategy,
         plan=plan,
         chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
         section_part_max_chars=section_part_max_chars,
         allowed_formats=allowed_formats,
     )
@@ -455,8 +495,8 @@ REBUILD_QUEUE: Final[str] = "build"
 #:
 #: 与「投递 0 / 0 篇」的回执相比，这个码给了用户一个原因与下一步；前端已有 20038 的翻译。
 MSG_KB_NOTHING_TO_REBUILD: Final[str] = (
-    "这个库里没有需要重建的文档：每一篇的产物都已经是最新一代（改过切块设置、或有篇还没"
-    "建成时才会需要）；如果刚点过重建，它的那批可能还在队列里跑"
+    "这个库里没有需要重建的文档：所有文档的索引版本均已是最新（修改切块设置、或存在尚未"
+    "构建完成的文档时才需要重建）；如果刚刚点过重建，任务可能仍在队列中处理"
 )
 
 
@@ -615,6 +655,36 @@ async def _stale_documents_of(
     )
 
 
+def _validate_split_params(
+    *,
+    split_strategy: str,
+    chunk_size: int,
+    chunk_overlap: int,
+    section_part_max_chars: int,
+) -> None:
+    """统一校验四项切块参数（策略 / 窗口 / 重叠 / 节段上限），预览与保存共用一份判据。"""
+
+    try:
+        resolve_formats(split_strategy, None)
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+    if not MIN_CHUNK_SIZE <= chunk_size <= MAX_CHUNK_SIZE:
+        raise AppError(
+            ErrorCode.PARAM_ERROR, f"chunk_size 必须在 {MIN_CHUNK_SIZE}~{MAX_CHUNK_SIZE} 之间"
+        )
+    if not (MIN_CHUNK_OVERLAP <= chunk_overlap < chunk_size):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"chunk_overlap 必须在 {MIN_CHUNK_OVERLAP}~{chunk_size - 1} 之间",
+        )
+    if not MIN_SECTION_PART_MAX_CHARS <= section_part_max_chars <= MAX_SECTION_PART_MAX_CHARS:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"section_part_max_chars 必须在 {MIN_SECTION_PART_MAX_CHARS}~"
+            f"{MAX_SECTION_PART_MAX_CHARS} 之间",
+        )
+
+
 async def settings_preview(
     db: AsyncSession,
     *,
@@ -622,9 +692,10 @@ async def settings_preview(
     kb_id: str,
     split_strategy: str | None = None,
     chunk_size: int | None = None,
+    chunk_overlap: int | None = None,
     section_part_max_chars: int | None = None,
 ) -> dict[str, Any]:
-    """确认弹窗要的那份事实：当前设置 + **这次重建的量**（第 16 步 #207）。
+    """确认弹窗要的那份事实：当前设置 + **这次重建的量**（第 16 步 #207，#281 增补 ``chunk_overlap``）。
 
     为什么要单独一次读：确认弹窗里必须写清「这次会重建多少篇、多少片」。让人对着一个
     「确定要重建吗？」点「确定」，等于把一次可能几十分钟的 Worker 变成盲盒——而误点的
@@ -641,17 +712,8 @@ async def settings_preview(
     ## 两个数用的是哪份判据（与点下去之后的回执同一个）
 
     ``documents_to_rebuild`` 与 ``_dispatch_kb_rebuild`` 回执里的 ``documents_total`` 是
-    **同一个数**：**产物落后**的篇数（判据见 :func:`_stale_filter_of`，与夜间清扫器同一份，定义在 `document_repository.stale_documents_filter`）。
-    用「库里所有 ``SUCCESS`` 篇」会多报——已建好、指纹对齐的篇会被算进「将重建 N 篇」，
-    而点下去它们一篇都不会投。预览与回执一旦各算各的，用户就会看到「说 12 篇、投 5 篇」，
-    然后不再相信这个弹窗。
-
-    ``chunks_to_rebuild`` 只加**落后那批篇**的当前代切片数：把已建好的篇算进来，会让人以为
-    这次要重切一个比实际更大的库。
-
-    没有「生效版本的参数」「有没有构建在跑」这两栏：库级构建已经不存在，重建就是按篇投递
-    N 条消息，能不能投只看有多少篇的产物落后、以及单次上限
-    （``MAX_REBUILD_DOCUMENTS_PER_REQUEST``）。
+    **同一个数**：索引版本待更新的篇数（判据见 :func:`_stale_filter_of`，与夜间清扫器同一份，
+    定义在 `document_repository.stale_documents_filter`）。
     """
 
     kb = await knowledge_base_repository.get_by_id_for_tenant(db, kb_id, tenant_id=tenant_id)
@@ -659,25 +721,34 @@ async def settings_preview(
         raise AppError(ErrorCode.KNOWLEDGE_BASE_NOT_FOUND)
 
     # 合并后的参数：当前打底，本次要改的那几项覆盖。键集与 `build_params_of` **逐字一样**
-    # （策略 + 片大小 + 节段上限）：只多算一个键，预览与回执就会给出两个数。
+    # （策略 + 片大小 + 切块重叠 + 节段上限）：只多算或少算一个键，预览与回执就会给出两个数。
     current = build_params_of(kb)
+    proposed_strategy = (
+        str(current["split_strategy"]) if split_strategy is None else split_strategy
+    )
+    proposed_chunk = int(current["chunk_size"]) if chunk_size is None else chunk_size
+    proposed_overlap = int(current["chunk_overlap"]) if chunk_overlap is None else chunk_overlap
+    proposed_part_max = (
+        int(current["section_part_max_chars"])
+        if section_part_max_chars is None
+        else section_part_max_chars
+    )
+    _validate_split_params(
+        split_strategy=proposed_strategy,
+        chunk_size=proposed_chunk,
+        chunk_overlap=proposed_overlap,
+        section_part_max_chars=proposed_part_max,
+    )
     proposed = {
-        "split_strategy": current["split_strategy"]
-        if split_strategy is None
-        else split_strategy,
-        "chunk_size": current["chunk_size"] if chunk_size is None else chunk_size,
-        "section_part_max_chars": (
-            current["section_part_max_chars"]
-            if section_part_max_chars is None
-            else section_part_max_chars
-        ),
+        "split_strategy": proposed_strategy,
+        "chunk_size": proposed_chunk,
+        "chunk_overlap": proposed_overlap,
+        "section_part_max_chars": proposed_part_max,
     }
     documents = await document_repository.list_stale_for_rebuild(
         db,
         str(kb.id),
         tenant_id=tenant_id,
-        # 判据按**将要保存的那份设置**算：改设置之后每篇的指纹都必然变，答案就是全库；
-        # 按当前设置算会得到 0（现场实测弹窗写着「将重嵌入 0 篇文档」，正是这条错）。
         stale=stale_documents_filter(settings_fingerprint(proposed)),
         limit=None,
     )
@@ -690,9 +761,11 @@ async def settings_preview(
     return {
         "kb_id": kb.id,
         "name": kb.name,
+        "description": kb.description,
         "split_strategy": kb.split_strategy,
         "allowed_formats": formats_of(kb),
         "chunk_size": values["chunk_size"],
+        "chunk_overlap": values["chunk_overlap"],
         "section_part_max_chars": values["section_part_max_chars"],
         "documents_to_rebuild": len(documents),
         "chunks_to_rebuild": sum(counts.values()),
@@ -710,74 +783,89 @@ async def update_kb_settings(
     chunk_size: int | None,
     section_part_max_chars: int | None,
     confirmed: bool,
+    chunk_overlap: int | None = None,
+    allowed_formats: Sequence[str] | None = None,
     name: str | None = None,
-    description: str | None = None,
+    description: Any = UNSET,
 ) -> dict[str, Any]:
-    """改切块设置并**按篇重建**（第 16 步 #207）。
+    """修改知识库基础信息或切块设置（第 16 步 #207，#281 拆分基础信息与切块参数）。
 
-    切块参数是**索引期**的旋钮：改了不重建，读到的仍是旧切法，而页面看起来「已经改好了」。
-    所以这里一次做两件事：写设置 + 逐篇投递重建任务——同一笔事务，投递登记在
-    ``after_commit`` 上（先让「已排队」落库，再让 Worker 去抢）。
-
-    **没有「正在构建时拒绝」**：整库构建的状态机已经删除，并发在这里的表现是「同一篇被
-    投两次」，而 ``prepare_for_indexing`` 的 CAS 会拒掉后到的那一次——不会有两个 Worker
-    同时写同一篇。代价是：改动可以连着做两次，第二次会基于第二次的设置重建（旧任务可能在
-    新设置生效后才抢到，于是它也按新设置切——这是「重建幂等」而不是「顺序错乱」）。
-
-    **设置不回滚**：重建失败时这一篇的旧代继续服务（旧代按保留策略还在），设置本身留着
-    ——回滚设置会让人以为自己刚才没改成，反而更糊涂。
+    - **基础信息**（``name`` / ``description`` / ``allowed_formats``）：不影响既有索引版本，
+      保存即刻生效，**不需要** ``confirm=true``，也**不触发**整库重建；
+    - **切块参数**（``split_strategy`` / ``chunk_size`` / ``chunk_overlap`` /
+      ``section_part_max_chars``）：任一项发生实际变更时必须显式 ``confirm=true``
+      （否则抛出 ``20015`` / ``ErrorCode.PARAM_ERROR``），落库后在同一笔事务内记审计并
+      按篇投递待更新文档重建（``after_commit``）。
 
     ## 没有落后篇时**不拒**（与「点重建」刻意不同）
 
-    设置写完之后判据可能说「一篇都不用重建」（空库、或新设置与旧设置完全相同）。这条路径
-    仍然成功落库，回执是 ``0 / 0``：**先给一个空库配好切块策略**是正常操作，把它拒掉会让
-    人只能先上传一篇再回来改设置。
-
-    与「点重建」的差别在这里，理由也在这里：点重建是**要求一件要发生的事发生**（没有要发生
-    的事就回 ``20038``，否则界面上就是一句没有原因的「投递 0 / 0 篇」）；改设置是**要求在
-    改一件将来才生效的配置**，没有可重建的篇只说明「暂时没有证据」，不说明「请求错了」。
+    改切块设置后若没有可重建的篇（空库或全失败库），仍成功落库并返回 ``0 / 0``；
+    单纯点「重建」无事可做时才抛 ``20038``。
     """
 
     kb = await knowledge_base_repository.get_by_id_for_tenant(db, kb_id, tenant_id=tenant_id)
     if kb is None:
         raise AppError(ErrorCode.KNOWLEDGE_BASE_NOT_FOUND)
 
-    # 显式二次确认：这次改动会触发整库重建（全库重嵌入 + 重写 ES，可能几十分钟的 Worker）。
-    # 少了它，一次误点就是一次全库重算——而这个代价是**服务器与钱**，不是一次刷新。
-    if not confirmed:
-        raise AppError(ErrorCode.PARAM_ERROR, MSG_KB_SETTINGS_NEEDS_CONFIRM)
-
     before = _kb_snapshot(kb)
     values = settings_of(kb)
     # 只改「这次真的发了」的字段：没发的保持原值，否则一次只想改阈值的请求会把策略也重置。
     new_strategy = kb.split_strategy if split_strategy is None else split_strategy
     new_chunk = values["chunk_size"] if chunk_size is None else chunk_size
+    new_overlap = values["chunk_overlap"] if chunk_overlap is None else chunk_overlap
     new_part_max = (
         values["section_part_max_chars"]
         if section_part_max_chars is None
         else section_part_max_chars
     )
-    try:
-        resolve_formats(new_strategy, None)
-    except ValueError as exc:
-        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
-    if not MIN_CHUNK_SIZE <= new_chunk <= MAX_CHUNK_SIZE:
-        raise AppError(
-            ErrorCode.PARAM_ERROR, f"chunk_size 必须在 {MIN_CHUNK_SIZE}~{MAX_CHUNK_SIZE} 之间"
-        )
-    if not MIN_SECTION_PART_MAX_CHARS <= new_part_max <= MAX_SECTION_PART_MAX_CHARS:
-        raise AppError(
-            ErrorCode.PARAM_ERROR,
-            f"section_part_max_chars 必须在 {MIN_SECTION_PART_MAX_CHARS}~"
-            f"{MAX_SECTION_PART_MAX_CHARS} 之间",
-        )
+
+    split_params_changed = (
+        new_strategy != kb.split_strategy
+        or new_chunk != values["chunk_size"]
+        or new_overlap != values["chunk_overlap"]
+        or new_part_max != values["section_part_max_chars"]
+    )
+
+    # 显式二次确认只守「切块参数变更」：基础信息修改（名称/描述/允许格式）不触发重建，免确认。
+    if split_params_changed and not confirmed:
+        raise AppError(ErrorCode.PARAM_ERROR, MSG_KB_SETTINGS_NEEDS_CONFIRM)
+
+    if name is not None and not name.strip():
+        raise AppError(ErrorCode.PARAM_ERROR, "知识库名称不能为空")
+
+    _validate_split_params(
+        split_strategy=new_strategy,
+        chunk_size=new_chunk,
+        chunk_overlap=new_overlap,
+        section_part_max_chars=new_part_max,
+    )
+
+    resolved_formats: list[str] | None = None
+    if allowed_formats is not None:
+        try:
+            resolved_formats = resolve_formats(new_strategy, allowed_formats)
+        except ValueError as exc:
+            raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
     if name is not None:
-        kb.name = name
-    if description is not None:
-        kb.description = description
-    kb.split_strategy = new_strategy
-    kb.settings = {**values, "chunk_size": new_chunk, "section_part_max_chars": new_part_max}
+        kb.name = name.strip()
+    if description is not UNSET:
+        if description is None:
+            kb.description = None
+        else:
+            cleaned_desc = str(description).strip()
+            kb.description = cleaned_desc if cleaned_desc else None
+    if resolved_formats is not None:
+        kb.allowed_formats = resolved_formats
+    if split_params_changed:
+        kb.split_strategy = new_strategy
+        kb.settings = {
+            **values,
+            "chunk_size": new_chunk,
+            "chunk_overlap": new_overlap,
+            "section_part_max_chars": new_part_max,
+        }
+
     await append_audit(
         db,
         actor=actor,
@@ -787,23 +875,33 @@ async def update_kb_settings(
         after=_kb_snapshot(kb),
     )
 
-    # 逐篇投递重建：新设置在这批篇被 Worker 抢到的那一刻生效（它们写新一代，旧代照旧
-    # 服务——这就是代模型对「改设置」这件事的回答，不需要「等整库切过去」）。
-    dispatched, total = await _dispatch_kb_rebuild(
+    if split_params_changed:
+        # 逐篇投递重建：新设置在这批篇被 Worker 抢到的那一刻生效（生成新索引版本，旧版本照旧服务）。
+        dispatched, total = await _dispatch_kb_rebuild(
+            db,
+            kb,
+            tenant_id=tenant_id,
+            request_id=request_id,
+            # 空库 / 全失败库上先配好切块策略是正常操作：没有可重建的篇不该让整笔请求回滚。
+            # 「点重建却无事可做」仍然照抛（那条路径见 ``rebuild_kb``）。
+            raise_when_empty=False,
+        )
+    else:
+        dispatched, total = 0, 0
+    schedule_console_event(
         db,
-        kb,
         tenant_id=tenant_id,
-        request_id=request_id,
-        # 空库 / 全失败库上先配好切块策略是正常操作：没有可重建的篇不该让整笔请求回滚。
-        # 「点重建却无事可做」仍然照抛（那条路径见 ``rebuild_kb``）。
-        raise_when_empty=False,
+        event_type=EVENT_KB_UPDATED,
+        kb_id=kb_id,
     )
     return {
         "kb_id": kb_id,
         "name": kb.name,
+        "description": kb.description,
         "split_strategy": kb.split_strategy,
         "allowed_formats": formats_of(kb),
         "chunk_size": new_chunk,
+        "chunk_overlap": new_overlap,
         "section_part_max_chars": new_part_max,
         "documents_dispatched": dispatched,
         "documents_total": total,
@@ -878,6 +976,12 @@ async def rebuild_kb(
             "batch_limit": MAX_REBUILD_DOCUMENTS_PER_REQUEST,
         },
     )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_REBUILT,
+        kb_id=kb_id,
+    )
     return {
         "kb_id": kb_id,
         "documents_dispatched": dispatched,
@@ -905,6 +1009,12 @@ async def delete_empty_kb(
         target=f"kb:{kb_id}",
         before=before,
         after=None,
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_DELETED,
+        kb_id=kb_id,
     )
     return {"kb_id": kb_id, "deleted": True}
 
@@ -1028,6 +1138,11 @@ async def reindex_document(
             "force": force,
         },
     )
+    target_version = (
+        document.pending_version
+        if getattr(document, "pending_version", None) is not None
+        else document.current_version
+    )
     after_commit(
         db,
         lambda: enqueue_document_after_commit(
@@ -1037,10 +1152,17 @@ async def reindex_document(
             kb_id=document.kb_id,
             request_id=request_id,
             reparse=reparse,
-            # 与数据面同一条约定（#173）：这次重建算哪一稿在投递那一刻从指针取下来，
-            # Worker 不再二次确认，迟到的任务因此不会把别的稿写进来。
-            doc_version=document.current_version,
+            # 若存在失败的待生效版本，重试瞄准 pending_version，否则瞄准当前在线版本。
+            doc_version=target_version,
         ),
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_QUEUED,
+        kb_id=document.kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
     )
     return {
         "document_id": document_id,
@@ -1075,6 +1197,8 @@ async def delete_document(
     stores = build_chunk_stores(get_vector_store(), get_keyword_search_provider())
     await purge_document_chunks(db, document_id, tenant_id=tenant_id, stores=stores)
     remove_document_file(document.source_file_path)
+    for version_file in await document_version_repository.source_file_paths(db, document_id):
+        remove_document_file(version_file)
     await document_version_repository.delete_for_document(db, document_id)
 
     before = _document_state_snapshot(document)
@@ -1086,6 +1210,13 @@ async def delete_document(
         target=f"doc:{document_id}",
         before=before,
         after=None,
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_DELETED,
+        kb_id=document.kb_id,
+        document_id=document_id,
     )
     return {"document_id": document_id, "deleted": True}
 
@@ -1128,13 +1259,15 @@ def _kb_snapshot(kb: KnowledgeBase) -> dict[str, Any]:
     建库与删库共用同一份形状，事后对比「改了什么」不需要人肉对齐两套键名。
     """
 
+    values = settings_of(kb)
     return {
         "kb_id": kb.id,
         "name": kb.name,
         "split_strategy": kb.split_strategy,
         "allowed_formats": formats_of(kb),
-        "chunk_size": settings_of(kb)["chunk_size"],
-        "section_part_max_chars": settings_of(kb)["section_part_max_chars"],
+        "chunk_size": values["chunk_size"],
+        "chunk_overlap": values["chunk_overlap"],
+        "section_part_max_chars": values["section_part_max_chars"],
     }
 
 
@@ -1147,6 +1280,7 @@ def _kb_snapshot_of_data(data: dict[str, Any]) -> dict[str, Any]:
         "split_strategy": data["split_strategy"],
         "allowed_formats": list(data["allowed_formats"]),
         "chunk_size": data["chunk_size"],
+        "chunk_overlap": data["chunk_overlap"],
         "section_part_max_chars": data["section_part_max_chars"],
     }
 
@@ -1213,6 +1347,79 @@ async def list_document_versions(
     return document_version_service.version_list_data(
         document, rows, include_content=include_content
     )
+
+
+async def create_document_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    document_id: str,
+    actor: ConsoleIdentity,
+    content: str = "",
+    filename: str | None = None,
+    data: bytes = b"",
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """控制面提交新文档版本（文件上传或在线正文编辑），整段委托 ``document_version_service`` 并记审计。"""
+
+    result = await document_version_service.create_version(
+        db,
+        tenant_id=tenant_id,
+        document_id=document_id,
+        content=content,
+        filename=filename,
+        data=data,
+        request_id=request_id,
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_DOC_VERSION_CREATE,
+        target=f"doc:{document_id}",
+        before={"document_id": document_id, "current_version": result["previous_version"]},
+        after={
+            "document_id": document_id,
+            "pending_version": result["version"],
+            "checksum": result["checksum"],
+            "status": result["status"],
+            "is_file": filename is not None,
+        },
+    )
+    return result
+
+
+async def discard_pending_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    document_id: str,
+    actor: ConsoleIdentity,
+) -> dict[str, Any]:
+    """控制面取消失败的待生效版本草稿，委托 ``document_version_service`` 并写审计账本。"""
+
+    result = await document_version_service.discard_pending_version(
+        db,
+        tenant_id=tenant_id,
+        document_id=document_id,
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_DOC_PENDING_VERSION_DISCARD,
+        target=f"doc:{document_id}",
+        before={
+            "document_id": document_id,
+            "pending_version": result["discarded_version"],
+            "status": int(DocumentStatus.FAILED),
+        },
+        after={
+            "document_id": document_id,
+            "pending_version": None,
+            "current_version": result["current_version"],
+            "status": result["status"],
+        },
+    )
+    return result
 
 
 async def rollback_document(

@@ -20,12 +20,14 @@ from datetime import date, datetime
 import pytest
 
 from app.models.usage_daily import LATENCY_BUCKET_COUNT
+from app.services import usage_rollup
 from app.services.usage_rollup import (
     UNKNOWN_CODE,
     Cell,
     accumulate,
     day_bounds,
     oldest_day_n_ahead,
+    rollup_day,
 )
 from app.services.usage_stats import add_buckets, percentile_from_buckets, total_of
 
@@ -206,3 +208,57 @@ def test_datetime_import_is_used_for_the_cutoff_shape() -> None:
     start, _ = day_bounds(date(2026, 1, 1))
 
     assert isinstance(start, datetime)
+
+
+@pytest.mark.asyncio
+async def test_rollup_day_accumulates_meter_chunk_across_paginated_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """多页合并同一格时不能漏掉 ``meter_chunk``（否则超 5,000 行的索引日汇总会丢失切块 token）。"""
+
+    pages = [
+        [
+            _row(
+                id="idx-1",
+                key_id=None,
+                endpoint="index",
+                code=0,
+                meter_r=0,
+                meter_rr=0,
+                meter_llm=0,
+                meter_chunk=1_200,
+                latency_ms=400,
+            )
+        ],
+        [
+            _row(
+                id="idx-2",
+                key_id=None,
+                endpoint="index",
+                code=0,
+                meter_r=0,
+                meter_rr=0,
+                meter_llm=0,
+                meter_chunk=800,
+                latency_ms=600,
+            )
+        ],
+        [],
+    ]
+
+    async def _fake_fetch_page(_db: object, **_kwargs: object) -> list[dict[str, object]]:
+        return pages.pop(0)
+
+    class _NoopDb:
+        async def execute(self, _statement: object) -> None:
+            return None
+
+    monkeypatch.setattr(usage_rollup, "PAGE_SIZE", 1)
+    monkeypatch.setattr(usage_rollup, "_fetch_page", _fake_fetch_page)
+
+    rows = await rollup_day(_NoopDb(), date(2026, 11, 23))  # type: ignore[arg-type]
+
+    assert len(rows) == 1
+    assert rows[0]["endpoint"] == "index"
+    assert rows[0]["requests"] == 2
+    assert rows[0]["meter_chunk"] == 2_000

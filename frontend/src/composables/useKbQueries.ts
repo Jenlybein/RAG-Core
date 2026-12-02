@@ -6,9 +6,10 @@ import {
   intervalOf,
   listRefreshMode,
   type RefreshMode,
+  type SseConnectionState,
 } from '../lib/refreshPolicy'
 import { fetchKbDocuments, fetchKbList, KB_DOCUMENTS_QUERY_KEY, KB_LIST_QUERY_KEY } from '../services/consoleKb'
-import type { KbDocumentsQuery } from '../types/knowledgeBase'
+import type { KbDocumentsPayload, KbDocumentsQuery, KbListPayload } from '../types/knowledgeBase'
 
 /**
  * 知识库页的两个查询：**列表**（卡片）与**详情**（一个库的一页文档），各自一条刷新节奏。
@@ -36,18 +37,24 @@ import type { KbDocumentsQuery } from '../types/knowledgeBase'
  * 时间在每次求值时重新读）。
  */
 
-/** 列表查询：卡片网格。`writeAt` = 本页最近一次写操作的时刻（见文件头）。 */
-export function useKbListQuery(writeAt: Ref<number | null>) {
+/** 列表查询：卡片网格。SSE 连接时零轮询；断线时仅对在途文档 / 近期写入按需降级轮询。 */
+export function useKbListQuery(
+  writeAt: Ref<number | null>,
+  sseState?: Ref<SseConnectionState>,
+) {
+  const resolvedSse = sseState ?? ref<SseConnectionState>('disconnected')
+  const refetchInterval = computed(() => {
+    const currentSse = resolvedSse.value
+    const currentWriteAt = writeAt.value
+    return (q: { state: { data: KbListPayload | undefined } }) =>
+      intervalOf(listRefreshMode(q.state.data, { writeAt: currentWriteAt }), currentSse)
+  })
+
   const query = useQuery({
     queryKey: KB_LIST_QUERY_KEY,
     queryFn: fetchKbList,
-    // 时间信号在每次排定下一轮时重新读：`at` 缺省，走真实的 Date.now()。
-    refetchInterval: (q) =>
-      intervalOf(listRefreshMode(q.state.data, { writeAt: writeAt.value })),
-    // 后台也要跑：慢查那一档的职责是「别人动过这个库」，而别人的动作不分你的窗口在不在前台。
-    // 默认 false 会让「切到另一个标签页」时心跳整段不发——那正是验收第 6 条要的场景。
-    refetchIntervalInBackground: true,
-    // 回前台立刻核对一次：焦点是最便宜、也最准确的「我可能错过了什么」信号。
+    refetchInterval,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   })
 
@@ -159,12 +166,14 @@ export function useKbDocumentsFilter(): KbDocumentsFilter {
   }
 }
 
-/** 详情查询：只在弹窗打开（`kbId` 非空）时启用，打开即取。 */
+/** 详情查询：只在弹窗打开（`kbId` 非空）时启用，打开即取；SSE 连接时零轮询。 */
 export function useKbDocumentsQuery(
   kbId: Ref<string | null>,
   filter: KbDocumentsFilter,
   writeAt: Ref<number | null>,
+  sseState?: Ref<SseConnectionState>,
 ) {
+  const resolvedSse = sseState ?? ref<SseConnectionState>('disconnected')
   const debouncer = createDebouncer(KEYWORD_DEBOUNCE_MS)
   const debouncedKeyword = ref('')
   watch(filter.keyword, (value) => {
@@ -187,6 +196,13 @@ export function useKbDocumentsQuery(
     }),
   )
 
+  const refetchInterval = computed(() => {
+    const currentSse = resolvedSse.value
+    const currentWriteAt = writeAt.value
+    return (q: { state: { data: KbDocumentsPayload | undefined } }) =>
+      intervalOf(documentsRefreshMode(q.state.data, { writeAt: currentWriteAt }), currentSse)
+  })
+
   const query = useQuery({
     queryKey: computed(() => documentsQueryKey(kbId.value, params.value)),
     queryFn: () => {
@@ -198,9 +214,8 @@ export function useKbDocumentsQuery(
       return fetchKbDocuments(id, params.value)
     },
     enabled: computed(() => kbId.value !== null),
-    refetchInterval: (q) =>
-      intervalOf(documentsRefreshMode(q.state.data, { writeAt: writeAt.value })),
-    refetchIntervalInBackground: true,
+    refetchInterval,
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
   })
 

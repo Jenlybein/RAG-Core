@@ -202,7 +202,7 @@ def _offline_process_state():
     from app.providers.llm import reset_llm_provider_cache
     from app.providers.rerank import reset_rerank_provider_cache
     from app.core.key_verify_cache import set_default_key_verify_cache
-    from app.services import plan_service
+    from app.services import console_events, plan_service
     from tests.fake_db import (
         AsyncRecordingSession,
         MemoryKeyVerifyCache,
@@ -218,6 +218,9 @@ def _offline_process_state():
     # Key 校验缓存同一条纪律：生产实现是 Redis，不注入的话任何一条走真鉴权的用例都会去连
     # 本机 Redis（没开就报连接错误，开着则把用例结果交给那台机器今天的状态）。
     set_default_key_verify_cache(MemoryKeyVerifyCache())
+    # 控制面实时事件总线（#285）：离线套件注入内存总线，避免写路径与 Worker 连本机 Redis。
+    console_events.set_event_broker(console_events.InMemoryConsoleEventBroker())
+    console_events.reset_shutdown_event()
     reset_trace_sink()
     reset_keyword_search_provider_cache()
     reset_llm_provider_cache()
@@ -236,6 +239,8 @@ def _offline_process_state():
         reset_settings_cache()
         plan_service.set_default_plan_cache(None)
         set_default_key_verify_cache(None)
+        console_events.reset_event_broker()
+        console_events.reset_shutdown_event()
         reset_trace_sink()
         reset_keyword_search_provider_cache()
         reset_llm_provider_cache()

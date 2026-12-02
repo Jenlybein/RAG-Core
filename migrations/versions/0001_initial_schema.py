@@ -135,6 +135,7 @@ def upgrade() -> None:
         sa.Column("source_filename", sa.String(length=512), nullable=True),
         sa.Column("status", sa.Integer(), nullable=False),
         sa.Column("current_version", sa.Integer(), server_default="1", nullable=False),
+        sa.Column("pending_version", sa.Integer(), nullable=True),
         sa.Column("current_index_generation", sa.Integer(), nullable=True),
         sa.Column("settings_hash", sa.String(length=64), nullable=True),
         sa.Column("index_claimed_at", sa.DateTime(), nullable=True),

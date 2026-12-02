@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from app.core.config import settings
@@ -30,6 +30,7 @@ from app.models.document_version import DocumentVersion
 from app.repositories import document_version_repository
 from app.services import document_version_service
 from app.utils.status import DocumentStatus
+from tests.support.sqlite_schema import KNOWLEDGE_BASES_DDL
 
 TENANT_ID = "tenant-a"
 DOC_ID = "doc-1"
@@ -43,10 +44,22 @@ async def env(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[S
 
     engine = create_async_engine("sqlite+aiosqlite://")
     async with engine.begin() as connection:
+        await connection.execute(text(KNOWLEDGE_BASES_DDL))
         await connection.run_sync(Document.__table__.create)
         await connection.run_sync(DocumentVersion.__table__.create)
     monkeypatch.setattr(settings, "DOCUMENT_STORAGE_PATH", str(tmp_path / "uploads"))
     async with AsyncSession(engine) as session:
+        await session.execute(
+            text(
+                "INSERT INTO knowledge_bases "
+                "(id, tenant_id, name, split_strategy, allowed_formats, settings, created_at, updated_at) "
+                "VALUES ('kb-1', :tenant_id, '测试库', 'structure', "
+                '\'["markdown", "text", "docx", "pdf", "html"]\', '
+                '\'{"chunk_size": 512, "chunk_overlap": 50, "section_part_max_chars": 2000}\', '
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"tenant_id": TENANT_ID},
+        )
         session.add(
             Document(
                 id=DOC_ID,
@@ -139,13 +152,14 @@ async def test_new_content_creates_the_next_draft_and_archives_the_old_one(
     assert result["document_id"] == DOC_ID
 
     rows = await _rows(env.db)
-    assert [(row.version, row.status) for row in rows] == [(1, "archived"), (2, "current")]
+    assert [(row.version, row.status) for row in rows] == [(1, "current"), (2, "archived")]
     assert rows[1].content == NEW_CONTENT
     assert rows[1].checksum == _checksum(NEW_CONTENT)
 
     doc = await env.db.get(Document, DOC_ID)
-    assert doc.current_version == 2, "当前稿指针必须前移"
-    assert doc.content == NEW_CONTENT, "文档行是当前稿的热路径快照"
+    assert doc.current_version == 1, "构建完成前旧在线版本指针保持不动（零中断）"
+    assert doc.pending_version == 2, "待生效版本记在 pending_version 上"
+    assert doc.content == OLD_CONTENT, "构建完成前文档热路径快照保持旧在线正文"
     assert doc.status == DocumentStatus.QUEUED, "新稿要重建，所以置排队中（等 Worker 接走）"
     assert doc.index_claimed_at is None, "排队不盖租约：Worker 才是唯一抢占者"
 
@@ -228,10 +242,13 @@ async def test_resubmitting_an_archived_draft_creates_a_new_draft(
     rows = await _rows(env.db)
     assert [(row.version, row.status) for row in rows] == [
         (1, "archived"),
-        (2, "archived"),
-        (3, "current"),
+        (2, "current"),
+        (3, "archived"),
     ]
     assert rows[2].content == OLD_CONTENT
+    doc = await env.db.get(Document, DOC_ID)
+    assert doc.current_version == 2
+    assert doc.pending_version == 3
 
 
 # ── 冲突 ──
@@ -361,5 +378,6 @@ async def test_file_mode_parses_the_upload_and_keeps_its_own_source_file(
     assert (env.storage / rows[1].source_file_path).exists()
 
     doc = await env.db.get(Document, DOC_ID)
-    assert doc.source_file_path == rows[1].source_file_path, "文档行随当前稿的源文件走"
-    assert doc.source_filename == "notes.md"
+    assert doc.pending_version == 2
+    assert doc.source_file_path is None, "构建完成前不提前覆盖当前在线版本的源文件路径"
+    assert doc.source_filename is None, "构建完成前不提前覆盖当前在线版本的源文件名"

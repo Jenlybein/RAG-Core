@@ -35,7 +35,7 @@ function openKey(keyId: string): void {
 
 <template>
   <section class="space-y-5">
-    <PageHeader title="用量" subtitle="当前租户的调用次数、成功率、四本账趋势与各把 API Key 消耗分布">
+    <PageHeader title="用量">
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
@@ -62,27 +62,28 @@ function openKey(keyId: string): void {
       <QuotaPanel />
 
       <section class="card overflow-hidden">
-        <div class="flex flex-wrap items-baseline justify-between gap-2 border-b border-line px-5 py-3.5">
-          <h2 class="section-title">按 Key 分布</h2>
-          <span class="text-xs text-muted">点击任意行下钻查看单把 Key 的趋势</span>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
+          <h2 class="section-title">API Key 消耗分布</h2>
         </div>
         <div class="px-2 pb-2 pt-1">
           <el-table
             :data="data?.keys ?? []"
             size="small"
-            row-class-name="cursor-pointer"
+            :row-class-name="({ row }: { row: { keyId: string } }) => (row.keyId ? 'cursor-pointer' : '')"
             empty-text="这个窗口内没有 Key 调用过"
             @row-click="(row: { keyId: string }) => openKey(row.keyId)"
           >
             <el-table-column label="Key" min-width="200">
               <template #default="{ row }">
                 <RouterLink
+                  v-if="row.keyId"
                   :to="`/usage/keys/${encodeURIComponent(row.keyId)}`"
                   class="font-medium text-ink transition-colors duration-150 hover:text-accent"
                   @click.stop
                 >
                   {{ row.label ?? '（未命名）' }}
                 </RouterLink>
+                <span v-else class="font-medium text-muted">非 Key 调用（开发/内部）</span>
                 <code v-if="row.masked" class="mono-tag ml-2 text-[11px] text-muted">
                   {{ row.masked }}
                 </code>
@@ -106,19 +107,19 @@ function openKey(keyId: string): void {
                 <span
                   class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
                   :class="
-                    row.deleted
+                    !row.keyId || row.deleted
                       ? 'border-unknown-border bg-unknown-bg text-unknown'
                       : 'border-ok-border bg-ok-bg text-ok'
                   "
                 >
-                  {{ row.deleted ? '已删除（历史）' : '在用' }}
+                  {{ !row.keyId ? '无 Key' : row.deleted ? '已删除（历史）' : '在用' }}
                 </span>
               </template>
             </el-table-column>
 
             <el-table-column label="" width="44" align="right">
-              <template #default>
-                <span class="text-sm text-faint" aria-hidden="true">›</span>
+              <template #default="{ row }">
+                <span v-if="row.keyId" class="text-sm text-faint" aria-hidden="true">›</span>
               </template>
             </el-table-column>
           </el-table>

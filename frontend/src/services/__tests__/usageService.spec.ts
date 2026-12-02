@@ -49,12 +49,14 @@ const RAW_SERIES = {
   buckets: [
     {
       bucket: '15:00',
+      bucket_start: '2026-11-23T15:00:00Z',
       requests: 1,
       ok: 1,
       failed: 0,
       meter_r: 1,
       meter_rr: 0,
       meter_llm: 0,
+      meter_chunk: 0,
       p95_ms: 400,
     },
   ],
@@ -134,17 +136,34 @@ describe('fetchTenantUsage', () => {
     expect(view.totals.unknownCode).toBe(1)
     expect(view.totals.successRate).toBe(0.5)
     expect(view.buckets[0].p95Ms).toBe(400)
+    expect(view.buckets[0].bucketStart).toBe('2026-11-23T15:00:00Z')
     expect(view.keys[0].keyId).toBe('key_1')
+    expect(view.key).toBeNull()
     expect(view.partialLastBucket).toBe(true)
   })
 
-  it('passes key_id when narrowing to one key', async () => {
-    mocks.get.mockResolvedValue({ ...RAW_SERIES, keys: [] })
+  it('passes key_id when narrowing to one key and maps single key metadata', async () => {
+    mocks.get.mockResolvedValue({
+      ...RAW_SERIES,
+      keys: [],
+      key: {
+        key_id: 'key_1',
+        label: '生产应用',
+        masked: 'rc_live_…4f3a2',
+        deleted: false,
+      },
+    })
 
-    await fetchTenantUsage('7d', 'key_1')
+    const view = await fetchTenantUsage('7d', 'key_1')
 
     const [, config] = mocks.get.mock.calls[0] as [string, { params: Record<string, string> }]
     expect(config.params).toEqual({ window: '7d', key_id: 'key_1' })
+    expect(view.key).toEqual({
+      keyId: 'key_1',
+      label: '生产应用',
+      masked: 'rc_live_…4f3a2',
+      deleted: false,
+    })
   })
 
   it('does not send an empty key_id', async () => {
