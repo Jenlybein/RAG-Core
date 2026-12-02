@@ -29,6 +29,15 @@ import {
   writeRetrieveApiKey,
 } from '../lib/apiKeySession'
 import { ApiError } from '../lib/envelope'
+import {
+  RETRIEVE_HISTORY_LIMIT,
+  clearRetrieveHistory,
+  readRetrieveHistory,
+  recordRetrieveHistory,
+  removeRetrieveHistoryItem,
+  writeRetrieveHistory,
+  type RetrieveHistoryItem,
+} from '../lib/retrieveHistory'
 import { fetchWaterfall, resolveLogId } from '../services/consoleTraces'
 import { submitFeedback } from '../services/feedbackService'
 import { decomposeRetrieve, research, retrieve, rewriteRetrieve } from '../services/ragService'
@@ -334,6 +343,72 @@ const history = ref<CompareHistoryEntry[]>([])
 const pinnedSeq = ref<number | null>(null)
 let nextSeq = 1
 
+const recentHistory = ref<RetrieveHistoryItem[]>(readRetrieveHistory())
+const historyPopoverOpen = ref(false)
+
+function capabilityLabel(cap: Capability): string {
+  return CAPABILITY_OPTIONS.find((opt) => opt.key === cap)?.label ?? cap
+}
+
+function formatHistoryTime(iso: string): string {
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return ''
+  const nowDate = new Date()
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  const sameDay =
+    date.getFullYear() === nowDate.getFullYear() &&
+    date.getMonth() === nowDate.getMonth() &&
+    date.getDate() === nowDate.getDate()
+  if (sameDay) return `${hh}:${mm}`
+  const mon = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${mon}-${day} ${hh}:${mm}`
+}
+
+function saveRecentHistory(vars: RunVars, hitCount: number | null, traceId: string | null): void {
+  const nameById = new Map(kbs.value.map((kb) => [kb.kb_id, kb.name]))
+  const kbNames = vars.payload.kb_ids.map((id) => nameById.get(id) ?? id)
+  const next = recordRetrieveHistory(recentHistory.value, {
+    query: vars.payload.query,
+    capability: vars.capability,
+    kbIds: vars.payload.kb_ids,
+    kbNames,
+    hitCount,
+    traceId,
+  })
+  recentHistory.value = next
+  writeRetrieveHistory(next)
+}
+
+function applyHistoryEntry(item: RetrieveHistoryItem): void {
+  queryText.value = item.query
+  runCapability.value = item.capability
+  if (keyVerified.value && item.kbIds.length > 0) {
+    const validIds = item.kbIds.filter((id) => availableKbIds.value.has(id))
+    if (validIds.length > 0) {
+      store.setSelection(validIds)
+      if (validIds.length < item.kbIds.length) {
+        ElMessage.info('部分历史知识库不在当前 Key 范围内，已自动跳过')
+      }
+    } else {
+      ElMessage.info('该历史记录的知识库不在当前 Key 范围内，请重新选库')
+    }
+  }
+  historyPopoverOpen.value = false
+}
+
+function deleteHistoryEntry(id: string): void {
+  const next = removeRetrieveHistoryItem(recentHistory.value, id)
+  recentHistory.value = next
+  writeRetrieveHistory(next)
+}
+
+function clearAllHistory(): void {
+  recentHistory.value = []
+  clearRetrieveHistory()
+}
+
 function pinBase(seq: number): void {
   pinnedSeq.value = seq
 }
@@ -381,6 +456,7 @@ const { mutate, isPending: running } = useMutation<
         capability: 'research',
         data: researchToCompareData(researchData),
       })
+      saveRecentHistory(vars, researchData.materials.length, researchData.metadata.trace_id)
       void prepareRating(researchData.metadata.trace_id)
       return
     }
@@ -398,6 +474,7 @@ const { mutate, isPending: running } = useMutation<
       capability: vars.capability,
       data: retrieveData,
     })
+    saveRecentHistory(vars, retrieveData.retrieved_chunks.length, retrieveData.metadata.trace_id)
     void prepareRating(retrieveData.metadata.trace_id)
   },
   onError: (error) => {
@@ -835,6 +912,102 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
           >
             {{ selectedKbSummary(store.selectedCount) }} · 点击选库
           </button>
+
+          <!-- 本地检索历史（最多 10 条，localStorage 持久化） -->
+          <el-popover
+            v-model:visible="historyPopoverOpen"
+            placement="bottom-end"
+            :width="390"
+            trigger="click"
+            :teleported="true"
+          >
+            <template #reference>
+              <button
+                type="button"
+                data-testid="retrieve-history-trigger"
+                class="pressable inline-flex h-8 items-center gap-1.5 rounded-pill border border-line bg-surface px-2.5 text-xs font-medium text-muted transition-colors duration-150 hover:border-line-strong hover:text-ink"
+              >
+                <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" />
+                  <path
+                    d="M8 5V8.2L10.2 9.5"
+                    stroke="currentColor"
+                    stroke-width="1.3"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span class="tabular-nums">
+                  历史{{ recentHistory.length > 0 ? ` (${recentHistory.length})` : '' }}
+                </span>
+              </button>
+            </template>
+
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between gap-2 border-b border-line/70 pb-2">
+                <span class="text-xs font-semibold text-ink">
+                  最近检索（最多 {{ RETRIEVE_HISTORY_LIMIT }} 条）
+                </span>
+                <button
+                  v-if="recentHistory.length > 0"
+                  type="button"
+                  data-testid="retrieve-history-clear"
+                  class="pressable text-[11px] text-faint transition-colors hover:text-fail"
+                  @click="clearAllHistory"
+                >
+                  清空
+                </button>
+              </div>
+
+              <div
+                v-if="recentHistory.length === 0"
+                data-testid="retrieve-history-empty"
+                class="py-6 text-center text-xs text-faint"
+              >
+                暂无检索历史，提交检索后会自动保存在本地浏览器。
+              </div>
+
+              <div v-else class="max-h-80 space-y-1.5 overflow-y-auto pr-0.5">
+                <div
+                  v-for="item in recentHistory"
+                  :key="item.id"
+                  data-testid="retrieve-history-item"
+                  role="button"
+                  tabindex="0"
+                  class="group flex cursor-pointer items-start justify-between gap-2 rounded-small border border-line/60 bg-surface-muted/40 px-2.5 py-2 transition-colors hover:border-accent/40 hover:bg-accent-soft/35"
+                  @click="applyHistoryEntry(item)"
+                  @keydown.enter.prevent="applyHistoryEntry(item)"
+                >
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex items-center gap-1.5 text-[11px] text-faint">
+                      <span class="rounded-pill border border-line bg-surface px-1.5 py-0.5 font-medium text-ink">
+                        {{ capabilityLabel(item.capability) }}
+                      </span>
+                      <span class="tabular-nums">{{ formatHistoryTime(item.at) }}</span>
+                      <span v-if="item.hitCount !== null" class="tabular-nums">
+                        · {{ item.hitCount }} 条
+                      </span>
+                    </div>
+                    <p class="line-clamp-2 text-xs leading-snug text-ink">
+                      {{ item.query }}
+                    </p>
+                    <p v-if="item.kbNames.length > 0" class="truncate text-[11px] text-faint">
+                      {{ item.kbNames.join('、') }}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="删除此条历史"
+                    data-testid="retrieve-history-delete"
+                    class="pressable mt-0.5 shrink-0 rounded p-0.5 text-faint opacity-70 transition-colors hover:text-fail group-hover:opacity-100"
+                    @click.stop="deleteHistoryEntry(item.id)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
+          </el-popover>
         </div>
       </div>
 

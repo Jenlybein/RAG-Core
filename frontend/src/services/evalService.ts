@@ -80,6 +80,61 @@ export interface BudgetEstimate {
   requires_confirmation: boolean
 }
 
+export type EvalStageCostBadge = '重排' | 'LLM'
+
+export interface EvalLadderStageOption {
+  value: string
+  shortLabel: string
+  label: string
+  badges: readonly EvalStageCostBadge[]
+}
+
+export const EVAL_LADDER_STAGE_OPTIONS: readonly EvalLadderStageOption[] = [
+  { value: 'stage0', shortLabel: 'S0', label: 'Stage 0: 固定切块 + 单向量', badges: [] },
+  { value: 'stage1', shortLabel: 'S1', label: 'Stage 1: 结构化切块 + 单向量', badges: [] },
+  { value: 'stage2', shortLabel: 'S2', label: 'Stage 2: 结构化切块 + 混合检索 (RRF)', badges: [] },
+  { value: 'stage3', shortLabel: 'S3', label: 'Stage 3: 混合检索 + 重排', badges: ['重排'] },
+  { value: 'stage4', shortLabel: 'S4', label: 'Stage 4: 混合检索 + 重排 + small2big', badges: ['重排'] },
+  { value: 'stage5', shortLabel: 'S5', label: 'Stage 5: small2big + 查询改写', badges: ['重排', 'LLM'] },
+  { value: 'stage6', shortLabel: 'S6', label: 'Stage 6: small2big + 子问题分解', badges: ['重排', 'LLM'] },
+  { value: 'stage7', shortLabel: 'S7', label: 'Stage 7: 受控 Research 多跳补证', badges: ['重排', 'LLM'] },
+] as const
+
+export const ALL_LADDER_STAGE_VALUES: readonly string[] = EVAL_LADDER_STAGE_OPTIONS.map(
+  (item) => item.value,
+)
+
+export const EVAL_LADDER_PRESETS = [
+  { key: 'all', label: '全选', stages: ALL_LADDER_STAGE_VALUES },
+  { key: 'core', label: '基础 S1–S4', stages: ['stage1', 'stage2', 'stage3', 'stage4'] },
+  { key: 'advanced', label: '高阶 S5–S7', stages: ['stage5', 'stage6', 'stage7'] },
+] as const
+
+export function sortLadderStages(stages: readonly string[]): string[] {
+  const chosen = new Set(stages)
+  return ALL_LADDER_STAGE_VALUES.filter((s) => chosen.has(s))
+}
+
+export function formatStageSelectionSummary(stages: readonly string[]): string {
+  const ordered = sortLadderStages(stages)
+  if (ordered.length === 0) return '请选择阶段'
+  if (ordered.length === ALL_LADDER_STAGE_VALUES.length) return '全阶梯 (S0–S7)'
+  if (ordered.length === 1) {
+    const matched = EVAL_LADDER_STAGE_OPTIONS.find((item) => item.value === ordered[0])
+    return matched ? matched.label : ordered[0]
+  }
+  const nums = ordered.map((s) => Number(s.replace(/^stage/i, '')))
+  const sequential = nums.every((n, i) => i === 0 || n === nums[i - 1] + 1)
+  if (sequential) {
+    return `S${nums[0]}–S${nums[nums.length - 1]} (${ordered.length} 项)`
+  }
+  const tokens = nums.map((n) => `S${n}`)
+  if (tokens.length <= 3) {
+    return `${tokens.join(', ')} (${ordered.length} 项)`
+  }
+  return `${tokens.slice(0, 3).join(', ')} +${tokens.length - 3}`
+}
+
 export const EVAL_STAGE_OPTIONS = [
   { value: 'all', label: '全阶梯 (Stage 0 ~ Stage 7)' },
   { value: 'stage0', label: 'Stage 0: 固定切块 + 单向量' },

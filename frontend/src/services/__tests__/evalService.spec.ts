@@ -13,6 +13,7 @@ vi.mock('../../lib/consoleHttp', () => ({
 }))
 
 import {
+  ALL_LADDER_STAGE_VALUES,
   EVAL_STAGE_OPTIONS,
   compareEvalRuns,
   estimateEvalRun,
@@ -21,8 +22,10 @@ import {
   fetchEvalRun,
   fetchEvalRunReport,
   fetchEvalRuns,
+  formatStageSelectionSummary,
   importEvalDataset,
   setEvalRunBaseline,
+  sortLadderStages,
   triggerEvalRun,
 } from '../evalService'
 
@@ -136,5 +139,23 @@ describe('evalService', () => {
       select: '0-7',
       confirm_budget: true,
     })
+  })
+
+  it('sorts and summarizes multi-selected ladder stages cleanly', () => {
+    expect(sortLadderStages(['stage7', 'stage1', 'stage3', 'stage1'])).toEqual([
+      'stage1',
+      'stage3',
+      'stage7',
+    ])
+    expect(formatStageSelectionSummary([])).toBe('请选择阶段')
+    expect(formatStageSelectionSummary(ALL_LADDER_STAGE_VALUES)).toBe('全阶梯 (S0–S7)')
+    expect(formatStageSelectionSummary(['stage3'])).toContain('Stage 3')
+    expect(formatStageSelectionSummary(['stage1', 'stage2', 'stage3', 'stage4'])).toBe(
+      'S1–S4 (4 项)',
+    )
+    expect(formatStageSelectionSummary(['stage7', 'stage1', 'stage3'])).toBe('S1, S3, S7 (3 项)')
+    expect(formatStageSelectionSummary(['stage0', 'stage2', 'stage4', 'stage6', 'stage7'])).toBe(
+      'S0, S2, S4 +2',
+    )
   })
 })

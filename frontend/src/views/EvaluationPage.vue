@@ -11,7 +11,9 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import EvalCharts from '../components/EvalCharts.vue'
 import PageHeader from '../components/PageHeader.vue'
 import {
-  EVAL_STAGE_OPTIONS,
+  ALL_LADDER_STAGE_VALUES,
+  EVAL_LADDER_PRESETS,
+  EVAL_LADDER_STAGE_OPTIONS,
   cancelEvalRun,
   compareEvalRuns,
   estimateEvalRun,
@@ -20,9 +22,11 @@ import {
   fetchEvalRun,
   fetchEvalRunReport,
   fetchEvalRuns,
+  formatStageSelectionSummary,
   importEvalDataset,
   resumeEvalRun,
   setEvalRunBaseline,
+  sortLadderStages,
   triggerEvalRun,
   type BudgetEstimate,
   type EvalCompareResult,
@@ -99,10 +103,10 @@ function formatStageSummary(stages: string[] | undefined, runType?: string): str
   if (allSequential && nums.length >= 3) {
     return `S${nums[0]}–S${nums[nums.length - 1]} (${nums.length}项)`
   }
-  if (stages.length <= 2) {
+  if (stages.length <= 3) {
     return stages.map(shortStageToken).join(', ')
   }
-  return `${shortStageToken(stages[0])}…${shortStageToken(stages[stages.length - 1])} (${stages.length}项)`
+  return `${stages.slice(0, 3).map(shortStageToken).join(', ')} +${stages.length - 3}`
 }
 
 function fmtMetric(val: number | null | undefined, digits = 3): string {
@@ -165,10 +169,47 @@ const datasets = ref<EvalDatasetItem[]>([])
 const datasetsLoading = ref(false)
 const datasetsError = ref<string | null>(null)
 
+type EvalRunMode = 'ladder' | 'suite_r'
+
 const selectedDatasetId = ref<string>('')
-const selectedStage = ref<string>('all')
+const evalMode = ref<EvalRunMode>('ladder')
+const selectedStages = ref<string[]>([...ALL_LADDER_STAGE_VALUES])
+const stagePopoverOpen = ref(false)
 const rebuildIndex = ref(false)
-const stageOptions = EVAL_STAGE_OPTIONS
+const ladderStageOptions = EVAL_LADDER_STAGE_OPTIONS
+const ladderPresets = EVAL_LADDER_PRESETS
+
+const stageSelectionLabel = computed(() => formatStageSelectionSummary(selectedStages.value))
+const canStartEval = computed(
+  () =>
+    Boolean(selectedDatasetId.value) &&
+    !hasLiveEvalRun.value &&
+    (evalMode.value === 'suite_r' || selectedStages.value.length > 0),
+)
+
+function toggleLadderStage(stageValue: string): void {
+  if (selectedStages.value.includes(stageValue)) {
+    selectedStages.value = selectedStages.value.filter((s) => s !== stageValue)
+  } else {
+    selectedStages.value = sortLadderStages([...selectedStages.value, stageValue])
+  }
+}
+
+function applyLadderPreset(stages: readonly string[]): void {
+  selectedStages.value = sortLadderStages(stages)
+}
+
+function clearLadderStages(): void {
+  selectedStages.value = []
+}
+
+function isPresetActive(stages: readonly string[]): boolean {
+  const ordered = sortLadderStages(stages)
+  return (
+    ordered.length === selectedStages.value.length &&
+    ordered.every((s, idx) => selectedStages.value[idx] === s)
+  )
+}
 
 // 导入自定义评测集弹窗
 const importDialogOpen = ref(false)
@@ -342,15 +383,16 @@ async function handleExportFeedback(): Promise<void> {
 }
 
 async function startEvalWithEstimate(): Promise<void> {
-  if (!selectedDatasetId.value || runStarting.value) return
+  if (!canStartEval.value || runStarting.value) return
   runError.value = null
   runStarting.value = true
   try {
-    const isSuiteR = selectedStage.value === 'suite_r'
+    const isSuiteR = evalMode.value === 'suite_r'
+    const orderedStages = sortLadderStages(selectedStages.value)
     const est = await estimateEvalRun(
       isSuiteR
         ? { dataset_id: selectedDatasetId.value, run_type: 'suite_r' }
-        : { dataset_id: selectedDatasetId.value, select: selectedStage.value },
+        : { dataset_id: selectedDatasetId.value, select: orderedStages },
     )
     if (est.requires_confirmation) {
       pendingBudget.value = est
@@ -367,12 +409,14 @@ async function startEvalWithEstimate(): Promise<void> {
 
 async function dispatchEvalRun(confirmBudget: boolean): Promise<void> {
   if (!selectedDatasetId.value) return
+  const isSuiteR = evalMode.value === 'suite_r'
+  const orderedStages = sortLadderStages(selectedStages.value)
+  if (!isSuiteR && orderedStages.length === 0) return
   runStarting.value = true
   runError.value = null
   budgetDialogOpen.value = false
   stopEvalRunPolling()
   try {
-    const isSuiteR = selectedStage.value === 'suite_r'
     const created = await triggerEvalRun(
       isSuiteR
         ? {
@@ -382,7 +426,7 @@ async function dispatchEvalRun(confirmBudget: boolean): Promise<void> {
           }
         : {
             dataset_id: selectedDatasetId.value,
-            select: selectedStage.value,
+            select: orderedStages,
             rebuild: rebuildIndex.value,
             confirm_budget: confirmBudget,
           },
@@ -1088,22 +1132,140 @@ onUnmounted(() => {
                 />
               </el-select>
 
-              <el-select
-                v-model="selectedStage"
-                placeholder="选择阶段"
-                class="w-full sm:w-72"
+              <!-- 评测模式分段切换：检索阶梯（可多选） | Suite R -->
+              <div
+                role="radiogroup"
+                aria-label="评测类型"
+                class="inline-flex items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
               >
-                <el-option
-                  v-for="opt in stageOptions"
-                  :key="opt.value"
-                  :label="opt.label"
-                  :value="opt.value"
-                />
-              </el-select>
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="evalMode === 'ladder'"
+                  data-testid="eval-mode-ladder"
+                  class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
+                  :class="
+                    evalMode === 'ladder'
+                      ? 'bg-surface text-ink shadow-sm'
+                      : 'text-muted hover:text-ink'
+                  "
+                  @click="evalMode = 'ladder'"
+                >
+                  检索阶梯
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  :aria-checked="evalMode === 'suite_r'"
+                  data-testid="eval-mode-suite-r"
+                  class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
+                  :class="
+                    evalMode === 'suite_r'
+                      ? 'bg-surface text-ink shadow-sm'
+                      : 'text-muted hover:text-ink'
+                  "
+                  @click="evalMode = 'suite_r'"
+                >
+                  Suite R
+                </button>
+              </div>
+
+              <!-- 检索阶梯多选器 -->
+              <el-popover
+                v-if="evalMode === 'ladder'"
+                v-model:visible="stagePopoverOpen"
+                placement="bottom-start"
+                :width="390"
+                trigger="click"
+                :teleported="true"
+              >
+                <template #reference>
+                  <button
+                    type="button"
+                    data-testid="eval-stage-multiselect-trigger"
+                    class="pressable inline-flex h-8 w-full items-center justify-between gap-2 rounded-control border px-3 text-xs font-medium transition-colors duration-150 sm:w-64"
+                    :class="
+                      selectedStages.length === 0
+                        ? 'border-warn-border bg-warn-bg/50 text-warn'
+                        : 'border-line bg-surface text-ink hover:border-line-strong'
+                    "
+                  >
+                    <span class="truncate">{{ stageSelectionLabel }}</span>
+                    <span class="shrink-0 text-faint">▾</span>
+                  </button>
+                </template>
+
+                <div class="space-y-2.5">
+                  <div class="flex flex-wrap items-center gap-1.5 border-b border-line/70 pb-2">
+                    <button
+                      v-for="preset in ladderPresets"
+                      :key="preset.key"
+                      type="button"
+                      :data-testid="`eval-preset-${preset.key}`"
+                      class="pressable rounded-pill border px-2 py-0.5 text-[11px] font-medium transition-colors duration-150"
+                      :class="
+                        isPresetActive(preset.stages)
+                          ? 'border-accent/40 bg-accent-soft text-accent'
+                          : 'border-line bg-surface-muted/70 text-muted hover:border-line-strong hover:text-ink'
+                      "
+                      @click="applyLadderPreset(preset.stages)"
+                    >
+                      {{ preset.label }}
+                    </button>
+                    <div class="flex-1" />
+                    <button
+                      type="button"
+                      data-testid="eval-preset-clear"
+                      class="pressable text-[11px] text-faint transition-colors hover:text-fail"
+                      :disabled="selectedStages.length === 0"
+                      @click="clearLadderStages"
+                    >
+                      清空
+                    </button>
+                  </div>
+
+                  <div class="max-h-72 space-y-1 overflow-y-auto pr-0.5">
+                    <label
+                      v-for="opt in ladderStageOptions"
+                      :key="opt.value"
+                      :data-testid="`eval-stage-option-${opt.value}`"
+                      class="flex cursor-pointer items-center justify-between gap-2 rounded-small px-2 py-1.5 text-xs transition-colors hover:bg-surface-muted/80"
+                      :class="selectedStages.includes(opt.value) ? 'bg-accent-soft/40 text-ink' : 'text-muted'"
+                    >
+                      <span class="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          class="h-3.5 w-3.5 shrink-0 accent-[var(--color-accent)]"
+                          :checked="selectedStages.includes(opt.value)"
+                          @change="toggleLadderStage(opt.value)"
+                        />
+                        <span class="truncate">{{ opt.label }}</span>
+                      </span>
+                      <span v-if="opt.badges.length > 0" class="flex shrink-0 items-center gap-1">
+                        <span
+                          v-for="badge in opt.badges"
+                          :key="badge"
+                          class="rounded-pill border border-line/80 bg-surface-muted px-1.5 py-0.5 text-[10px] font-medium text-muted"
+                        >
+                          {{ badge }}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              </el-popover>
+
+              <span
+                v-else
+                data-testid="eval-suite-r-hint"
+                class="inline-flex h-8 items-center rounded-control border border-line/70 bg-surface-muted/60 px-3 text-xs text-muted"
+              >
+                受控 Research 缺口与引用回溯评测
+              </span>
 
               <el-checkbox
                 v-model="rebuildIndex"
-                :disabled="selectedStage === 'suite_r'"
+                :disabled="evalMode === 'suite_r'"
               >
                 强制重建隔离索引
               </el-checkbox>
@@ -1112,8 +1274,9 @@ onUnmounted(() => {
 
               <el-button
                 type="primary"
+                data-testid="eval-start-btn"
                 :loading="runStarting"
-                :disabled="!selectedDatasetId || hasLiveEvalRun"
+                :disabled="!canStartEval"
                 @click="startEvalWithEstimate"
               >
                 预估并运行
