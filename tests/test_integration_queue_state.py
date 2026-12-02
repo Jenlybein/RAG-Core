@@ -14,13 +14,10 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import os
 import sys
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime, timedelta
-from pathlib import Path
-from types import ModuleType
 from typing import Any, TypeVar
 
 import pytest
@@ -49,15 +46,7 @@ SEED_IDS = (
     "qs-queued-deleted",
     "qs-expired-reclaim",
     "qs-live-lease",
-    "qs-migration-missing-lease",
-    "qs-migration-live-lease",
-    "qs-migration-queued",
-    "qs-migration-success",
-    "qs-migration-failed",
 )
-
-VERSIONS_DIR = Path(__file__).resolve().parents[1] / "migrations" / "versions"
-MIGRATION_SLUG = "queue_document_status"
 
 T = TypeVar("T")
 
@@ -167,23 +156,6 @@ def _run(scenario: Callable[[AsyncSession], Awaitable[T]]) -> T:
 
     _use_selector_loop_on_windows()
     return asyncio.run(_main())
-
-
-def _load_migration() -> ModuleType:
-    """按路径装迁移模块：``migrations/versions`` 不是可导入的包。
-
-    迁移里的两条语句都以模块常量交出（``MARK_QUEUED`` / ``RESTORE_PROCESSING``），
-    于是「升级做的是什么」与「测试跑的是什么」是**同一份文本**，不是抄一遍。
-    """
-
-    matches = sorted(VERSIONS_DIR.glob(f"*_{MIGRATION_SLUG}.py"))
-    assert len(matches) == 1, f"{MIGRATION_SLUG}: 期望恰好一个迁移文件，实际 {matches}"
-    spec = importlib.util.spec_from_file_location("t217_queue_migration", matches[0])
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
 
 
 # ──────────────────────────────────────────────── 上传：受理即排队中，不写租约
@@ -306,44 +278,3 @@ def test_deleting_a_queued_row_leaves_the_late_task_unclaimable(db: Session) -> 
         is False
     ), "行已经不在了：迟到的任务抢不到，也就不会写出任何切片"
     assert db.get(Document, "qs-queued-deleted") is None, "删除之后不能被迟到任务「复活」"
-
-
-# ───────────────────────────────────────────── 迁移：存量「3 且无租约」→ 排队中
-
-
-def test_the_migration_moves_only_legacy_processing_rows_to_queued(db: Session) -> None:
-    """存量迁移只动 ``3 且无租约``：在跑的那一行、以及别的终态一行都不许改。
-
-    这是审计与排障的分界线——把租约有效的那一行也改成 4，等于声称「没有人在跑」，
-    而它明明正在写切片。
-    """
-
-    migration = _load_migration()
-    fresh = now()
-    _seed(db, "qs-migration-missing-lease", status=DocumentStatus.PROCESSING)
-    _seed(db, "qs-migration-live-lease", status=DocumentStatus.PROCESSING, claimed_at=fresh)
-    _seed(db, "qs-migration-queued", status=DocumentStatus.QUEUED)
-    _seed(db, "qs-migration-success", status=DocumentStatus.SUCCESS)
-    _seed(db, "qs-migration-failed", status=DocumentStatus.FAILED)
-
-    db.execute(migration.MARK_QUEUED)
-    db.commit()
-
-    def _status(document_id: str) -> int:
-        row = db.get(Document, document_id)
-        assert row is not None
-        return row.status
-
-    assert _status("qs-migration-missing-lease") == DocumentStatus.QUEUED
-    assert _status("qs-migration-live-lease") == DocumentStatus.PROCESSING, "租约有效 = 真在跑"
-    assert _status("qs-migration-queued") == DocumentStatus.QUEUED
-    assert _status("qs-migration-success") == DocumentStatus.SUCCESS
-    assert _status("qs-migration-failed") == DocumentStatus.FAILED
-
-    # 反向迁移：所有 4 退回 3（租约仍为空，与改造前的形状逐字一致）。
-    db.execute(migration.RESTORE_PROCESSING)
-    db.commit()
-
-    assert _status("qs-migration-missing-lease") == DocumentStatus.PROCESSING
-    assert _status("qs-migration-queued") == DocumentStatus.PROCESSING
-    assert _status("qs-migration-live-lease") == DocumentStatus.PROCESSING

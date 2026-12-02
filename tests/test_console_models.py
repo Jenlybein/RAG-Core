@@ -17,14 +17,9 @@
 
 from __future__ import annotations
 
-import importlib.util
-import re
-import sys
 from dataclasses import dataclass
 from datetime import datetime
 from inspect import iscoroutinefunction
-from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -65,8 +60,6 @@ SEEDED_AT = datetime(2026, 1, 1, 8, 0, 0)
 
 #: 明文 Key 的哨兵。任何一条响应或审计里出现它，就是本票最严重的那类回归。
 SECRET_SENTINEL = "sk-live-7d3f9b1c-SENTINEL-abcd"
-
-VERSIONS_DIR = Path(__file__).resolve().parent.parent / "migrations" / "versions"
 
 
 class _MemorySettingsCache:
@@ -669,64 +662,6 @@ def test_the_model_configs_table_carries_no_foreign_keys_and_no_relationships() 
         if isinstance(constraint, ForeignKeyConstraint)
     ]
     assert len(inspect(ModelConfig).relationships) == 0
-
-
-class _RecordingOp:
-    """假 ``op``：只记录建了什么、删了什么；``execute`` 一律失败（迁移不许灌数据）。"""
-
-    def __init__(self) -> None:
-        self.created: list[str] = []
-        self.dropped: list[str] = []
-
-    def f(self, name: str) -> str:
-        return name
-
-    def create_table(self, table_name: str, *_args: Any, **_kwargs: Any) -> None:
-        self.created.append(f"table:{table_name}")
-
-    def drop_table(self, table_name: str, **_kwargs: Any) -> None:
-        self.dropped.append(f"table:{table_name}")
-
-    def __getattr__(self, name: str) -> Any:
-        raise AssertionError(f"本票的迁移只建一张表，不该用到 op.{name}")
-
-
-def _load_migration() -> tuple[ModuleType, _RecordingOp]:
-    path = next(VERSIONS_DIR.glob("*_create_model_configs.py"))
-    spec = importlib.util.spec_from_file_location("t94_model_configs_migration", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(spec.name, None)
-        raise
-    recorder = _RecordingOp()
-    module.op = recorder
-    return module, recorder
-
-
-def test_the_migration_creates_exactly_the_model_configs_table_and_drops_it_again() -> None:
-    module, recorder = _load_migration()
-
-    module.upgrade()
-    created = sorted(recorder.created)
-    module.downgrade()
-
-    assert created == ["table:model_configs"]
-    assert sorted(recorder.dropped) == created
-
-
-def test_the_migration_chains_onto_the_runtime_settings_head() -> None:
-    path = next(VERSIONS_DIR.glob("*_create_model_configs.py"))
-    text = path.read_text(encoding="utf-8")
-    revision = re.search(r"""^revision(?::\s*str)?\s*=\s*['"]([^'"]+)['"]""", text, re.M)
-    down = re.search(r"""^down_revision(?::\s*[^=]+)?\s*=\s*['"]([^'"]+)['"]""", text, re.M)
-
-    assert revision is not None and re.fullmatch(r"[0-9a-f]{12}", revision.group(1))
-    assert down is not None and down.group(1) == "e31c7a5d9f42"
-    assert path.name == f"{revision.group(1)}_create_model_configs.py"
 
 
 # ─────────────────────────────────────────────── 角色指向：存在性校验与清空语义

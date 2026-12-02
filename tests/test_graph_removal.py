@@ -83,13 +83,8 @@ def test_the_response_contract_has_no_injection_marker() -> None:
     assert "retrieval_source" not in RetrievedChunk.model_fields
 
 
-def test_only_the_historical_create_and_the_new_drop_mention_the_table() -> None:
-    """迁移里提到这张表的只允许两条：建它的那条历史迁移、删它的这条新迁移。
-
-    历史迁移一个字都不改（它已经在真库上跑过，`alembic_version` 认的是它的 revision id）；
-    撤销只能靠**新增**一条 drop。所以「迁移里不再出现表名」这个说法在这里不成立，能守住
-    的只有「不许出现第三条」。
-    """
+def test_no_migration_mentions_section_edges() -> None:
+    """上线前已将历史增量迁移压缩为单一基线迁移，``section_edges`` 不再出现在任何迁移里。"""
 
     mentioning = sorted(
         path.name
@@ -97,5 +92,4 @@ def test_only_the_historical_create_and_the_new_drop_mention_the_table() -> None
         if "section_edges" in path.read_text(encoding="utf-8")
     )
 
-    assert len(mentioning) == 2, mentioning
-    assert any("drop" in name for name in mentioning), "缺一条删表迁移"
+    assert mentioning == [], mentioning

@@ -105,10 +105,10 @@ async def _count_daily(db, before) -> int:
 
 
 def cutoffs(*, keep_days: int, keep_days_daily: int) -> tuple[datetime, date]:
-    """两个截止点：明细用**本地裸时间**，日汇总用**UTC 日历天**。
+    """两个截止点：明细用 **UTC 裸时间**（``app.db.base.now()``），日汇总用 **UTC 日历天**。
 
-    为什么是两个时钟而不是一个，见 ``_purge`` 里的注释；抽成纯函数是因为这是**整条保留
-    策略里唯一会多删数据的地方**（删错了不可逆），必须有单测钉着它的时区口径。
+    抽成纯函数是因为这是**整条保留策略里唯一会多删数据的地方**（删错了不可逆），
+    必须有单测钉着它的时区口径。
     """
 
     event_cutoff = now() - timedelta(days=keep_days)
@@ -120,13 +120,8 @@ async def _purge(args: argparse.Namespace, stats: Stats) -> None:
     from app.db.async_session import AsyncSessionLocal
     from app.services.usage_rollup import purge_daily, purge_events
 
-    # 两个截止点来自**两个不同的时钟**，这不是笔误：
-    #
-    # * ``usage_events.created_at`` 存的是**本地裸时间**（``app.db.base.now()``），所以明细的
-    #   截止点必须用同一个时钟算——拿 UTC 算完抹掉 tzinfo，在东八区会多删 8 小时明细，
-    #   而且删掉就没了（ADR-0033 §5 说的就是这件事）；
-    # * ``usage_daily.day`` 是**UTC 日历天**的标签（``usage_rollup.day_bounds`` 那么写的），
-    #   所以日汇总的截止点必须按 UTC 的今天算。
+    # 明细 ``usage_events.created_at``（``app.db.base.now()``）与日汇总 ``usage_daily.day``
+    # 现已统一到 UTC（前者存 UTC 裸时间，后者存 UTC 日历天）。
     event_cutoff, daily_cutoff = cutoffs(
         keep_days=args.keep_days, keep_days_daily=args.keep_days_daily
     )
