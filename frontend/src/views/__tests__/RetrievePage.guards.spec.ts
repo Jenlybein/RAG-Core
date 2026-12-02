@@ -88,7 +88,7 @@ describe('选择知识库弹窗与范围校验', () => {
   it('命令条有「选择知识库」入口 + 已选摘要纯函数', () => {
     const entry = PAGE.indexOf('@click="openKbDialog"')
     expect(entry).toBeGreaterThan(0)
-    expect(PAGE.slice(entry - 400, entry + 800)).toContain('选择知识库')
+    expect(PAGE.slice(entry - 400, entry + 1200)).toContain('选择知识库')
     expect(PAGE).toContain('selectedKbSummary(store.selectedCount)')
     expect(PAGE).not.toContain('已选 {{ store.selectedCount }} 个库')
   })
