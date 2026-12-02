@@ -1,11 +1,11 @@
-"""页号识别：从「第 N 页」这样的标题里读出物理页号。
+"""页号识别：从页码注释锚点（``<!-- rag:page=N -->``）或历史 ``## 第 N 页`` 标题中读取物理页号。
 
-PDF 解析器为每页产出一个 ``## 第 N 页`` 标题。**它不是父级标题，而是与页内正文
-标题同级的兄弟**——所以页号不会自然出现在 ``heading_path`` 里，必须由切块器
-把它当成「跨节的属性」一路带下去。
+PDF 解析器为每页起点插入不可见的标准 HTML 注释锚点 ``<!-- rag:page=N -->``，
+不破坏文档原有标题层级、不切断跨页章节；结构化切块器消费该锚点，在落库正文中
+剥离注释并在元数据中记录 ``page`` / ``page_start`` / ``page_end``。
 
-这一点是实测撞出来的：先按「正则扫 heading_path」实现，结果三页文档切出来的片
-页号全是空，因为「第 2 页」那一行在栈里被同级的「## 上架步骤」顶掉了。
+对于未重解析的历史文档，若全文未出现页码注释锚点，则继续沿用 ``page_from_heading``
+识别旧版 ``## 第 N 页`` 标题（向后兼容）。
 """
 
 from __future__ import annotations
@@ -13,6 +13,20 @@ from __future__ import annotations
 import re
 
 _PAGE_TITLE_RE = re.compile(r"^第\s*(\d+)\s*页\s*$")
+_PAGE_ANCHOR_RE = re.compile(r"^\s*<!--\s*rag:page=(\d+)\s*-->\s*$")
+
+
+def format_page_anchor(page: int) -> str:
+    """生成标准 PDF 页码注释锚点。"""
+
+    return f"<!-- rag:page={page} -->"
+
+
+def page_from_anchor(line: str) -> int | None:
+    """若整行是页码注释锚点（``<!-- rag:page=N -->``）则返回页号，否则返回 None。"""
+
+    match = _PAGE_ANCHOR_RE.match(line or "")
+    return int(match.group(1)) if match else None
 
 
 def page_from_heading(title: str) -> int | None:
