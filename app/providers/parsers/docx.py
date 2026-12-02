@@ -12,6 +12,7 @@ from markdownify import markdownify
 
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.html_table import preprocess_html_tables
 from app.providers.parsers.normalize import normalize_markdown
 
 
@@ -23,7 +24,8 @@ class DocxParser(DocumentParser):
 
     def parse(self, file_bytes: bytes, *, filename: str) -> ParsedDocument:
         result = mammoth.convert_to_html(io.BytesIO(file_bytes))
-        content = normalize_markdown(markdownify(result.value, heading_style="ATX"))
+        preprocessed_html = preprocess_html_tables(result.value)
+        content = normalize_markdown(markdownify(preprocessed_html, heading_style="ATX"))
         if not content.strip():
             raise AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "docx 中没有可提取文字")
 

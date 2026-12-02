@@ -1,6 +1,7 @@
-"""纯文本解析器：UTF-8 解码并做 Markdown 规范化。"""
+"""纯文本解析器：统一编码解码并做 Markdown 规范化。"""
 
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.encoding import decode_text_bytes
 from app.providers.parsers.normalize import normalize_markdown
 
 
@@ -10,7 +11,7 @@ class TextParser(DocumentParser):
 
     def parse(self, file_bytes: bytes, *, filename: str) -> ParsedDocument:
         return ParsedDocument(
-            content=normalize_markdown(file_bytes.decode("utf-8")),
+            content=normalize_markdown(decode_text_bytes(file_bytes)),
             source_type="text",
             metadata={"parser": "text"},
         )
