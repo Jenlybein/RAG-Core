@@ -156,23 +156,17 @@ def accumulate(rows: Iterable[Mapping[str, Any]]) -> dict[tuple[str, str, str, i
     return cells
 
 
-def _local_naive(moment: datetime) -> datetime:
-    """把「带时区的时刻」换成本地裸时间——**库里存的就是这个形状**。
+def _utc_naive(moment: datetime) -> datetime:
+    """把「带时区的时刻」换成 UTC 裸时间——与 ``app.db.base.now()`` 落库形状严格一致。"""
 
-    ``app.db.base.now()`` 返回的是 ``datetime.now()``（本地裸时间），所以 ``usage_events
-    .created_at`` 一直是本地时间。日界仍然是 **UTC 零点**（与配额窗口同一个口径），
-    只是要换算成列里那个形状：东八区的一天从本地 08:00 开始。直接拿 UTC 裸时间去比，
-    整张图会平移八小时，而且没有任何报错。
-    """
-
-    return moment.astimezone().replace(tzinfo=None)
+    return moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def day_bounds(day: date) -> tuple[datetime, datetime]:
-    """一天的 UTC 区间 ``[起, 止)``，换算成列里存的本地裸时间。"""
+    """一天的 UTC 区间 ``[起, 止)``（UTC 裸时间，与 ``usage_events.created_at`` 同口径）。"""
 
     start_utc = datetime.combine(day, time.min, tzinfo=timezone.utc)
-    return _local_naive(start_utc), _local_naive(start_utc + timedelta(days=1))
+    return _utc_naive(start_utc), _utc_naive(start_utc + timedelta(days=1))
 
 
 async def _fetch_page(

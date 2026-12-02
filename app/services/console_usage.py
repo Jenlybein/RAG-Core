@@ -34,6 +34,7 @@ from app.core.config import settings
 from app.models.api_key import ApiKey
 from app.models.usage_daily import LATENCY_BUCKET_COUNT, UsageDaily
 from app.models.usage_event import UsageEvent
+from app.db.base import now as db_now
 from app.services.usage_rollup import UNKNOWN_CODE, day_bounds
 from app.services.usage_stats import percentile_from_buckets
 
@@ -81,10 +82,10 @@ def _failed_of(*, requests: int, ok: int, unknown: int) -> int:
     return max(0, requests - ok - unknown)
 
 
-def _now_local_naive() -> datetime:
-    """列里存的形状：本地裸时间（``app.db.base.now``）。"""
+def _now_utc_naive() -> datetime:
+    """列里存的形状：UTC 裸时间（``app.db.base.now``）。"""
 
-    return datetime.now()
+    return db_now()
 
 
 def parse_window(raw: str | None, *, now: datetime | None = None) -> Window:
@@ -93,7 +94,7 @@ def parse_window(raw: str | None, *, now: datetime | None = None) -> Window:
     name = (raw or DEFAULT_WINDOW).strip()
     if name not in WINDOWS:
         name = DEFAULT_WINDOW
-    moment = now or _now_local_naive()
+    moment = now or _now_utc_naive()
 
     if name == "1h":
         # 6 个 10 分钟桶，最后一个就是「现在这一桶」（未走完）。
