@@ -2,7 +2,8 @@
 /**
  * 召回切片卡片（供 `RetrievePage.vue` 与 `DecomposeResultView.vue` 共用）。
  *
- * 统一三段结构：主行（位次 + 标题/章节 + 主分与双路分）→ 正文（保留换行）→ 底注与可展开全部字段。
+ * 冷静克制的三段排版：发丝分割线 + 序号/证据角标 + 标题/章节面包屑 + 右对齐等宽分数
+ * → 限宽 72ch、行高 1.65 正文 → 低噪元信息与默认收起的「全部字段」。
  */
 import ResponseFields from './ResponseFields.vue'
 import type { RetrievedChunk } from '../types/retrieval'
@@ -16,6 +17,10 @@ const props = defineProps<{
   expanded: boolean
   /** 是否显示 `matched_queries` 命中子问题标签（问题分解合并视图使用）。 */
   showMatchedQueries?: boolean
+  /** Research 模式下的证据角标（`E1`..`En`）。 */
+  evidenceId?: string | null
+  /** 是否处于引用联动高亮态。 */
+  highlighted?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -28,18 +33,38 @@ function shortId(value: string): string {
 </script>
 
 <template>
-  <li class="py-4 first:pt-2 last:pb-2">
+  <li
+    :id="evidenceId ? `evidence-${evidenceId}` : undefined"
+    :data-evidence-card="evidenceId ?? undefined"
+    class="py-4 transition-colors duration-200 first:pt-2 last:pb-2"
+    :class="
+      highlighted
+        ? '-mx-3 rounded-control bg-accent-soft/50 px-3 ring-1 ring-accent/45'
+        : ''
+    "
+  >
     <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1.5">
       <div class="flex min-w-0 items-baseline gap-2">
         <span
-          class="inline-flex h-5 min-w-[22px] shrink-0 items-center justify-center rounded-pill bg-accent-soft px-1.5 font-mono text-[11.5px] font-semibold tabular-nums text-accent"
+          v-if="evidenceId"
+          data-testid="evidence-badge"
+          class="inline-flex h-5 shrink-0 items-center justify-center rounded-pill border border-accent/35 bg-accent-soft px-2 font-mono text-[11px] font-semibold tabular-nums text-accent"
         >
-          {{ index + 1 }}
+          {{ evidenceId }}
+        </span>
+        <span
+          class="inline-flex h-5 min-w-[22px] shrink-0 items-center justify-center rounded-pill bg-surface-sunken px-1.5 font-mono text-[11px] font-semibold tabular-nums text-muted"
+        >
+          #{{ index + 1 }}
         </span>
         <h3 class="truncate text-[13.5px] font-semibold text-ink">
           {{ chunk.title || '（无标题）' }}
         </h3>
-        <span v-if="chunk.heading_path !== null" class="truncate text-xs text-muted">
+        <span
+          v-if="chunk.heading_path !== null"
+          class="truncate text-xs text-muted"
+          :title="chunk.heading_path"
+        >
           › {{ chunk.heading_path }}
         </span>
       </div>
@@ -54,6 +79,9 @@ function shortId(value: string): string {
         <span class="text-xs text-muted">
           关键词 {{ formatScore(chunk.bm25_score) }}
         </span>
+        <span v-if="chunk.rerank_score !== null" class="text-xs text-muted">
+          重排 {{ formatScore(chunk.rerank_score) }}
+        </span>
       </div>
     </div>
 
@@ -61,7 +89,7 @@ function shortId(value: string): string {
       v-if="props.showMatchedQueries && chunk.matched_queries && chunk.matched_queries.length > 0"
       class="mt-2 flex flex-wrap items-center gap-1.5 text-xs"
     >
-      <span class="text-faint">命中子问题：</span>
+      <span class="text-faint">命中子问题</span>
       <span
         v-for="mq in chunk.matched_queries"
         :key="mq"
@@ -71,12 +99,14 @@ function shortId(value: string): string {
       </span>
     </div>
 
-    <p class="mt-2.5 whitespace-pre-wrap break-words text-[13px] leading-[1.8] text-ink/90">
+    <p
+      class="mt-2.5 max-w-[72ch] whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-ink/90"
+    >
       {{ chunk.content }}
     </p>
 
-    <div class="mt-2.5 flex flex-wrap items-center gap-x-3.5 gap-y-1 text-xs text-faint tabular-nums">
-      <span v-if="chunk.expansion !== null">扩展：{{ chunk.expansion }}</span>
+    <div class="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-faint tabular-nums">
+      <span v-if="chunk.expansion !== null">扩展 {{ chunk.expansion }}</span>
       <span>语义名次 {{ formatRank(chunk.vector_rank) }}</span>
       <span>关键词名次 {{ formatRank(chunk.bm25_rank) }}</span>
       <span class="font-mono" :title="chunk.chunk_id">切片 {{ shortId(chunk.chunk_id) }}</span>
@@ -86,10 +116,10 @@ function shortId(value: string): string {
       </span>
       <button
         type="button"
-        class="pressable text-accent underline underline-offset-2 transition-colors duration-150 hover:text-ink"
+        class="pressable ml-auto text-xs font-medium text-muted transition-colors duration-150 hover:text-accent"
         @click="emit('toggleFields')"
       >
-        {{ expanded ? '收起字段' : '全部字段' }}
+        {{ expanded ? '收起字段 ▴' : '全部字段 ▾' }}
       </button>
     </div>
 

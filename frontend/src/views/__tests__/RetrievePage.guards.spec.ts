@@ -1,49 +1,51 @@
 /**
- * 调试台改造的结构守卫：Key 从弹窗搬进主面板、不再拉 Key 列表、选库弹窗只剩库。
+ * 检索调试台结构守卫（#282 视觉重构同步更新）：
  *
- * ## 守的是什么
- *
- * 1. **Key 是主面板常驻输入框**：应用成功 / 失败都在这一屏自证（「已应用」或后端原话），
- *    不靠弹窗、也不靠列表。反例是回到「点按钮弹一个粘贴框」：粘完就得关窗，用户看不到
- *    「现在用的是哪把」。
- * 2. **调试台不调 `GET /console/keys`**：列表里没有原文，而「这把 Key 有没有效」只有
- *    拿它打一次数据面请求才作数。拉一份列表回来再本地比对，会把「服务端还没说话」误当
- *    成「Key 不对」。
- * 3. **Key 失败不偷偷降级**：库清单拉不回来就把「选择知识库」置灰，原始报错摊在输入框下面。
- * 4. **选库弹窗只剩库**：底部是「取消 / 确定」，勾选改草稿、确定才落 store。
- *
- * 这些判据挂载整页要拖四套替身，而每条只有一两句话，扫源码更快；接口与存储行为在
- * `lib/__tests__/apiKeySession.spec.ts`。
+ * 1. **API Key 顶栏胶囊化**：状态胶囊 + `el-popover` 粘贴/应用/清除，保留 `sessionStorage` 预填与自动应用，
+ *    失败原样展示后端错误信息并置灰选库；
+ * 2. **不调 `GET /console/keys`**：身份与可见范围仅由数据面 `GET /api/v1/knowledge-bases` 验证；
+ * 3. **选库弹窗只剩知识库**；
+ * 4. **去噪与四能力专属视图**：统一标题「检索调试台」零副标题、开发模式紧凑胶囊 `开发模式` + `InfoHint`、
+ *    四模式分段控件、`rewrite` 对比条、`research` 综合回答与引用联动、`decompose` 空态不隐藏双视图、
+ *    右栏可折叠与 `trace_id` 联动。
  */
 
 import { describe, expect, it } from 'vitest'
 
-import PAGE from '../RetrievePage.vue?raw'
 import DATA_PLANE_PANEL from '../../components/DataPlanePanel.vue?raw'
 import SESSION from '../../lib/apiKeySession.ts?raw'
+import PAGE from '../RetrievePage.vue?raw'
 
 function count(source: string, needle: string): number {
   return source.split(needle).length - 1
 }
 
-describe('Key 改成主面板常驻输入框', () => {
-  it('有输入框、「应用」按钮，回车也触发应用', () => {
+describe('顶栏去噪与 API Key 状态胶囊（#282）', () => {
+  it('页头统一为「检索调试台」且无冗余副标题，开发模式以紧凑胶囊 + InfoHint 呈现', () => {
+    expect(PAGE).toContain('title="检索调试台"')
+    expect(PAGE).not.toContain('title="调试台"')
+    expect(PAGE).not.toContain('subtitle=')
+    expect(PAGE).toContain('开发模式')
+    expect(PAGE).toContain('<InfoHint')
+  })
+
+  it('API Key 收纳进顶栏胶囊 + el-popover，支持粘贴、回车应用、清除与直达 /keys', () => {
+    expect(PAGE).toContain('<el-popover')
     expect(PAGE).toContain('placeholder="粘贴 API Key（rc_live_…）"')
     expect(PAGE).toContain('type="password"')
     expect(PAGE).toContain('show-password')
     expect(PAGE).toContain('@click="applyKey()"')
     expect(PAGE).toContain('@keyup.enter="applyKey()"')
-    expect(PAGE).toContain('>应用</el-button>')
+    expect(PAGE).toContain('clearAppliedKey')
+    expect(PAGE).toContain('去 API Key 页获取')
+    expect(PAGE).toContain("router.push('/keys')")
   })
 
-  it('应用成功给「已应用」；失败摊后端原话，并把选库按钮置灰', () => {
-    expect(PAGE).toContain('已应用')
+  it('验证失败展示后端原话，并把选库入口置灰', () => {
     expect(PAGE).toContain('keyVerified')
-    // 失败文案取后端原文（数据面 20010 有四种成因，通用文案会盖掉唯一有用的那句）。
     expect(PAGE).toContain('backendErrorText')
     expect(PAGE).toContain('keyApplyError')
     expect(PAGE).toContain('text-fail')
-    // 不允许选库：置灰 + openKbDialog 自己再挡一道。
     expect(PAGE).toContain(':disabled="pickerDisabled"')
     expect(PAGE).toContain('if (pickerDisabled.value) return')
   })
@@ -53,18 +55,13 @@ describe('Key 改成主面板常驻输入框', () => {
     expect(apply).toContain('store.selectedCount > 0')
     expect(apply).toContain('allowedKbIds: []')
     expect(apply).toContain("ElMessage.info('Key 已更换，请重新选库')")
-    // 顺序：先写请求层与清空选择，再让查询键 +1 去拉库清单。
     expect(apply.indexOf('store.selectKey')).toBeLessThan(apply.indexOf('applySerial.value += 1'))
   })
 
-  it('旁边有「去 API Key 页获取」直达 /keys', () => {
-    expect(PAGE).toContain('去 API Key 页获取')
-    expect(PAGE).toContain("router.push('/keys')")
-  })
-
-  it('sessionStorage 键存在，且挂载时预填 + 自动应用一次', () => {
+  it('sessionStorage 键存在，且挂载时预填 + 自动应用一次，清除时同步清 storage', () => {
     expect(PAGE).toContain('readRetrieveApiKey()')
     expect(PAGE).toContain('writeRetrieveApiKey(raw)')
+    expect(PAGE).toContain('clearRetrieveApiKey()')
     expect(PAGE).toContain('if (initialStoredKey !== null) applyKey({ silent: true })')
     expect(SESSION).toContain("RETRIEVE_API_KEY_STORAGE_KEY = 'rag-console:api-key'")
     expect(SESSION).toContain('sessionStorage')
@@ -76,7 +73,6 @@ describe('不再拉 Key 列表', () => {
     expect(PAGE).not.toContain('fetchKeys')
     expect(PAGE).not.toContain('KEYS_QUERY_KEY')
     expect(PAGE).not.toContain("from '../services/keyService'")
-    // `/keys` 页自己仍然用这个键——那条守卫在 `KeysPage.guards.spec.ts` 里。
   })
 
   it('旧的「粘贴 API Key」弹窗与「换一把 Key」按钮已删除', () => {
@@ -88,13 +84,12 @@ describe('不再拉 Key 列表', () => {
   })
 })
 
-describe('「选 Key 与库」改成「选择知识库」', () => {
-  it('主面板有「选择知识库」按钮 + 已选摘要', () => {
+describe('选择知识库弹窗与范围校验', () => {
+  it('命令条有「选择知识库」入口 + 已选摘要纯函数', () => {
     const entry = PAGE.indexOf('@click="openKbDialog"')
     expect(entry).toBeGreaterThan(0)
-    expect(PAGE.slice(entry - 400, entry + 400)).toContain('选择知识库')
+    expect(PAGE.slice(entry - 400, entry + 800)).toContain('选择知识库')
     expect(PAGE).toContain('selectedKbSummary(store.selectedCount)')
-    // 摘要文案来自纯函数（`utils/retrieveSelection.ts`），模板不再自己拼。
     expect(PAGE).not.toContain('已选 {{ store.selectedCount }} 个库')
   })
 
@@ -104,9 +99,7 @@ describe('「选 Key 与库」改成「选择知识库」', () => {
     expect(PAGE).toContain('@update:model-value="onSelectionChange"')
     expect(PAGE).toContain('>取消</el-button>')
     expect(PAGE).toContain('>确定</el-button>')
-    // 确定才落到 store；取消什么也不改（勾选只动草稿）。
     expect(PAGE).toContain('store.setSelection(dialogSelection.value)')
-    // 弹窗里不再有 Key 那几块。
     const dialog = PAGE.slice(PAGE.indexOf('title="选择知识库"'), PAGE.indexOf('</el-dialog>'))
     expect(dialog).not.toContain('当前 Key')
     expect(dialog).not.toContain('粘贴 API Key')
@@ -121,36 +114,32 @@ describe('「选 Key 与库」改成「选择知识库」', () => {
   })
 })
 
-describe('开发身份模式提示条', () => {
-  it('按新的说法解释：这里填任何值都能看到全部知识库，检索不按白名单/额度过滤', () => {
-    expect(PAGE).toContain(
-      '当前是开发身份模式：这里填任何值都能看到全部知识库，检索不会按它的白名单或额度过滤。',
-    )
-    // 反例：旧文案「所选 Key 不参与鉴权」——它说不清「那我该填什么」。
-    expect(PAGE).not.toContain('所选 Key 不参与鉴权')
-  })
-})
-
 describe('能力选择不再按授权位置灰', () => {
-  it('能力按钮始终可选（没有 Key 列表就没有授权位，不能把「不知道」显示成「不行」）', () => {
+  it('四种能力采用分段控件且始终可选，悬停提示保留', () => {
     expect(PAGE).not.toContain('capabilityAllowed')
-    // 反例：能力单选按 policy 的授权位置灰——本页已经拿不到 policy。
     expect(PAGE).not.toContain(':disabled="policy !== null')
     expect(count(PAGE, 'option.hint')).toBeGreaterThan(0)
   })
 })
 
-describe('问题分解双视图接入（#246）', () => {
-  it('挂载 DecomposeResultView 渲染 DecomposeData 双视图，且空结果时不隐藏分解双视图', () => {
+describe('四能力专属视图与双栏检视器接入（#246 / #282）', () => {
+  it('挂载 DecomposeResultView 渲染双视图，且空结果时不隐藏分解双视图', () => {
     expect(PAGE).toContain("import DecomposeResultView from '../components/DecomposeResultView.vue'")
     expect(PAGE).toContain('decomposeResult')
     expect(PAGE).toContain('<DecomposeResultView')
     expect(PAGE).toContain('v-if="decomposeResult !== null"')
     expect(PAGE).not.toContain('v-if="decomposeResult !== null && emptyCopy === null"')
   })
+
+  it('接入 ResearchResultCard、rewrite 对比条、右栏折叠与 Research 进入对比历史', () => {
+    expect(PAGE).toContain("import ResearchResultCard from '../components/ResearchResultCard.vue'")
+    expect(PAGE).toContain('rewriteSummary')
+    expect(PAGE).toContain('researchToCompareData')
+    expect(PAGE).toContain('inspectorOpen')
+  })
 })
 
-describe('PR-B 回归守卫：Research 评分可用与 DataPlanePanel 无字面反引号', () => {
+describe('回归守卫：Research 评分可用与 DataPlanePanel 渲染 code 标签', () => {
   it('评分与结果计数使用 activeRunResult（覆盖 Research 模式），且 DataPlanePanel 渲染 code 标签', () => {
     expect(PAGE).toContain('activeRunResult')
     expect(PAGE).toContain('if (activeRunResult.value === null)')

@@ -103,14 +103,28 @@ function historyOf(): CompareHistoryEntry[] {
 // Element Plus 的卡片 / 按钮 / tooltip 只提供容器与交互，测试里用轻量桩：
 // 卡片必须把 header 具名插槽也渲染出来，否则「两列标题」根本不会出现在 DOM 里。
 const global = {
-  components: {
-    ElCard: { template: '<section><slot name="header" /><slot /></section>' },
+  stubs: {
     ElButton: { template: '<button><slot /></button>' },
     ElTooltip: { template: '<span><slot /></span>' },
+    InfoHint: {
+      props: ['text'],
+      template: '<span class="stub-info-hint" :data-text="text" />',
+    },
   },
 }
 
 describe('ComparePanel：两列并排，变化项有标记', () => {
+  it('不再嵌套 CollapsibleCard 双层边框，必要说明收进 InfoHint', () => {
+    const wrapper = mount(ComparePanel, {
+      props: { history: historyOf(), pinnedSeq: null },
+      global,
+    })
+
+    expect(wrapper.find('.accordion-grid').exists()).toBe(false)
+    expect(wrapper.find('.stub-info-hint').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('左「基准」右「当前」，只给有值的差异上色')
+  })
+
   it('渲染基准 / 当前两列与新增、消失、变化的条数', () => {
     const wrapper = mount(ComparePanel, {
       props: { history: historyOf(), pinnedSeq: null },
