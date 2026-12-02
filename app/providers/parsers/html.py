@@ -14,7 +14,7 @@
 整篇转会把页面标题塞成第一段正文，白白污染切片。
 """
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from markdownify import markdownify
 
 from app.core.exceptions import AppError, ErrorCode
@@ -35,12 +35,12 @@ _BOILERPLATE_TAGS = (
 )
 
 
-def _strip_boilerplate(root: BeautifulSoup) -> None:
+def _strip_boilerplate(root: Tag) -> None:
     """剔除脚本、样式与页面外壳噪声（导航、页眉、页脚、侧边栏、表单、无脚本占位及导航角色）。"""
     for tag in list(root.find_all(_BOILERPLATE_TAGS)):
         if tag.attrs is not None:
             tag.decompose()
-    for tag in list(root.find_all(attrs={"role": True})):
+    for tag in list(root.find_all(role=True)):
         if tag.attrs is None:
             continue
         role = tag.attrs.get("role")

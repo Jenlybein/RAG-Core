@@ -473,7 +473,9 @@ class MarkdownStructuredSplitter(TextSplitter):
         self, rows: list[str], line_pages: list[_LinePageRange]
     ) -> list[tuple[list[str], list[_LinePageRange]]]:
         """把表格与对应行页号同步切成若干组；每组顶部保留表头（header + 分隔行）。"""
-        pages = line_pages if len(line_pages) == len(rows) else [None] * len(rows)
+        pages: list[_LinePageRange] = (
+            line_pages if len(line_pages) == len(rows) else [None] * len(rows)
+        )
         header_rows = 2 if len(rows) >= 2 and _is_table_separator(rows[1]) else 1
         header = rows[:header_rows]
         header_pages = pages[:header_rows]
