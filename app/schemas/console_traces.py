@@ -1,18 +1,7 @@
-"""控制面「按 ``log_id`` 读回瀑布」的响应模型（#103）。
+"""控制面检索记录与瀑布图的响应模型（#103 / #283）。
 
-形状只回答三件事，多一个字段都会让界面开始猜：
-
-- **这一次是谁**：``log_id`` 与 ``trace_id``（两者一一对应，``trace_id`` 也出现在检索响应
-  的 ``metadata`` 里，所以调用方与服务端说的是同一根线）；
-- **六段各多久**：``stages``（段名 + 毫秒数，按链路顺序；**没发生的段不补 0**）；
-- **为什么没有段**：``enabled`` 是当前观测去向的开关状态，``reason`` 是
-  ``sink_disabled`` / ``no_record`` 之一，``note`` 是给人看的一句说明（观测服务读不到时才有）。
-
-``reason`` 为 ``null`` 当且仅当 ``stages`` 非空，这是服务层保证的不变式
-（``app.services.retrieval_waterfall``）；前端据此决定显示瀑布还是显示「未启用 / 无记录」。
-
-**这里不会出现任何凭据**：观测服务的 host 与两个 key 只存在于服务端的配置对象里，
-本模型没有对应的字段——「没地方可写」比「记得不要写」更可靠。
+这里不会出现任何凭据或原始查询文本（ADR-0021）：观测服务的 host 与 key 只留在服务端配置，
+列表与详情只返回结构化追踪字段与调用方人工填写的评分备注。
 """
 
 from __future__ import annotations
@@ -36,19 +25,78 @@ class RetrievalWaterfallData(BaseModel):
 
     log_id: str
     trace_id: str
-    #: 当前 ``TRACE_SINK`` 是否不等于 ``none``。它说的是**现在**的配置，不是这条记录写下时
-    #: 的配置——所以「关闭观测 + 本地有记录」会是 ``enabled=false`` 且 ``stages`` 非空。
     enabled: bool
-    #: 段从哪读来的：``jsonl`` / ``langfuse``；一段都没有时是 ``null``。
     source: str | None
-    #: 没有段的原因：``sink_disabled``（观测没开）/ ``no_record``（开了但没记上）；有段时为 ``null``。
     reason: str | None
-    #: 一句给人看的说明（观测服务读不到时才有）；机器判据用 ``reason``，不要解析这句话。
     note: str | None
-    #: 归属索引里记的总耗时。它与 ``stages`` 之和**不保证相等**：总耗时还包含链路之外的开销。
     latency_ms: int
     created_at: datetime | None
     stages: list[StageTimingData]
+
+
+class TraceSummaryData(BaseModel):
+    """命中全集的汇总统计（非仅当前页）。"""
+
+    total: int
+    abnormal_count: int
+    rated_count: int
+    avg_latency_ms: int | None
+
+
+class TraceListItemData(BaseModel):
+    """单条检索记录的结构化展示字段（租户视角）。"""
+
+    log_id: str
+    trace_id: str
+    created_at: str | None
+    endpoint: str | None
+    code: int | None
+    key_id: str | None
+    key_label: str | None
+    kb_ids: list[str]
+    kb_names: list[str]
+    kb_count: int
+    top_k: int | None
+    hit_count: int
+    latency_ms: int | None
+    degraded_reason: str | None
+    empty_reason: str | None
+    score: int | None
+    comment: str | None
+    doc_versions: dict[str, int]
+    index_generations: dict[str, int]
+    meter_r: int
+    meter_rr: int
+    meter_llm: int
+
+
+class AdminTraceListItemData(TraceListItemData):
+    """管理员视角的单条检索记录：在租户字段基础上附带租户标识与名称。"""
+
+    tenant_id: str
+    tenant_name: str | None
+
+
+class TraceListData(BaseModel):
+    """租户检索记录分页响应（保留 ``limit`` 兼容旧调用方）。"""
+
+    items: list[TraceListItemData]
+    total: int
+    page: int
+    page_size: int
+    limit: int
+    summary: TraceSummaryData
+
+
+class AdminTraceListData(BaseModel):
+    """管理员全站检索记录分页响应。"""
+
+    items: list[AdminTraceListItemData]
+    total: int
+    page: int
+    page_size: int
+    limit: int
+    summary: TraceSummaryData
 
 
 def waterfall_data(waterfall: RetrievalWaterfall) -> RetrievalWaterfallData:

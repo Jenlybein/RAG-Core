@@ -150,3 +150,21 @@ async def test_the_list_is_still_newest_first_and_capped(session: AsyncSession) 
     )
 
     assert [row.id for row in rows] == ["retrieval-2", "retrieval-1"]
+
+
+@pytest.mark.asyncio
+async def test_historical_rows_with_null_endpoint_are_not_dropped(
+    session: AsyncSession,
+) -> None:
+    """历史检索行的 ``endpoint`` 为 ``NULL``，排除 ``index`` 时绝不能顺手把 NULL 吞掉。"""
+
+    await _row(session, "legacy-null", endpoint=None, created_at="2026-01-01 00:00:01")
+    await _row(session, "meter-index", endpoint=INDEX_ENDPOINT, created_at="2026-01-01 00:00:02")
+    await _row(session, "modern-retrieve", endpoint="retrieve", created_at="2026-01-01 00:00:03")
+    await session.commit()
+
+    rows = await retrieval_trace_repository.list_recent_for_tenant(
+        session, tenant_id=TENANT, limit=10
+    )
+
+    assert [row.id for row in rows] == ["modern-retrieve", "legacy-null"]

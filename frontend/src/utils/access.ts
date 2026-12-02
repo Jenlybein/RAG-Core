@@ -41,7 +41,7 @@ export const USER_NAV: readonly NavItem[] = [
 ]
 
 /**
- * 管理员八条入口（保持既有路由与顺序，匹配 `access.test.ts`）。
+ * 管理员九条入口（保持既有路由与顺序，匹配 `access.test.ts`）。
  */
 export const ADMIN_NAV: readonly NavItem[] = [
   { to: '/admin/accounts', label: '账号管理', group: '运营管理', icon: 'accounts' },
@@ -50,6 +50,7 @@ export const ADMIN_NAV: readonly NavItem[] = [
   { to: '/admin/models', label: '模型配置', group: '模型与检索', icon: 'models' },
   { to: '/admin/retrieval', label: '检索参数', group: '模型与检索', icon: 'retrieval' },
   { to: '/admin/observability', label: '观测', group: '观测与评测', icon: 'observability' },
+  { to: '/admin/traces', label: '检索记录', group: '观测与评测', icon: 'traces' },
   { to: '/admin/usage', label: '用量', group: '观测与评测', icon: 'usage' },
   { to: '/admin/evaluation', label: '语义评测', group: '观测与评测', icon: 'evaluation' },
 ]

@@ -40,6 +40,8 @@ READ_PATHS: tuple[str, ...] = (
     "/console/retrieval-traces",
     "/console/retrieval-traces/recent",
     "/console/retrieval-traces/{log_id}/waterfall",
+    "/console/admin/retrieval-traces/recent",
+    "/console/admin/retrieval-traces/{log_id}/waterfall",
 )
 
 #: 写入路径由 ``test_console_async_writes.py`` 守着：它们也必须只在异步栈上（票 #130）。

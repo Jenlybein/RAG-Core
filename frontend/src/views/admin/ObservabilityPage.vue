@@ -11,6 +11,7 @@ import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
 import AdminHourlyChart from '../../components/AdminHourlyChart.vue'
+import InfoHint from '../../components/InfoHint.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import {
   OBS_WINDOWS,
@@ -144,8 +145,20 @@ function openTenant(tenantId: string): void {
 
 <template>
   <section class="space-y-6">
-    <PageHeader title="观测总览" subtitle="按时间窗查看检索质量、每小时请求趋势、六段耗时与租户排行。">
+    <PageHeader title="观测总览">
+      <template #badge>
+        <InfoHint
+          text="本地事实层来自检索账本与评分表（零外部依赖）；六段耗时层在接入 Langfuse 且凭据齐全时可用。"
+          label="观测总览口径说明"
+        />
+      </template>
       <template #actions>
+        <RouterLink
+          to="/admin/traces"
+          class="inline-flex items-center rounded-small border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:border-accent hover:text-accent"
+        >
+          检索记录 →
+        </RouterLink>
         <el-radio-group v-model="scope" size="small">
           <el-radio-button v-for="item in USAGE_SCOPES" :key="item.value" :value="item.value">
             {{ item.label }}
@@ -390,7 +403,7 @@ function openTenant(tenantId: string): void {
                     <th class="th-label border-b border-line px-2 py-2 text-right">检索</th>
                     <th class="th-label border-b border-line px-2 py-2 text-right">降级率</th>
                     <th class="th-label border-b border-line px-2 py-2 text-right">平均耗时</th>
-                    <th class="th-label w-16 border-b border-line px-2 py-2 text-right" />
+                    <th class="th-label w-32 border-b border-line px-2 py-2 text-right" />
                   </tr>
                 </thead>
                 <tbody>
@@ -426,8 +439,17 @@ function openTenant(tenantId: string): void {
                     <td class="px-2 py-2.5 text-right tabular-nums text-muted">
                       {{ ms(row.avg_latency_ms) }}
                     </td>
-                    <td class="whitespace-nowrap px-2 py-2.5 text-right text-xs text-accent">
-                      详情 →
+                    <td class="whitespace-nowrap px-2 py-2.5 text-right text-xs">
+                      <div class="inline-flex items-center justify-end gap-2.5">
+                        <RouterLink
+                          :to="{ path: '/admin/traces', query: { tenant_id: row.tenant_id } }"
+                          class="text-accent hover:underline"
+                          @click.stop
+                        >
+                          检索记录
+                        </RouterLink>
+                        <span class="text-muted">用量 →</span>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
