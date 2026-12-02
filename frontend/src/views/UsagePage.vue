@@ -35,7 +35,7 @@ function openKey(keyId: string): void {
 
 <template>
   <section class="space-y-5">
-    <PageHeader title="用量" subtitle="当前租户的调用次数、成功率、四本账趋势与各把 API Key 消耗分布">
+    <PageHeader title="用量">
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
@@ -62,9 +62,8 @@ function openKey(keyId: string): void {
       <QuotaPanel />
 
       <section class="card overflow-hidden">
-        <div class="flex flex-wrap items-baseline justify-between gap-2 border-b border-line px-5 py-3.5">
-          <h2 class="section-title">按 Key 分布</h2>
-          <span class="text-xs text-muted">点击任意行下钻查看单把 Key 的趋势</span>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-5 py-3.5">
+          <h2 class="section-title">API Key 消耗分布</h2>
         </div>
         <div class="px-2 pb-2 pt-1">
           <el-table

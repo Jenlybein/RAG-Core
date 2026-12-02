@@ -45,11 +45,14 @@ const FALLBACK: ChartPalette = {
   font: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Microsoft YaHei", sans-serif',
 }
 
-/** 令牌是 RGB 三元组，读出来裹成 `rgb()`；空值或已是完整色值时原样返回。 */
+/**
+ * 令牌是空格分隔 RGB 三元组（CSS Color 4），读出来必须裹成逗号分隔 `rgb(r, g, b)`：
+ * ECharts 6 的 zrender `liftColor()` 会先去掉空白再按 `,` 切分，空格语法在悬停高亮时会返回 `undefined` 导致柱子消失。
+ */
 function readVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
   const value = styles.getPropertyValue(name).trim()
   if (value === '') return fallback
-  return /^[\d.\s]+$/.test(value) ? `rgb(${value})` : value
+  return /^[\d.\s]+$/.test(value) ? `rgb(${value.split(/\s+/).join(', ')})` : value
 }
 
 /** 读字体栈：`--font-sans` 优先，其次回落到 `body` 实际字体，最后回落到静态栈。 */

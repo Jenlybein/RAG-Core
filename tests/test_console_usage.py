@@ -51,6 +51,9 @@ class _Result:
     def all(self) -> list[Any]:
         return self._rows
 
+    def first(self) -> Any:
+        return self._rows[0] if self._rows else None
+
     def one(self) -> Any:
         return self._one
 
@@ -572,3 +575,259 @@ async def test_a_window_of_purely_legacy_rows_reports_no_failures() -> None:
     assert data["totals"]["failed"] == 0
     assert data["totals"]["success_rate"] is None
     assert data["totals"]["unknown_code"] == 4
+
+
+# ───────────────────────────────────────────── 时区 UTC Z 与注入时钟
+
+
+def test_long_windows_honor_the_injected_clock() -> None:
+    """7d / 30d 必须使用注入的 ``now`` 而不是系统时钟，才能被单测稳定复现。"""
+
+    anchor = datetime(2026, 5, 10, 8, 30, 0)
+
+    seven = console_usage.parse_window("7d", now=anchor)
+    thirty = console_usage.parse_window("30d", now=anchor)
+
+    assert seven.since == datetime(2026, 5, 4, 0, 0, 0)
+    assert seven.until == datetime(2026, 5, 11, 0, 0, 0)
+    assert thirty.since == datetime(2026, 4, 11, 0, 0, 0)
+    assert thirty.until == datetime(2026, 5, 11, 0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_series_emits_utc_z_timestamps_and_bucket_start_for_short_and_daily_windows() -> None:
+    """前端按浏览器本地时区渲染横轴：``since``/``until`` 与每个桶的 ``bucket_start`` 都必须带 ``Z``。"""
+
+    empty_totals = _Row(
+        requests=0,
+        ok=0,
+        unknown=0,
+        p50=None,
+        p95=None,
+        meter_r=0,
+        meter_rr=0,
+        meter_llm=0,
+        meter_chunk=0,
+    )
+    anchor = datetime(2026, 12, 2, 8, 25, 0)
+    short_session = _StubSession(
+        _Result(rows=[]),
+        _Result(one=empty_totals),
+        _Result(scalar=0),
+        _Result(rows=[]),
+    )
+    short_data = await console_usage.series(
+        short_session, window=console_usage.parse_window("1d", now=anchor)
+    )
+
+    assert short_data["since"] == "2026-12-01T09:00:00Z"
+    assert short_data["until"] == "2026-12-02T09:00:00Z"
+    assert short_data["buckets"][0]["bucket_start"] == "2026-12-01T09:00:00Z"
+    assert short_data["buckets"][-1]["bucket_start"] == "2026-12-02T08:00:00Z"
+    assert all(b["bucket_start"].endswith("Z") for b in short_data["buckets"])
+
+    daily_totals = _Row(
+        requests=1,
+        ok=1,
+        unknown=0,
+        meter_r=1,
+        meter_rr=0,
+        meter_llm=0,
+        meter_chunk=0,
+        **{f"lat_b{index}": (1 if index == 0 else 0) for index in range(7)},
+    )
+    daily_session = _StubSession(
+        _Result(rows=[]),
+        _Result(one=daily_totals),
+        _Result(scalar=0),
+        _Result(rows=[]),
+    )
+    daily_data = await console_usage.series(
+        daily_session, window=console_usage.parse_window("7d", now=anchor)
+    )
+
+    assert daily_data["since"] == "2026-11-26T00:00:00Z"
+    assert daily_data["until"] == "2026-12-03T00:00:00Z"
+    assert daily_data["buckets"][0]["bucket_start"] == "2026-11-26T00:00:00Z"
+    assert daily_data["buckets"][-1]["bucket_start"] == "2026-12-02T00:00:00Z"
+    assert all(b["bucket_start"].endswith("Z") for b in daily_data["buckets"])
+
+
+# ───────────────────────────────────────────── 索引行排除（_denies_index）
+
+
+def _sql_literal(statement: Any) -> str:
+    return str(
+        statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    )
+
+
+@pytest.mark.asyncio
+async def test_keys_of_tenant_excludes_index_rows_in_both_short_and_daily_windows() -> None:
+    """按 Key 分布不能混入 ``endpoint='index'`` 行，否则会出现 ``key_id=''`` 的已删除幽灵行。"""
+
+    for window_name in ("1d", "7d"):
+        session = _StubSession(_Result(rows=[]), _Result(rows=[]))
+        await console_usage.keys_of_tenant(
+            session, tenant_id="tenant-a", window=console_usage.parse_window(window_name)
+        )
+        sql = _sql_literal(session.statements[0])
+        assert "endpoint IS NULL" in sql
+        assert "endpoint != 'index'" in sql
+
+
+@pytest.mark.asyncio
+async def test_tenants_ranking_excludes_index_rows_in_both_short_and_daily_windows() -> None:
+    """管理员租户排名必须排除索引行，与全站汇总口径保持一致。"""
+
+    for window_name in ("1d", "30d"):
+        session = _StubSession(_Result(rows=[]))
+        await console_usage.tenants(session, window=console_usage.parse_window(window_name))
+        sql = _sql_literal(session.statements[0])
+        assert "endpoint IS NULL" in sql
+        assert "endpoint != 'index'" in sql
+
+
+@pytest.mark.asyncio
+async def test_has_events_probe_and_previous_window_rate_exclude_index_rows() -> None:
+    """``_has_events``（汇总缺失探针）与 ``_previous_window_rate``（上一窗口成功率）均排除索引行。"""
+
+    empty_daily_totals = _Row(
+        requests=0,
+        ok=0,
+        unknown=0,
+        meter_r=0,
+        meter_rr=0,
+        meter_llm=0,
+        meter_chunk=0,
+        **{f"lat_b{index}": 0 for index in range(7)},
+    )
+    # 1: _daily_buckets, 2: _totals_from_daily, 3: _has_events, 4: _chunk_tokens, 5: _chunk_buckets
+    series_session = _StubSession(
+        _Result(rows=[]),
+        _Result(one=empty_daily_totals),
+        _Result(rows=[]),
+        _Result(scalar=0),
+        _Result(rows=[]),
+    )
+    await console_usage.series(series_session, window=console_usage.parse_window("7d"))
+    has_events_sql = _sql_literal(series_session.statements[2])
+    assert "endpoint IS NULL" in has_events_sql
+    assert "endpoint != 'index'" in has_events_sql
+
+    prev_session = _StubSession(_Result(one=_Row(requests=0, ok=0, unknown=0)))
+    rate = await console_usage._previous_window_rate(
+        prev_session, window=console_usage.parse_window("1d")
+    )
+    assert rate is None
+    prev_sql = _sql_literal(prev_session.statements[0])
+    assert "endpoint IS NULL" in prev_sql
+    assert "endpoint != 'index'" in prev_sql
+
+
+# ───────────────────────────────────────────── 单 Key 路由元信息
+
+
+def test_tenant_usage_route_returns_key_metadata_when_key_id_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """单 Key 用量接口必须返回该 Key 的名称与脱敏尾号，避免前端标题只能显示截断 UUID。"""
+
+    from fastapi.testclient import TestClient
+
+    from app.api import console_deps
+    from app.api.routes import console_usage as console_usage_route
+    from app.core.console_auth import ConsoleIdentity
+    from app.db.async_session import get_async_db
+    from app.main import app
+
+    fake_key = type(
+        "FakeKey",
+        (),
+        {"id": "key-prod", "tenant_id": "tenant-a", "label": "生产应用", "key_tail": "4f3a2"},
+    )()
+    other_key = type(
+        "FakeKey",
+        (),
+        {"id": "key-other", "tenant_id": "tenant-b", "label": "别人家", "key_tail": "99999"},
+    )()
+
+    async def _fake_get_by_id(_db: Any, key_id: str) -> Any:
+        if key_id == "key-prod":
+            return fake_key
+        if key_id == "key-other":
+            return other_key
+        return None
+
+    async def _fake_series(_db: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "window": "1d",
+            "bucket": "1h",
+            "since": "2026-12-01T09:00:00Z",
+            "until": "2026-12-02T09:00:00Z",
+            "partial_last_bucket": True,
+            "source": "events",
+            "p95_source": "exact",
+            "totals": {
+                "requests": 0,
+                "ok": 0,
+                "failed": 0,
+                "unknown_code": 0,
+                "success_rate": None,
+                "p50_ms": None,
+                "p95_ms": None,
+                "meter_r": 0,
+                "meter_rr": 0,
+                "meter_llm": 0,
+                "meter_chunk": 0,
+            },
+            "buckets": [],
+        }
+
+    async def _fake_keys_of_tenant(_db: Any, **_kwargs: Any) -> list[dict[str, Any]]:
+        return [{"key_id": "key-prod", "label": "生产应用", "masked": "rc_live_…4f3a2"}]
+
+    monkeypatch.setattr(console_usage_route.api_key_repository, "get_by_id", _fake_get_by_id)
+    monkeypatch.setattr(console_usage, "series", _fake_series)
+    monkeypatch.setattr(console_usage, "keys_of_tenant", _fake_keys_of_tenant)
+
+    identity = ConsoleIdentity(
+        account_id="acc-1",
+        tenant_id="tenant-a",
+        username="alice",
+        role="user",
+    )
+
+    async def _override_identity() -> ConsoleIdentity:
+        return identity
+
+    async def _override_db() -> Any:
+        yield None
+
+    app.dependency_overrides[console_deps.require_console_tenant] = _override_identity
+    app.dependency_overrides[get_async_db] = _override_db
+    try:
+        client = TestClient(app)
+        resp_key = client.get("/console/usage", params={"window": "1d", "key_id": "key-prod"})
+        assert resp_key.status_code == 200
+        body = resp_key.json()["data"]
+        assert body["keys"] == []
+        assert body["key"] == {
+            "key_id": "key-prod",
+            "label": "生产应用",
+            "masked": "rc_live_…4f3a2",
+            "deleted": False,
+        }
+
+        resp_all = client.get("/console/usage", params={"window": "1d"})
+        assert resp_all.status_code == 200
+        body_all = resp_all.json()["data"]
+        assert body_all["key"] is None
+        assert len(body_all["keys"]) == 1
+
+        resp_other = client.get("/console/usage", params={"window": "1d", "key_id": "key-other"})
+        assert resp_other.status_code == 200
+        assert resp_other.json()["code"] == 20011
+    finally:
+        app.dependency_overrides.pop(console_deps.require_console_tenant, None)
+        app.dependency_overrides.pop(get_async_db, None)

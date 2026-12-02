@@ -14,7 +14,7 @@ export type UsageWindow = '1h' | '1d' | '7d' | '30d'
 
 export const USAGE_WINDOWS: readonly { value: UsageWindow; label: string }[] = [
   { value: '1h', label: '1 小时' },
-  { value: '1d', label: '1 天' },
+  { value: '1d', label: '24 小时' },
   { value: '7d', label: '7 天' },
   { value: '30d', label: '30 天' },
 ]
@@ -32,8 +32,10 @@ export type UsageSource = 'events' | 'daily'
 export type P95Source = 'exact' | 'histogram' | 'histogram_missing'
 
 export interface UsageBucket {
-  /** 桶标签：`10m` 窗是 `14:30`，`1h` 窗是 `14:00`，日历天是 `11-23`。 */
+  /** 桶标签（UTC 回落用）：`10m` 窗是 `14:30`，`1h` 窗是 `14:00`，日历天是 `11-23`。 */
   bucket: string
+  /** 桶起始时刻的 UTC ISO-8601 字符串（带 `Z` 后缀），前端按浏览器本地时区渲染。 */
+  bucketStart?: string
   requests: number
   ok: number
   failed: number
@@ -118,7 +120,16 @@ export interface UsageSeries {
   buckets: UsageBucket[]
 }
 
+export interface UsageKeyMeta {
+  keyId: string
+  label: string | null
+  masked: string | null
+  deleted: boolean
+}
+
 export interface TenantUsageView extends UsageSeries {
+  /** 单 Key 查询时后端返回的 Key 元信息（名称与脱敏尾号）；租户总览时为 `null`。 */
+  key?: UsageKeyMeta | null
   keys: UsageKeyRow[]
 }
 

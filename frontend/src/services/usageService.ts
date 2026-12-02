@@ -7,6 +7,7 @@ import type {
   TenantUsageView,
   UsageAlert,
   UsageBucket,
+  UsageKeyMeta,
   UsageKeyRow,
   UsageSeries,
   UsageSource,
@@ -30,6 +31,7 @@ import type {
 
 interface RawBucket {
   bucket: string
+  bucket_start?: string
   requests: number
   ok: number
   failed: number
@@ -67,6 +69,13 @@ interface RawSeries {
   buckets: RawBucket[]
 }
 
+interface RawKeyMeta {
+  key_id: string
+  label: string | null
+  masked: string | null
+  deleted: boolean
+}
+
 interface RawKeyRow {
   key_id: string
   label: string | null
@@ -96,6 +105,7 @@ interface RawAlert {
 function toBucket(raw: RawBucket): UsageBucket {
   return {
     bucket: raw.bucket,
+    bucketStart: raw.bucket_start,
     requests: raw.requests,
     ok: raw.ok,
     failed: raw.failed,
@@ -104,6 +114,16 @@ function toBucket(raw: RawBucket): UsageBucket {
     meterLlm: raw.meter_llm,
     meterChunk: raw.meter_chunk ?? 0,
     p95Ms: raw.p95_ms,
+  }
+}
+
+export function toKeyMeta(raw: RawKeyMeta | null | undefined): UsageKeyMeta | null {
+  if (!raw) return null
+  return {
+    keyId: raw.key_id,
+    label: raw.label,
+    masked: raw.masked,
+    deleted: raw.deleted,
   }
 }
 
@@ -184,10 +204,16 @@ export async function fetchTenantUsage(
   window: UsageWindow,
   keyId?: string,
 ): Promise<TenantUsageView> {
-  const raw = await consoleHttp.get<RawSeries & { keys: RawKeyRow[] }>('/console/usage', {
+  const raw = await consoleHttp.get<
+    RawSeries & { key?: RawKeyMeta | null; keys: RawKeyRow[] }
+  >('/console/usage', {
     params: keyId === undefined || keyId === '' ? { window } : { window, key_id: keyId },
   })
-  return { ...toSeries(raw), keys: (raw.keys ?? []).map(toKeyRow) }
+  return {
+    ...toSeries(raw),
+    key: toKeyMeta(raw.key),
+    keys: (raw.keys ?? []).map(toKeyRow),
+  }
 }
 
 export async function fetchSiteUsage(window: UsageWindow): Promise<SiteUsageView> {

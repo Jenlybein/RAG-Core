@@ -9,6 +9,7 @@ import { useQuery } from '@tanstack/vue-query'
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 
+import InfoHint from '../../components/InfoHint.vue'
 import PageHeader from '../../components/PageHeader.vue'
 import UsageChart from '../../components/UsageChart.vue'
 import {
@@ -25,6 +26,7 @@ import {
   formatMs,
   formatRatio,
   formatTokens,
+  hasUsageActivity,
   p95Label,
   sourceLabel,
 } from '../../utils/usageFormat'
@@ -51,6 +53,11 @@ const totals = computed(() => site.value?.totals ?? null)
 const isRefreshing = computed(
   () => siteQuery.isFetching.value || rankingQuery.isFetching.value,
 )
+const hasSiteActivity = computed(() => hasUsageActivity(site.value))
+const siteTrendHint = computed(() => {
+  const tail = site.value?.partialLastBucket ? '当前最后一桶仍在统计中。' : ''
+  return `左轴为全站检索、重排、大模型调用次数（堆叠）；右轴为切块消耗（token，无消耗时自动隐藏）。${tail}`
+})
 
 const ledgerItems = computed(() => {
   const t = totals.value
@@ -106,7 +113,7 @@ async function refreshAll(): Promise<void> {
 
 <template>
   <section class="space-y-6">
-    <PageHeader title="站点用量" subtitle="全站调用量、四本账汇总与租户排名。">
+    <PageHeader title="站点用量">
       <template #actions>
         <el-radio-group v-model="window" size="small">
           <el-radio-button v-for="item in USAGE_WINDOWS" :key="item.value" :value="item.value">
@@ -147,7 +154,13 @@ async function refreshAll(): Promise<void> {
           </div>
 
           <div class="card card-body">
-            <p class="metric-label">成功率</p>
+            <div class="flex items-center gap-1.5">
+              <p class="metric-label">成功率</p>
+              <InfoHint
+                label="成功率统计口径"
+                text="仅以结局已知的请求作为分母；历史无业务码记录不计入成功或失败。"
+              />
+            </div>
             <p
               class="metric-value mt-1 text-[26px]"
               :class="successRateClass(totals?.successRate)"
@@ -189,13 +202,12 @@ async function refreshAll(): Promise<void> {
       <!-- 全站趋势 + 四本账色点汇总条 -->
       <section class="card card-body space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-baseline gap-2.5">
-            <h2 class="section-title">全站趋势</h2>
-            <span class="text-xs text-muted">
-              {{ sourceLabel(site?.source ?? 'events') }}<template v-if="site?.partialLastBucket">
-                · 最后一桶未走完</template
-              >
-            </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="flex items-center gap-1.5">
+              <h2 class="section-title">全站趋势</h2>
+              <InfoHint label="全站趋势图表说明" :text="siteTrendHint" />
+            </div>
+            <span class="text-xs text-muted">{{ sourceLabel(site?.source ?? 'events') }}</span>
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
@@ -220,19 +232,24 @@ async function refreshAll(): Promise<void> {
           class="h-[240px] animate-pulse rounded-control bg-surface-sunken"
         />
         <div
-          v-else-if="(site?.buckets.length ?? 0) === 0"
-          class="py-12 text-center text-sm text-muted"
+          v-else-if="!hasSiteActivity"
+          class="flex h-[240px] items-center justify-center rounded-control border border-dashed border-line text-sm text-faint"
         >
           这个窗口内全站没有调用记录。
         </div>
-        <UsageChart v-else :buckets="site?.buckets ?? []" kind="stacked" :height="240" />
+        <UsageChart
+          v-else
+          :buckets="site?.buckets ?? []"
+          :bucket-width="site?.bucket"
+          kind="stacked"
+          :height="240"
+        />
       </section>
 
       <!-- 租户排名表 -->
       <section class="card overflow-hidden">
-        <div class="card-body flex flex-wrap items-baseline justify-between gap-2 pb-3">
+        <div class="card-body flex flex-wrap items-center justify-between gap-2 pb-3">
           <h2 class="section-title">租户排名</h2>
-          <span class="text-xs text-muted">点击任意一行下钻查看租户明细</span>
         </div>
 
         <div v-if="rankingQuery.isPending.value" class="space-y-2.5 px-5 pb-5">
