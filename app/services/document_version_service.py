@@ -87,6 +87,7 @@ from app.repositories import (
     knowledge_base_repository,
 )
 from app.services.chunk_store import ChunkStore
+from app.services.console_events import EVENT_DOCUMENT_QUEUED, schedule_console_event
 from app.services.document_ingestion import parse_uploaded_bytes
 from app.services.document_service import admit_upload
 from app.services.document_state import ensure_versionable
@@ -585,4 +586,12 @@ def _queue_index_task(
             reparse=False,
             doc_version=doc_version,
         ),
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_QUEUED,
+        kb_id=kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
     )

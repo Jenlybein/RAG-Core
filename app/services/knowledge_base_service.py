@@ -33,6 +33,7 @@ from app.models.knowledge_base import (
 from app.models.plan import PlanSpec
 from app.repositories import knowledge_base_repository
 from app.services import static_quota
+from app.services.console_events import EVENT_KB_CREATED, schedule_console_event
 from app.utils.id_generator import new_kb_id
 
 
@@ -87,6 +88,12 @@ async def create_kb(
         },
     )
     await knowledge_base_repository.create(db, kb)
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_CREATED,
+        kb_id=kb.id,
+    )
     values = settings_of(kb)
     return {
         "kb_id": kb.id,

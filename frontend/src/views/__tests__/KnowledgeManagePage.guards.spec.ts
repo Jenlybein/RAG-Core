@@ -126,13 +126,18 @@ describe('详情弹窗：自己的请求、自己的节奏', () => {
     expect(PAGE).not.toContain('treeQuery')
   })
 
-  it('弹窗里有「更新于几点」+ 手动刷新', () => {
-    // 一段会停的刷新必须在界面上自证它停在哪一刻；这一条比把间隔调多小重要得多。
+  it('弹窗里有极简 LiveStatus（含 InfoHint 同步时间说明与手动刷新），不再残留旧 60 秒静默检查文案', () => {
     expect(dialog).toContain('<LiveStatus')
     expect(dialog).toContain(':updated-at="detailUpdatedAt"')
     expect(dialog).toContain(':mode="detailMode"')
-    expect(LIVE_STATUS).toContain('更新于')
+    expect(dialog).toContain(':sse-state="sseState"')
+    expect(LIVE_STATUS).toContain('<InfoHint')
+    expect(LIVE_STATUS).toContain('上次同步')
     expect(LIVE_STATUS).toContain("emit('refresh')")
+    expect(LIVE_STATUS).not.toContain('60 秒')
+    expect(LIVE_STATUS).not.toContain('不会自己跳到最新')
+    expect(REFRESH_POLICY).not.toContain('不会自己跳到最新')
+    expect(PAGE).not.toContain('每 60 秒慢查')
   })
 
   it('文档表只有文档自己的一根轴：状态徽章 + 分块数，没有「本次构建」列', () => {
@@ -195,10 +200,13 @@ describe('列表页：摘要单独一条请求', () => {
     expect(PAGE).not.toContain('有构建在跑')
   })
 
-  it('列表页也有「更新于几点」+ 两档刷新', () => {
+  it('列表页接入 SSE 实时推送（useConsoleEvents）并向 LiveStatus 与查询传递 sseState', () => {
+    expect(PAGE).toContain('useConsoleEvents(')
     expect(PAGE).toContain(':updated-at="listUpdatedAt"')
     expect(PAGE).toContain(':mode="listMode"')
+    expect(PAGE).toContain(':sse-state="sseState"')
     expect(QUERIES).toContain('listRefreshMode')
+    expect(QUERIES).toContain('refetchIntervalInBackground: false')
   })
 
   it('刷新判据里有两个时间信号：文档状态与最近写入（都不是构建行）', () => {

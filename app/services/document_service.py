@@ -33,6 +33,7 @@ from app.models.knowledge_base import FORMAT_MARKDOWN, KnowledgeBase, formats_of
 from app.models.plan import PlanSpec
 from app.repositories import document_repository
 from app.services import static_quota
+from app.services.console_events import EVENT_DOCUMENT_QUEUED, schedule_console_event
 from app.services.document_storage import source_type_of, store_document_file
 from app.services.index_dispatch import enqueue_document, enqueue_document_after_commit
 
@@ -151,6 +152,14 @@ async def upload(
             # 随任务带上它，于是「这次索引算哪一稿」写进了载荷，Worker 不必回读指针。
             doc_version=doc.current_version,
         ),
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_QUEUED,
+        kb_id=kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
     )
 
     logger.info(

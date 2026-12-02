@@ -111,10 +111,12 @@ export function rebuildKbConsole(kbId: string): Promise<RebuildKbReceipt> {
  */
 export const KB_LIST_QUERY_KEY = ['knowledge-bases', 'list'] as const
 export const KB_DOCUMENTS_QUERY_KEY = ['knowledge-bases', 'documents'] as const
+export const DOC_VERSIONS_QUERY_KEY = ['knowledge-bases', 'doc-versions'] as const
 /** 所有知识库读模型共同的前缀（失效用）。 */
 export const KB_QUERY_PREFIX = ['knowledge-bases'] as const
 
 export const KB_LIST_PATH = '/console/knowledge-bases'
+export const CONSOLE_EVENTS_PATH = '/console/events'
 
 /** 库列表（卡片网格）：只有摘要，不读文档行。 */
 export function fetchKbList(): Promise<KbListPayload> {

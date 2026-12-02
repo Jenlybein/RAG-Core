@@ -19,7 +19,6 @@ import {
   documentsRefreshMode,
   documentsRefreshReason,
   hasPendingDocuments,
-  IDLE_HEARTBEAT_MS,
   intervalOf,
   kbIsLive,
   kbRefreshReason,
@@ -28,7 +27,7 @@ import {
   listRefreshMode,
   listRefreshReason,
   recentlyWritten,
-  refreshModeLabel,
+  syncStatusOf,
   type RefreshMode,
 } from '../refreshPolicy'
 import type {
@@ -271,18 +270,20 @@ describe('documentsRefreshReason / documentsRefreshMode', () => {
   })
 })
 
-describe('intervalOf', () => {
-  it('**永远返回一个数字**：这个界面不再有「彻底停止」这一档', () => {
-    // 反例就是老实现：`false` 让 TanStack Query 停掉轮询，而界面上没有任何东西
-    // 说明它停了——「停了」与「卡住了」因此长得一模一样。
-    expect(intervalOf('live')).toBe(LIVE_INTERVAL_MS)
-    expect(intervalOf('idle')).toBe(IDLE_HEARTBEAT_MS)
-    expect(typeof intervalOf('idle')).toBe('number')
+describe('intervalOf（SSE 零轮询 + 降级仅在途轮询 + 空闲零轮询）', () => {
+  it('SSE 已连接时无论 live 还是 idle 均返回 false（零周期轮询）', () => {
+    expect(intervalOf('live', 'connected')).toBe(false)
+    expect(intervalOf('idle', 'connected')).toBe(false)
   })
 
-  it('空闲慢查慢于快刷，且量级差在「十秒」以上', () => {
-    expect(IDLE_HEARTBEAT_MS).toBeGreaterThan(LIVE_INTERVAL_MS)
-    expect(IDLE_HEARTBEAT_MS).toBeGreaterThanOrEqual(10 * LIVE_INTERVAL_MS)
+  it('SSE 断开或重连中：仅在有在途文档 / 活动窗内（live）按 3 秒降级轮询，空闲期零轮询', () => {
+    expect(intervalOf('live', 'reconnecting')).toBe(LIVE_INTERVAL_MS)
+    expect(intervalOf('live', 'disconnected')).toBe(LIVE_INTERVAL_MS)
+    expect(intervalOf('idle', 'reconnecting')).toBe(false)
+    expect(intervalOf('idle', 'disconnected')).toBe(false)
+    // 缺省参数按 disconnected 处理
+    expect(intervalOf('live')).toBe(LIVE_INTERVAL_MS)
+    expect(intervalOf('idle')).toBe(false)
   })
 
   it('活动窗至少容得下十来轮快刷（否则「刚写过」那条规则等于没写）', () => {
@@ -290,13 +291,27 @@ describe('intervalOf', () => {
   })
 })
 
-describe('refreshModeLabel', () => {
-  it('两档各自说清「多久一次」，空闲那档要说清它不是实时', () => {
+describe('syncStatusOf', () => {
+  it('四种状态胶囊文案简洁准确，不再包含 60 秒静默检查文案', () => {
     const live: RefreshMode = 'live'
     const idle: RefreshMode = 'idle'
-    expect(refreshModeLabel(live)).toContain('3 秒')
-    expect(refreshModeLabel(idle)).toContain('60 秒')
-    // 光写「每 60 秒」不够：读的人要知道这屏不会自己跳到最新。
-    expect(refreshModeLabel(idle)).toContain('不会自己跳到最新')
+
+    const connected = syncStatusOf(idle, 'connected')
+    expect(connected.variant).toBe('connected')
+    expect(connected.label).toBe('实时同步')
+    expect(connected.hint).not.toContain('60 秒')
+
+    const polling = syncStatusOf(live, 'reconnecting')
+    expect(polling.variant).toBe('polling')
+    expect(polling.label).toBe('同步中')
+
+    const reconnecting = syncStatusOf(idle, 'reconnecting')
+    expect(reconnecting.variant).toBe('reconnecting')
+    expect(reconnecting.label).toBe('重连中')
+
+    const disconnectedIdle = syncStatusOf(idle, 'disconnected')
+    expect(disconnectedIdle.variant).toBe('idle')
+    expect(disconnectedIdle.hint).not.toContain('60 秒')
+    expect(disconnectedIdle.hint).not.toContain('不会自己跳到最新')
   })
 })

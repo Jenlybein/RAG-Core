@@ -41,6 +41,10 @@ import {
 } from '../composables/useUploadDocuments'
 import LiveStatus from '../components/LiveStatus.vue'
 import {
+  useConsoleEvents,
+  type ConsoleEventPayload,
+} from '../composables/useConsoleEvents'
+import {
   PAGE_SIZE_OPTIONS,
   useKbDocumentsFilter,
   useKbDocumentsQuery,
@@ -105,16 +109,25 @@ const queryClient = useQueryClient()
  * 不必按库分开（而且分开也不会改变任何一次请求）。
  */
 const lastWriteAt = ref<number | null>(null)
+const versionsRefreshSeq = ref(0)
+
+// 租户级 SSE 实时推送：仅在本页且标签页可见时建连，收到事件按 kb_id 精准失效缓存。
+const { connectionState: sseState } = useConsoleEvents({
+  onEvent: (event: ConsoleEventPayload) => {
+    if (event.document_id && event.document_id === versionsDocId.value) {
+      versionsRefreshSeq.value += 1
+    }
+  },
+})
 
 /**
- * 列表与详情是**两条查询、两种节奏**（第 17 步 #227）：
+ * 列表与详情是**两条查询、两种节奏**（第 17 步 #227，#285 升级为 SSE 优先 + 零空闲轮询）：
  *
- * - 列表只读库摘要（篇数 / 切片数 / 待更新数 + 四态计数），空闲时 60 秒慢查一次；
- * - 详情只在弹窗打开时启用，**打开即取**——它以前没有自己的请求，只能读列表上一次轮询的
- *   快照，于是「进详情总要按 F5 才看到真状态」。
+ * - SSE 已连接时零周期轮询，状态变更由服务端实时推送；
+ * - SSE 断线时仅对在途文档 / 近期写入降级 3 秒按需轮询，空闲期零请求。
  */
 const { query: listQuery, items: kbs, mode: listMode, updatedAt: listUpdatedAt } =
-  useKbListQuery(lastWriteAt)
+  useKbListQuery(lastWriteAt, sseState)
 /**
  * 为什么此刻在快刷。横幅按它写话——**不能写死一句台词**：`recent`（刚写完，再跟几轮）
  * 与 `running`（真有文档在跑）是两种事实，念同一句话就会出现「卡片都写着成功，顶上还说
@@ -179,7 +192,7 @@ const {
   payload: detailPayload,
   mode: detailMode,
   updatedAt: detailUpdatedAt,
-} = useKbDocumentsQuery(detailKbId, detailFilter, lastWriteAt)
+} = useKbDocumentsQuery(detailKbId, detailFilter, lastWriteAt, sseState)
 
 /**
  * 四个筛选参数单独拆出来给模板用：`useKbDocumentsFilter()` 返回的是装在普通对象里的 ref，
@@ -593,6 +606,7 @@ function goRetrieve(kbId: string): void {
           <LiveStatus
             :updated-at="listUpdatedAt"
             :mode="listMode"
+            :sse-state="sseState"
             :refreshing="listQuery.isFetching.value"
             @refresh="refresh()"
           />
@@ -605,17 +619,15 @@ function goRetrieve(kbId: string): void {
       </template>
 
       <!--
-        快刷提示：**只在真的快刷时出现**，且按**真实理由**写话。
-        这里曾经写死一句台词，于是「刚写完、再跟几轮」那一档也念同一句话——而卡片上都
-        写着成功。状态对了、解释错了。
+        在途提示：按真实理由显示；SSE 已连接且无在途文档时不闪多余横幅。
       -->
       <div
-        v-if="listMode === 'live'"
+        v-if="listReason === 'running' || (listReason === 'recent' && sseState !== 'connected')"
         class="callout callout--warn mb-4 flex items-center gap-2 text-xs"
       >
         <el-icon class="is-loading"><Loading /></el-icon>
-        <span v-if="listReason === 'running'">有文档在排队或索引中，正在自动刷新</span>
-        <span v-else>刚有写入，正在再跟几轮确认（约 30 秒后回到每 60 秒慢查）</span>
+        <span v-if="listReason === 'running'">有文档在排队或索引中，状态将自动同步</span>
+        <span v-else>刚有写入，正在短暂确认最新状态</span>
       </div>
 
       <p v-if="listPending" class="py-8 text-center text-sm text-muted">正在读取知识库…</p>
@@ -811,6 +823,7 @@ function goRetrieve(kbId: string): void {
               class="mt-1.5"
               :updated-at="detailUpdatedAt"
               :mode="detailMode"
+              :sse-state="sseState"
               :refreshing="detailFetching"
               @refresh="detailQuery.refetch()"
             />
@@ -1127,6 +1140,7 @@ function goRetrieve(kbId: string): void {
       :live-status="versionsDocumentStatus"
       :pending-version="versionsDocPendingVersion"
       :error-message="versionsDocError"
+      :refresh-seq="versionsRefreshSeq"
       @rolled-back="afterRolledBack"
       @upload-new-version="openUpdateFromVersionsDrawer"
       @retry-pending="retryPendingFromVersionsDrawer"

@@ -227,3 +227,96 @@ def test_response_body_shape_is_unchanged(client: TestClient) -> None:
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Not Found"}
     assert "x-request-id" in missing.headers
+
+
+def test_middlewares_are_pure_asgi_not_base_http_middleware() -> None:
+    """两层中间件均已重写为纯 ASGI，不得再继承 ``BaseHTTPMiddleware``（防流式响应缓冲）。"""
+
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    from app.api.runtime_settings_middleware import RuntimeSettingsRefreshMiddleware
+    from app.core.request_context import RequestContextMiddleware
+
+    assert not issubclass(RequestContextMiddleware, BaseHTTPMiddleware)
+    assert not issubclass(RuntimeSettingsRefreshMiddleware, BaseHTTPMiddleware)
+
+
+@pytest.mark.asyncio
+async def test_pure_asgi_middlewares_stream_without_buffering_and_bypass_non_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """纯 ASGI 契约：流式块逐块直透不缓冲、响应头注入 x-request-id、非 HTTP scope 直透。"""
+
+    import asyncio
+
+    from app.api.runtime_settings_middleware import RuntimeSettingsRefreshMiddleware
+    from app.core.request_context import REQUEST_ID_SCOPE_KEY, RequestContextMiddleware
+    from app.services import runtime_settings
+
+    refresh_calls = 0
+
+    def _count_refresh() -> None:
+        nonlocal refresh_calls
+        refresh_calls += 1
+
+    monkeypatch.setattr(runtime_settings, "ensure_runtime_overrides", _count_refresh)
+
+    gate = asyncio.Event()
+    received_messages: list[dict[str, Any]] = []
+
+    async def streaming_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await send({"type": "lifespan.startup.complete"})
+            return
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b": connected\n\n", "more_body": True})
+        # 若外层中间件缓冲响应体，这里的等待将导致测试看不到首帧而被超时打断。
+        await gate.wait()
+        await send({"type": "http.response.body", "body": b"data: ok\n\n", "more_body": False})
+
+    wrapped = RequestContextMiddleware(RuntimeSettingsRefreshMiddleware(streaming_app))
+
+    # 1. 非 HTTP scope 直透：不调运行时配置刷新，不碰响应头。
+    lifespan_sent: list[dict[str, Any]] = []
+
+    async def lifespan_send(message: dict[str, Any]) -> None:
+        lifespan_sent.append(message)
+
+    async def dummy_receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await wrapped({"type": "lifespan"}, dummy_receive, lifespan_send)
+    assert lifespan_sent == [{"type": "lifespan.startup.complete"}]
+    assert refresh_calls == 0
+
+    # 2. HTTP 流式响应：首帧在流结束之前即已发出，且响应头带上 x-request-id。
+    first_chunk_arrived = asyncio.Event()
+
+    async def capture_send(message: dict[str, Any]) -> None:
+        received_messages.append(message)
+        if message["type"] == "http.response.body" and message.get("body") == b": connected\n\n":
+            first_chunk_arrived.set()
+
+    http_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/console/events",
+        "headers": [(b"x-request-id", b"sse-stream-1")],
+    }
+    task = asyncio.create_task(wrapped(http_scope, dummy_receive, capture_send))
+    await asyncio.wait_for(first_chunk_arrived.wait(), timeout=2.0)
+    assert refresh_calls == 1
+    assert http_scope["state"][REQUEST_ID_SCOPE_KEY] == "sse-stream-1"
+    start_headers = dict(received_messages[0]["headers"])
+    assert start_headers[b"x-request-id"] == b"sse-stream-1"
+
+    gate.set()
+    await asyncio.wait_for(task, timeout=2.0)
+    assert received_messages[-1]["body"] == b"data: ok\n\n"
+    assert structlog.contextvars.get_contextvars() == {}

@@ -33,6 +33,7 @@ from app.core.redis_client import (
 #: 本票搬的只读端点：密钥 / 套餐 / 运行时设置 / 审计 / traces 的列表与详情。
 #: 第 13 步：档位预设端点随 profile_presets 表一起删除。
 READ_PATHS: tuple[str, ...] = (
+    "/console/events",
     "/console/keys",
     "/console/plans",
     "/console/settings",

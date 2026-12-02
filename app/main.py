@@ -62,6 +62,7 @@ from fastapi import FastAPI
 from app.api.error_handlers import install_handlers
 from app.api.router import api_router
 from app.api.routes.console import router as console_router
+from app.api.routes.console_events import router as console_events_router
 from app.api.routes.console_kbs import router as console_kbs_router
 from app.api.routes.console_keys import router as console_keys_router
 from app.api.routes.console_models import router as console_models_router
@@ -88,7 +89,7 @@ from app.db.async_session import AsyncSessionLocal
 from app.providers.llm import set_role_resolver
 from app.providers.keyword_search import aclose_keyword_search_provider
 from app.repositories import knowledge_base_repository
-from app.services import model_config_service, rag_service
+from app.services import console_events, model_config_service, rag_service
 
 # ── T2: 结构化日志（模块级幂等初始化，不进 lifespan）──
 from app.core.logging import setup_logging
@@ -137,9 +138,13 @@ async def app_lifespan(app: FastAPI):
         await embedding_warmer.embed_query("warmup")
     except Exception as exc:  # noqa: BLE001 - 预热失败不该让服务起不来
         logger.warning("embedding warmup skipped", error=type(exc).__name__)
+    # 重置控制面 SSE 停机信号，确保多轮 lifespan（如测试或重启）以未置位状态启动。
+    console_events.reset_shutdown_event()
     try:
         yield
     finally:
+        # 优先广播停机信号，让在途 SSE 长连接立即退出，避免 uvicorn 优雅停机挂起。
+        console_events.signal_shutdown()
         # 关**当前 loop** 名下的客户端：API 进程的主循环是这一个，别的进程（Worker）
         # 有自己的一套，绝不能把这里的客户端带过去。
         await aclose_http_client()
@@ -176,7 +181,7 @@ from app.api.runtime_settings_middleware import RuntimeSettingsRefreshMiddleware
 app.add_middleware(RuntimeSettingsRefreshMiddleware)
 # ── #93 结束 ──
 
-# ── T3: 请求关联标识（BaseHTTPMiddleware，本项目无流式响应）──
+# ── T3 / #285: 请求关联标识（纯 ASGI 中间件，零缓冲透传 SSE 流式响应）──
 from app.core.request_context import RequestContextMiddleware  # noqa: E402
 
 app.add_middleware(RequestContextMiddleware)
@@ -187,6 +192,8 @@ app.include_router(api_router)
 # 控制面不进 /api/v1：它是「人」的门，与数据面共用响应壳但不共用鉴权依赖。
 # 票 #91 的 Key / 密钥配置接口与 #93 的配置中台各走自己的路由模块，与共用文件平级挂载。
 app.include_router(console_router)
+# 控制面实时事件流（#285）：只读 SSE，按租户隔离推送知识库与文档状态变更。
+app.include_router(console_events_router)
 # 管库管文档的六条单独成模块（并行票各自 include，不把别人的路由挤进 console.py）。
 app.include_router(console_kbs_router)
 app.include_router(console_keys_router)

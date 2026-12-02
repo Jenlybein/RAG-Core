@@ -35,12 +35,15 @@ const props = withDefaults(
     pendingVersion?: number | null
     /** 文档最近一次失败原因。 */
     errorMessage?: string | null
+    /** SSE 推送命中当前文档时递增的刷新序号。 */
+    refreshSeq?: number
   }>(),
   {
     busy: false,
     liveStatus: null,
     pendingVersion: undefined,
     errorMessage: null,
+    refreshSeq: 0,
   },
 )
 
@@ -122,12 +125,12 @@ watch(
   { immediate: true },
 )
 
-// 响应列表轮询：当待生效版本切换完成或状态变为终态时自动刷新抽屉内容。
+// 响应列表轮询与 SSE 推送：当待生效版本切换完成、状态变化或收到该文档事件时自动刷新抽屉内容。
 watch(
-  () => [props.liveStatus, props.pendingVersion] as const,
+  () => [props.liveStatus, props.pendingVersion, props.refreshSeq] as const,
   (next, prev) => {
     if (!open.value || prev === undefined) return
-    if (next[0] !== prev[0] || next[1] !== prev[1]) {
+    if (next[0] !== prev[0] || next[1] !== prev[1] || next[2] !== prev[2]) {
       void load()
     }
   },

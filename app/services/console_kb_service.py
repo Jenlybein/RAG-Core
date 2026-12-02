@@ -95,6 +95,14 @@ from app.services import (
 )
 from app.services import chunk_ledger, static_quota
 from app.services.chunk_store import build_chunk_stores
+from app.services.console_events import (
+    EVENT_DOCUMENT_DELETED,
+    EVENT_DOCUMENT_QUEUED,
+    EVENT_KB_DELETED,
+    EVENT_KB_REBUILT,
+    EVENT_KB_UPDATED,
+    schedule_console_event,
+)
 from app.repositories.document_repository import stale_documents_filter
 from app.services.index_generation import settings_fingerprint
 from app.services.console_service import append_audit
@@ -878,6 +886,12 @@ async def update_kb_settings(
         )
     else:
         dispatched, total = 0, 0
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_UPDATED,
+        kb_id=kb_id,
+    )
     return {
         "kb_id": kb_id,
         "name": kb.name,
@@ -960,6 +974,12 @@ async def rebuild_kb(
             "batch_limit": MAX_REBUILD_DOCUMENTS_PER_REQUEST,
         },
     )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_REBUILT,
+        kb_id=kb_id,
+    )
     return {
         "kb_id": kb_id,
         "documents_dispatched": dispatched,
@@ -987,6 +1007,12 @@ async def delete_empty_kb(
         target=f"kb:{kb_id}",
         before=before,
         after=None,
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_KB_DELETED,
+        kb_id=kb_id,
     )
     return {"kb_id": kb_id, "deleted": True}
 
@@ -1128,6 +1154,14 @@ async def reindex_document(
             doc_version=target_version,
         ),
     )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_QUEUED,
+        kb_id=document.kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
+    )
     return {
         "document_id": document_id,
         "status": DocumentStatus.QUEUED,
@@ -1174,6 +1208,13 @@ async def delete_document(
         target=f"doc:{document_id}",
         before=before,
         after=None,
+    )
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_DELETED,
+        kb_id=document.kb_id,
+        document_id=document_id,
     )
     return {"document_id": document_id, "deleted": True}
 

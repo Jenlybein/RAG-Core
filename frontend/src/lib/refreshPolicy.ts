@@ -1,3 +1,4 @@
+import type { ConsoleEventConnectionState } from '../composables/useConsoleEvents'
 import { isPendingDocument } from '../utils/documentStatus'
 import type {
   DocumentStatusCounts,
@@ -7,76 +8,33 @@ import type {
 } from '../types/knowledgeBase'
 
 /**
- * 知识库页的**刷新策略**：什么时候快刷、什么时候慢查、以及界面该怎么把这件事说出来。
+ * 知识库页的**同步与降级刷新策略**（#285）：
  *
- * ## 为什么从「全终态就停」改成「两档 + 一个活动窗」
- *
- * 老规则（本文件的前身 `useTreePolling.shouldContinuePolling`）是「还有在途工作就 3 秒一次，
- * 否则返回 `false`——彻底停」。它对省请求是对的，对**人能不能看懂**是错的：一旦停了，界面上
- * 没有任何东西说明它停了，于是「已经刷新完，数据是新的」与「停在十分钟前」长得一模一样。
- *
- * 现在三条规则：
- *
- * * **有在途文档**（有篇在排队中 / 索引中）→ 3 秒快刷（`LIVE_INTERVAL_MS`）；
- * * **最近有写入**（活动窗 `ACTIVITY_WINDOW_MS` 内刚写过）→ 也快刷：「刚写完」那一段
- *   状态变化最密集，而「刚好在那一秒停住」正是老规则的另一个坑；
- * * 否则 → 60 秒慢查（`IDLE_HEARTBEAT_MS`），不再彻底停。
- *
- * 慢查保留的理由与快刷不同：它不服务「我在等它」，它服务「**别人动了这个库**」——另一个
- * 标签页、另一个同事、清扫器重投的任务。
- *
- * ## 第 17 步·最后一批：为什么不看「构建在跑」了
- *
- * 索引产物下放到篇级之后，后端**整库构建这一层退场**（没有构建行、没有进度、没有生效版本），
- * 所以「有没有在途工作」只能从数据本身读。改用两条判据，正好各接住原来的一条：
- *
- * 1. **文档状态**（排队中 3 / 索引中 4，见 :func:`hasPendingDocuments`）：后端按篇投递，
- *    一篇从「排队中」→「索引中」→「成功/失败」都是真状态迁移，所以它就是「有东西在跑」
- *    的唯一真值来源。以前要另外维护一份构建账本才知道「这一批还剩多少」，现在那一层没了，
- *    留下的四态反而更诚实：它按篇说得出「哪一篇在跑」。
- * 2. **最近写入时刻**（:func:`recentlyWritten`）：接住原来「整库构建刚收尾」那一格。
- *    构建收尾是一瞬间的事（实测 10 篇的库 9.5 秒建完），写操作提交后行状态变「排队中」
- *    要等一笔事务落库；如果这时恰好判定为 idle，就会用 60 秒慢查盯着一个刚起跑的任务，
- *    用户看到的是「点了重建，界面一动不动」。所以留一个 30 秒窗：窗内继续每 3 秒跟几轮。
- *
- *    「写入时刻」有两个来源，取较新的那个：
- *   * 页面自己最近一次写操作的时刻（上传 / 重建 / 重交 / 回滚 / 删文档 / 改设置成功时打点，
- *     由调用方作为 `writeAt` 传进来）；
- *   * 这份数据里最新的文档落库时刻（`documents[].created_at`）：别人（另一个标签页 /
- *     另一个同事）刚上传一篇时，本页没有自己的写操作可记，但这一格同样是「刚写过」。
- *
- *    列表页只有库摘要（不读文档数组，第 17 步 #227 拆开的就是这件事），所以它只能用前者；
- *    `writeAt` 缺省 `null` 时列表页就是「没有写入时间可用」——不会误判成刚写过。
- *
- * ## 界面上必须配一句话
- *
- * 快刷/慢查都要显示「数据更新于 HH:MM:SS」，因为**一个会停的界面必须自证它停在哪一刻**。
- * 这条比把间隔调到多小重要得多。慢查档也**永远不停**（`intervalOf` 恒返回一个数字），
- * 所以「不停刷新」这条性质不依赖任何活动信号。
+ * - **主路径（SSE 已连接）**：由服务端经 Redis Pub/Sub 实时推送租户事件，前端精准失效
+ *   TanStack Query 缓存；`intervalOf` 一律返回 `false`，实现**零周期轮询**。
+ * - **降级路径（SSE 断开或重连中）**：仅当存在在途文档（排队中 / 索引中）或刚完成写操作
+ *   （活动窗 `ACTIVITY_WINDOW_MS` 内）时启用 3 秒轻量按需轮询；空闲期返回 `false`，彻底取消
+ *   旧版 60 秒后台静默定时请求。
  */
 
-/** 有在途工作时的间隔：够快，又不至于把 API 打成忙等。 */
+/** 降级按需轮询间隔（仅 SSE 不可用且存在在途文档 / 近期写入时触发）。 */
 export const LIVE_INTERVAL_MS = 3000
 
 /**
- * 空闲时的慢查间隔。
- *
- * 60 秒是「人还能接受、服务器也不心疼」的交点：单库几千篇的租户，列表接口是一次按库分组的
- * 聚合，一分钟一次可以忽略；而对「另一个标签页刚点了重建」这种场景，一分钟内自己发现已经比
- * 「必须 F5」好一个量级。
- */
-export const IDLE_HEARTBEAT_MS = 60_000
-
-/**
- * 「刚写完」仍然值得快刷的窗口。
- *
- * 收尾那一瞬状态变化最密集，而老规则「刚好在那一秒停住」正是另一个坑。30 秒够跟十来轮，
- * 又短到不会出现「画面里都跑完了，顶上还写着有东西在跑」的自相矛盾——第一版写 120 秒，
- * 用户当场抓到「明明都写着成功了，顶上还说在跑」，这一格就是那次留下的教训。
+ * 「刚写完」降级窗：仅在 SSE 不可用时用于兜底写操作提交后的短暂状态落库延迟。
  */
 export const ACTIVITY_WINDOW_MS = 30_000
 
 export type RefreshMode = 'live' | 'idle'
+export type SseConnectionState = ConsoleEventConnectionState
+
+export type SyncStatusVariant = 'connected' | 'polling' | 'reconnecting' | 'idle'
+
+export interface SyncStatusView {
+  variant: SyncStatusVariant
+  label: string
+  hint: string
+}
 
 /**
  * **为什么此刻是 live** —— 界面要按这个理由写横幅，而不是念一句写死的台词。
@@ -224,14 +182,49 @@ export function documentsRefreshMode(
   return documentsRefreshReason(payload, signals) === 'idle' ? 'idle' : 'live'
 }
 
-/** 档位 → 间隔。**永远返回一个数字**：这个界面不再有「彻底停止」这一档。 */
-export function intervalOf(mode: RefreshMode): number {
-  return mode === 'live' ? LIVE_INTERVAL_MS : IDLE_HEARTBEAT_MS
+/**
+ * 计算 TanStack Query 的 `refetchInterval`：
+ * - SSE 已连接 → 恒返回 `false`（零周期轮询）；
+ * - SSE 不可用且存在在途文档 / 近期写入（`live`）→ 降级每 3 秒按需轮询；
+ * - 其余空闲场景 → 返回 `false`（空闲期零请求）。
+ */
+export function intervalOf(
+  mode: RefreshMode,
+  sseState: SseConnectionState = 'disconnected',
+): number | false {
+  if (sseState === 'connected') return false
+  return mode === 'live' ? LIVE_INTERVAL_MS : false
 }
 
-/** 档位 → 给人看的一句话（界面右上角那行）。 */
-export function refreshModeLabel(mode: RefreshMode): string {
-  return mode === 'live'
-    ? `自动刷新中（每 ${LIVE_INTERVAL_MS / 1000} 秒）`
-    : `空闲，每 ${IDLE_HEARTBEAT_MS / 1000} 秒静默检查一次（数据不会自己跳到最新）`
+/** 极简状态胶囊的视觉形态与 InfoHint 详情文案。 */
+export function syncStatusOf(
+  mode: RefreshMode,
+  sseState: SseConnectionState = 'disconnected',
+): SyncStatusView {
+  if (sseState === 'connected') {
+    return {
+      variant: 'connected',
+      label: '实时同步',
+      hint: '已连接实时推送通道，文档与知识库变更自动同步（空闲期零轮询）。',
+    }
+  }
+  if (mode === 'live') {
+    return {
+      variant: 'polling',
+      label: '同步中',
+      hint: `实时推送暂不可用，已自动切换为按需轮询（每 ${LIVE_INTERVAL_MS / 1000} 秒检查在途文档）。`,
+    }
+  }
+  if (sseState === 'reconnecting') {
+    return {
+      variant: 'reconnecting',
+      label: '重连中',
+      hint: '实时推送正在自动重连，当前空闲不发轮询请求。',
+    }
+  }
+  return {
+    variant: 'idle',
+    label: '',
+    hint: '实时推送未连接，空闲期不发轮询请求；点击右侧按钮可手动刷新。',
+  }
 }

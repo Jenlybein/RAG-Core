@@ -114,6 +114,11 @@ from app.repositories import (
 )
 from app.services import chunk_ledger, plan_service, static_quota
 from app.services.chunk_store import ChunkStore, build_chunk_stores
+from app.services.console_events import (
+    EVENT_DOCUMENT_INDEXED,
+    EVENT_DOCUMENT_PROCESSING,
+    publish_console_event,
+)
 from app.services.document_ingestion import (
     content_from_version,
     parse_source_file,
@@ -501,6 +506,13 @@ class IndexingService:
                 kb_id=doc.kb_id,
             )
             return 0
+        await publish_console_event(
+            tenant_id=doc.tenant_id,
+            event_type=EVENT_DOCUMENT_PROCESSING,
+            kb_id=doc.kb_id,
+            document_id=document_id,
+            status=int(DocumentStatus.PROCESSING),
+        )
 
         source = await self._content_of(
             db,
@@ -781,6 +793,13 @@ class IndexingService:
                 tenant_id=doc.tenant_id,
                 doc_version=draft,
             )
+        await publish_console_event(
+            tenant_id=doc.tenant_id,
+            event_type=EVENT_DOCUMENT_INDEXED,
+            kb_id=doc.kb_id,
+            document_id=document_id,
+            status=int(DocumentStatus.SUCCESS),
+        )
         logger.info(
             "document indexed",
             document_id=document_id,
