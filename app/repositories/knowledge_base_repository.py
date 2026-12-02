@@ -109,9 +109,7 @@ async def get_split_config(
     )
 
 
-async def get_settings_fingerprint(
-    db: AsyncSession, kb_id: str, *, tenant_id: str
-) -> str | None:
+async def get_settings_fingerprint(db: AsyncSession, kb_id: str, *, tenant_id: str) -> str | None:
     """该库**当前设置**的参数指纹（第 17 步现场九）；库不在或跨租户时回 ``None``。
 
     为什么放在仓库而不是索引服务里：它要读 ``KnowledgeBase`` 并与 ``build_params_of``

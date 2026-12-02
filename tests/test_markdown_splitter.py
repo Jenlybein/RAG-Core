@@ -846,8 +846,12 @@ def test_window_split_preserves_display_math_block_intact() -> None:
         "\\frac{f(q_i, d) \\cdot (k_1 + 1)}{f(q_i, d) + k_1 \\cdot (1 - b + b \\cdot |d| / \\text{avgdl})}\n"
         "$$"
     )
-    prefix = "本节说明混合检索中的 BM25 词项打分规则，用于在召回阶段平衡词频饱和度与文档长度归一化。"
-    suffix = "在实际索引管线中，词项打分还会与向量余弦相似度按加权融合公式合并，最终输出候选排序列表。"
+    prefix = (
+        "本节说明混合检索中的 BM25 词项打分规则，用于在召回阶段平衡词频饱和度与文档长度归一化。"
+    )
+    suffix = (
+        "在实际索引管线中，词项打分还会与向量余弦相似度按加权融合公式合并，最终输出候选排序列表。"
+    )
     markdown = f"# 排序算法\n\n{prefix}\n\n{formula}\n\n{suffix}\n"
 
     # 窗口大于单个公式，但小于 prefix + formula，迫使切分器在公式边界外断句
@@ -1155,7 +1159,11 @@ def test_end_to_end_registry_pdf_to_splitter_preserves_cross_page_section_and_pa
         return _Res(
             markdown="",
             pages=[
-                _Pg(1, "# 产品白皮书\n\n## 架构设计\n\n第一页阐述接入层与路由策略。", _Prov(1, "native")),
+                _Pg(
+                    1,
+                    "# 产品白皮书\n\n## 架构设计\n\n第一页阐述接入层与路由策略。",
+                    _Prov(1, "native"),
+                ),
                 _Pg(2, "第二页继续阐述存储层与索引构建机制。", _Prov(2, "native")),
                 _Pg(3, "## 性能基准\n\n第三页展示压测数据与延迟分位。", _Prov(3, "native")),
             ],
@@ -1298,10 +1306,13 @@ def test_end_to_end_registry_pdf_cross_page_repairs_flow_into_splitter(monkeypat
     quote_prose = [
         p
         for p in pieces
-        if p.metadata["heading_path"] == "采购规范 > 报价明细" and p.metadata["chunk_type"] == "prose"
+        if p.metadata["heading_path"] == "采购规范 > 报价明细"
+        and p.metadata["chunk_type"] == "prose"
     ]
     assert len(quote_prose) == 1
-    assert "所有设备在交付前均需通过出厂老化测试并由质检团队出具正式验收报告。" in quote_prose[0].text
+    assert (
+        "所有设备在交付前均需通过出厂老化测试并由质检团队出具正式验收报告。" in quote_prose[0].text
+    )
     assert quote_prose[0].metadata["page_start"] == 1
     assert quote_prose[0].metadata["page_end"] == 2
 
@@ -1356,5 +1367,3 @@ def test_multiline_display_math_with_list_like_lines_is_not_split_by_list_groupe
     matching = [p for p in pieces if math_block in p.text]
     assert len(matching) == 1, f"公式块被撕裂：{[p.text for p in pieces]}"
     assert any("- 第一条真实列表项说明边界条件" in p.text for p in pieces)
-
-

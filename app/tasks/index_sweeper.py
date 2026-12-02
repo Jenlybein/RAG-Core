@@ -153,9 +153,7 @@ async def rollup_usage_once(
         client = redis_client.get_redis_client()
         # 同一把**固定**键 + 5 分钟 TTL：跨进程也只有一个人在这 5 分钟里做汇总。
         got = bool(
-            await client.set(
-                ROLLUP_LOCK_KEY, uuid.uuid4().hex, nx=True, ex=ROLLUP_INTERVAL_SECONDS
-            )
+            await client.set(ROLLUP_LOCK_KEY, uuid.uuid4().hex, nx=True, ex=ROLLUP_INTERVAL_SECONDS)
         )
     except Exception:  # noqa: BLE001 - Redis 抽风不该让用量汇总停摆
         logger.warning("usage rollup could not acquire the throttle; skipping")

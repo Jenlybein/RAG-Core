@@ -182,7 +182,9 @@ class MarkdownStructuredSplitter(TextSplitter):
                         _push_heading(stack, level, title)
                         section_path = _join_stack(stack)
                         blocks.append(
-                            _Block(kind="normal", lines=[line], line_pages=[_single_page_range(page)])
+                            _Block(
+                                kind="normal", lines=[line], line_pages=[_single_page_range(page)]
+                            )
                         )
                         index += 1
                         continue
@@ -350,9 +352,7 @@ class MarkdownStructuredSplitter(TextSplitter):
                         continue
                     seen_tables.add(table_text)
                     header_rows = (
-                        2
-                        if len(group_lines) >= 2 and _is_table_separator(group_lines[1])
-                        else 1
+                        2 if len(group_lines) >= 2 and _is_table_separator(group_lines[1]) else 1
                     )
                     data_pages = group_pages[header_rows:]
                     table_page_start, table_page_end = _page_range(data_pages or group_pages)
@@ -380,9 +380,7 @@ class MarkdownStructuredSplitter(TextSplitter):
                 continue
             if block.kind == "normal":
                 sub_texts = self._split_normal_block("\n".join(block.lines))
-                page_ranges = _resolve_normal_piece_pages(
-                    block.lines, block.line_pages, sub_texts
-                )
+                page_ranges = _resolve_normal_piece_pages(block.lines, block.line_pages, sub_texts)
                 for text, (p_start, p_end) in zip(sub_texts, page_ranges):
                     produced.append(
                         _Piece(

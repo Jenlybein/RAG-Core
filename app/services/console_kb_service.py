@@ -289,9 +289,7 @@ async def _summary_of(
     得上，是这两个数能被相信的前提。
     """
 
-    counts = await document_repository.count_by_kb_by_status(
-        db, str(kb.id), tenant_id=tenant_id
-    )
+    counts = await document_repository.count_by_kb_by_status(db, str(kb.id), tenant_id=tenant_id)
     values = settings_of(kb)
     return KnowledgeBaseSummaryData(
         kb_id=str(kb.id),
@@ -312,14 +310,10 @@ async def _summary_of(
             processing=counts.get(int(DocumentStatus.PROCESSING), 0),
             queued=counts.get(int(DocumentStatus.QUEUED), 0),
         ),
-        chunk_count=await chunk_repository.count_in_kb(
-            db, str(kb.id), tenant_id=tenant_id
-        ),
+        chunk_count=await chunk_repository.count_in_kb(db, str(kb.id), tenant_id=tenant_id),
         # 「N 篇待更新」（现场九·第三步）：按篇比设置指纹。
         stale_documents=await _stale_documents_of(db, kb, tenant_id=tenant_id),
-        token_usage=await _token_usage_of(
-            db, kb_id=str(kb.id), tenant_id=tenant_id, plan=plan
-        ),
+        token_usage=await _token_usage_of(db, kb_id=str(kb.id), tenant_id=tenant_id, plan=plan),
     )
 
 
@@ -636,9 +630,7 @@ async def _token_usage_of(
     return TokenUsageData(used=used, limit=int(plan.max_tokens_per_kb))
 
 
-async def _stale_documents_of(
-    db: AsyncSession, kb: KnowledgeBase, *, tenant_id: str
-) -> int:
+async def _stale_documents_of(db: AsyncSession, kb: KnowledgeBase, *, tenant_id: str) -> int:
     """这个库「有几篇待更新」（现场九·第三步）。
 
     口径：文档行上记的 ``settings_hash`` 与**库当前设置**的指纹不一致（或从没记过）。
@@ -723,9 +715,7 @@ async def settings_preview(
     # 合并后的参数：当前打底，本次要改的那几项覆盖。键集与 `build_params_of` **逐字一样**
     # （策略 + 片大小 + 切块重叠 + 节段上限）：只多算或少算一个键，预览与回执就会给出两个数。
     current = build_params_of(kb)
-    proposed_strategy = (
-        str(current["split_strategy"]) if split_strategy is None else split_strategy
-    )
+    proposed_strategy = str(current["split_strategy"]) if split_strategy is None else split_strategy
     proposed_chunk = int(current["chunk_size"]) if chunk_size is None else chunk_size
     proposed_overlap = int(current["chunk_overlap"]) if chunk_overlap is None else chunk_overlap
     proposed_part_max = (

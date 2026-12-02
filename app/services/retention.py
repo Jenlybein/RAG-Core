@@ -116,7 +116,9 @@ async def purge_usage(
     covered = {
         row
         for row in (
-            await db.execute(select(UsageDaily.day).where(UsageDaily.day < cutoff_event_day).distinct())
+            await db.execute(
+                select(UsageDaily.day).where(UsageDaily.day < cutoff_event_day).distinct()
+            )
         )
         .scalars()
         .all()
@@ -127,9 +129,9 @@ async def purge_usage(
         start, end = day_bounds(day)
         has_events = (
             await db.execute(
-                select(func.count()).select_from(UsageEvent).where(
-                    UsageEvent.created_at >= start, UsageEvent.created_at < end
-                )
+                select(func.count())
+                .select_from(UsageEvent)
+                .where(UsageEvent.created_at >= start, UsageEvent.created_at < end)
             )
         ).scalar_one()
         if not has_events:
@@ -265,9 +267,7 @@ async def purge_generations(
         .subquery()
     )
     over_window = (
-        select(over_window_pairs.c.document_id)
-        .distinct()
-        .order_by(over_window_pairs.c.document_id)
+        select(over_window_pairs.c.document_id).distinct().order_by(over_window_pairs.c.document_id)
     )
     if limit is not None:
         over_window = over_window.limit(limit)

@@ -276,9 +276,7 @@ async def delete_versions(db: AsyncSession, document_id: str, versions: Sequence
     )
 
 
-async def count_by_document_ids(
-    db: AsyncSession, document_ids: Sequence[str]
-) -> dict[str, int]:
+async def count_by_document_ids(db: AsyncSession, document_ids: Sequence[str]) -> dict[str, int]:
     """批量统计每篇文档当前保留的版本数（一次 GROUP BY，避免详情页 N+1）。"""
 
     if not document_ids:

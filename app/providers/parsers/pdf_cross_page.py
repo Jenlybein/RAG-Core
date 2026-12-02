@@ -214,7 +214,9 @@ def _strip_repeating_edge(segments: list[_PageSegment], *, edge: Edge) -> None:
         candidates.append((seg, idx, stripped, template))
 
     for seg, idx, stripped, template in candidates:
-        exact_hit = exact_counts[stripped] >= 2 and (exact_counts[stripped] / total) >= _CHROME_MIN_RATIO
+        exact_hit = (
+            exact_counts[stripped] >= 2 and (exact_counts[stripped] / total) >= _CHROME_MIN_RATIO
+        )
         template_hit = (
             template_counts[template] >= 2
             and (template_counts[template] / total) >= _CHROME_MIN_RATIO

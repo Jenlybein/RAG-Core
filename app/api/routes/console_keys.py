@@ -111,9 +111,7 @@ async def regenerate_key(
     regenerated = await key_admin_service.regenerate_key(
         db, actor=identity, key_id=key_id, now=now_of()
     )
-    return ok(
-        issued_key_data_of(regenerated.api_key, regenerated.policy, regenerated.plaintext)
-    )
+    return ok(issued_key_data_of(regenerated.api_key, regenerated.policy, regenerated.plaintext))
 
 
 @router.post(

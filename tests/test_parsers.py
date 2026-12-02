@@ -638,7 +638,9 @@ def test_html_parser_strips_boilerplate_chrome_and_navigation_roles() -> None:
 
 def test_html_parser_rejects_page_with_only_boilerplate() -> None:
     """只剩外壳噪声、正文为空的 HTML 页面应按 DOCUMENT_CONTENT_EMPTY 拒绝。"""
-    html = b"<html><body><nav>Menu</nav><header>Logo</header><footer>Copyright</footer></body></html>"
+    html = (
+        b"<html><body><nav>Menu</nav><header>Logo</header><footer>Copyright</footer></body></html>"
+    )
 
     with pytest.raises(AppError) as exc_info:
         HtmlParser().parse(html, filename="chrome-only.html")
@@ -725,8 +727,8 @@ def test_markdown_parser_normalizes_inline_html_tables_and_preserves_fenced_code
         "# 接口参数\n\n"
         "说明如下：\n\n"
         '<table class="params">\n'
-        "  <tr><th>字段</th><th colspan=\"2\">约束</th></tr>\n"
-        "  <tr><td rowspan=\"2\">timeout</td><td>必填<br>正整数</td><td>单位秒</td></tr>\n"
+        '  <tr><th>字段</th><th colspan="2">约束</th></tr>\n'
+        '  <tr><td rowspan="2">timeout</td><td>必填<br>正整数</td><td>单位秒</td></tr>\n'
         "  <tr><td>默认 30</td><td>上限 120</td></tr>\n"
         "</table>\n\n"
         "示例代码：\n\n"
@@ -749,7 +751,10 @@ def test_markdown_parser_normalizes_inline_html_tables_and_preserves_fenced_code
     assert "| timeout | 默认 30 | 上限 120 |" in parsed.content
     assert '<table class="params">' not in parsed.content
     # 围栏代码块内部的 HTML 表格必须一字不改
-    assert "<table>\n  <tr><th>keep_in_code</th></tr>\n  <tr><td>raw_value</td></tr>\n</table>" in parsed.content
+    assert (
+        "<table>\n  <tr><th>keep_in_code</th></tr>\n  <tr><td>raw_value</td></tr>\n</table>"
+        in parsed.content
+    )
     assert "<table><tr><td>tilde_fence_kept</td></tr></table>" in parsed.content
 
     pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
@@ -919,7 +924,10 @@ def test_normalize_markdown_joins_unfinished_cross_page_sentences() -> None:
     normalized = normalize_markdown(raw)
 
     assert "系统在收到查询请求后会先进行多路召回并结合重排模型输出最终结果。" in normalized
-    assert "The pipeline processes every incoming document through deterministic markdown normalization." in normalized
+    assert (
+        "The pipeline processes every incoming document through deterministic markdown normalization."
+        in normalized
+    )
 
     pieces = MarkdownStructuredSplitter(document_id="doc-cross-sentence").split(normalized)
     assert len(pieces) == 1
@@ -972,7 +980,9 @@ def test_normalize_markdown_does_not_join_completed_sentence_or_block_starts() -
     assert "第六页未完结| 列A | 列B |" not in normalized
 
 
-def test_normalize_markdown_preserves_fenced_code_blocks_verbatim_during_cross_page_repair() -> None:
+def test_normalize_markdown_preserves_fenced_code_blocks_verbatim_during_cross_page_repair() -> (
+    None
+):
     """围栏代码块内的页码锚点、页眉页脚样式、管道表与断句行均须原样保留，不得被任何跨页规则改写。"""
     from app.providers.parsers.normalize import normalize_markdown
 
@@ -1064,12 +1074,13 @@ def test_cross_page_sentence_join_preserves_page_end_and_multiline_continuation(
     assert len(pieces) == 1
     piece = pieces[0]
     assert "<!-- rag:page=" not in piece.text
-    assert "系统在主节点失联后会自动触发选主流程并通知所有在线副本切换到新的写入地址。" in piece.text
+    assert (
+        "系统在主节点失联后会自动触发选主流程并通知所有在线副本切换到新的写入地址。" in piece.text
+    )
     # 次页同一段落的第二行紧跟在拼接句之后，不被人为插入空行拆成两段
     assert (
         "所有在线副本切换到新的写入地址。\n"
-        "该切换过程在同一段落内继续说明超时阈值与重试退避策略。"
-        in piece.text
+        "该切换过程在同一段落内继续说明超时阈值与重试退避策略。" in piece.text
     )
     assert piece.metadata["page_start"] == 1
     assert piece.metadata["page_end"] == 2
@@ -1094,5 +1105,3 @@ def test_cross_page_sentence_join_preserves_page_end_and_multiline_continuation(
     assert split_pieces[0].metadata["page_end"] == 2
     assert split_pieces[1].metadata["page_start"] == 2
     assert split_pieces[1].metadata["page_end"] == 2
-
-

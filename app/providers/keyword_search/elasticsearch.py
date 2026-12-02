@@ -199,9 +199,7 @@ class ElasticsearchKeywordSearchProvider(KeywordSearchProvider):
         await self.ensure_index()
         operations: list[dict] = []
         for document in documents:
-            operations.append(
-                {"index": {"_index": self._index_name, "_id": document["chunk_id"]}}
-            )
+            operations.append({"index": {"_index": self._index_name, "_id": document["chunk_id"]}})
             operations.append(document)
 
         response = await self._get_client().bulk(operations=operations, refresh=True)
@@ -338,9 +336,7 @@ class ElasticsearchKeywordSearchProvider(KeywordSearchProvider):
         try:
             response = await self._get_client().search(
                 index=self._index_name,
-                **build_current_draft_versions_query(
-                    tenant_id=tenant_id, document_ids=ids
-                ),
+                **build_current_draft_versions_query(tenant_id=tenant_id, document_ids=ids),
             )
         except NotFoundError:
             return {}

@@ -103,10 +103,7 @@ def _table_to_grid(table: Tag) -> list[list[str]]:
     if max_col == 0:
         return []
 
-    grid = [
-        [occupied.get((r, c), "") for c in range(max_col)]
-        for r in range(total_rows)
-    ]
+    grid = [[occupied.get((r, c), "") for c in range(max_col)] for r in range(total_rows)]
     # 过滤掉全空且无实际内容的退化表格。
     if not any(cell for row in grid for cell in row):
         return []

@@ -17,7 +17,6 @@ content 是**切片原文**（原样返回给调用方）；送进 embedding 的
 迟早漏掉一条轴——那会让旧代或旧稿的切片混进结果，而且不报错。
 """
 
-
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import Index, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB

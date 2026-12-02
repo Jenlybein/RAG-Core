@@ -108,9 +108,7 @@ def _hard_slice_by_length(text: str, *, size: int, length_function: LengthFuncti
     return result
 
 
-def _split_oversized_unit(
-    text: str, *, size: int, length_function: LengthFunction
-) -> list[str]:
+def _split_oversized_unit(text: str, *, size: int, length_function: LengthFunction) -> list[str]:
     """安全退化切分单个超过整窗上限的片段（长无标点文本或超窗受保护元素）。"""
 
     splitter = _build(
@@ -132,9 +130,7 @@ def _split_oversized_unit(
     return degraded
 
 
-def _split_plain_into_units(
-    text: str, *, size: int, length_function: LengthFunction
-) -> list[str]:
+def _split_plain_into_units(text: str, *, size: int, length_function: LengthFunction) -> list[str]:
     """将受保护区间外的普通正文按段落/换行/句末标点拆为细粒度片段。"""
 
     raw_units: list[str] = []
