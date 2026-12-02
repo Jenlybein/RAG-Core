@@ -37,6 +37,7 @@ import {
   removeRetrieveHistoryItem,
   writeRetrieveHistory,
   type RetrieveHistoryItem,
+  type RetrieveHistoryResponse,
 } from '../lib/retrieveHistory'
 import { fetchWaterfall, resolveLogId } from '../services/consoleTraces'
 import { submitFeedback } from '../services/feedbackService'
@@ -344,6 +345,7 @@ const pinnedSeq = ref<number | null>(null)
 let nextSeq = 1
 
 const recentHistory = ref<RetrieveHistoryItem[]>(readRetrieveHistory())
+const activeHistoryId = ref<string | null>(null)
 const historyPopoverOpen = ref(false)
 
 function capabilityLabel(cap: Capability): string {
@@ -366,7 +368,12 @@ function formatHistoryTime(iso: string): string {
   return `${mon}-${day} ${hh}:${mm}`
 }
 
-function saveRecentHistory(vars: RunVars, hitCount: number | null, traceId: string | null): void {
+function saveRecentHistory(
+  vars: RunVars,
+  hitCount: number | null,
+  traceId: string | null,
+  response: RetrieveHistoryResponse,
+): void {
   const nameById = new Map(kbs.value.map((kb) => [kb.kb_id, kb.name]))
   const kbNames = vars.payload.kb_ids.map((id) => nameById.get(id) ?? id)
   const next = recordRetrieveHistory(recentHistory.value, {
@@ -376,14 +383,18 @@ function saveRecentHistory(vars: RunVars, hitCount: number | null, traceId: stri
     kbNames,
     hitCount,
     traceId,
+    response,
   })
   recentHistory.value = next
+  activeHistoryId.value = next[0]?.id ?? null
   writeRetrieveHistory(next)
 }
 
 function applyHistoryEntry(item: RetrieveHistoryItem): void {
   queryText.value = item.query
   runCapability.value = item.capability
+  activeHistoryId.value = item.id
+
   if (keyVerified.value && item.kbIds.length > 0) {
     const validIds = item.kbIds.filter((id) => availableKbIds.value.has(id))
     if (validIds.length > 0) {
@@ -395,17 +406,62 @@ function applyHistoryEntry(item: RetrieveHistoryItem): void {
       ElMessage.info('该历史记录的知识库不在当前 Key 范围内，请重新选库')
     }
   }
+
+  // 同步切换右侧检视器（摘要 / 耗时 / JSON / 评分）与左侧召回结果
+  runError.value = null
+  waterfall.value = null
+  waterfallError.value = null
+  lastLoadedWaterfallLogId.value = null
+  hoveredEvidenceId.value = null
+  selectedEvidenceId.value = null
+  expandedChunks.value = new Set()
+  mainTab.value = 'results'
+
+  if (item.response !== undefined) {
+    lastCapability.value = item.capability
+    result.value = null
+    decomposeResult.value = null
+    researchResult.value = null
+
+    if (item.capability === 'research') {
+      const researchData = item.response as ResearchData
+      researchResult.value = researchData
+      void prepareRating(researchData.metadata.trace_id)
+    } else if (item.capability === 'decompose') {
+      const decomposeData = item.response as DecomposeData
+      decomposeResult.value = decomposeData
+      result.value = decomposeData
+      void prepareRating(decomposeData.metadata.trace_id)
+    } else {
+      const retrieveData = item.response as RetrieveData
+      result.value = retrieveData
+      void prepareRating(retrieveData.metadata.trace_id)
+    }
+  } else {
+    result.value = null
+    decomposeResult.value = null
+    researchResult.value = null
+    ratingLogId.value = null
+    ratingSaved.value = null
+    ratingScore.value = 0
+    ratingError.value = null
+  }
+
   historyPopoverOpen.value = false
 }
 
 function deleteHistoryEntry(id: string): void {
   const next = removeRetrieveHistoryItem(recentHistory.value, id)
   recentHistory.value = next
+  if (activeHistoryId.value === id) {
+    activeHistoryId.value = null
+  }
   writeRetrieveHistory(next)
 }
 
 function clearAllHistory(): void {
   recentHistory.value = []
+  activeHistoryId.value = null
   clearRetrieveHistory()
 }
 
@@ -456,7 +512,12 @@ const { mutate, isPending: running } = useMutation<
         capability: 'research',
         data: researchToCompareData(researchData),
       })
-      saveRecentHistory(vars, researchData.materials.length, researchData.metadata.trace_id)
+      saveRecentHistory(
+        vars,
+        researchData.materials.length,
+        researchData.metadata.trace_id,
+        researchData,
+      )
       void prepareRating(researchData.metadata.trace_id)
       return
     }
@@ -474,7 +535,12 @@ const { mutate, isPending: running } = useMutation<
       capability: vars.capability,
       data: retrieveData,
     })
-    saveRecentHistory(vars, retrieveData.retrieved_chunks.length, retrieveData.metadata.trace_id)
+    saveRecentHistory(
+      vars,
+      retrieveData.retrieved_chunks.length,
+      retrieveData.metadata.trace_id,
+      vars.capability === 'decompose' ? (data as DecomposeData) : retrieveData,
+    )
     void prepareRating(retrieveData.metadata.trace_id)
   },
   onError: (error) => {
@@ -974,7 +1040,12 @@ const activeStarLevel = computed(() => hoverRating.value || ratingScore.value)
                   data-testid="retrieve-history-item"
                   role="button"
                   tabindex="0"
-                  class="group flex cursor-pointer items-start justify-between gap-2 rounded-small border border-line/60 bg-surface-muted/40 px-2.5 py-2 transition-colors hover:border-accent/40 hover:bg-accent-soft/35"
+                  class="group flex cursor-pointer items-start justify-between gap-2 rounded-small border px-2.5 py-2 transition-colors hover:border-accent/40 hover:bg-accent-soft/35"
+                  :class="
+                    activeHistoryId === item.id
+                      ? 'border-accent/50 bg-accent-soft/45'
+                      : 'border-line/60 bg-surface-muted/40'
+                  "
                   @click="applyHistoryEntry(item)"
                   @keydown.enter.prevent="applyHistoryEntry(item)"
                 >

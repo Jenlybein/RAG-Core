@@ -27,8 +27,8 @@ from __future__ import annotations
 
 import secrets
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Any, Final
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -563,21 +563,41 @@ def _account_state(account: Account, tenant: Tenant | None) -> dict[str, Any]:
 
 
 async def list_audit_logs(
-    db: AsyncSession, *, limit: int, offset: int, action: str | None = None
+    db: AsyncSession,
+    *,
+    limit: int,
+    offset: int,
+    action: str | None = None,
+    q: str | None = None,
+    actor_id: str | None = None,
+    target: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
 ) -> AuditPage:
-    """审计列表的一页：SQL 层分页（``LIMIT`` / ``OFFSET``）+ 同一筛选条件下的总数。
-
-    ``offset`` 与 ``limit`` 一起决定「现在看的是哪一页」；两者都必须下推到 SQL，
-    不在 Python 里取全量再切片（原因见 :mod:`app.repositories.audit_log_repository`）。
-    ``action`` 是精确匹配的动作名，``None`` = 不过滤。总数由仓储层用**同一个筛选条件**
-    数一次，于是「页数」与「这一页里有什么」不会各说一套。
-
-    两次查询都在异步会话上（票 #129）：账本只会一直变长，这条读路径是最不该占线程的一个。
-    """
+    """审计列表的一页：SQL 层分页与多维筛选 + 同条件总数 + 全表动作枚举。"""
 
     return AuditPage(
-        rows=await audit_log_repository.list_page(db, limit=limit, offset=offset, action=action),
-        total=await audit_log_repository.count(db, action=action),
+        rows=await audit_log_repository.list_page(
+            db,
+            limit=limit,
+            offset=offset,
+            action=action,
+            q=q,
+            actor_id=actor_id,
+            target=target,
+            start_at=start_at,
+            end_at=end_at,
+        ),
+        total=await audit_log_repository.count(
+            db,
+            action=action,
+            q=q,
+            actor_id=actor_id,
+            target=target,
+            start_at=start_at,
+            end_at=end_at,
+        ),
+        available_actions=await audit_log_repository.list_distinct_actions(db),
     )
 
 
@@ -624,10 +644,11 @@ AUDIT_LOG_MAX_LIMIT: Final[int] = 200
 
 @dataclass(frozen=True)
 class AuditPage:
-    """审计列表的一页：本页的行 + **这个筛选条件下**的总条数（前端据此算页数）。"""
+    """审计列表的一页：本页的行 + **这个筛选条件下**的总条数 + 全表动作枚举。"""
 
     rows: list[AuditLog]
     total: int
+    available_actions: list[str] = field(default_factory=list)
 
 
 def audit_limit(requested: int | None) -> int:

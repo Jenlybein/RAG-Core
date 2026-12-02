@@ -1,3 +1,5 @@
+import type { ResearchData } from '../types/research'
+import type { DecomposeData, RetrieveData } from '../types/retrieval'
 import type { RetrieveCapability } from '../utils/retrieveCompare'
 
 export const RETRIEVE_HISTORY_STORAGE_KEY = 'rag_core_retrieve_history_v1'
@@ -10,6 +12,8 @@ const VALID_CAPABILITIES = new Set<RetrieveCapability>([
   'research',
 ])
 
+export type RetrieveHistoryResponse = RetrieveData | DecomposeData | ResearchData
+
 export interface RetrieveHistoryItem {
   id: string
   query: string
@@ -19,6 +23,8 @@ export interface RetrieveHistoryItem {
   at: string
   hitCount: number | null
   traceId: string | null
+  /** 对应检索的完整响应快照，切换历史时用于同步恢复召回结果、摘要、耗时、JSON 与评分。 */
+  response?: RetrieveHistoryResponse
 }
 
 export interface RecordRetrieveHistoryInput {
@@ -29,6 +35,7 @@ export interface RecordRetrieveHistoryInput {
   at?: string
   hitCount?: number | null
   traceId?: string | null
+  response?: RetrieveHistoryResponse
 }
 
 function getStorage(): Storage | null {
@@ -37,6 +44,12 @@ function getStorage(): Storage | null {
   } catch {
     return null
   }
+}
+
+function isValidResponse(raw: unknown): raw is RetrieveHistoryResponse {
+  if (typeof raw !== 'object' || raw === null) return false
+  const obj = raw as Record<string, unknown>
+  return typeof obj.metadata === 'object' && obj.metadata !== null
 }
 
 function isValidItem(raw: unknown): raw is RetrieveHistoryItem {
@@ -57,7 +70,11 @@ function isValidItem(raw: unknown): raw is RetrieveHistoryItem {
   )
 }
 
-function dedupeSignature(capability: RetrieveCapability, query: string, kbIds: readonly string[]): string {
+function dedupeSignature(
+  capability: RetrieveCapability,
+  query: string,
+  kbIds: readonly string[],
+): string {
   const sortedKbs = [...new Set(kbIds)].sort().join(',')
   return `${capability}::${query.trim()}::${sortedKbs}`
 }
@@ -82,6 +99,7 @@ export function readRetrieveHistory(): RetrieveHistoryItem[] {
         at: item.at,
         hitCount: typeof item.hitCount === 'number' ? item.hitCount : null,
         traceId: typeof item.traceId === 'string' ? item.traceId : null,
+        ...(isValidResponse(item.response) ? { response: item.response } : {}),
       }))
   } catch {
     return []
@@ -91,13 +109,23 @@ export function readRetrieveHistory(): RetrieveHistoryItem[] {
 export function writeRetrieveHistory(items: readonly RetrieveHistoryItem[]): void {
   const storage = getStorage()
   if (storage === null) return
-  try {
-    storage.setItem(
-      RETRIEVE_HISTORY_STORAGE_KEY,
-      JSON.stringify(items.slice(0, RETRIEVE_HISTORY_LIMIT)),
-    )
-  } catch {
-    // 隐私模式或存储配额已满时静默忽略，不阻断检索主链路。
+  const working: RetrieveHistoryItem[] = items
+    .slice(0, RETRIEVE_HISTORY_LIMIT)
+    .map((item) => ({ ...item }))
+
+  // 若完整响应快照触发配额上限，从最旧条目开始逐步剥离 response 降级保存，优先保住最新条目的完整快照。
+  for (let stripIndex = working.length; stripIndex >= 0; stripIndex -= 1) {
+    try {
+      storage.setItem(RETRIEVE_HISTORY_STORAGE_KEY, JSON.stringify(working))
+      return
+    } catch {
+      if (stripIndex === 0) return
+      const target = working[stripIndex - 1]
+      if (target && target.response !== undefined) {
+        const { response: _dropped, ...light } = target
+        working[stripIndex - 1] = light
+      }
+    }
   }
 }
 
@@ -132,6 +160,7 @@ export function recordRetrieveHistory(
     at,
     hitCount: input.hitCount ?? null,
     traceId: input.traceId ?? null,
+    ...(input.response !== undefined ? { response: input.response } : {}),
   }
 
   const remaining = current.filter(

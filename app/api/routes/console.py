@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -343,34 +345,50 @@ async def patch_account(
 @router.get(
     "/audit-logs",
     response_model=ApiResponse[AuditLogListData],
-    summary="审计列表（管理员；limit / offset 分页 + action 精确过滤）",
+    summary="审计列表（管理员；分页 + 动作/关键词/操作者/目标/时间范围筛选）",
 )
 async def list_audit_logs(
     limit: int | None = Query(default=None, description="最多返回几条，缺省 50、上限 200"),
     offset: int = Query(default=0, ge=0, description="跳过几条（分页起点，从 0 开始）"),
     action: str | None = Query(
         default=None,
-        description="按动作名**精确**过滤（如 model.reveal / key.issue）；不给就是全部",
+        description="按动作名精确过滤（如 model.reveal / key.issue）；不给就是全部",
     ),
+    q: str | None = Query(
+        default=None,
+        description="关键词模糊匹配动作、目标或操作者 ID",
+    ),
+    actor_id: str | None = Query(
+        default=None,
+        description="按操作者过滤（传 __system__ 仅看系统动作）",
+    ),
+    target: str | None = Query(
+        default=None,
+        description="按目标字符串模糊过滤（如 plan: / tenant_）",
+    ),
+    start_at: datetime | None = Query(default=None, description="起始时间（含，ISO 8601）"),
+    end_at: datetime | None = Query(default=None, description="截止时间（含，ISO 8601）"),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[AuditLogListData]:
-    """返回一页审计行，并带上「当前筛选条件下的总数」与本次的 ``offset``。
-
-    分页与过滤都在 SQL 层完成；``total`` 是全量统计（带 ``action`` 时是那个动作的条数），
-    让前端能算页数而不必再发一次计数请求。只读，因此整条路径在异步栈上（票 #129）。
-    """
+    """返回一页审计行，并带上同筛选条件的总数、偏移量与全表动作列表。"""
 
     page = await console_service.list_audit_logs(
         db,
         limit=console_service.audit_limit(limit),
         offset=offset,
         action=action,
+        q=q,
+        actor_id=actor_id,
+        target=target,
+        start_at=start_at,
+        end_at=end_at,
     )
     return ok(
         AuditLogListData(
             audit_logs=[audit_log_item(row) for row in page.rows],
             total=page.total,
             offset=offset,
+            available_actions=page.available_actions,
         )
     )

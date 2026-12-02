@@ -6,23 +6,98 @@
  * 展开行默认展示结构化键级 Diff 表（字段 | 改动前 → 改动后），并附带完整 JSON 切换。
  */
 import { useQuery } from '@tanstack/vue-query'
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import PageHeader from '../../components/PageHeader.vue'
 import { auditLogsQueryKey, fetchAuditLogs } from '../../services/consoleAdmin'
-import type { AuditLogItem } from '../../types/consoleAdmin'
+import type { AuditLogFilters, AuditLogItem } from '../../types/consoleAdmin'
 import { formatDateTime } from '../../utils/datetime'
 import { errorText } from '../../utils/errorText'
+
+const SYSTEM_ACTOR_TOKEN = '__system__'
 
 const pageSize = ref(20)
 const page = ref(1)
 const actionFilter = ref('')
+const keywordInput = ref('')
+const debouncedKeyword = ref('')
+const actorFilter = ref('')
+const dateRange = ref<[Date, Date] | null>(null)
+
+let keywordTimer: ReturnType<typeof setTimeout> | null = null
+watch(keywordInput, (val) => {
+  if (keywordTimer !== null) clearTimeout(keywordTimer)
+  keywordTimer = setTimeout(() => {
+    debouncedKeyword.value = val.trim()
+  }, 280)
+})
+onBeforeUnmount(() => {
+  if (keywordTimer !== null) clearTimeout(keywordTimer)
+})
+
+function applyKeywordNow(): void {
+  if (keywordTimer !== null) clearTimeout(keywordTimer)
+  debouncedKeyword.value = keywordInput.value.trim()
+}
+
+const dateShortcuts = [
+  {
+    text: '近 24 小时',
+    value: () => {
+      const end = new Date()
+      const start = new Date(end.getTime() - 24 * 3600 * 1000)
+      return [start, end]
+    },
+  },
+  {
+    text: '近 7 天',
+    value: () => {
+      const end = new Date()
+      const start = new Date(end.getTime() - 7 * 24 * 3600 * 1000)
+      return [start, end]
+    },
+  },
+  {
+    text: '近 30 天',
+    value: () => {
+      const end = new Date()
+      const start = new Date(end.getTime() - 30 * 24 * 3600 * 1000)
+      return [start, end]
+    },
+  },
+]
+
+const activeFilters = computed<AuditLogFilters>(() => ({
+  action: actionFilter.value || undefined,
+  q: debouncedKeyword.value || undefined,
+  actor_id: actorFilter.value.trim() || undefined,
+  start_at: dateRange.value?.[0] ? dateRange.value[0].toISOString() : undefined,
+  end_at: dateRange.value?.[1] ? dateRange.value[1].toISOString() : undefined,
+}))
+
+const hasActiveFilters = computed(
+  () =>
+    actionFilter.value !== '' ||
+    keywordInput.value.trim() !== '' ||
+    actorFilter.value.trim() !== '' ||
+    dateRange.value !== null,
+)
+
+function resetFilters(): void {
+  if (keywordTimer !== null) clearTimeout(keywordTimer)
+  actionFilter.value = ''
+  keywordInput.value = ''
+  debouncedKeyword.value = ''
+  actorFilter.value = ''
+  dateRange.value = null
+  page.value = 1
+}
 
 const offset = computed(() => (page.value - 1) * pageSize.value)
 
 const auditQuery = useQuery({
-  queryKey: computed(() => auditLogsQueryKey(pageSize.value, offset.value, actionFilter.value)),
-  queryFn: () => fetchAuditLogs(pageSize.value, offset.value, actionFilter.value),
+  queryKey: computed(() => auditLogsQueryKey(pageSize.value, offset.value, activeFilters.value)),
+  queryFn: () => fetchAuditLogs(pageSize.value, offset.value, activeFilters.value),
 })
 
 const rows = computed(() => auditQuery.data.value?.audit_logs ?? [])
@@ -32,15 +107,23 @@ const loadError = computed(() =>
   auditQuery.isError.value ? errorText(auditQuery.error.value) : '',
 )
 
-watch([pageSize, actionFilter], () => {
+watch([pageSize, actionFilter, debouncedKeyword, actorFilter, dateRange], () => {
   page.value = 1
 })
 
 const actionOptions = computed(() => {
-  const actions = new Set<string>()
+  const actions = new Set<string>(auditQuery.data.value?.available_actions ?? [])
   for (const log of rows.value) actions.add(log.action)
   if (actionFilter.value !== '') actions.add(actionFilter.value)
   return [...actions].sort()
+})
+
+const actorOptions = computed(() => {
+  const seen = new Set<string>()
+  for (const log of rows.value) {
+    if (log.actor_id) seen.add(log.actor_id)
+  }
+  return [...seen].sort()
 })
 
 function actorLabel(actorId: string | null): string {
@@ -111,7 +194,7 @@ async function refresh(): Promise<void> {
 
 <template>
   <section class="space-y-6">
-    <PageHeader title="审计日志" subtitle="记录后台写操作与敏感读取，支持按动作筛选并展开查看字段差异。">
+    <PageHeader title="审计日志" subtitle="记录后台写操作与敏感读取，支持按关键词、动作、操作者与时间范围筛选并展开查看字段差异。">
       <template #actions>
         <el-button size="small" :loading="auditQuery.isFetching.value" @click="refresh">
           刷新
@@ -120,35 +203,85 @@ async function refresh(): Promise<void> {
     </PageHeader>
 
     <section class="card card-body space-y-4">
-      <div class="flex flex-wrap items-center justify-between gap-3 text-sm">
-        <div class="flex flex-wrap items-center gap-3">
-          <label class="flex items-center gap-2 text-xs text-muted">
+      <div class="flex flex-wrap items-center justify-between gap-2.5 text-sm">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <el-input
+            v-model="keywordInput"
+            size="small"
+            clearable
+            data-testid="audit-search-input"
+            placeholder="搜索目标 / 动作 / 操作者…"
+            class="!w-56"
+            @keyup.enter="applyKeywordNow"
+          />
+
+          <el-select
+            v-model="actionFilter"
+            size="small"
+            clearable
+            filterable
+            data-testid="audit-action-select"
+            placeholder="全部动作"
+            class="!w-48"
+          >
+            <el-option
+              v-for="action in actionOptions"
+              :key="action"
+              :value="action"
+              :label="action"
+            />
+          </el-select>
+
+          <el-select
+            v-model="actorFilter"
+            size="small"
+            clearable
+            filterable
+            allow-create
+            default-first-option
+            data-testid="audit-actor-select"
+            placeholder="全部操作者"
+            class="!w-44"
+          >
+            <el-option :value="SYSTEM_ACTOR_TOKEN" label="系统（无操作者）" />
+            <el-option
+              v-for="actor in actorOptions"
+              :key="actor"
+              :value="actor"
+              :label="actor"
+            />
+          </el-select>
+
+          <el-date-picker
+            v-model="dateRange"
+            type="datetimerange"
+            size="small"
+            range-separator="至"
+            start-placeholder="开始时间"
+            end-placeholder="结束时间"
+            :shortcuts="dateShortcuts"
+            class="!w-80"
+          />
+
+          <el-button
+            v-if="hasActiveFilters"
+            size="small"
+            data-testid="audit-reset-btn"
+            @click="resetFilters"
+          >
+            重置
+          </el-button>
+        </div>
+
+        <div class="flex items-center gap-3">
+          <label class="flex items-center gap-1.5 text-xs text-muted">
             <span class="whitespace-nowrap">每页</span>
             <el-select v-model="pageSize" size="small" class="!w-24">
               <el-option v-for="n in [20, 50, 100, 200]" :key="n" :value="n" :label="`${n} 条`" />
             </el-select>
           </label>
-
-          <label class="flex items-center gap-2 text-xs text-muted">
-            <span class="whitespace-nowrap">动作</span>
-            <el-select
-              v-model="actionFilter"
-              size="small"
-              clearable
-              placeholder="全部动作"
-              class="!w-52"
-            >
-              <el-option
-                v-for="action in actionOptions"
-                :key="action"
-                :value="action"
-                :label="action"
-              />
-            </el-select>
-          </label>
+          <span class="whitespace-nowrap text-xs tabular-nums text-muted">共 {{ total }} 条</span>
         </div>
-
-        <span class="whitespace-nowrap text-xs tabular-nums text-muted">共 {{ total }} 条</span>
       </div>
 
       <!-- 加载骨架 -->
@@ -175,7 +308,7 @@ async function refresh(): Promise<void> {
         <div v-if="rows.length === 0" class="py-10 text-center">
           <p class="text-[15px] font-semibold text-ink">没有记录</p>
           <p class="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-muted">
-            {{ actionFilter === '' ? '还没有审计记录。' : '没有匹配这个动作的记录。' }}
+            {{ hasActiveFilters ? '没有匹配当前筛选条件的审计记录。' : '还没有审计记录。' }}
           </p>
         </div>
 

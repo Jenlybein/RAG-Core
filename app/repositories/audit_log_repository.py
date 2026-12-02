@@ -9,10 +9,27 @@
 历史线性上升，测试里永远看不出来）。
 """
 
-from sqlalchemy import Select, func, select
+from datetime import datetime, timezone
+
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.audit_log import AuditLog
+
+#: 筛选「系统动作（actor_id IS NULL）」的约定值。
+SYSTEM_ACTOR_TOKEN = "__system__"
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _to_utc_naive(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 
 async def create(db: AsyncSession, entry: AuditLog) -> AuditLog:
@@ -24,34 +41,128 @@ async def create(db: AsyncSession, entry: AuditLog) -> AuditLog:
 
 
 async def list_page(
-    db: AsyncSession, *, limit: int, offset: int, action: str | None = None
+    db: AsyncSession,
+    *,
+    limit: int,
+    offset: int,
+    action: str | None = None,
+    q: str | None = None,
+    actor_id: str | None = None,
+    target: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
 ) -> list[AuditLog]:
-    """按时间倒序取「第 ``offset`` 条之后」的 ``limit`` 条；``limit`` / ``offset`` 由调用方给。
+    """按时间倒序取「第 ``offset`` 条之后」的 ``limit`` 条；支持动作、关键词、操作者、目标与时间区间筛选。"""
 
-    ``action`` 是**精确匹配**（不是前缀）：动作名是有限枚举（``plan.update`` / ``key.issue``
-    / ``model.reveal`` …），精确匹配让「筛 ``key.issue``」不会顺手把 ``key_policy.update``
-    带进来；面板的筛选值直接取这些枚举，也就不存在「前缀写一半」的模糊地带。
-    """
-
-    statement = _filtered(action).order_by(AuditLog.created_at.desc()).offset(offset).limit(limit)
+    statement = (
+        _filtered(
+            action=action,
+            q=q,
+            actor_id=actor_id,
+            target=target,
+            start_at=start_at,
+            end_at=end_at,
+        )
+        .order_by(AuditLog.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+    )
     return list((await db.execute(statement)).scalars().all())
 
 
-async def count(db: AsyncSession, *, action: str | None = None) -> int:
-    """**这一筛选条件下**的总条数；不带 ``action`` 时就是全表条数。
+async def count(
+    db: AsyncSession,
+    *,
+    action: str | None = None,
+    q: str | None = None,
+    actor_id: str | None = None,
+    target: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> int:
+    """**这一筛选条件下**的总条数；全空时就是全表条数。"""
 
-    前端据此算页数（``ceil(total / limit)``）。返回「筛选后的总数」而不是「全表总数」：
-    分页控件跟着筛选结果走，拿全表总数算出来的页数会让最后一页出现空页。
-    """
-
-    statement = select(func.count()).select_from(AuditLog)
-    if action is not None:
-        statement = statement.where(AuditLog.action == action)
+    statement = _apply_filters(
+        select(func.count()).select_from(AuditLog),
+        action=action,
+        q=q,
+        actor_id=actor_id,
+        target=target,
+        start_at=start_at,
+        end_at=end_at,
+    )
     return int((await db.execute(statement)).scalar_one())
 
 
-def _filtered(action: str | None) -> Select[tuple[AuditLog]]:
-    """「哪些行」的唯一判定：``action`` 为空就是整张表，否则按动作名精确筛。"""
+async def list_distinct_actions(db: AsyncSession) -> list[str]:
+    """全表去重后的动作列表（按字母升序），供前端下拉框展示完整可选项。"""
 
-    statement = select(AuditLog)
-    return statement if action is None else statement.where(AuditLog.action == action)
+    statement = select(AuditLog.action).distinct().order_by(AuditLog.action.asc())
+    rows = (await db.execute(statement)).scalars().all()
+    return sorted({str(val) for val in rows if val})
+
+
+def _filtered(
+    *,
+    action: str | None = None,
+    q: str | None = None,
+    actor_id: str | None = None,
+    target: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> Select[tuple[AuditLog]]:
+    """构造统一的 SQL 过滤条件，保证列表与总数使用完全一致的谓词。"""
+
+    return _apply_filters(
+        select(AuditLog),
+        action=action,
+        q=q,
+        actor_id=actor_id,
+        target=target,
+        start_at=start_at,
+        end_at=end_at,
+    )
+
+
+def _apply_filters(
+    statement: Select,
+    *,
+    action: str | None = None,
+    q: str | None = None,
+    actor_id: str | None = None,
+    target: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+) -> Select:
+    if action:
+        statement = statement.where(AuditLog.action == action.strip())
+    if actor_id:
+        cleaned_actor = actor_id.strip()
+        if cleaned_actor == SYSTEM_ACTOR_TOKEN:
+            statement = statement.where(AuditLog.actor_id.is_(None))
+        elif cleaned_actor:
+            pattern = f"%{_escape_like(cleaned_actor)}%"
+            statement = statement.where(AuditLog.actor_id.ilike(pattern, escape="\\"))
+    if target:
+        cleaned_target = target.strip()
+        if cleaned_target:
+            pattern = f"%{_escape_like(cleaned_target)}%"
+            statement = statement.where(AuditLog.target.ilike(pattern, escape="\\"))
+    if q:
+        cleaned_q = q.strip()
+        if cleaned_q:
+            pattern = f"%{_escape_like(cleaned_q)}%"
+            statement = statement.where(
+                or_(
+                    AuditLog.action.ilike(pattern, escape="\\"),
+                    AuditLog.target.ilike(pattern, escape="\\"),
+                    AuditLog.actor_id.ilike(pattern, escape="\\"),
+                )
+            )
+    start_naive = _to_utc_naive(start_at)
+    if start_naive is not None:
+        statement = statement.where(AuditLog.created_at >= start_naive)
+    end_naive = _to_utc_naive(end_at)
+    if end_naive is not None:
+        statement = statement.where(AuditLog.created_at <= end_naive)
+    return statement

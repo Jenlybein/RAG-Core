@@ -153,6 +153,17 @@ export interface AuditLogListData {
   total: number
   /** 本页起点，原样回显请求参数——响应自解释，页面不必记住上一次的入参。 */
   offset: number
+  /** 全表去重后的动作枚举，供前端动作下拉框完整展示。 */
+  available_actions?: string[]
+}
+
+export interface AuditLogFilters {
+  action?: string
+  q?: string
+  actor_id?: string
+  target?: string
+  start_at?: string
+  end_at?: string
 }
 
 /** 「≥ 1」的数值上限；清单来自后端 `PLAN_NUMERIC_COLUMNS`。 */
