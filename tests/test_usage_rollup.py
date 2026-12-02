@@ -162,14 +162,24 @@ def test_percentile_rejects_a_wrong_length() -> None:
 # ───────────────────────────────────────────────────── 天界与选区
 
 
-def test_day_bounds_are_utc_midnight_expressed_in_local_naive_time() -> None:
-    """列里存的是本地裸时间，日界仍是 UTC 零点——换算错了整张图会平移八小时。"""
+def test_day_bounds_are_utc_midnight_expressed_in_utc_naive_time() -> None:
+    """列里存的是 UTC 裸时间，日界同样是 UTC 零点——宿主机（UTC+8）与容器（UTC+0）严格一致。"""
+
+    from datetime import timezone
+
+    from app.db.base import now as db_now
 
     start, end = day_bounds(date(2026, 11, 23))
 
     assert (end - start).total_seconds() == 86_400
-    # 起止都是**朴素**时间（列里没有时区），且差值恰好一天。
     assert start.tzinfo is None and end.tzinfo is None
+    assert start == datetime(2026, 11, 23, 0, 0, 0)
+    assert end == datetime(2026, 11, 24, 0, 0, 0)
+
+    current = db_now()
+    expected_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert current.tzinfo is None
+    assert abs((current - expected_utc).total_seconds()) < 5.0
 
 
 def test_rolling_up_n_days_includes_today() -> None:
