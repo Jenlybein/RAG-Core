@@ -34,6 +34,8 @@ _SEPARATOR_LINE = "---"
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _FENCE = "```"
+_TABLE_LEAD_IN_MAX_CHARS = 80
+_INTERNAL_SENTENCE_BREAK_RE = re.compile(r"[。！？]|[.!?] ")
 
 
 @dataclass(slots=True)
@@ -238,7 +240,7 @@ class MarkdownStructuredSplitter(TextSplitter):
         # 节内顺序递增的表格编号：同一叶子节出现多张不同表格时，必须分配不同 table_part，
         # 否则在 UNIT_TABLE 折叠中会因共享 (doc, unit_id, "1") 而相互覆盖。
         next_table_part = 1
-        for block in blocks:
+        for block_index, block in enumerate(blocks):
             if block.kind == "code":
                 # 未分片时序号为 0，分片后才从 1 开始编号——「0 表示整块」这条
                 # 语义让消费方不用先数总数才知道该不该拼回。
@@ -271,8 +273,15 @@ class MarkdownStructuredSplitter(TextSplitter):
                         )
                 continue
             if block.kind == "table":
-                for group in self._table_groups(block.lines):
-                    table_text = "\n".join(group).strip("\n")
+                groups = self._table_groups(block.lines)
+                lead_in = (
+                    _extract_table_lead_in(blocks[block_index - 1])
+                    if len(groups) > 1 and block_index > 0
+                    else None
+                )
+                for group in groups:
+                    raw_table = "\n".join(group).strip("\n")
+                    table_text = f"{lead_in}\n\n{raw_table}" if lead_in else raw_table
                     # 同一节内完全相同的表格整体跳过（连同它的行级片）。行级片插在
                     # 整表片之后，两片之间不再紧邻，_assemble 的相邻去重对表格失效，
                     # 所以去重必须按「表格组」在这里做，保持「同节重复表格折叠为一片」
@@ -391,6 +400,40 @@ class MarkdownStructuredSplitter(TextSplitter):
             [*header, *data_rows[start : start + self.table_max_rows]]
             for start in range(0, len(data_rows), self.table_max_rows)
         ]
+
+
+def _extract_table_lead_in(prev_block: _Block) -> str | None:
+    """提取紧邻多片表格前的 1 句简短前提说明；无说明或为长/多句段落时返回 ``None``。"""
+    if prev_block.kind != "normal":
+        return None
+    idx = len(prev_block.lines) - 1
+    while idx >= 0 and not prev_block.lines[idx].strip():
+        idx -= 1
+    if idx < 0:
+        return None
+    para_lines: list[str] = []
+    while idx >= 0:
+        line = prev_block.lines[idx]
+        if not line.strip() or _HEADING_RE.match(line):
+            break
+        para_lines.append(line)
+        idx -= 1
+    if len(para_lines) != 1:
+        return None
+    candidate = para_lines[0].strip()
+    if not candidate or len(candidate) > _TABLE_LEAD_IN_MAX_CHARS:
+        return None
+    if (
+        _HEADING_RE.match(candidate)
+        or _LIST_LINE_RE.match(candidate)
+        or candidate.startswith(">")
+        or candidate.startswith("<!--")
+        or candidate == _SEPARATOR_LINE
+    ):
+        return None
+    if _INTERNAL_SENTENCE_BREAK_RE.search(candidate[:-1]):
+        return None
+    return candidate
 
 
 def _table_cells(line: str) -> list[str]:

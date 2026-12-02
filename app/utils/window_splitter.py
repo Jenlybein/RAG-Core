@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final
 
@@ -64,6 +65,150 @@ TEXT_SEPARATORS: Final[tuple[str, ...]] = (
 # 被切成 `timeout=60,`），代码片丢失缩进就不可读了。代价是「单行超过窗口」时整行
 # 留在片里（超窗口）——这比把语法切碎更好，且真实的超长单行极罕见。
 CODE_SEPARATORS: Final[tuple[str, ...]] = ("\n\n", "\n")
+
+# 受保护语法区间（仅作用于正文 `marker == ""`，按优先级匹配）：
+# 1. LaTeX 块级公式：$$...$$（允许跨行）
+# 2. Markdown 链接：[text](url)（支持内嵌图片与 URL 中单层括号）
+# 3. Markdown 图片：![alt](url)
+# 4. LaTeX 行内公式：$...$（单行、首尾非空白、闭合 $ 后不跟数字以避开 $100-$200 货币区间）
+_PAREN_URL = r"(?:[^()\n\\]|\\.|\([^()\n]*\))+"
+_IMAGE_PATTERN = rf"(?<!\\)!\[(?:[^\[\]\n\\]|\\.)*\]\({_PAREN_URL}\)"
+_LINK_PATTERN = (
+    rf"(?<!\\)\[(?:!\[(?:[^\[\]\n\\]|\\.)*\]\({_PAREN_URL}\)|[^\[\]\n\\]|\\.)+\]\({_PAREN_URL}\)"
+)
+_DISPLAY_MATH_PATTERN = r"(?<!\\)\$\$(?!\$)[\s\S]+?(?<!\\)\$\$"
+_INLINE_MATH_PATTERN = r"(?<!\\)(?<!\$)\$(?!\$)(?!\s)(?:[^$\n\\]|\\.)+?(?<!\s)(?<!\\)\$(?!\$)(?!\d)"
+
+_PROTECTED_SPAN_RE: Final[re.Pattern[str]] = re.compile(
+    rf"{_DISPLAY_MATH_PATTERN}|{_LINK_PATTERN}|{_IMAGE_PATTERN}|{_INLINE_MATH_PATTERN}"
+)
+
+# 普通正文在受保护区间之外的优先断句分隔符（保留在片段末尾，与 keep_separator="end" 一致）。
+_PLAIN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"(?:\n\n|\n|[。！？；]|[.!?;] )")
+
+
+def _hard_slice_by_length(text: str, *, size: int, length_function: LengthFunction) -> list[str]:
+    """按 `length_function` 二分硬切超长原子串，每步至少前进 1 个字符，保证不死循环。"""
+
+    result: list[str] = []
+    start = 0
+    total = len(text)
+    while start < total:
+        lo, hi = start + 1, total
+        best = start + 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if length_function(text[start:mid]) <= size:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        result.append(text[start:best])
+        start = best
+    return result
+
+
+def _split_oversized_unit(
+    text: str, *, size: int, length_function: LengthFunction
+) -> list[str]:
+    """安全退化切分单个超过整窗上限的片段（长无标点文本或超窗受保护元素）。"""
+
+    splitter = _build(
+        size=size,
+        overlap=0,
+        separators=TEXT_SEPARATORS,
+        marker="",
+        length_function=length_function,
+    )
+    parts = [part for part in splitter.split_text(text) if part]
+    if len(parts) > 1 and all(length_function(part) <= size for part in parts):
+        return parts
+    degraded: list[str] = []
+    for part in parts or [text]:
+        if length_function(part) <= size or len(part) <= 1:
+            degraded.append(part)
+        else:
+            degraded.extend(_hard_slice_by_length(part, size=size, length_function=length_function))
+    return degraded
+
+
+def _split_plain_into_units(
+    text: str, *, size: int, length_function: LengthFunction
+) -> list[str]:
+    """将受保护区间外的普通正文按段落/换行/句末标点拆为细粒度片段。"""
+
+    raw_units: list[str] = []
+    pos = 0
+    for match in _PLAIN_SPLIT_RE.finditer(text):
+        end = match.end()
+        if end > pos:
+            raw_units.append(text[pos:end])
+        pos = end
+    if pos < len(text):
+        raw_units.append(text[pos:])
+
+    units: list[str] = []
+    for unit in raw_units:
+        if length_function(unit) <= size:
+            units.append(unit)
+        else:
+            units.extend(_split_oversized_unit(unit, size=size, length_function=length_function))
+    return units
+
+
+def _split_with_protected_spans(
+    text: str,
+    *,
+    spans: list[tuple[int, int]],
+    size: int,
+    overlap: int,
+    length_function: LengthFunction,
+) -> list[str]:
+    """在保护数学公式、图片与链接边界的前提下按窗口切分正文。"""
+
+    units: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            units.extend(
+                _split_plain_into_units(
+                    text[cursor:start], size=size, length_function=length_function
+                )
+            )
+        span_text = text[start:end]
+        if length_function(span_text) <= size:
+            units.append(span_text)
+        else:
+            units.extend(
+                _split_oversized_unit(span_text, size=size, length_function=length_function)
+            )
+        cursor = end
+    if cursor < len(text):
+        units.extend(
+            _split_plain_into_units(text[cursor:], size=size, length_function=length_function)
+        )
+
+    chunks: list[str] = []
+    current: list[str] = []
+    for unit in units:
+        if current and length_function("".join(current) + unit) > size:
+            emitted = _trim("".join(current))
+            if emitted.strip():
+                chunks.append(emitted)
+            if overlap > 0:
+                while current and (
+                    length_function("".join(current)) > overlap
+                    or length_function("".join(current) + unit) > size
+                ):
+                    current.pop(0)
+            else:
+                current.clear()
+        current.append(unit)
+    if current:
+        emitted = _trim("".join(current))
+        if emitted.strip():
+            chunks.append(emitted)
+    return chunks
 
 
 def language_of(marker: str) -> Language | None:
@@ -159,6 +304,16 @@ def make_slicer(length_function: LengthFunction = token_count) -> Slicer:
             return []
         if length_function(stripped) <= size:
             return [stripped]
+        if not marker:
+            spans = [(m.start(), m.end()) for m in _PROTECTED_SPAN_RE.finditer(stripped)]
+            if spans:
+                return _split_with_protected_spans(
+                    stripped,
+                    spans=spans,
+                    size=size,
+                    overlap=overlap,
+                    length_function=length_function,
+                )
         separators = CODE_SEPARATORS if marker else TEXT_SEPARATORS
         splitter = _build(
             size=size,

@@ -831,3 +831,161 @@ def test_multiple_tables_in_same_leaf_section_get_distinct_table_parts() -> None
     assert [r.metadata["table_part"] for r in rows] == [1, 2]
     assert rows[0].text == "接口=万兆光口，数量=4"
     assert rows[1].text == "电源=双冗余 AC，功耗=65W"
+
+
+# ─────────────────────────────── #290：受保护语法区间与表格分片前提说明
+
+
+def test_window_split_preserves_display_math_block_intact() -> None:
+    """超窗切分遇到多行 LaTeX 块级公式 $$...$$ 时，必须在公式外部断句，不产生残缺公式。"""
+    formula = (
+        "$$\n"
+        "\\text{Score}(q, d) = \\sum_{i=1}^{n} \\text{IDF}(q_i) \\cdot "
+        "\\frac{f(q_i, d) \\cdot (k_1 + 1)}{f(q_i, d) + k_1 \\cdot (1 - b + b \\cdot |d| / \\text{avgdl})}\n"
+        "$$"
+    )
+    prefix = "本节说明混合检索中的 BM25 词项打分规则，用于在召回阶段平衡词频饱和度与文档长度归一化。"
+    suffix = "在实际索引管线中，词项打分还会与向量余弦相似度按加权融合公式合并，最终输出候选排序列表。"
+    markdown = f"# 排序算法\n\n{prefix}\n\n{formula}\n\n{suffix}\n"
+
+    # 窗口大于单个公式，但小于 prefix + formula，迫使切分器在公式边界外断句
+    assert token_count(formula) <= 100 < token_count(markdown)
+    pieces = MarkdownStructuredSplitter(chunk_size=100, chunk_overlap=10).split(markdown)
+
+    assert len(pieces) >= 2
+    assert any(formula in piece.text for piece in pieces), (
+        f"块级公式必须完整落在某个切片中，实际切片：{[p.text for p in pieces]}"
+    )
+    for piece in pieces:
+        assert piece.text.count("$$") % 2 == 0, f"切片出现未配对的 $$ 标记：{piece.text!r}"
+
+
+def test_window_split_preserves_inline_math_images_and_links() -> None:
+    """超窗切分遇到行内公式 $...$、Markdown 图片与超链接时，必须保持完整语法结构。"""
+    inline_math = r"$\text{RRF}(d) = \sum_{r \in R} \frac{1}{k + \text{rank}_r(d)}$"
+    image = "![混合检索整体架构示意图](https://cdn.example.com/rag/hybrid-retrieval-arch-v2.png)"
+    link = "[RFC 9110 规范说明](https://en.wikipedia.org/wiki/HTTP_(protocol))"
+
+    markdown = (
+        "# 检索设计\n\n"
+        + "第一段背景说明，用于填充前半段窗口容量，确保后续行内公式恰好跨在默认切点上。" * 2
+        + f"核心融合得分定义为 {inline_math}，其中平滑常数默认取 60。"
+        + "第二段过渡说明，继续填充窗口容量，确保图片语法紧贴下一处切分边界。" * 2
+        + f"架构图见 {image}。"
+        + "第三段补充说明，用于确保超链接语法处于窗口边界附近而不被截断。" * 2
+        + f"协议细节参考 {link}，并遵守服务端限流约定。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=70, chunk_overlap=10).split(markdown)
+
+    assert len(pieces) >= 3
+    assert any(inline_math in piece.text for piece in pieces), "行内公式不得被切碎"
+    assert any(image in piece.text for piece in pieces), "Markdown 图片标记不得被切碎"
+    assert any(link in piece.text for piece in pieces), "Markdown 超链接标记不得被切碎"
+    assert all(token_count(piece.text) <= 70 for piece in pieces)
+
+
+def test_oversized_single_protected_span_degrades_safely_without_infinite_loop() -> None:
+    """单个受保护元素本身超过整窗上限时，必须安全退化切分、不死循环且不超窗。"""
+    huge_terms = " + ".join(f"w_{i} x_{i}" for i in range(40))
+    huge_formula = f"$$\n{huge_terms}\n$$"
+    huge_url = "https://cdn.example.com/" + "/".join(f"segment-{i}" for i in range(30))
+    huge_link = f"[超长归档文档索引链接]({huge_url})"
+
+    assert token_count(huge_formula) > 40
+    assert token_count(huge_link) > 40
+
+    markdown = f"# 极限边界\n\n{huge_formula}\n\n{huge_link}\n"
+    pieces = MarkdownStructuredSplitter(chunk_size=40, chunk_overlap=5).split(markdown)
+
+    assert len(pieces) >= 4
+    assert all(piece.text.strip() for piece in pieces)
+    assert all(token_count(piece.text) <= 40 for piece in pieces)
+    # 退化按字符硬切时单个词可能跨片边界，去掉拼接换行后应完整保留首尾信息
+    combined = "".join(piece.text for piece in pieces)
+    assert "w_0 x_0" in combined
+    assert "w_39 x_39" in combined
+    assert "segment-0" in combined
+    assert "segment-29" in combined
+
+
+def test_currency_dollar_signs_are_not_misread_as_inline_math() -> None:
+    """普通货币金额（如 $100 与 $200）不应被误判为跨句行内公式而阻止正常切分。"""
+    from app.utils.window_splitter import text_pieces
+
+    body = (
+        "基础套餐每月 $100 起步，包含标准知识库容量与常规技术支持服务。"
+        + "这是一段补充说明文本，用于拉长两个金额之间的距离，验证切分窗口不会被错误锁死。" * 4
+        + "企业套餐每月 $200 起步，包含专属并发配额与独立审计日志。"
+    )
+
+    pieces = text_pieces(body, size=50, overlap=5)
+
+    assert len(pieces) >= 3
+    assert all(token_count(piece) <= 50 for piece in pieces)
+    assert any("$100" in piece and "$200" not in piece for piece in pieces)
+    assert any("$200" in piece and "$100" not in piece for piece in pieces)
+
+
+def test_multipart_table_carries_short_preceding_lead_in_with_repeated_header() -> None:
+    """大表格拆分为多片时，紧邻表前的简短前提说明应随表头一起附带在每个分片中。"""
+    lead_in = "以下报价均以人民币（万元）计价，统计口径为不含税年度订阅价："
+    header = "| 型号 | 单价 |\n| --- | --- |"
+    rows = "\n".join(f"| XR-{i} | {10 + i} |" for i in range(1, 11))
+    markdown = f"# 报价目录\n\n{lead_in}\n\n{header}\n{rows}\n"
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=4).split(markdown)
+
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    row_pieces = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    assert len(tables) == 3
+    assert [t.metadata["table_part"] for t in tables] == [1, 2, 3]
+    for table in tables:
+        assert table.text.startswith(f"{lead_in}\n\n| 型号 | 单价 |"), table.text[:80]
+        assert "| --- | --- |" in table.text
+    assert len(row_pieces) == 10
+    assert row_pieces[0].text == "型号=XR-1，单价=11"
+
+
+def test_multipart_table_skips_long_or_multisentence_preceding_paragraphs() -> None:
+    """表前为长段落、多句段落或列表时，多片表格不应误拼接为前提说明。"""
+    multi_sentence = "本节介绍年度定价规则。所有企业客户均享受阶梯折扣。详情见下表："
+    long_single_sentence = "以下表格汇总了华北、华东、华南、西南四大核心区域在 2025 财年第一季度至第四季度全部标准版与企业版订阅订单的税前及税后明细数据，涵盖硬件网关、软件授权与运维服务三大产品线，统计口径按财务结算日归集并已剔除测试单据："
+    header = "| 型号 | 单价 |\n| --- | --- |"
+    rows = "\n".join(f"| M-{i} | {i * 10} |" for i in range(1, 10))
+
+    markdown = (
+        f"# 案例一\n\n{multi_sentence}\n\n{header}\n{rows}\n\n"
+        f"# 案例二\n\n{long_single_sentence}\n\n{header}\n{rows}\n\n"
+        f"# 案例三\n\n- 列表条目一\n- 列表条目二\n\n{header}\n{rows}\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=4).split(markdown)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+
+    assert len(tables) == 9
+    for table in tables:
+        assert table.text.startswith("| 型号 | 单价 |"), f"不应误拼接表前段落：{table.text[:60]!r}"
+
+
+def test_single_part_table_does_not_duplicate_preceding_lead_in() -> None:
+    """未拆分的单片表格无需在表格片内重复拼接表前说明句。"""
+    lead_in = "单位：人民币（元）："
+    markdown = (
+        f"# 价格表\n\n{lead_in}\n\n"
+        "| 套餐 | 价格 |\n"
+        "| --- | --- |\n"
+        "| 基础版 | 99 |\n"
+        "| 专业版 | 199 |\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=10).split(markdown)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+
+    assert len(tables) == 1
+    assert tables[0].text.startswith("| 套餐 | 价格 |")
+    assert lead_in not in tables[0].text
+
+
+
+
