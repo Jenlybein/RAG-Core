@@ -439,6 +439,8 @@ def test_metadata_contract_is_complete() -> None:
         "table_part",
         "code_part",
         "page",
+        "page_start",
+        "page_end",
     }
     for piece in pieces:
         assert set(piece.metadata) == expected_keys
@@ -987,5 +989,205 @@ def test_single_part_table_does_not_duplicate_preceding_lead_in() -> None:
     assert lead_in not in tables[0].text
 
 
+# ─────────────────────────────── #288：PDF 页码注释锚点与切块页码区间（含历史兼容）
 
 
+def test_page_anchors_stripped_from_content_and_keep_cross_page_section_continuous() -> None:
+    """跨页同一章节保持统一 heading_path 与 section_id，正文剥离锚点注释，元数据记录 page_start..page_end。"""
+    markdown = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 系统部署指南\n\n"
+        "## 安装步骤\n\n"
+        "第 1 页内容：先检查机架导轨与供电。\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "第 2 页续写：完成设备上架并连接万兆光口。\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "第 3 页续写：通电自检并核对指示灯状态。\n\n"
+        "## 验收标准\n\n"
+        "第 3 页独立章节：连续运行 24 小时无告警。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-pdf-cross-page").split(markdown)
+
+    assert len(pieces) == 2
+    install, accept = pieces
+
+    assert install.metadata["heading_path"] == "系统部署指南 > 安装步骤"
+    assert install.metadata["page"] == 1
+    assert install.metadata["page_start"] == 1
+    assert install.metadata["page_end"] == 3
+    assert "<!-- rag:page=" not in install.text
+    assert "\n\n\n" not in install.text
+    assert "第 1 页内容" in install.text
+    assert "第 2 页续写" in install.text
+    assert "第 3 页续写" in install.text
+
+    assert accept.metadata["heading_path"] == "系统部署指南 > 验收标准"
+    assert accept.metadata["page"] == 3
+    assert accept.metadata["page_start"] == 3
+    assert accept.metadata["page_end"] == 3
+    assert "<!-- rag:page=" not in accept.text
+    assert accept.metadata["parent_section_id"] == install.metadata["parent_section_id"]
+
+
+def test_cross_page_oversized_section_tracks_per_chunk_page_ranges() -> None:
+    """超窗跨页章节切分为多片后，共享同一 section_id 且每片准确记录自身的物理页码区间。"""
+    p1 = "第一页长段落，详细描述设备开箱验货与静电防护规范。" * 10
+    p2 = "第二页长段落，详细描述机柜上架定位与双路电源接线要求。" * 10
+    p3 = "第三页长段落，详细描述光纤熔接损耗测试与业务割接步骤。" * 10
+    markdown = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 施工规范\n\n"
+        "## 实施细则\n\n"
+        f"{p1}\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        f"{p2}\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        f"{p3}\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(
+        chunk_size=140,
+        chunk_overlap=20,
+        document_id="doc-cross-window",
+        section_part_max_chars=10000,
+    ).split(markdown)
+
+    assert len(pieces) >= 3
+    assert {p.metadata["heading_path"] for p in pieces} == {"施工规范 > 实施细则"}
+    assert len({p.metadata["section_id"] for p in pieces}) == 1, "跨页同节必须保持统一 section_id"
+    assert all("<!-- rag:page=" not in p.text for p in pieces)
+
+    # 首片从第 1 页开始，末片在第 3 页结束，且每片满足 page == page_start <= page_end
+    assert pieces[0].metadata["page_start"] == 1
+    assert pieces[-1].metadata["page_end"] == 3
+    for piece in pieces:
+        p_start = piece.metadata["page_start"]
+        p_end = piece.metadata["page_end"]
+        assert isinstance(p_start, int) and isinstance(p_end, int)
+        assert piece.metadata["page"] == p_start
+        assert p_start <= p_end
+
+    # 页码应随切片顺序单调不减，且并非所有片都被粗暴标成 1..3
+    starts = [int(p.metadata["page_start"]) for p in pieces]
+    assert starts == sorted(starts)
+    assert any(p.metadata["page_end"] == 1 for p in pieces), "仅含第 1 页内容的片应标为 1..1"
+    assert any(p.metadata["page_start"] == 3 for p in pieces), "仅含第 3 页内容的片应标为 3..3"
+
+
+def test_page_anchor_inside_fenced_code_block_is_preserved_as_literal_text() -> None:
+    """代码围栏内的 `<!-- rag:page=N -->` 是示例正文，不得被剥离也不得改变当前页号或触发锚点模式。"""
+    markdown = (
+        "# 文档规范\n\n"
+        "示例锚点写法：\n\n"
+        "```markdown\n"
+        "<!-- rag:page=99 -->\n"
+        "# 示例标题\n"
+        "```\n\n"
+        "正文结束。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter().split(markdown)
+
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    assert len(code_pieces) == 1
+    assert "<!-- rag:page=99 -->" in code_pieces[0].text
+    assert all(p.metadata["page"] is None for p in pieces)
+    assert all(p.metadata["page_start"] is None for p in pieces)
+    assert all(p.metadata["page_end"] is None for p in pieces)
+
+
+def test_legacy_page_heading_backward_compatibility_when_no_anchors() -> None:
+    """未包含注释锚点的历史文档仍通过 `## 第 N 页` 识别物理页码，向后兼容无回归。"""
+    legacy_markdown = (
+        "## 第 1 页\n\n"
+        "## 安装前准备\n\n"
+        "检查包装清单与配件。\n\n"
+        "## 第 2 页\n\n"
+        "## 上架步骤\n\n"
+        "使用导轨完成设备上架。\n\n"
+        "## 第 3 页\n\n"
+        "纯第 3 页正文内容。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter().split(legacy_markdown)
+
+    assert len(pieces) == 3
+    assert [p.metadata["page"] for p in pieces] == [1, 2, 3]
+    assert [p.metadata["page_start"] for p in pieces] == [1, 2, 3]
+    assert [p.metadata["page_end"] for p in pieces] == [1, 2, 3]
+    assert "安装前准备" in pieces[0].text
+    assert "上架步骤" in pieces[1].text
+    assert "纯第 3 页正文内容" in pieces[2].text
+
+
+def test_end_to_end_registry_pdf_to_splitter_preserves_cross_page_section_and_pages(
+    monkeypatch,
+) -> None:
+    """端到端接缝：ParserRegistry 解析多页 PDF → MarkdownStructuredSplitter 切块。"""
+    from dataclasses import dataclass, field
+
+    import pdf_inspector
+
+    from app.providers.parsers import get_parser_registry
+
+    @dataclass
+    class _Prov:
+        page_number: int
+        source: str
+        warnings: list[str] = field(default_factory=list)
+
+    @dataclass
+    class _Pg:
+        page_number: int
+        markdown: str
+        provenance: _Prov
+
+    @dataclass
+    class _Res:
+        markdown: str
+        pages: list[_Pg]
+        page_count: int
+        pages_routed_to_ocr: list[int]
+        pages_recommending_hosted: list[int]
+
+    def _stub_pdf(*_args, **_kwargs) -> _Res:
+        return _Res(
+            markdown="",
+            pages=[
+                _Pg(1, "# 产品白皮书\n\n## 架构设计\n\n第一页阐述接入层与路由策略。", _Prov(1, "native")),
+                _Pg(2, "第二页继续阐述存储层与索引构建机制。", _Prov(2, "native")),
+                _Pg(3, "## 性能基准\n\n第三页展示压测数据与延迟分位。", _Prov(3, "native")),
+            ],
+            page_count=3,
+            pages_routed_to_ocr=[],
+            pages_recommending_hosted=[],
+        )
+
+    monkeypatch.setattr(pdf_inspector, "process_pdf_with_ocr_bytes", _stub_pdf)
+
+    parsed = get_parser_registry().parse(b"%PDF-1.7", filename="whitepaper.pdf")
+    assert "## 第 1 页" not in parsed.content
+    assert "<!-- rag:page=1 -->" in parsed.content
+    assert "<!-- rag:page=2 -->" in parsed.content
+    assert "<!-- rag:page=3 -->" in parsed.content
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-e2e-pdf").split(parsed.content)
+
+    assert len(pieces) == 2
+    arch, bench = pieces
+    assert arch.metadata["heading_path"] == "产品白皮书 > 架构设计"
+    assert arch.metadata["page"] == 1
+    assert arch.metadata["page_start"] == 1
+    assert arch.metadata["page_end"] == 2
+    assert "第一页阐述接入层" in arch.text
+    assert "第二页继续阐述存储层" in arch.text
+    assert "<!-- rag:page=" not in arch.text
+
+    assert bench.metadata["heading_path"] == "产品白皮书 > 性能基准"
+    assert bench.metadata["page"] == 3
+    assert bench.metadata["page_start"] == 3
+    assert bench.metadata["page_end"] == 3
+    assert "第三页展示压测数据" in bench.text
+    assert "<!-- rag:page=" not in bench.text
+    assert arch.metadata["parent_section_id"] == bench.metadata["parent_section_id"]
