@@ -214,3 +214,18 @@ Chunk.doc_version == doc.doc_version      # 语义错位，但类型完全正确
 6. **删文档的四步为什么是这个顺序？** —— 每一步的输入都来自后面才删的那一行；零外键，级联由代码显式做。
 7. **在途窗口错在哪、为什么不消掉？** —— 指针新、切片旧；消掉它要引入第二个状态来源，收益只是把窗口挪个位置。
 8. **重解析为什么不新增稿次、为什么读版本行的源文件？** —— 技术升级不该污染「改过几次」；文档行那一份属于当前稿，照着读会写出标签与内容错位的切片。
+
+## 第 1 次修订（2026-12-02，Spec #279 / #284）：`documents.pending_version` 原子切换与 `version DESC` top-N 保留窗口
+
+### 修订一：推翻决策七的「指针先切、接受空窗」，引入 `documents.pending_version` 零中断原子切换
+
+- **为何修订**：随着控制面支持直接上传新文档版本与一键回滚，构建期间「旧在线版本瞬间查空」以及构建失败后「线上文档直接不可检索」成为不可接受的业务中断。
+- **新契约**：
+  - `create_version` 与 `rollback_to_version` 入队时**不提前修改** `documents.current_version`、`current_index_generation`、`content`、`source_file_path`、`source_filename` 或 ES `is_current`，仅落盘 `DocumentVersion(status='archived')` 并写入 `documents.pending_version = N` 与 `status = QUEUED`；
+  - 构建期间旧在线版本持续可检索；仅在 Worker Tx2 写完新切片后，在单笔事务内原子切换 `current_version`、`current_index_generation`、`pending_version = None`、文档快照字段与版本状态，并在提交后翻转 ES `is_current`；
+  - 若新版本构建失败，旧在线版本指针与索引版本保持不动，`pending_version` 保留供前端展示失败条、重试构建或通过 `DELETE /console/documents/{document_id}/pending-version` 取消草稿恢复成功态。
+
+### 修订二：修订决策四的保留窗口口径为 `version DESC` top-N
+
+- **为何修订**：原先按 `current_version - retain` 计算窗口下界，在发生回滚（如从 v5 回滚到 v1）后会因下界退到 `<= 0` 而导致窗口外旧版本与磁盘 `.v<N>` 文件长期滞留不清理。
+- **新契约**：保留窗口改为按全部版本的 `version DESC` 取最新 `RETAIN_VERSIONS`（默认 3）个版本，并**始终保护** `current_version` 与 `pending_version`（无论其版本号是否在 top-N 内）；只淘汰不在保留集合内的 `archived` 版本，并同步清理其切片、版本记录及 `after_commit` 磁盘 `.v<N>` 源文件。

@@ -54,7 +54,10 @@ HTTP 由 ``app/api/deps.py`` 取请求，MCP 由 ``app/mcp_server.py`` 取请求
 ``app.core.auth`` 与 ``app.services.data_scope`` 里，各只有一份。
 """
 
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+import signal
+import threading
+from typing import Any
 
 import structlog
 from fastapi import FastAPI
@@ -107,6 +110,47 @@ set_role_resolver(model_config_service.role_endpoint)
 # ── #94/#82 结束 ──
 
 
+def _install_shutdown_signal_handlers() -> list[tuple[signal.Signals, Any]]:
+    """在主线程注册 SIGINT/SIGTERM 钩子：在 uvicorn 等待在途请求前立刻广播 SSE 停机信号。
+
+    仅在主线程且平台支持对应信号时生效，并链式调用先前已注册的处理器（如 uvicorn 的
+    ``Server.handle_exit``），退出 lifespan 时由调用方按原样恢复。
+    """
+
+    if threading.current_thread() is not threading.main_thread():
+        return []
+
+    previous: list[tuple[signal.Signals, Any]] = []
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        try:
+            prev_handler = signal.getsignal(sig)
+
+            def _make_handler(chained: Any) -> Any:
+                def _on_signal(signum: int, frame: Any) -> None:
+                    console_events.signal_shutdown()
+                    if callable(chained):
+                        chained(signum, frame)
+
+                return _on_signal
+
+            signal.signal(sig, _make_handler(prev_handler))
+            previous.append((sig, prev_handler))
+        except (OSError, ValueError):
+            continue
+    return previous
+
+
+def _restore_shutdown_signal_handlers(previous: list[tuple[signal.Signals, Any]]) -> None:
+    """恢复进入 ``app_lifespan`` 之前保存的进程信号处理器。"""
+
+    for sig, prev_handler in previous:
+        with suppress(OSError, ValueError):
+            signal.signal(sig, prev_handler)
+
+
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     """主应用自己的启动逻辑；挂子应用时不能被顶掉。
@@ -140,11 +184,15 @@ async def app_lifespan(app: FastAPI):
         logger.warning("embedding warmup skipped", error=type(exc).__name__)
     # 重置控制面 SSE 停机信号，确保多轮 lifespan（如测试或重启）以未置位状态启动。
     console_events.reset_shutdown_event()
+    # 在 uvicorn 收到 SIGINT/SIGTERM 后、等待在途 HTTP 连接结束之前就广播停机信号，
+    # 彻底打断「uvicorn 等 SSE 结束 → lifespan finally 才置位」的优雅停机遇锁。
+    previous_signal_handlers = _install_shutdown_signal_handlers()
     try:
         yield
     finally:
         # 优先广播停机信号，让在途 SSE 长连接立即退出，避免 uvicorn 优雅停机挂起。
         console_events.signal_shutdown()
+        _restore_shutdown_signal_handlers(previous_signal_handlers)
         # 关**当前 loop** 名下的客户端：API 进程的主循环是这一个，别的进程（Worker）
         # 有自己的一套，绝不能把这里的客户端带过去。
         await aclose_http_client()

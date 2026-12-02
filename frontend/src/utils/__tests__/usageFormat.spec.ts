@@ -35,23 +35,30 @@ function makeSeries(requests: number, meterChunk: number): UsageSeries {
 }
 
 describe('usageFormat：本地时区桶标签、延迟轴格式与空窗口判定', () => {
-  it('把 UTC bucket_start 按指定本地时区（东八区）渲染为横轴标签', () => {
+  it('把 UTC bucket_start 按指定本地时区渲染小时/十分钟桶，按 UTC 日历日渲染天桶（负时区不前移一天）', () => {
     // UTC 08:00 在东八区（Asia/Shanghai）为 16:00
     expect(formatBucketLabel('2026-12-02T08:00:00Z', '1h', '08:00', 'Asia/Shanghai')).toBe('16:00')
     expect(formatBucketLabel('2026-12-02T08:20:00Z', '10m', '08:20', 'Asia/Shanghai')).toBe('16:20')
+    // 天桶（1d）始终对齐 usage_daily.day 的 UTC 日历日，负时区（如 America/New_York UTC-5）绝不倒退一天
     expect(formatBucketLabel('2026-12-02T00:00:00Z', '1d', '12-02', 'Asia/Shanghai')).toBe('12-02')
+    expect(formatBucketLabel('2026-12-02T00:00:00Z', '1d', '12-02', 'America/New_York')).toBe(
+      '12-02',
+    )
     // 缺失或非法时间时安全回落到 bucket 原标签
     expect(formatBucketLabel(undefined, '1h', '08:00', 'Asia/Shanghai')).toBe('08:00')
     expect(formatBucketLabel('not-a-date', '1h', '08:00', 'Asia/Shanghai')).toBe('08:00')
   })
 
-  it('Tooltip 时间按本地时区带日期上下文', () => {
+  it('Tooltip 时间：小时/十分钟走本地时区，天桶固定 UTC 日历日', () => {
     expect(formatBucketTooltipTime('2026-12-02T08:00:00Z', '1h', '08:00', 'Asia/Shanghai')).toBe(
       '12-02 16:00',
     )
     expect(formatBucketTooltipTime('2026-12-02T00:00:00Z', '1d', '12-02', 'Asia/Shanghai')).toBe(
       '2026-12-02',
     )
+    expect(
+      formatBucketTooltipTime('2026-12-02T00:00:00Z', '1d', '12-02', 'America/New_York'),
+    ).toBe('2026-12-02')
   })
 
   it('P95 右轴刻度在 ms 与 s 间智能切换', () => {

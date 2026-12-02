@@ -92,7 +92,7 @@ function parseUtcIso(raw: string | undefined): Date | null {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-/** 将后端 UTC `bucket_start` 按浏览器本地时区渲染为横轴刻度标签。 */
+/** 将后端 UTC `bucket_start` 渲染为横轴刻度标签：`1d` 固定 UTC 日历日（对齐 `usage_daily.day`），`1h`/`10m` 走浏览器本地时区。 */
 export function formatBucketLabel(
   bucketStart: string | undefined,
   bucketWidth: string,
@@ -101,17 +101,18 @@ export function formatBucketLabel(
 ): string {
   const date = parseUtcIso(bucketStart)
   if (date === null) return fallback
-  const p = dateParts(date, timeZone)
   if (bucketWidth === '1d') {
+    const p = dateParts(date, 'UTC')
     return `${p.month}-${p.day}`
   }
+  const p = dateParts(date, timeZone)
   if (bucketWidth === '1h') {
     return `${p.hour}:00`
   }
   return `${p.hour}:${p.minute}`
 }
 
-/** 将后端 UTC `bucket_start` 按浏览器本地时区渲染为 Tooltip 标题时间（带日期）。 */
+/** 将后端 UTC `bucket_start` 渲染为 Tooltip 标题时间：`1d` 固定 UTC 日历日，`1h`/`10m` 走浏览器本地时区。 */
 export function formatBucketTooltipTime(
   bucketStart: string | undefined,
   bucketWidth: string,
@@ -120,10 +121,11 @@ export function formatBucketTooltipTime(
 ): string {
   const date = parseUtcIso(bucketStart)
   if (date === null) return fallback
-  const p = dateParts(date, timeZone)
   if (bucketWidth === '1d') {
+    const p = dateParts(date, 'UTC')
     return `${p.year}-${p.month}-${p.day}`
   }
+  const p = dateParts(date, timeZone)
   return `${p.month}-${p.day} ${p.hour}:${p.minute}`
 }
 

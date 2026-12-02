@@ -140,11 +140,10 @@ _Avoid_: 旧版本（含糊：旧稿也用这个词）, 历史版本
 **「在途」的唯一真值现在是每篇自己的四态**（排队中 / 索引中 / 成功 / 失败）：按篇投递之后，一篇从排队中到成功 / 失败都是真状态迁移，不需要第二本账，也就不需要第二根轴。
 _Avoid_: 重建状态（会被听成文档状态）, 构建进度（那是数字）
 
-**刷新档位（live / idle）**：
-控制面读模型的两档刷新节奏：**live** = 有在途文档（有篇在排队中 / 索引中）或**最近 30 秒内有写入**（活动窗：本页最近一次写操作的时刻，或这份数据里最新的文档落库时刻，取较新者），每 3 秒；**idle** = 其余情况，每 60 秒慢查一次。实现在 `frontend/src/lib/refreshPolicy.ts`（`LIVE_INTERVAL_MS=3000` / `ACTIVITY_WINDOW_MS=30000` / `IDLE_HEARTBEAT_MS=60000`）。
-它为什么不看旧的那两条「构建在跑 / 在切换」：库级构建层退场后没有构建行与进度可看，「有没有在途工作」只能从数据本身读——**文档四态就是那唯一真值**。活动窗接住的是原来「构建刚收尾」那一格：写完到状态落库之间若判成 idle，用户看到的是「点了重建，界面一动不动」。
-两档都**不停**：idle 那一档的职责不是「我在等它」，而是「别人动了这个库」（另一个标签页、清扫器、同事）。界面上必须同时给出「更新于 HH:MM:SS」——一个会停（或会变慢）的界面要能自证数据有多旧，否则「已经刷新完」与「停在十分钟前」长得一模一样。
-_Avoid_: 轮询（那是实现手段）, 自动刷新开关（没有开关）
+**刷新档位（live / idle）与实时事件同步（SSE）**：
+控制面知识库读模型以租户级 SSE 事件流（`GET /console/events`，Redis Pub/Sub `rag:events:tenant:{tenant_id}`）作为主同步通道：写操作与 Worker 状态变更在事务提交后推送轻量通知，前端按 `kb_id` / `document_id` 精准失效 TanStack Query 缓存；页面切到后台时主动断开 SSE 释放浏览器同源连接槽，切回前台自动重连并静默同步一次；遇到终端断连时按 `2s → 4s → 8s → 16s → max 30s` 指数退避自动恢复。
+当 SSE 尚未连通或处于重连状态时，按 `frontend/src/lib/refreshPolicy.ts`（`LIVE_INTERVAL_MS=3000` / `ACTIVITY_WINDOW_MS=30000`）退回按需轮询：**live** = 有在途文档（排队中 / 索引中）或最近 30 秒内有写入，每 3 秒轮询一次；**idle** = 无在途文档且活动窗已过时返回 `false`（**零空转轮询**），彻底消除稳态下的无效心跳请求。界面仍保留「更新于 HH:MM:SS」与实时连接状态标签。
+_Avoid_: 轮询（仅作断线兜底）, 自动刷新开关（没有开关）
 
 **切片（Chunk）**：
 检索的最小返回单元 —— 一段带章节路径的文本；被检索命中时附带排序分、分列分数与出处。
@@ -287,19 +286,20 @@ _Avoid_: 产物, 上一代产物, 版本号（模糊）, 构建号
 _Avoid_: 设置版本（号只增不减，答不了「改回去」那种情形）, 配置哈希
 
 **文档版本（doc_version，`v1, v2...`）**：
-**切片与文档内容所属的修订版本**——这一片属于这篇文档的第几版正文。它是切片的属性，由真实列 `chunks.doc_version` 提供并建 `(document_id, doc_version)` 复合索引。与**索引版本**正交：索引版本管「哪一次切块重建（`#1, #2...`）」，文档版本管「哪一版正文（`v1, v2...`）」。**检索只查当前在线文档版本，而且这个条件必须落在 SQL 与关键词 filter 里**（向量侧 JOIN 文档表现算，关键词侧过滤 `is_current`），更新与回滚通过 `documents.pending_version` 在 Worker Tx2 原子切换，保证构建期间旧在线文档版本零中断可检索（[ADR-0031](docs/adr/0031-document-version-management.md)）。
-_Avoid_: 文档稿, version, 版本号, 当前稿指针（那是文档行上的整数，不是切片的属性）
+**切片与文档内容所属的修订版本**——这一片属于这篇文档的第几版正文。它是切片的属性，由真实列 `chunks.doc_version` 提供并建 `(document_id, doc_version)` 复合索引。与**索引版本**正交：索引版本管「哪一次切块重建（`#1, #2...`）」，文档版本管「哪一版正文（`v1, v2...`）」。**检索只查当前在线文档版本，而且这个条件必须落在 SQL 与关键词 filter 里**（向量侧 JOIN 文档表现算，关键词侧过滤 `is_current`），更新与回滚通过 `documents.pending_version` 在 Worker Tx2 原子切换，保证构建期间旧在线文档版本零中断可检索（[ADR-0031](docs/adr/0031-document-version-management.md) 第 1 次修订）。
+_Avoid_: 文档稿, version, 版本号, 当前在线版本指针（那是文档行上的整数，不是切片的属性）
 
-**当前稿指针（current_version）**：
-`documents.current_version`，文档行上「现在生效的是第几稿」那一个整数（原列名 `doc_version`，票 #171 改名，见 [ADR-0031](docs/adr/0031-document-version-management.md) 决策二）。它是**指针**，不是「这一片属于第几稿」——后者是切片的真实列（`chunks.doc_version`），两个名字不许再混用：写成「按指针值过滤切片」类型完全正确、语义全错，症状是**静默查空**。建版本、回滚都会前移它，并且**在提交之后**才投递重建——所以存在一段「指针已指向新稿、新稿切片还没建好」的在途窗口，靠文档的「排队中 / 索引中」状态与对账脚本的信息项解释（ADR-0031 决策七）。
-_Avoid_: 文档版本（那是指针指向的东西，不是指针本身）, 稿号（那是版本行与切片的属性）, 版本号（模糊）
+**当前在线版本指针（current_version）与待生效版本指针（pending_version）**：
+`documents.current_version` 是文档行上「当前在线服务检索的是第几版」的整数指针（原列名 `doc_version`，票 #171 改名，见 [ADR-0031](docs/adr/0031-document-version-management.md) 决策二），与切片归属列 `chunks.doc_version` 严格区分。
+新建版本或回滚入队时**不再提前前移 `current_version`**，而是将目标版本号写入 `documents.pending_version` 并置文档为 `QUEUED`；构建期间线上检索仍持续命中 `current_version` 与 `current_index_generation`。仅在 Worker Tx2 写完新切片后在单笔事务内原子推进 `current_version`、清空 `pending_version` 并翻转版本状态；若构建失败，`current_version` 保持不动，保留 `pending_version` 供前端重试或取消草稿恢复成功态（ADR-0031 第 1 次修订）。
+_Avoid_: 文档版本（那是指针指向的东西，不是指针本身）, 稿号, 版本号（模糊）
 
-**版本行（document version）**：
-`document_versions` 表的一行 = 一篇文档的**一稿**：正文（`content`）、源文件路径（`source_file_path`）、规范化后的 `sha256`（`checksum`）、状态（`current` / `archived`）、创建时间（`created_at`），`(document_id, version)` 唯一。**正文的真值在这里**，`documents.content` 只是当前稿的快照（见「文档正文」）。回到旧稿是**把既有那一行的状态改回 `current`**（`document_version_repository.mark_current`），**不新增一行**——稿号不变、只改这一行的状态，指针在文档行上一起切回去；历史行一条都不删，时间轴因此仍然单调，中间那几次变更不被抹掉。仓库零外键，所以文档删掉时这些行由应用层显式删（顺序：清切片 → 删原文件 → 删版本行 → 删文档行，ADR-0031 决策六）。
-_Avoid_: 文档版本（那指切片上的稿号归属）, 快照行, 历史表
+**文档版本记录（`document_versions`）**：
+`document_versions` 表的一行代表一篇文档的一个历史或当前版本：正文（`content`）、源文件路径（`source_file_path`）、规范化后的 `sha256`（`checksum`）、状态（`current` / `archived`）、创建时间（`created_at`），`(document_id, version)` 唯一。**正文的真值在这里**，`documents.content` 只是当前在线版本的快照（见「文档正文」）。新建版本先以 `archived` 落库，回滚同样不新增行；两者均在 Worker Tx2 原子切换时通过 `document_version_repository.mark_current` 将目标版本翻为 `current`、旧在线版本翻为 `archived`。仓库零外键，删除文档时由应用层按固定顺序显式清理（清切片 → 删原文件 → 删版本记录 → 删文档行，ADR-0031 决策六）。
+_Avoid_: 版本行（旧内部黑话）, 快照行, 历史表
 
 **保留窗口（retention window）**：
-留最近 **3 稿**（`RETAIN_VERSIONS`，业务参数不是技术参数），窗口外的**归档**稿连切片带版本行一起清。窗口按**稿数**算（`current_version - retain`），不按时间——一天改十稿的文档不会保留几十个工作日的切片。**当前稿永不删**（哪怕它是 v1 而指针在 v9）。清理是**运维脚本**（`scripts/purge_document_versions.py`：默认 dry-run，`--apply` 才动手，`--retain` 覆盖窗口，每篇文档一笔事务、先删切片再删版本行），**不是定时任务**——仓库没有调度基础设施（ADR-0031 决策四）。它是「每稿各留切片」这个选择的代价封顶器：没有窗口，稿子会无限长下去。
+留最近 **3 个文档版本**（`RETAIN_VERSIONS`，业务参数不是技术参数），窗口外的**归档**版本连切片、版本记录与 `after_commit` 磁盘 `.v<N>` 源文件一并清理。窗口按全部版本的 `version DESC` 取最新 `RETAIN_VERSIONS` 个计算（即使回滚到旧版本也能稳定淘汰窗口外版本），并**始终保护 `current_version` 与 `pending_version`**（永不删除）。支持通过夜间清扫器自动清理及运维脚本 `scripts/purge_document_versions.py`（默认 dry-run，`--apply` 才执行，`--retain` 可覆盖窗口，ADR-0031 第 1 次修订）。
 _Avoid_: 保留期（那是观测栈的配置）, 过期策略, 归档策略
 
 ## 检索管道

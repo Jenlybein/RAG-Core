@@ -36,22 +36,18 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Final
 
-import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.transaction import async_commit_now
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase, build_params_of
 from app.repositories import document_repository
 from app.repositories.document_repository import stale_documents_filter
-from app.services.index_dispatch import enqueue_document
 from app.services.index_generation import settings_fingerprint
 from app.utils.status import DocumentStatus
-
-logger = structlog.get_logger(__name__)
 
 #: 夜间一次最多重投多少篇（理由见模块文档的「代价」）。
 MAX_STALE_REDISPATCH_PER_NIGHT = 50
@@ -60,21 +56,31 @@ MAX_STALE_REDISPATCH_PER_NIGHT = 50
 REBUILD_QUEUE: Final[str] = "build"
 
 
+@dataclass(frozen=True)
+class StaleDocumentDispatch:
+    """单篇落后文档的待投递载荷（由调用方在事务提交后投递至 ``build`` 队列）。"""
+
+    document_id: str
+    tenant_id: str
+    kb_id: str
+    doc_version: int
+
+
 async def redispatch_stale_documents(
     db: AsyncSession, *, limit: int = MAX_STALE_REDISPATCH_PER_NIGHT
-) -> int:
-    """把索引版本落后的篇重新排队，返回这一轮**真的投出去**的篇数。
+) -> list[StaleDocumentDispatch]:
+    """把索引版本落后的篇置为排队中，返回待投递清单（**不提交、不投递**）。
 
-    严格遵守「先落库提交，再发布 Celery 任务」（#281）：所有 ``prepare_for_indexing_async``
-    完成后统一 ``await async_commit_now(db)``，提交成功后再逐篇 ``enqueue_document`` 并显式
-    携带 ``doc_version`` 与 ``queue="build"``，杜绝 Worker 抢先消费撞 CAS 丢单或落回默认队列。
+    服务层严守事务边界：不调用 ``commit``，由调用方（:mod:`app.tasks.index_sweeper`）统一
+    ``await async_commit_now(db)`` 落库后，再逐篇 ``enqueue_document(..., queue="build")`` 并
+    广播 SSE 租户事件，杜绝 Worker 抢先消费撞 CAS 丢单或服务层越权提交。
     """
 
     if limit <= 0:
-        return 0
+        return []
 
     kbs = (await db.execute(select(KnowledgeBase))).scalars().all()
-    prepared_dispatches: list[tuple[str, str, str, int]] = []
+    prepared_dispatches: list[StaleDocumentDispatch] = []
 
     for kb in kbs:
         remaining = limit - len(prepared_dispatches)
@@ -107,30 +113,12 @@ async def redispatch_stale_documents(
                 # 刚被别处（人工重建、另一个清扫器）抢先置成排队/索引中：跳过，不改口径。
                 continue
             prepared_dispatches.append(
-                (str(document_id), tenant, str(kb.id), int(current_version))
+                StaleDocumentDispatch(
+                    document_id=str(document_id),
+                    tenant_id=tenant,
+                    kb_id=str(kb.id),
+                    doc_version=int(current_version),
+                )
             )
 
-    if not prepared_dispatches:
-        return 0
-
-    # 先提交「排队中」状态，再投递 Celery 任务，避免 Worker 抢占时事务尚未可见。
-    await async_commit_now(db)
-
-    for document_id, tenant_id, kb_id, doc_version in prepared_dispatches:
-        enqueue_document(
-            document_id=document_id,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            request_id=None,
-            doc_version=doc_version,
-            queue=REBUILD_QUEUE,
-        )
-        logger.info(
-            "sweeper requeued a document whose generation is behind",
-            document_id=document_id,
-            tenant_id=tenant_id,
-            kb_id=kb_id,
-            doc_version=doc_version,
-        )
-
-    return len(prepared_dispatches)
+    return prepared_dispatches

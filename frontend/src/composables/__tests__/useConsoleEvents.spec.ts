@@ -206,4 +206,74 @@ describe('useConsoleEvents', () => {
 
     scope.stop()
   })
+
+  it('EventSource 终端关闭（CLOSED=2）时按 2s→4s→8s→16s→30s 指数退避自动重连，成功恢复后重置并在隐藏或卸载时清理定时器', () => {
+    vi.useFakeTimers()
+    try {
+      FakeEventSource.instances = []
+      const queryClient = new QueryClient()
+      const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries').mockResolvedValue()
+      const doc = new FakeDocument(false)
+
+      const scope = effectScope()
+      const api = scope.run(() =>
+        useConsoleEvents({
+          queryClient,
+          doc,
+          createEventSource: (url) => new FakeEventSource(url),
+        }),
+      )!
+
+      // 首次建连成功
+      FakeEventSource.instances[0].emitOpen()
+      expect(api.connectionState.value).toBe('connected')
+
+      // 连续触发终端关闭，验证退避序列：2s → 4s → 8s → 16s → 30s（上限）
+      const expectedDelays = [2_000, 4_000, 8_000, 16_000, 30_000, 30_000]
+      for (let idx = 0; idx < expectedDelays.length; idx++) {
+        const current = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+        const beforeCount = FakeEventSource.instances.length
+        current.emitError(true)
+        expect(api.connectionState.value).toBe('reconnecting')
+
+        vi.advanceTimersByTime(expectedDelays[idx] - 1)
+        expect(FakeEventSource.instances).toHaveLength(beforeCount)
+
+        vi.advanceTimersByTime(1)
+        expect(FakeEventSource.instances).toHaveLength(beforeCount + 1)
+      }
+
+      // 重连成功后状态恢复 connected、触发一次补齐刷新，并重置退避计数回 2s
+      invalidateSpy.mockClear()
+      const recovered = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+      recovered.emitOpen()
+      expect(api.connectionState.value).toBe('connected')
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: KB_QUERY_PREFIX })
+
+      // 再次终端关闭应从 2s 重新起算
+      const countAfterRecover = FakeEventSource.instances.length
+      recovered.emitError(true)
+      vi.advanceTimersByTime(2_000)
+      expect(FakeEventSource.instances).toHaveLength(countAfterRecover + 1)
+
+      // 退避等待期间切到后台，必须取消定时器，后台期间不再新建 EventSource
+      const latest = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+      latest.emitError(true)
+      doc.setHidden(true)
+      const countWhenHidden = FakeEventSource.instances.length
+      vi.advanceTimersByTime(60_000)
+      expect(FakeEventSource.instances).toHaveLength(countWhenHidden)
+
+      // 回前台立即建连，若再遇终端关闭并在退避期间卸载，定时器也必须清理
+      doc.setHidden(false)
+      const resumed = FakeEventSource.instances[FakeEventSource.instances.length - 1]
+      resumed.emitError(true)
+      scope.stop()
+      const countAfterDispose = FakeEventSource.instances.length
+      vi.advanceTimersByTime(60_000)
+      expect(FakeEventSource.instances).toHaveLength(countAfterDispose)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

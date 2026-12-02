@@ -75,6 +75,7 @@ from app.schemas.document import (
     CreateDocumentVersionData,
     CreateDocumentVersionRequest,
     DeleteDocumentData,
+    DiscardPendingVersionData,
     DocumentListItem,
     DocumentVersionListData,
     ReindexDocumentData,
@@ -420,6 +421,28 @@ async def create_document_version(
         request_id=submitted.request_id,
     )
     return ok(CreateDocumentVersionData.model_validate(data))
+
+
+@router.delete(
+    "/documents/{document_id}/pending-version",
+    response_model=ApiResponse[DiscardPendingVersionData],
+    summary="取消失败的待生效版本草稿并恢复当前在线版本状态",
+)
+async def discard_document_pending_version(
+    document_id: str = Path(..., min_length=1),
+    identity: ConsoleIdentity = Depends(require_console_tenant_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[DiscardPendingVersionData]:
+    """清掉失败的 ``pending_version`` 与错误信息并恢复 ``SUCCESS``（仅当已有健康在线索引时允许）。"""
+
+    data = await console_kb_service.discard_pending_version(
+        db,
+        tenant_id=tenant_id_of(identity),
+        document_id=document_id,
+        actor=identity,
+    )
+    return ok(DiscardPendingVersionData.model_validate(data))
 
 
 @router.get(

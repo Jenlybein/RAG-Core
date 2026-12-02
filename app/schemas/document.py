@@ -152,6 +152,15 @@ class RollbackDocumentVersionData(BaseModel):
     status: int
 
 
+class DiscardPendingVersionData(BaseModel):
+    """取消失败的待生效版本草稿回执：清掉待生效指针与错误，恢复当前在线版本的成功态。"""
+
+    document_id: str
+    discarded_version: int
+    current_version: int
+    status: int
+
+
 class SearchDocumentVersionRequest(BaseModel):
     """按版本直查的请求：只有一句问句。
 

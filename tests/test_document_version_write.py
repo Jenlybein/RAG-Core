@@ -380,4 +380,4 @@ async def test_file_mode_parses_the_upload_and_keeps_its_own_source_file(
     doc = await env.db.get(Document, DOC_ID)
     assert doc.pending_version == 2
     assert doc.source_file_path is None, "构建完成前不提前覆盖当前在线版本的源文件路径"
-    assert doc.source_filename == "notes.md"
+    assert doc.source_filename is None, "构建完成前不提前覆盖当前在线版本的源文件名"

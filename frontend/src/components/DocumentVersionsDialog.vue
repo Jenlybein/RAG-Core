@@ -13,6 +13,7 @@ import { computed, ref, watch } from 'vue'
 
 import { errorText } from '../lib/errorText'
 import {
+  discardPendingVersionConsole,
   fetchDocumentVersionsConsole,
   rollbackDocumentVersionConsole,
 } from '../services/consoleKb'
@@ -37,6 +38,8 @@ const props = withDefaults(
     errorMessage?: string | null
     /** SSE 推送命中当前文档时递增的刷新序号。 */
     refreshSeq?: number
+    /** 文档是否已有可用的在线索引版本（仅此时允许取消失败草稿恢复线上状态）。 */
+    hasOnlineIndex?: boolean
   }>(),
   {
     busy: false,
@@ -44,6 +47,7 @@ const props = withDefaults(
     pendingVersion: undefined,
     errorMessage: null,
     refreshSeq: 0,
+    hasOnlineIndex: true,
   },
 )
 
@@ -51,6 +55,7 @@ const emit = defineEmits<{
   rolledBack: [version: number]
   uploadNewVersion: []
   retryPending: []
+  pendingDiscarded: []
 }>()
 
 const versions = ref<DocumentVersionList | null>(null)
@@ -180,6 +185,26 @@ function versionRole(item: DocumentVersionItem): 'current' | 'pending-failed' | 
 const confirmOpen = ref(false)
 const rollbackTargetVersion = ref<number | null>(null)
 const rollingBack = ref(false)
+const discardingPending = ref(false)
+
+async function handleDiscardPending(): Promise<void> {
+  const documentId = props.documentId
+  if (documentId === null || discardingPending.value) return
+  discardingPending.value = true
+  try {
+    const receipt = await discardPendingVersionConsole(documentId)
+    ElMessage.success(
+      `已取消待生效版本 v${receipt.discarded_version} 草稿，文档已恢复为当前在线 v${receipt.current_version}`,
+    )
+    emit('pendingDiscarded')
+    await load()
+  } catch (error) {
+    ElMessage.error(errorText(error))
+    await load()
+  } finally {
+    discardingPending.value = false
+  }
+}
 
 const confirmTitle = computed(() =>
   rollbackTargetVersion.value === null
@@ -278,16 +303,29 @@ async function confirmRollback(): Promise<void> {
           </p>
           <p v-if="errorMessage" class="mt-1 m-0 opacity-90">{{ errorMessage }}</p>
         </div>
-        <el-button
-          size="small"
-          type="danger"
-          plain
-          data-testid="retry-pending-version-btn"
-          :disabled="busy === true"
-          @click="emit('retryPending')"
-        >
-          重试构建
-        </el-button>
+        <div class="flex shrink-0 items-center gap-1.5">
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            data-testid="retry-pending-version-btn"
+            :disabled="busy === true || discardingPending"
+            @click="emit('retryPending')"
+          >
+            重试构建
+          </el-button>
+          <el-button
+            v-if="hasOnlineIndex && currentVersion !== null"
+            size="small"
+            plain
+            data-testid="discard-pending-version-btn"
+            :loading="discardingPending"
+            :disabled="busy === true || discardingPending"
+            @click="handleDiscardPending"
+          >
+            取消草稿
+          </el-button>
+        </div>
       </div>
 
       <div

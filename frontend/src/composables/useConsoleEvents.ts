@@ -48,6 +48,9 @@ export interface UseConsoleEventsOptions {
   doc?: VisibilityDocumentLike
 }
 
+const INITIAL_RECONNECT_DELAY_MS = 2_000
+const MAX_RECONNECT_DELAY_MS = 30_000
+
 function defaultCreateEventSource(url: string): EventSourceLike | null {
   if (typeof EventSource === 'undefined') return null
   return new EventSource(url)
@@ -93,6 +96,15 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
 
   let source: EventSourceLike | null = null
   let hadConnectedOnce = false
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let reconnectAttempt = 0
+
+  function clearReconnectTimer(): void {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+  }
 
   function invalidateForEvent(event: ConsoleEventPayload): void {
     void queryClient.invalidateQueries({ queryKey: KB_LIST_QUERY_KEY })
@@ -109,6 +121,7 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
   }
 
   function close(): void {
+    clearReconnectTimer()
     if (source !== null) {
       source.onopen = null
       source.onmessage = null
@@ -117,6 +130,26 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
       source = null
     }
     connectionState.value = 'disconnected'
+  }
+
+  function reconnect(): void {
+    close()
+    connect()
+  }
+
+  function scheduleReconnect(): void {
+    if (!enabled.value || doc?.hidden) return
+    if (reconnectTimer !== null) return
+    const delayMs = Math.min(
+      INITIAL_RECONNECT_DELAY_MS * 2 ** reconnectAttempt,
+      MAX_RECONNECT_DELAY_MS,
+    )
+    reconnectAttempt += 1
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      if (!enabled.value || doc?.hidden) return
+      reconnect()
+    }, delayMs)
   }
 
   function connect(): void {
@@ -138,6 +171,8 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
     created.onopen = () => {
       const wasReconnectingAfterDrop = hadConnectedOnce && connectionState.value === 'reconnecting'
       hadConnectedOnce = true
+      reconnectAttempt = 0
+      clearReconnectTimer()
       connectionState.value = 'connected'
       if (wasReconnectingAfterDrop) {
         void queryClient.invalidateQueries({ queryKey: KB_QUERY_PREFIX })
@@ -154,18 +189,24 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
 
     created.onerror = () => {
       if (source !== created) return
-      // readyState === 2 (CLOSED) 表示浏览器已放弃自动重连；0 (CONNECTING) 表示正在重连。
-      connectionState.value = created.readyState === 2 ? 'disconnected' : 'reconnecting'
+      // readyState === 2 (CLOSED) 表示浏览器已放弃自动重连（如瞬态 502 / API 重启）；
+      // 按 2s → 4s → 8s → 16s → max 30s 指数退避自动重连，避免永久卡在 disconnected。
+      connectionState.value = 'reconnecting'
+      if (created.readyState === 2) {
+        scheduleReconnect()
+      }
     }
   }
 
   function handleVisibilityChange(): void {
     if (doc === undefined) return
     if (doc.hidden) {
+      reconnectAttempt = 0
       close()
       return
     }
     if (!enabled.value) return
+    reconnectAttempt = 0
     connect()
     // 后台期间可能错过了状态变更事件：回前台立刻静默同步一次最新真值。
     void queryClient.invalidateQueries({ queryKey: KB_QUERY_PREFIX })
@@ -179,8 +220,10 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
     enabled,
     (active) => {
       if (active) {
+        reconnectAttempt = 0
         connect()
       } else {
+        reconnectAttempt = 0
         close()
       }
     },
@@ -198,9 +241,6 @@ export function useConsoleEvents(options: UseConsoleEventsOptions = {}) {
     connectionState,
     lastEvent,
     close,
-    reconnect: () => {
-      close()
-      connect()
-    },
+    reconnect,
   }
 }

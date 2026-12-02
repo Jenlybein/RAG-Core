@@ -135,6 +135,8 @@ ACTION_DOC_REINDEX: Final[str] = "doc.reindex"
 ACTION_DOC_DELETE: Final[str] = "doc.delete"
 #: 提交新文档版本（上传新文件 / 在线编辑正文）：账本只记结构化版本号与校验和，不记正文（#284）。
 ACTION_DOC_VERSION_CREATE: Final[str] = "document.version.create"
+#: 取消失败的待生效版本草稿，恢复当前在线版本的健康状态。
+ACTION_DOC_PENDING_VERSION_DISCARD: Final[str] = "document.pending_version.discard"
 #: 回滚是一次指针改动（不产生新稿次）：账本里要能看出「从哪一稿退到哪一稿」（#177）。
 ACTION_DOC_ROLLBACK: Final[str] = "doc.rollback"
 
@@ -1381,6 +1383,40 @@ async def create_document_version(
             "checksum": result["checksum"],
             "status": result["status"],
             "is_file": filename is not None,
+        },
+    )
+    return result
+
+
+async def discard_pending_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    document_id: str,
+    actor: ConsoleIdentity,
+) -> dict[str, Any]:
+    """控制面取消失败的待生效版本草稿，委托 ``document_version_service`` 并写审计账本。"""
+
+    result = await document_version_service.discard_pending_version(
+        db,
+        tenant_id=tenant_id,
+        document_id=document_id,
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_DOC_PENDING_VERSION_DISCARD,
+        target=f"doc:{document_id}",
+        before={
+            "document_id": document_id,
+            "pending_version": result["discarded_version"],
+            "status": int(DocumentStatus.FAILED),
+        },
+        after={
+            "document_id": document_id,
+            "pending_version": None,
+            "current_version": result["current_version"],
+            "status": result["status"],
         },
     )
     return result

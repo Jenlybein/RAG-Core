@@ -3,6 +3,7 @@ import type {
   DocumentContent,
   DocumentDeleteReceipt,
   DocumentListItem,
+  DocumentPendingVersionDiscardReceipt,
   DocumentReindexReceipt,
   DocumentRollbackReceipt,
   DocumentUploadReceipt,
@@ -305,6 +306,18 @@ export function rollbackDocumentVersionConsole(
 ): Promise<DocumentRollbackReceipt> {
   return consoleHttp.post<DocumentRollbackReceipt>(
     `/console/documents/${documentId}/versions/${version}/rollback`,
+  )
+}
+
+/**
+ * 取消失败的待生效版本草稿（`DELETE /console/documents/{id}/pending-version`）。
+ * 仅在文档已有健康在线索引版本且待生效版本构建失败时允许，取消后文档恢复成功态。
+ */
+export function discardPendingVersionConsole(
+  documentId: string,
+): Promise<DocumentPendingVersionDiscardReceipt> {
+  return consoleHttp.delete<DocumentPendingVersionDiscardReceipt>(
+    `/console/documents/${documentId}/pending-version`,
   )
 }
 

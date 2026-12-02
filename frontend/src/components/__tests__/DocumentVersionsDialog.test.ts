@@ -14,11 +14,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   fetchVersions: vi.fn(),
   rollback: vi.fn(),
+  discardPending: vi.fn(),
 }))
 
 vi.mock('../../services/consoleKb', () => ({
   fetchDocumentVersionsConsole: mocks.fetchVersions,
   rollbackDocumentVersionConsole: mocks.rollback,
+  discardPendingVersionConsole: mocks.discardPending,
 }))
 
 vi.mock('element-plus', () => ({
@@ -89,6 +91,7 @@ function mountDrawer(
     liveStatus?: number | null
     pendingVersion?: number | null
     errorMessage?: string | null
+    hasOnlineIndex?: boolean
   } = {},
 ) {
   return mount(DocumentVersionsDialog, {
@@ -109,12 +112,21 @@ function rollbackButtons(wrapper: ReturnType<typeof mountDrawer>) {
 beforeEach(() => {
   mocks.fetchVersions.mockReset()
   mocks.rollback.mockReset()
+  mocks.discardPending.mockReset()
   mocks.fetchVersions.mockImplementation(
     (_id: string, opts?: { includeContent?: boolean }) =>
       Promise.resolve(opts?.includeContent ? VERSIONS_WITH_CONTENT : VERSIONS_PLAIN),
   )
   mocks.rollback.mockImplementation((documentId: string, version: number) =>
     Promise.resolve({ document_id: documentId, version, previous_version: 3, status: 4 }),
+  )
+  mocks.discardPending.mockImplementation((documentId: string) =>
+    Promise.resolve({
+      document_id: documentId,
+      discarded_version: 2,
+      current_version: 3,
+      status: 1,
+    }),
   )
 })
 
@@ -167,11 +179,12 @@ describe('DocumentVersionsDialog：抽屉时间线与入口', () => {
     expect(diffText).toContain('新第 2 行')
   })
 
-  it('待生效版本失败时展示失败状态条并提供一键重试', async () => {
+  it('待生效版本失败时展示失败状态条并提供一键重试与取消草稿（无在线索引时隐藏取消草稿）', async () => {
     const wrapper = mountDrawer({
       liveStatus: 2,
       pendingVersion: 2,
       errorMessage: 'embedding quota exceeded',
+      hasOnlineIndex: true,
     })
     await flushPromises()
 
@@ -182,6 +195,22 @@ describe('DocumentVersionsDialog：抽屉时间线与入口', () => {
 
     await wrapper.get('[data-testid="retry-pending-version-btn"]').trigger('click')
     expect(wrapper.emitted('retryPending')).toHaveLength(1)
+
+    await wrapper.get('[data-testid="discard-pending-version-btn"]').trigger('click')
+    await flushPromises()
+    expect(mocks.discardPending).toHaveBeenCalledTimes(1)
+    expect(mocks.discardPending).toHaveBeenCalledWith('doc-alpha')
+    expect(wrapper.emitted('pendingDiscarded')).toHaveLength(1)
+    expect(mocks.fetchVersions).toHaveBeenCalledTimes(2)
+
+    const noOnlineWrapper = mountDrawer({
+      liveStatus: 2,
+      pendingVersion: 2,
+      errorMessage: 'embedding quota exceeded',
+      hasOnlineIndex: false,
+    })
+    await flushPromises()
+    expect(noOnlineWrapper.find('[data-testid="discard-pending-version-btn"]').exists()).toBe(false)
   })
 
   it('读取失败时显示错误信息，不假装空列表', async () => {

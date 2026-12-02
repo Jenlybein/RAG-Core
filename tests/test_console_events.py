@@ -736,6 +736,68 @@ async def test_app_lifespan_signals_sse_shutdown_on_exit(
     assert event.is_set(), "app_lifespan 退出时必须置位停机信号"
 
 
+@pytest.mark.asyncio
+async def test_app_lifespan_chains_signals_for_sse_shutdown_and_restores_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """lifespan 注册的 SIGINT/SIGTERM 钩子必须先置位 SSE 停机信号再链式调用原处理器，并在退出时恢复。"""
+
+    import importlib
+    import signal
+
+    main = importlib.import_module("app.main")
+    monkeypatch.setattr(main.tokenizer, "verify_ready", lambda: None)
+
+    class _NoopWarmer:
+        async def embed_query(self, _text: str) -> list[float]:
+            return [0.0]
+
+    monkeypatch.setattr(main, "get_embedding_provider", lambda: _NoopWarmer())
+
+    chained_calls: list[int] = []
+
+    def _previous_handler(signum: int, _frame: Any) -> None:
+        assert console_events.get_shutdown_event().is_set(), (
+            "链式调用前必须先置位 SSE 停机信号，打断 uvicorn 优雅停机遇锁"
+        )
+        chained_calls.append(signum)
+
+    orig_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, _previous_handler)
+    try:
+        async with main.app_lifespan(main.app):
+            installed = signal.getsignal(signal.SIGINT)
+            assert callable(installed)
+            assert installed is not _previous_handler
+            assert not console_events.get_shutdown_event().is_set()
+
+            installed(signal.SIGINT, None)
+            assert console_events.get_shutdown_event().is_set()
+            assert chained_calls == [signal.SIGINT]
+
+        assert signal.getsignal(signal.SIGINT) is _previous_handler, (
+            "lifespan 退出后必须原样恢复进入前的信号处理器"
+        )
+    finally:
+        signal.signal(signal.SIGINT, orig_sigint)
+
+
+def test_docker_compose_api_has_graceful_shutdown_timeout() -> None:
+    """deploy/docker-compose.yml 的 api 服务必须配置 --timeout-graceful-shutdown 5。"""
+
+    from pathlib import Path
+
+    compose = (Path(__file__).resolve().parents[1] / "deploy" / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    api_pos = compose.find("\n  api:\n")
+    frontend_pos = compose.find("\n  frontend:\n")
+    assert api_pos != -1 and frontend_pos != -1
+    api_block = compose[api_pos:frontend_pos]
+    assert '"--timeout-graceful-shutdown"' in api_block
+    assert '"5"' in api_block
+
+
 def test_nginx_config_has_unbuffered_sse_proxy_before_console_prefix() -> None:
     """deploy/nginx.conf 必须在 /console/ 之前配置非缓冲的 = /console/events 代理块。"""
 

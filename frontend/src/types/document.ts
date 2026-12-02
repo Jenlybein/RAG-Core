@@ -122,3 +122,11 @@ export interface DocumentRollbackReceipt {
   previous_version: number
   status: number
 }
+
+/** 取消失败的待生效版本草稿回执：文档恢复为当前在线版本的成功态。 */
+export interface DocumentPendingVersionDiscardReceipt {
+  document_id: string
+  discarded_version: number
+  current_version: number
+  status: number
+}

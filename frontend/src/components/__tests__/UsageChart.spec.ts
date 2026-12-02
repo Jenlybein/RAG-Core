@@ -163,14 +163,18 @@ describe('UsageChart：四本账与成功率/P95 重构回归守卫', () => {
     // 禁止 smooth 样条冲破 100% / 跌破 0ms
     expect(rateSeries.smooth).toBe(false)
     expect(p95Series.smooth).toBe(false)
-    // 100% 留出顶部留白，且刻度标签不出现 108% 之类的越界数字
+    // 左轴精确 5 等分（0%..100%，interval=20）+ grid.top=36 顶部留白，右轴 5 等分并 alignTicks 对齐网格线
+    expect(opt.grid.top).toBe(36)
     expect(opt.yAxis[0].min).toBe(0)
-    expect(opt.yAxis[0].max).toBeGreaterThan(100)
+    expect(opt.yAxis[0].max).toBe(100)
+    expect(opt.yAxis[0].interval).toBe(20)
     expect(opt.yAxis[0].axisLabel.formatter(100)).toBe('100%')
-    expect(opt.yAxis[0].axisLabel.formatter(opt.yAxis[0].max)).toBe('')
-    // P95 使用 dashed 虚线且右轴从 0 起、智能格式化 ms / s
+    expect(opt.yAxis[0].axisLabel.formatter(20)).toBe('20%')
+    // P95 使用 dashed 虚线且右轴从 0 起、5 等分对齐、智能格式化 ms / s
     expect(p95Series.lineStyle.type).toBe('dashed')
     expect(opt.yAxis[1].min).toBe(0)
+    expect(opt.yAxis[1].splitNumber).toBe(5)
+    expect(opt.yAxis[1].alignTicks).toBe(true)
     expect(opt.yAxis[1].axisLabel.formatter(1500)).toBe('1.5 s')
     expect(opt.yAxis[1].axisLabel.formatter(424)).toBe('424 ms')
 

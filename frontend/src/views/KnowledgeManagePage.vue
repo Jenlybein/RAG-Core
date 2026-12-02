@@ -280,6 +280,9 @@ const versionsDocPendingVersion = computed<number | null>(
 const versionsDocError = computed<string | null>(
   () => versionsDoc.value?.error_message ?? null,
 )
+const versionsDocHasOnlineIndex = computed<boolean>(() =>
+  versionsDoc.value === null ? true : versionsDoc.value.current_index_generation !== null,
+)
 
 function openVersions(row: unknown): void {
   if (!isDocRow(row)) return
@@ -320,6 +323,10 @@ function retryPendingFromVersionsDrawer(): void {
   const doc = versionsDoc.value
   if (doc === null) return
   reindexMutation.mutate({ document: doc, reparse: false })
+}
+
+function afterPendingDiscarded(): void {
+  void afterWrite()
 }
 
 // ───────── 新建 / 上传弹窗 ─────────
@@ -1141,9 +1148,11 @@ function goRetrieve(kbId: string): void {
       :pending-version="versionsDocPendingVersion"
       :error-message="versionsDocError"
       :refresh-seq="versionsRefreshSeq"
+      :has-online-index="versionsDocHasOnlineIndex"
       @rolled-back="afterRolledBack"
       @upload-new-version="openUpdateFromVersionsDrawer"
       @retry-pending="retryPendingFromVersionsDrawer"
+      @pending-discarded="afterPendingDiscarded"
     />
 
     <!-- 更新文档弹窗：支持上传新文件与在线编辑正文双 Tab。 -->

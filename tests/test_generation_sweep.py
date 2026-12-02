@@ -126,7 +126,7 @@ async def _document(
 
 @pytest.fixture
 def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
-    """把「置排队中」「提交」「投递」三个副作用换成记录器，守住提交在前、投递在后的顺序。"""
+    """把「置排队中」副作用换成记录器，守住服务层只准备不提交、不投递的边界。"""
 
     calls: list[dict] = []
 
@@ -136,18 +136,9 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         )
         return True
 
-    async def _commit(db) -> None:
-        calls.append({"kind": "commit"})
-        await db.commit()
-
-    def _enqueue(**kwargs) -> None:
-        calls.append({"kind": "enqueue", **kwargs})
-
     monkeypatch.setattr(
         generation_sweep.document_repository, "prepare_for_indexing_async", _prepare
     )
-    monkeypatch.setattr(generation_sweep, "async_commit_now", _commit, raising=False)
-    monkeypatch.setattr(generation_sweep, "enqueue_document", _enqueue)
     return calls
 
 
@@ -155,22 +146,23 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
 async def test_a_document_whose_settings_hash_lags_is_redispatched(
     session: AsyncSession, queued: list[dict]
 ) -> None:
-    """改过设置没重建：必须先置排队中 → commit → 再投递到 build 队列并显式携带 doc_version。"""
+    """改过设置没重建：服务层只置排队中并返回待投递载荷，不越权 commit 或 enqueue。"""
 
     await _document(session, "doc-stale", current_version=3, settings_hash=OTHER)
     await session.commit()
 
-    count = await generation_sweep.redispatch_stale_documents(session)
+    dispatches = await generation_sweep.redispatch_stale_documents(session)
 
-    assert count == 1
-    assert [call["kind"] for call in queued] == ["prepare", "commit", "enqueue"], (
-        "必须先 prepare → commit → enqueue，防止 Worker 在提交前抢占导致 CAS 丢单"
-    )
+    assert dispatches == [
+        generation_sweep.StaleDocumentDispatch(
+            document_id="doc-stale",
+            tenant_id=TENANT,
+            kb_id=KB,
+            doc_version=3,
+        )
+    ]
+    assert [call["kind"] for call in queued] == ["prepare"]
     assert queued[0]["allow_success"] is True, "要的正是「已经成功但产物过时」那一批"
-    assert queued[2]["document_id"] == "doc-stale"
-    assert queued[2]["request_id"] is None, "清扫器不是请求边界，没有 request_id 可传"
-    assert queued[2]["doc_version"] == 3, "任务载荷必须显式携带 doc_version"
-    assert queued[2]["queue"] == "build", "落后文档重投必须路由至 build 队列"
 
 
 @pytest.mark.asyncio
@@ -182,7 +174,7 @@ async def test_a_document_without_any_product_is_redispatched(
     await _document(session, "doc-empty", settings_hash=CURRENT, generation=None)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 1
+    assert len(await generation_sweep.redispatch_stale_documents(session)) == 1
 
 
 @pytest.mark.asyncio
@@ -192,7 +184,7 @@ async def test_a_document_that_has_never_recorded_a_fingerprint_is_redispatched(
     await _document(session, "doc-null", settings_hash=None)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 1
+    assert len(await generation_sweep.redispatch_stale_documents(session)) == 1
 
 
 @pytest.mark.asyncio
@@ -204,7 +196,7 @@ async def test_an_up_to_date_document_is_left_alone(
     await _document(session, "doc-fresh", settings_hash=CURRENT, generation=3)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 0
+    assert await generation_sweep.redispatch_stale_documents(session) == []
     assert queued == []
 
 
@@ -218,7 +210,7 @@ async def test_only_successful_documents_are_considered(
         await _document(session, f"doc-{status}", status=status, settings_hash=OTHER)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 0
+    assert await generation_sweep.redispatch_stale_documents(session) == []
     assert queued == []
 
 
@@ -232,7 +224,7 @@ async def test_documents_of_another_tenant_or_kb_are_not_touched(
     await _document(session, "doc-foreign-kb", settings_hash=OTHER, kb_id="kb-other")
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 0
+    assert await generation_sweep.redispatch_stale_documents(session) == []
     assert queued == []
 
 
@@ -247,8 +239,8 @@ async def test_the_nightly_budget_caps_the_batch(session: AsyncSession, queued: 
         await _document(session, f"doc-{index}", settings_hash=OTHER)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session, limit=2) == 2
-    assert [call["document_id"] for call in queued if call["kind"] == "enqueue"] == [
+    dispatches = await generation_sweep.redispatch_stale_documents(session, limit=2)
+    assert [d.document_id for d in dispatches] == [
         "doc-0",
         "doc-1",
     ], "按 updated_at 升序取最早的那几篇，顺序稳定"
@@ -268,7 +260,7 @@ async def test_a_document_that_was_just_claimed_is_skipped(
 
     monkeypatch.setattr(generation_sweep.document_repository, "prepare_for_indexing_async", _refuse)
 
-    assert await generation_sweep.redispatch_stale_documents(session) == 0
+    assert await generation_sweep.redispatch_stale_documents(session) == []
     assert [call["kind"] for call in queued] == [], "抢不到就不投，避免重复消息"
 
 
@@ -277,34 +269,14 @@ async def test_a_zero_budget_does_nothing(session: AsyncSession, queued: list[di
     await _document(session, "doc-stale", settings_hash=OTHER)
     await session.commit()
 
-    assert await generation_sweep.redispatch_stale_documents(session, limit=0) == 0
+    assert await generation_sweep.redispatch_stale_documents(session, limit=0) == []
 
 
 @pytest.mark.asyncio
-async def test_commit_failure_prevents_any_stale_enqueue(
-    session: AsyncSession, queued: list[dict], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """提交失败时绝不发布 Celery 任务。"""
-
-    await _document(session, "doc-stale", settings_hash=OTHER)
-    await session.commit()
-
-    async def _boom(_db) -> None:
-        raise RuntimeError("commit failed")
-
-    monkeypatch.setattr(generation_sweep, "async_commit_now", _boom, raising=False)
-
-    with pytest.raises(RuntimeError, match="commit failed"):
-        await generation_sweep.redispatch_stale_documents(session)
-
-    assert [call["kind"] for call in queued] == ["prepare"]
-
-
-@pytest.mark.asyncio
-async def test_index_sweeper_revives_leases_only_after_commit(
+async def test_index_sweeper_commits_before_enqueue_and_sse_events_and_throttles_generation_sweep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """清扫器租约恢复必须严格在 async_commit_now 之后再 enqueue_document，且显式携带 doc_version。"""
+    """清扫器统一拥有提交边界：先 commit，再向 build 队列投递并广播 SSE（queued/failed），且节流代落后扫描。"""
 
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -317,27 +289,54 @@ async def test_index_sweeper_revives_leases_only_after_commit(
         tenant_id=TENANT,
         kb_id=KB,
         current_version=4,
+        pending_version=None,
         redispatch_count=1,
+    )
+    doomed_doc = SimpleNamespace(
+        id="doc-failed",
+        tenant_id=TENANT,
+        kb_id=KB,
+        current_version=2,
+        pending_version=None,
+        redispatch_count=index_sweeper.MAX_LEASE_REDISPATCH,
     )
 
     @asynccontextmanager
     async def _fake_session():
         yield object()
 
-    async def _no_stale(_db) -> int:
-        return 0
+    gen_calls = 0
+
+    async def _stale_gen(_db) -> list[generation_sweep.StaleDocumentDispatch]:
+        nonlocal gen_calls
+        gen_calls += 1
+        events.append({"kind": "prepare_stale"})
+        return [
+            generation_sweep.StaleDocumentDispatch(
+                document_id="doc-stale-gen",
+                tenant_id=TENANT,
+                kb_id=KB,
+                doc_version=3,
+            )
+        ]
 
     async def _list_stale_claims(_db, *, claimed_before) -> list:
-        return [stale_doc]
+        return [stale_doc, doomed_doc]
 
     async def _clear_claim(_db, document_id: str, *, tenant_id: str) -> None:
         events.append({"kind": "clear", "document_id": document_id, "tenant_id": tenant_id})
+
+    async def _mark_failed(_db, document_id: str, *, tenant_id: str) -> None:
+        events.append({"kind": "mark_failed", "document_id": document_id, "tenant_id": tenant_id})
 
     async def _commit(_db) -> None:
         events.append({"kind": "commit"})
 
     def _enqueue(**kwargs) -> None:
         events.append({"kind": "enqueue", **kwargs})
+
+    async def _publish_event(**kwargs) -> None:
+        events.append({"kind": "sse", **kwargs})
 
     async def _noop_rollup(**_kwargs) -> dict[str, int]:
         return {"rolled": 0}
@@ -350,17 +349,103 @@ async def test_index_sweeper_revives_leases_only_after_commit(
             "generation_chunks_purged": 0,
         }
 
-    monkeypatch.setattr(index_sweeper.generation_sweep, "redispatch_stale_documents", _no_stale)
+    clock = [1000.0]
+    monkeypatch.setattr(index_sweeper.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(index_sweeper, "_last_generation_sweep_at", None)
+    monkeypatch.setattr(index_sweeper.generation_sweep, "redispatch_stale_documents", _stale_gen)
     monkeypatch.setattr(index_sweeper.document_repository, "list_stale_claims", _list_stale_claims)
     monkeypatch.setattr(index_sweeper.document_repository, "clear_stale_claim", _clear_claim)
+    monkeypatch.setattr(index_sweeper.document_repository, "mark_stale_as_failed", _mark_failed)
     monkeypatch.setattr(index_sweeper, "async_commit_now", _commit)
     monkeypatch.setattr(index_sweeper, "enqueue_document", _enqueue)
+    monkeypatch.setattr(index_sweeper.console_events, "publish_console_event", _publish_event)
     monkeypatch.setattr(index_sweeper, "rollup_usage_once", _noop_rollup)
     monkeypatch.setattr(index_sweeper, "retention_once", _noop_retention)
 
     stats = await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
 
+    assert stats["stale_redispatched"] == 1
     assert stats["revived"] == 1
-    assert [e["kind"] for e in events] == ["clear", "commit", "enqueue"]
-    assert events[2]["document_id"] == "doc-revive"
-    assert events[2]["doc_version"] == 4
+    assert gen_calls == 1
+
+    # 顺序：prepare_stale / clear / mark_failed 全部在 commit 之前，enqueue 与 sse 全部在 commit 之后
+    kinds = [e["kind"] for e in events]
+    commit_idx = kinds.index("commit")
+    assert set(kinds[:commit_idx]) == {"prepare_stale", "clear", "mark_failed"}
+    assert all(k in {"enqueue", "sse"} for k in kinds[commit_idx + 1 :])
+
+    enqueues = [e for e in events if e["kind"] == "enqueue"]
+    assert [(e["document_id"], e["doc_version"], e["queue"]) for e in enqueues] == [
+        ("doc-stale-gen", 3, "build"),
+        ("doc-revive", 4, "build"),
+    ]
+
+    sse_events = [e for e in events if e["kind"] == "sse"]
+    assert [(e["document_id"], e["event_type"]) for e in sse_events] == [
+        ("doc-stale-gen", "document.queued"),
+        ("doc-failed", "document.failed"),
+        ("doc-revive", "document.queued"),
+    ]
+
+    # 300 秒内再次 sweep_once：代落后扫描被单调时钟节流跳过
+    clock[0] = 1060.0
+    stats_throttled = await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
+    assert stats_throttled["stale_redispatched"] == 0
+    assert gen_calls == 1
+
+    # 经过 300 秒后再次 sweep_once：代落后扫描重新放行
+    clock[0] = 1300.0
+    stats_resumed = await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
+    assert stats_resumed["stale_redispatched"] == 1
+    assert gen_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_index_sweeper_commit_failure_prevents_enqueue_and_sse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """清扫器 commit 失败时绝不投递 Celery 任务或广播 SSE 事件。"""
+
+    from contextlib import asynccontextmanager
+
+    from app.tasks import index_sweeper
+
+    side_effects: list[str] = []
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield object()
+
+    async def _stale_gen(_db) -> list[generation_sweep.StaleDocumentDispatch]:
+        return [
+            generation_sweep.StaleDocumentDispatch(
+                document_id="doc-stale",
+                tenant_id=TENANT,
+                kb_id=KB,
+                doc_version=1,
+            )
+        ]
+
+    async def _no_claims(_db, *, claimed_before) -> list:
+        return []
+
+    async def _boom_commit(_db) -> None:
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(index_sweeper, "_last_generation_sweep_at", None)
+    monkeypatch.setattr(index_sweeper.generation_sweep, "redispatch_stale_documents", _stale_gen)
+    monkeypatch.setattr(index_sweeper.document_repository, "list_stale_claims", _no_claims)
+    monkeypatch.setattr(index_sweeper, "async_commit_now", _boom_commit)
+    monkeypatch.setattr(
+        index_sweeper, "enqueue_document", lambda **_kw: side_effects.append("enqueue")
+    )
+
+    async def _sse(**_kw) -> None:
+        side_effects.append("sse")
+
+    monkeypatch.setattr(index_sweeper.console_events, "publish_console_event", _sse)
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
+
+    assert side_effects == []

@@ -87,7 +87,11 @@ from app.repositories import (
     knowledge_base_repository,
 )
 from app.services.chunk_store import ChunkStore
-from app.services.console_events import EVENT_DOCUMENT_QUEUED, schedule_console_event
+from app.services.console_events import (
+    EVENT_DOCUMENT_INDEXED,
+    EVENT_DOCUMENT_QUEUED,
+    schedule_console_event,
+)
 from app.services.document_ingestion import parse_uploaded_bytes
 from app.services.document_service import admit_upload
 from app.services.document_state import ensure_versionable
@@ -400,14 +404,13 @@ async def create_version(
 
     source_file_path: str | None = None
     if filename is not None:
-        source_file_path, source_filename = store_version_file(
+        source_file_path, _source_filename = store_version_file(
             tenant_id=tenant_id,
             document_id=document_id,
             version=version,
             filename=filename,
             data=data,
         )
-        locked.source_filename = source_filename
 
     try:
         await document_version_repository.create(
@@ -424,6 +427,8 @@ async def create_version(
             ),
         )
     except IntegrityError:
+        if source_file_path is not None:
+            remove_document_file(source_file_path)
         logger.warning(
             "document version conflict",
             document_id=document_id,
@@ -541,6 +546,70 @@ async def rollback_to_version(
         "version": version,
         "previous_version": previous_version,
         "status": DocumentStatus.QUEUED,
+    }
+
+
+async def discard_pending_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    document_id: str,
+) -> dict[str, Any]:
+    """取消失败的待生效版本草稿，恢复当前在线版本的健康成功态。
+
+    前置条件：
+    1. ``documents.pending_version IS NOT NULL`` 且 ``status == FAILED``；
+    2. ``documents.current_index_generation IS NOT NULL``（文档已有健康的在线索引版本）。
+    不满足任一条件时以 ``20015``（``PARAM_ERROR``）拒绝，不改任何列。
+    """
+
+    doc = await document_repository.get_by_id_for_tenant_async(db, document_id, tenant_id=tenant_id)
+    if doc is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+    locked = await document_repository.lock_for_version(db, document_id, tenant_id=tenant_id)
+    if locked is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+    if locked.pending_version is None or int(locked.status) != int(DocumentStatus.FAILED):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "当前没有可取消的失败待生效版本",
+        )
+    if locked.current_index_generation is None:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "文档尚无可用的在线索引版本，无法取消当前草稿",
+        )
+
+    discarded_version = int(locked.pending_version)
+    locked.pending_version = None
+    locked.error_message = None
+    locked.status = DocumentStatus.SUCCESS
+    await db.flush()
+
+    schedule_console_event(
+        db,
+        tenant_id=tenant_id,
+        event_type=EVENT_DOCUMENT_INDEXED,
+        kb_id=locked.kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.SUCCESS),
+    )
+
+    logger.info(
+        "document pending version discarded",
+        document_id=document_id,
+        tenant_id=tenant_id,
+        kb_id=locked.kb_id,
+        discarded_version=discarded_version,
+        current_version=locked.current_version,
+    )
+    return {
+        "document_id": document_id,
+        "discarded_version": discarded_version,
+        "current_version": int(locked.current_version),
+        "status": int(DocumentStatus.SUCCESS),
     }
 
 

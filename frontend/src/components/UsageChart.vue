@@ -127,6 +127,7 @@ function option() {
 
     return {
       ...base,
+      grid: { ...base.grid, top: 36 },
       tooltip: {
         trigger: 'axis' as const,
         axisPointer: {
@@ -157,17 +158,19 @@ function option() {
         {
           type: 'value' as const,
           min: 0,
-          max: 110,
-          interval: 25,
+          max: 100,
+          interval: 20,
           ...axisCommon,
           axisLabel: {
             ...axisCommon.axisLabel,
-            formatter: (value: number) => (value <= 100 ? `${value}%` : ''),
+            formatter: (value: number) => `${value}%`,
           },
         },
         {
           type: 'value' as const,
           min: 0,
+          splitNumber: 5,
+          alignTicks: true,
           splitLine: { show: false },
           axisLine: { show: false },
           axisTick: { show: false },

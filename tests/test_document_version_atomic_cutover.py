@@ -193,6 +193,7 @@ async def test_create_version_keeps_live_pointer_until_worker_tx2_commits(
         assert doc.content == V1_CONTENT
         assert doc.source_type == "markdown"
         assert doc.source_file_path == f"{TENANT_ID}/{DOC_ID}.v1.md"
+        assert doc.source_filename == "v1.md", "入队阶段不得提前覆写 documents.source_filename"
         assert doc.status == DocumentStatus.QUEUED
         rows = list(
             (
@@ -343,3 +344,210 @@ async def test_create_version_enforces_kb_allowed_formats_and_size_before_parsin
                 )
         assert size_err.value.code is ErrorCode.FILE_TOO_LARGE
         assert parse_called is False
+
+
+@pytest.mark.asyncio
+async def test_create_version_cleans_up_written_file_on_integrity_error(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本写入撞 IntegrityError 时必须清理刚落盘的 .v<N> 文件，避免孤儿文件泄漏。"""
+
+    from sqlalchemy.exc import IntegrityError
+
+    async def _raise_conflict(*_args: Any, **_kwargs: Any) -> None:
+        raise IntegrityError("INSERT INTO document_versions ...", {}, Exception("unique"))
+
+    monkeypatch.setattr(
+        document_version_service.document_version_repository, "create", _raise_conflict
+    )
+
+    async with env.sessions() as db:
+        with pytest.raises(AppError) as caught:
+            async with async_transaction(db):
+                await document_version_service.create_version(
+                    db,
+                    tenant_id=TENANT_ID,
+                    document_id=DOC_ID,
+                    filename="conflict_v2.md",
+                    data=V2_CONTENT.encode("utf-8"),
+                )
+
+    assert caught.value.code is ErrorCode.DOCUMENT_VERSION_CONFLICT
+    expected_file = env.storage / TENANT_ID / f"{DOC_ID}.v2.md"
+    assert not expected_file.exists(), "IntegrityError 冲突后必须删除已落盘的 .v<N> 文件"
+
+    async with env.sessions() as check:
+        doc = await check.get(Document, DOC_ID)
+        assert doc is not None
+        assert doc.source_filename == "v1.md"
+        assert doc.pending_version is None
+
+
+@pytest.mark.asyncio
+async def test_discard_pending_version_restores_online_state_audits_and_publishes_sse(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """取消失败的待生效草稿：清 pending_version 与 error_message、恢复 SUCCESS、记审计并提交后推 SSE。"""
+
+    import json
+
+    from app.core.console_auth import ConsoleIdentity
+    from app.services import console_events, console_kb_service
+
+    async with env.sessions() as setup_db:
+        doc = await setup_db.get(Document, DOC_ID)
+        assert doc is not None
+        doc.pending_version = 2
+        doc.status = DocumentStatus.FAILED
+        doc.error_message = "embedding failed"
+        doc.current_index_generation = 1
+        await setup_db.commit()
+
+    audits: list[dict[str, Any]] = []
+
+    async def _record_audit(_db: Any, **kwargs: Any) -> None:
+        audits.append(dict(kwargs))
+
+    monkeypatch.setattr(console_kb_service, "append_audit", _record_audit)
+
+    broker = console_events.InMemoryConsoleEventBroker()
+    console_events.set_event_broker(broker)
+    actor = ConsoleIdentity(
+        account_id="acc-1",
+        username="alice",
+        role="tenant",
+        tenant_id=TENANT_ID,
+    )
+
+    async with env.sessions() as db:
+        async with async_transaction(db):
+            receipt = await console_kb_service.discard_pending_version(
+                db,
+                tenant_id=TENANT_ID,
+                document_id=DOC_ID,
+                actor=actor,
+            )
+            assert broker.published == [], "事务提交前绝不能提前广播 SSE"
+
+    assert receipt == {
+        "document_id": DOC_ID,
+        "discarded_version": 2,
+        "current_version": 1,
+        "status": int(DocumentStatus.SUCCESS),
+    }
+
+    async with env.sessions() as check:
+        doc = await check.get(Document, DOC_ID)
+        assert doc is not None
+        assert doc.pending_version is None
+        assert doc.error_message is None
+        assert doc.status == DocumentStatus.SUCCESS
+        assert doc.current_version == 1
+        assert doc.current_index_generation == 1
+
+    assert len(audits) == 1
+    assert audits[0]["action"] == "document.pending_version.discard"
+    assert audits[0]["target"] == f"doc:{DOC_ID}"
+    assert audits[0]["before"]["pending_version"] == 2
+    assert audits[0]["after"]["pending_version"] is None
+
+    assert len(broker.published) == 1
+    pub_tenant, pub_raw = broker.published[0]
+    assert pub_tenant == TENANT_ID
+    payload = json.loads(pub_raw)
+    assert payload["type"] == "document.indexed"
+    assert payload["document_id"] == DOC_ID
+    assert payload["status"] == int(DocumentStatus.SUCCESS)
+
+
+@pytest.mark.asyncio
+async def test_discard_pending_version_rejects_non_discardable_states_with_20015(
+    env: SimpleNamespace,
+) -> None:
+    """无失败待生效版本或文档尚无在线索引版本时必须以 20015（PARAM_ERROR）拒绝。"""
+
+    # 1) 文档当前是 SUCCESS 且无 pending_version -> 20015
+    async with env.sessions() as db:
+        with pytest.raises(AppError) as no_pending:
+            async with async_transaction(db):
+                await document_version_service.discard_pending_version(
+                    db, tenant_id=TENANT_ID, document_id=DOC_ID
+                )
+        assert no_pending.value.code is ErrorCode.PARAM_ERROR
+
+    # 2) 有 pending_version 且 FAILED，但尚无健康在线索引（current_index_generation IS NULL）-> 20015
+    async with env.sessions() as setup_db:
+        doc = await setup_db.get(Document, DOC_ID)
+        assert doc is not None
+        doc.pending_version = 2
+        doc.status = DocumentStatus.FAILED
+        doc.current_index_generation = None
+        await setup_db.commit()
+
+    async with env.sessions() as db:
+        with pytest.raises(AppError) as no_online:
+            async with async_transaction(db):
+                await document_version_service.discard_pending_version(
+                    db, tenant_id=TENANT_ID, document_id=DOC_ID
+                )
+        assert no_online.value.code is ErrorCode.PARAM_ERROR
+
+
+def test_discard_pending_version_route_enforces_console_write_gate_and_returns_receipt() -> None:
+    """DELETE /console/documents/{id}/pending-version 必须走写门（缺头 20011）并返回回执。"""
+
+    import importlib
+
+    from fastapi.testclient import TestClient
+
+    from app.api.console_deps import get_console_account
+    from app.core.console_auth import ConsoleIdentity
+    from app.db.async_session import get_async_db
+    from app.services import console_kb_service
+    from tests.fake_db import AsyncRecordingSession
+
+    main = importlib.import_module("app.main")
+    client = TestClient(main.app)
+
+    main.app.dependency_overrides[get_console_account] = lambda: ConsoleIdentity(
+        account_id="acc-1",
+        username="alice",
+        role="tenant",
+        tenant_id=TENANT_ID,
+    )
+    main.app.dependency_overrides[get_async_db] = lambda: AsyncRecordingSession()
+
+    orig_discard = console_kb_service.discard_pending_version
+
+    async def _fake_discard(_db, *, tenant_id: str, document_id: str, actor: Any) -> dict[str, Any]:
+        return {
+            "document_id": document_id,
+            "discarded_version": 2,
+            "current_version": 1,
+            "status": int(DocumentStatus.SUCCESS),
+        }
+
+    console_kb_service.discard_pending_version = _fake_discard  # type: ignore[assignment]
+    try:
+        # 缺 CSRF 头 -> 20011
+        no_csrf = client.delete(f"/console/documents/{DOC_ID}/pending-version")
+        assert no_csrf.status_code == 200
+        assert no_csrf.json()["code"] == 20011
+
+        # 带 CSRF 头 -> 0 + 正确回执
+        ok_resp = client.delete(
+            f"/console/documents/{DOC_ID}/pending-version",
+            headers={"x-requested-with": "XMLHttpRequest"},
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["code"] == 0
+        assert body["data"] == {
+            "document_id": DOC_ID,
+            "discarded_version": 2,
+            "current_version": 1,
+            "status": int(DocumentStatus.SUCCESS),
+        }
+    finally:
+        console_kb_service.discard_pending_version = orig_discard  # type: ignore[assignment]
+        main.app.dependency_overrides.clear()

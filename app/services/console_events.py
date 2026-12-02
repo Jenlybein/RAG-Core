@@ -134,6 +134,7 @@ class InMemoryConsoleEventBroker:
 
 _broker: ConsoleEventBroker | None = None
 _shutdown_event: asyncio.Event | None = None
+_shutdown_loop: asyncio.AbstractEventLoop | None = None
 
 
 def get_event_broker() -> ConsoleEventBroker:
@@ -168,16 +169,28 @@ def get_shutdown_event() -> asyncio.Event:
 
 
 def signal_shutdown() -> None:
-    """置位停机信号（由 ``app_lifespan`` 的 ``finally`` 调用）。"""
+    """置位停机信号（由进程信号处理器与 ``app_lifespan`` 的 ``finally`` 调用）。
 
-    get_shutdown_event().set()
+    同时通过 ``call_soon_threadsafe`` 唤醒正在等待 I/O 的事件循环，确保在
+    ``SIGINT``/``SIGTERM`` 信号处理器里调用也能立刻唤醒所有挂起中的 SSE 生成器。
+    """
+
+    event = get_shutdown_event()
+    event.set()
+    loop = _shutdown_loop
+    if loop is not None and not loop.is_closed():
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(event.set)
 
 
 def reset_shutdown_event() -> None:
-    """重建未置位的停机信号（每次应用启动与测试清场时调用）。"""
+    """重建未置位的停机信号并记录当前事件循环（每次应用启动与测试清场时调用）。"""
 
-    global _shutdown_event
+    global _shutdown_event, _shutdown_loop
     _shutdown_event = asyncio.Event()
+    _shutdown_loop = None
+    with suppress(RuntimeError):
+        _shutdown_loop = asyncio.get_running_loop()
 
 
 def build_event_payload(
