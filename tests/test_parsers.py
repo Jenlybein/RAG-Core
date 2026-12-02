@@ -557,3 +557,273 @@ def test_normalize_markdown_enforces_commonmark_0_to_3_space_closing_fence() -> 
     assert "   ```\n\n围栏外正文。" in normalized
     # 代码块内 4 空格缩进的 ``` 不能闭合围栏，因此其后的连续空行仍原样保留
     assert "    ```\n\n\n    kept_after_indented_fence = 1" in normalized
+
+
+# ── PDF 跨页规整（#291）：去重复页眉页脚、跨页续表合并与断句拼接 ──
+
+
+def test_normalize_markdown_strips_repeating_headers_footers_and_page_numbers() -> None:
+    """≥3 页 PDF 首尾高频重复的短页眉/页脚与纯页码行应被清洗，正常正文不被误删。"""
+    from app.providers.parsers.normalize import normalize_markdown
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "星云科技内部机密文档\n\n"
+        "# 产品部署指南\n\n"
+        "第一页正文介绍系统架构与核心组件。\n\n"
+        "第 1 页\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "星云科技内部机密文档\n\n"
+        "第二页正文说明网络拓扑与端口规划。\n\n"
+        "2 / 4\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "星云科技内部机密文档\n\n"
+        "第三页正文说明高可用部署要求。\n\n"
+        "- 3 -\n\n"
+        "<!-- rag:page=4 -->\n\n"
+        "星云科技内部机密文档\n\n"
+        "第四页正文总结运维检查清单。\n\n"
+        "Page 4 of 4\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    assert "星云科技内部机密文档" not in normalized
+    assert "第 1 页" not in normalized
+    assert "2 / 4" not in normalized
+    assert "- 3 -" not in normalized
+    assert "Page 4 of 4" not in normalized
+    assert "# 产品部署指南" in normalized
+    assert "第一页正文介绍系统架构与核心组件。" in normalized
+    assert "第二页正文说明网络拓扑与端口规划。" in normalized
+    assert "第三页正文说明高可用部署要求。" in normalized
+    assert "第四页正文总结运维检查清单。" in normalized
+
+
+def test_normalize_markdown_keeps_headers_on_two_page_pdf_and_preserves_body() -> None:
+    """少于 3 页时不触发页眉页脚清洗，避免误删两页文档中的正常重复短行。"""
+    from app.providers.parsers.normalize import normalize_markdown
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "注意事项\n\n"
+        "第一页正文内容。\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "注意事项\n\n"
+        "第二页正文内容。\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    assert normalized.count("注意事项") == 2
+
+
+def test_normalize_markdown_merges_cross_page_table_with_repeated_header_and_tracks_pages() -> None:
+    """跨页同列数续表合并并去重次页重复表头，切块后单表保留完整页码跨度与逐行页码。"""
+    from app.providers.parsers.normalize import normalize_markdown
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 设备清单\n\n"
+        "| 型号 | 价格 |\n"
+        "| --- | --- |\n"
+        "| XR-100 | 1000 |\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "| 型号 | 价格 |\n"
+        "| --- | --- |\n"
+        "| XR-200 | 2000 |\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "| XR-300 | 3000 |\n\n"
+        "第三页表后说明。\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    assert normalized.count("| 型号 | 价格 |") == 1
+    assert normalized.count("| --- | --- |") == 1
+    assert "| XR-100 | 1000 |" in normalized
+    assert "| XR-200 | 2000 |" in normalized
+    assert "| XR-300 | 3000 |" in normalized
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-cross-table").split(normalized)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    rows = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    prose = [p for p in pieces if p.metadata["chunk_type"] == "prose"]
+
+    assert len(tables) == 1
+    assert "<!-- rag:page=" not in tables[0].text
+    assert "| XR-100 | 1000 |\n| XR-200 | 2000 |\n| XR-300 | 3000 |" in tables[0].text
+    assert tables[0].metadata["page"] == 1
+    assert tables[0].metadata["page_start"] == 1
+    assert tables[0].metadata["page_end"] == 3
+
+    assert [r.text for r in rows] == [
+        "型号=XR-100，价格=1000",
+        "型号=XR-200，价格=2000",
+        "型号=XR-300，价格=3000",
+    ]
+    assert [r.metadata["page"] for r in rows] == [1, 2, 3]
+
+    assert len(prose) == 1
+    assert "第三页表后说明" in prose[0].text
+    assert prose[0].metadata["page_start"] == 3
+    assert prose[0].metadata["page_end"] == 3
+
+
+def test_normalize_markdown_does_not_merge_distinct_tables_across_pages() -> None:
+    """跨页两张表头不同或列数不同的独立表格不应被错误合并。"""
+    from app.providers.parsers.normalize import normalize_markdown
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 统计\n\n"
+        "| 型号 | 价格 |\n"
+        "| --- | --- |\n"
+        "| A | 100 |\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "| 地区 | 销量 |\n"
+        "| --- | --- |\n"
+        "| 华东 | 50 |\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "| 姓名 | 部门 | 角色 |\n"
+        "| --- | --- | --- |\n"
+        "| 张三 | 研发 | 负责人 |\n"
+    )
+
+    normalized = normalize_markdown(raw)
+    pieces = MarkdownStructuredSplitter(document_id="doc-distinct-tables").split(normalized)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+
+    assert len(tables) == 3
+    assert [t.metadata["page"] for t in tables] == [1, 2, 3]
+
+
+def test_normalize_markdown_joins_unfinished_cross_page_sentences() -> None:
+    """页末无句末标点且次页首行为普通正文续行时柔和拼接（中英文均自然衔接），且不破坏页码追踪。"""
+    from app.providers.parsers.normalize import normalize_markdown
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 架构说明\n\n"
+        "系统在收到查询请求后会先进行多路召回并结合\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "重排模型输出最终结果。\n\n"
+        "The pipeline processes every incoming document\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "through deterministic markdown normalization.\n\n"
+        "第三页独立结尾段。\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    assert "系统在收到查询请求后会先进行多路召回并结合重排模型输出最终结果。" in normalized
+    assert "The pipeline processes every incoming document through deterministic markdown normalization." in normalized
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-cross-sentence").split(normalized)
+    assert len(pieces) == 1
+    assert "系统在收到查询请求后会先进行多路召回并结合重排模型输出最终结果。" in pieces[0].text
+    assert (
+        "The pipeline processes every incoming document through deterministic markdown normalization."
+        in pieces[0].text
+    )
+    assert pieces[0].metadata["page_start"] == 1
+    assert pieces[0].metadata["page_end"] == 3
+    assert "<!-- rag:page=" not in pieces[0].text
+
+
+def test_normalize_markdown_does_not_join_completed_sentence_or_block_starts() -> None:
+    """页末已有句末标点，或次页首行为标题、列表、表格、代码块、引用块时不得拼接。"""
+    from app.providers.parsers.normalize import normalize_markdown
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "第一页句子已完整结束。\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "第二页新段落未加标点\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "## 新章节标题\n\n"
+        "第三页未完结\n\n"
+        "<!-- rag:page=4 -->\n\n"
+        "- 列表第一项\n\n"
+        "第四页未完结\n\n"
+        "<!-- rag:page=5 -->\n\n"
+        "> 引用块内容\n\n"
+        "第五页未完结\n\n"
+        "<!-- rag:page=6 -->\n\n"
+        "```python\n"
+        "print(1)\n"
+        "```\n\n"
+        "第六页未完结\n\n"
+        "<!-- rag:page=7 -->\n\n"
+        "| 列A | 列B |\n"
+        "| --- | --- |\n"
+        "| 1 | 2 |\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    assert "第一页句子已完整结束。第二页新段落" not in normalized
+    assert "第二页新段落未加标点## 新章节标题" not in normalized
+    assert "第三页未完结- 列表第一项" not in normalized
+    assert "第四页未完结> 引用块内容" not in normalized
+    assert "第五页未完结```python" not in normalized
+    assert "第六页未完结| 列A | 列B |" not in normalized
+
+
+def test_normalize_markdown_preserves_fenced_code_blocks_verbatim_during_cross_page_repair() -> None:
+    """围栏代码块内的页码锚点、页眉页脚样式、管道表与断句行均须原样保留，不得被任何跨页规则改写。"""
+    from app.providers.parsers.normalize import normalize_markdown
+
+    fenced_example = (
+        "```markdown\n"
+        "<!-- rag:page=1 -->\n\n"
+        "公司机密页眉\n\n"
+        "| 键 | 值 |\n"
+        "| --- | --- |\n"
+        "| a | 1 |\n\n"
+        "第 1 页\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "公司机密页眉\n\n"
+        "| 键 | 值 |\n"
+        "| --- | --- |\n"
+        "| b | 2 |\n\n"
+        "未完结示例行\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "公司机密页眉\n\n"
+        "续行示例\n\n"
+        "第 3 页\n"
+        "```"
+    )
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "公司机密页眉\n\n"
+        "# 示例规范\n\n"
+        f"{fenced_example}\n\n"
+        "第 1 页\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "公司机密页眉\n\n"
+        "第二页正文说明。\n\n"
+        "第 2 页\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "公司机密页眉\n\n"
+        "第三页正文说明。\n\n"
+        "第 3 页\n"
+    )
+
+    normalized = normalize_markdown(raw)
+
+    # 围栏内部整段逐字节保留
+    assert fenced_example in normalized
+    # 围栏外的页眉与页码仍被正常清洗
+    outside = normalized.replace(fenced_example, "")
+    assert "公司机密页眉" not in outside
+    assert "第 1 页" not in outside
+    assert "第 2 页" not in outside
+    assert "第 3 页" not in outside
+
+
+
+

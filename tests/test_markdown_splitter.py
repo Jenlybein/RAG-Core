@@ -1037,3 +1037,141 @@ def test_end_to_end_registry_pdf_to_splitter_preserves_cross_page_section_and_pa
     assert "第三页展示压测数据" in bench.text
     assert "<!-- rag:page=" not in bench.text
     assert arch.metadata["parent_section_id"] == bench.metadata["parent_section_id"]
+
+
+def test_end_to_end_registry_pdf_cross_page_repairs_flow_into_splitter(monkeypatch) -> None:
+    """端到端接缝：多页 PDF 经 ParserRegistry 规整（去页眉页脚、续表合并、断句拼接、保护代码块）再切块。"""
+    from dataclasses import dataclass, field
+
+    import pdf_inspector
+
+    from app.providers.parsers import get_parser_registry
+
+    @dataclass
+    class _Prov:
+        page_number: int
+        source: str
+        warnings: list[str] = field(default_factory=list)
+
+    @dataclass
+    class _Pg:
+        page_number: int
+        markdown: str
+        provenance: _Prov
+
+    @dataclass
+    class _Res:
+        markdown: str
+        pages: list[_Pg]
+        page_count: int
+        pages_routed_to_ocr: list[int]
+        pages_recommending_hosted: list[int]
+
+    code_sample = (
+        "```markdown\n"
+        "<!-- rag:page=9 -->\n"
+        "ACME 内部文档\n"
+        "| 型号 | 单价 |\n"
+        "| --- | --- |\n"
+        "| DEMO | 0 |\n"
+        "第 9 页\n"
+        "```"
+    )
+
+    def _stub_pdf(*_args, **_kwargs) -> _Res:
+        return _Res(
+            markdown="",
+            pages=[
+                _Pg(
+                    1,
+                    "ACME 内部文档\n\n"
+                    "# 采购规范\n\n"
+                    "## 报价明细\n\n"
+                    "所有设备在交付前均需通过出厂老化测试并由质检团队\n\n"
+                    "第 1 页",
+                    _Prov(1, "native"),
+                ),
+                _Pg(
+                    2,
+                    "ACME 内部文档\n\n"
+                    "出具正式验收报告。\n\n"
+                    "| 型号 | 单价 |\n"
+                    "| --- | --- |\n"
+                    "| XR-100 | 1200 |\n\n"
+                    "2 / 4",
+                    _Prov(2, "native"),
+                ),
+                _Pg(
+                    3,
+                    "ACME 内部文档\n\n"
+                    "| 型号 | 单价 |\n"
+                    "| --- | --- |\n"
+                    "| XR-200 | 2400 |\n\n"
+                    f"{code_sample}\n\n"
+                    "- 3 -",
+                    _Prov(3, "native"),
+                ),
+                _Pg(
+                    4,
+                    "ACME 内部文档\n\n"
+                    "## 交付周期\n\n"
+                    "标准机型在合同签订后 10 个工作日内发货。\n\n"
+                    "Page 4 of 4",
+                    _Prov(4, "native"),
+                ),
+            ],
+            page_count=4,
+            pages_routed_to_ocr=[],
+            pages_recommending_hosted=[],
+        )
+
+    monkeypatch.setattr(pdf_inspector, "process_pdf_with_ocr_bytes", _stub_pdf)
+
+    parsed = get_parser_registry().parse(b"%PDF-1.7", filename="procurement.pdf")
+    pieces = MarkdownStructuredSplitter(document_id="doc-e2e-repair").split(parsed.content)
+
+    # 1. 页眉与纯页码行不得污染任何非代码切片
+    non_code = [p for p in pieces if p.metadata["chunk_type"] != "code"]
+    for piece in non_code:
+        assert "ACME 内部文档" not in piece.text
+        assert "第 1 页" not in piece.text
+        assert "2 / 4" not in piece.text
+        assert "- 3 -" not in piece.text
+        assert "Page 4 of 4" not in piece.text
+        assert "<!-- rag:page=" not in piece.text
+
+    # 2. 跨页断句柔和拼接
+    quote_prose = [
+        p
+        for p in pieces
+        if p.metadata["heading_path"] == "采购规范 > 报价明细" and p.metadata["chunk_type"] == "prose"
+    ]
+    assert len(quote_prose) == 1
+    assert "所有设备在交付前均需通过出厂老化测试并由质检团队出具正式验收报告。" in quote_prose[0].text
+    assert quote_prose[0].metadata["page_start"] == 1
+
+    # 3. 跨页续表合并 + 去重表头 + 页码跨度与逐行页码
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    rows = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    assert len(tables) == 1
+    assert tables[0].text.count("| 型号 | 单价 |") == 1
+    assert "| XR-100 | 1200 |\n| XR-200 | 2400 |" in tables[0].text
+    assert tables[0].metadata["page"] == 2
+    assert tables[0].metadata["page_start"] == 2
+    assert tables[0].metadata["page_end"] == 3
+    assert [r.text for r in rows] == ["型号=XR-100，单价=1200", "型号=XR-200，单价=2400"]
+    assert [r.metadata["page"] for r in rows] == [2, 3]
+
+    # 4. 围栏代码块内容原样保留
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    assert len(code_pieces) == 1
+    assert code_pieces[0].text == code_sample
+    assert code_pieces[0].metadata["page_start"] == 3
+    assert code_pieces[0].metadata["page_end"] == 3
+
+    # 5. 第 4 页新章节独立且页码准确
+    delivery = [p for p in pieces if p.metadata["heading_path"] == "采购规范 > 交付周期"]
+    assert len(delivery) == 1
+    assert delivery[0].metadata["page_start"] == 4
+    assert delivery[0].metadata["page_end"] == 4
+

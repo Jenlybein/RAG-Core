@@ -200,15 +200,18 @@ class MarkdownStructuredSplitter(TextSplitter):
                 )
                 continue
             if "|" in line:
-                table_lines, next_index = _collect_table_run(lines, index)
+                table_lines, table_pages, table_end_page, next_index = _collect_table_run(
+                    lines, index, page=page, has_anchors=has_anchors
+                )
                 if len(table_lines) >= 2:
                     blocks.append(
                         _Block(
                             kind="table",
                             lines=table_lines,
-                            line_pages=[page] * len(table_lines),
+                            line_pages=table_pages,
                         )
                     )
+                    page = table_end_page
                     index = next_index
                     continue
             _append_normal_line(blocks, line, page)
@@ -568,21 +571,49 @@ def _collect_code_block(lines: list[str], start: int, fence: str) -> tuple[list[
     return lines[start:index], index
 
 
-def _collect_table_run(lines: list[str], start: int) -> tuple[list[str], int]:
-    """收集连续含 `|` 的行；空行、标题、分隔线、代码围栏会截断表格。"""
+def _is_table_candidate_line(candidate: str) -> bool:
+    if not candidate.strip():
+        return False
+    if _HEADING_RE.match(candidate) or candidate.strip() == _SEPARATOR_LINE:
+        return False
+    return _match_open_fence(candidate) is None and "|" in candidate
+
+
+def _collect_table_run(
+    lines: list[str],
+    start: int,
+    *,
+    page: int | None = None,
+    has_anchors: bool = False,
+) -> tuple[list[str], list[int | None], int | None, int]:
+    """收集连续含 `|` 的行；空行、标题、分隔线、代码围栏会截断表格。
+
+    若 ``has_anchors`` 为真，允许表格行之间穿插 ``<!-- rag:page=N -->`` 页码锚点
+    （跨页续表合并产物）：锚点推进当前页号但不进入表格正文行，从而同时保留单张连续表格与精确逐行页码。
+    """
     run: list[str] = []
+    run_pages: list[int | None] = []
+    cur_page = page
     index = start
     while index < len(lines):
         candidate = lines[index]
-        if not candidate.strip():
-            break
-        if _HEADING_RE.match(candidate) or candidate.strip() == _SEPARATOR_LINE:
-            break
-        if _match_open_fence(candidate) is not None or "|" not in candidate:
+        if has_anchors:
+            anchor_page = page_from_anchor(candidate)
+            if anchor_page is not None:
+                lookahead = index + 1
+                while lookahead < len(lines) and page_from_anchor(lines[lookahead]) is not None:
+                    lookahead += 1
+                if lookahead < len(lines) and _is_table_candidate_line(lines[lookahead]):
+                    cur_page = anchor_page
+                    index += 1
+                    continue
+                break
+        if not _is_table_candidate_line(candidate):
             break
         run.append(candidate)
+        run_pages.append(cur_page)
         index += 1
-    return run, index
+    return run, run_pages, cur_page, index
 
 
 def _is_table_separator(line: str) -> bool:
