@@ -4,10 +4,12 @@
  *
  * 1. 没有段时不留空白（明确区分 `sink_disabled` 与 `no_record`）；
  * 2. 不给数据补形状；
- * 3. `created_at` 用 `formatDateTime` 本地化，窄态自动采用「标签在条上方」防截断。
+ * 3. `created_at` 用 `formatDateTime` 本地化，窄态自动采用「标签在条上方」防截断；
+ * 4. 关键路径与本地记录口径收进 `InfoHint`。
  */
 import { computed } from 'vue'
 
+import InfoHint from './InfoHint.vue'
 import type { RetrievalWaterfall } from '../types/traceWaterfall'
 import { formatDateTime } from '../utils/datetime'
 import { describeSource, elapsedOf, toWaterfallRows } from '../utils/waterfall'
@@ -27,57 +29,45 @@ const createdLabel = computed(() =>
 const emptyCopy = computed(() => {
   if (props.data.reason === 'sink_disabled') {
     return {
-      title: '观测未启用：这次没有六段耗时可看',
-      hint:
-        '当前观测去向是 none（TRACE_SINK=none），本地也没有这条记录。' +
-        '把 TRACE_SINK 设成 jsonl 或 langfuse、重跑一次检索，就能看到六段各花了多久。',
+      title: '观测未启用（TRACE_SINK=none）',
+      hint: '开启 TRACE_SINK=jsonl 或 langfuse 后重跑即可查看六段耗时。',
     }
   }
   if (props.data.reason === 'no_record') {
     return {
-      title: '观测开着，但这条记录没留下六段耗时',
-      hint:
-        '本地记录与观测服务里都没有这根 trace。常见原因：记录已过保留期被清掉，' +
-        '或这次检索的观测写入失败（旁路失败只留 warning，检索本身仍会正常返回）。',
+      title: '未找到该次六段耗时记录',
+      hint: '记录可能已过保留期，或旁路观测写入失败（检索本身正常返回）。',
     }
   }
   return {
-    title: '这条记录里没有六段耗时',
-    hint: '后端没有给出原因；去看看服务端日志里与这根 trace_id 相关的 warning。',
+    title: '暂无六段耗时数据',
+    hint: '可按 trace_id 排查服务端日志中的观测 warning。',
   }
 })
 </script>
 
 <template>
   <div>
-    <div class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 text-xs">
-      <span class="flex flex-wrap items-baseline gap-2 text-muted">
-        <span>
-          来源
-          <span class="font-mono text-ink">{{ sourceLabel }}</span>
-        </span>
+    <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+      <span class="flex flex-wrap items-center gap-1.5 text-muted">
+        <span class="font-mono text-ink">{{ sourceLabel }}</span>
         <span class="text-line-strong">·</span>
-        <span :title="data.trace_id">
-          trace <span class="font-mono text-ink">{{ data.trace_id.slice(0, 8) }}</span>
-        </span>
+        <span class="font-mono text-ink" :title="data.trace_id">{{ data.trace_id.slice(0, 8) }}</span>
         <span class="text-line-strong">·</span>
         <span class="tabular-nums">{{ createdLabel }}</span>
       </span>
-      <span v-if="hasStages" class="tabular-nums text-muted">
-        <el-tooltip
-          content="向量一路与关键词一路是同时发出的（并行），所以这里取较长的那一支，而不是把两段相加"
-          placement="top"
-          :show-after="200"
-        >
-          <span class="cursor-help underline decoration-dotted underline-offset-2">关键路径</span>
-        </el-tooltip>
-        <span class="ml-1 font-mono font-medium text-ink">{{ elapsedMs }}</span> ms ·
-        本次总耗时
+
+      <span v-if="hasStages" class="inline-flex items-center gap-1 tabular-nums text-muted">
+        <span>关键路径</span>
+        <InfoHint
+          text="向量召回与关键词召回并行执行，关键路径取较长的一支，因此总耗时可能小于各段之和。"
+          label="关键路径说明"
+        />
+        <span class="font-mono font-medium text-ink">{{ elapsedMs }}</span> ms · 总计
         <span class="font-mono font-medium text-ink">{{ data.latency_ms }}</span> ms
       </span>
     </div>
 
-    <!-- 窄容器友好：段名与耗时居上，进度条满宽居下，400px 侧栏与 580px 抽屉均零截断 -->
     <ul v-if="hasStages" class="mt-3 space-y-2.5">
       <li v-for="row in rows" :key="row.name" class="space-y-1">
         <div class="flex items-baseline justify-between gap-2 text-xs">
@@ -116,8 +106,12 @@ const emptyCopy = computed(() => {
       {{ data.note }}
     </p>
 
-    <p v-if="hasStages && !data.enabled" class="mt-2 text-xs text-muted">
-      当前观测去向是 none：以上六段来自本地记录，新的检索不会再记下新的六段耗时。
-    </p>
+    <div v-if="hasStages && !data.enabled" class="mt-2.5 inline-flex items-center gap-1.5 text-xs text-muted">
+      <span>本地历史记录</span>
+      <InfoHint
+        text="当前观测去向为 none：以上六段来自历史本地记录，新的检索不会继续写入六段耗时。"
+        label="观测关闭说明"
+      />
+    </div>
   </div>
 </template>

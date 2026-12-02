@@ -29,6 +29,7 @@ const { default: DataPlanePanel } = await import('../DataPlanePanel.vue')
 
 const STUBS = {
   'el-button': { template: '<button type="button"><slot /></button>' },
+  InfoHint: { template: '<span class="stub-info-hint"><slot /></span>' },
 }
 
 function mountPanel(props: { kbId: string | null; hasKey: boolean }) {

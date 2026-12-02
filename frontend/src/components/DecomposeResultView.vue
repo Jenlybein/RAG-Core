@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
  * 问题分解双视图组件（#246）：
- * - 顶部展示动作徽章（`direct` 单问题直查 vs `已分解为 N 个子问题`）与生效参数回显；
- * - 提供「按子问题分组（默认）」与「合并去重列表」双视图切换；
+ * - 顶部展示紧凑动作胶囊（`direct` / `已分解为 N 个子问题`）与生效参数回显；
+ * - 提供「按子问题 / 合并去重」分段切换；
  * - 复用 `RetrievedChunkCard.vue` 渲染每条切片。
  */
 import { computed, ref, watch } from 'vue'
@@ -29,7 +29,7 @@ watch(
 
 const actionBadgeText = computed(() =>
   props.data.action === 'direct'
-    ? '单问题直查（direct）'
+    ? 'direct'
     : `已分解为 ${props.data.sub_results.length} 个子问题`,
 )
 
@@ -58,50 +58,59 @@ function chunkKey(prefix: string, chunk: RetrievedChunk, index: number): string 
 
 <template>
   <div class="space-y-4">
-    <!-- 动作徽章 + 生效参数回显 + 双视图切换 -->
+    <!-- 动作徽章 + 生效参数 + 双视图分段器 -->
     <div
-      class="flex flex-wrap items-center justify-between gap-3 rounded-control border border-line bg-surface-muted px-3.5 py-2.5"
+      class="flex flex-wrap items-center justify-between gap-2.5 rounded-control border border-line/80 bg-surface-muted/70 px-3 py-2"
     >
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <span
           class="rounded-pill border px-2.5 py-0.5 font-medium"
           :class="
             data.action === 'direct'
-              ? 'border-ok-border bg-ok-bg text-ok'
+              ? 'border-ok-border bg-ok-bg font-mono text-ok'
               : 'border-accent/30 bg-accent-soft text-accent'
           "
         >
           {{ actionBadgeText }}
         </span>
-        <span class="font-mono text-muted">{{ paramEchoText }}</span>
+        <span class="font-mono text-[11.5px] tabular-nums text-muted">{{ paramEchoText }}</span>
       </div>
 
-      <div class="inline-flex rounded-small border border-line bg-surface-sunken p-0.5 text-xs">
+      <div
+        role="tablist"
+        aria-label="分解视图模式"
+        class="inline-flex rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
+      >
         <button
           type="button"
+          role="tab"
+          :aria-selected="viewMode === 'grouped'"
           data-testid="view-mode-grouped"
           class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
           :class="
             viewMode === 'grouped'
-              ? 'bg-accent text-white'
+              ? 'bg-surface text-ink shadow-sm'
               : 'text-muted hover:text-ink'
           "
           @click="viewMode = 'grouped'"
         >
-          按子问题分组
+          按子问题
         </button>
         <button
           type="button"
+          role="tab"
+          :aria-selected="viewMode === 'merged'"
           data-testid="view-mode-merged"
           class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
           :class="
             viewMode === 'merged'
-              ? 'bg-accent text-white'
+              ? 'bg-surface text-ink shadow-sm'
               : 'text-muted hover:text-ink'
           "
           @click="viewMode = 'merged'"
         >
-          合并去重列表（{{ data.retrieved_chunks.length }}）
+          合并去重
+          <span class="ml-0.5 tabular-nums text-faint">({{ data.retrieved_chunks.length }})</span>
         </button>
       </div>
     </div>
@@ -112,10 +121,10 @@ function chunkKey(prefix: string, chunk: RetrievedChunk, index: number): string 
         v-for="(group, groupIdx) in data.sub_results"
         :key="`${groupIdx}:${group.sub_query}`"
         data-testid="sub-query-group"
-        class="overflow-hidden rounded-control border border-line bg-surface"
+        class="overflow-hidden rounded-control border border-line/85 bg-surface"
       >
         <header
-          class="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface-muted px-4 py-2.5"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-surface-muted/70 px-4 py-2"
         >
           <div class="flex min-w-0 items-center gap-2">
             <span class="mono-tag shrink-0 text-[11px] font-semibold">
@@ -140,7 +149,7 @@ function chunkKey(prefix: string, chunk: RetrievedChunk, index: number): string 
           该子问题未命中切片。
         </p>
 
-        <ul v-else class="divide-y divide-line px-4">
+        <ul v-else class="divide-y divide-line/70 px-4">
           <RetrievedChunkCard
             v-for="(chunk, idx) in group.chunks"
             :key="chunkKey(`g${groupIdx}`, chunk, idx)"
@@ -157,7 +166,7 @@ function chunkKey(prefix: string, chunk: RetrievedChunk, index: number): string 
     <ul
       v-else
       data-testid="merged-chunk-list"
-      class="divide-y divide-line"
+      class="divide-y divide-line/70"
     >
       <RetrievedChunkCard
         v-for="(chunk, idx) in data.retrieved_chunks"

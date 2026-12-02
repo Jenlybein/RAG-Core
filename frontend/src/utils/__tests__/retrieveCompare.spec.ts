@@ -4,8 +4,10 @@ import {
   diffResults,
   diffSummary,
   pushHistory,
+  researchToCompareData,
   type CompareHistoryEntry,
 } from '../retrieveCompare'
+import type { ResearchData } from '../../types/research'
 import type {
   RetrievalMetadata,
   RetrievedChunk,
@@ -314,5 +316,38 @@ describe('diffResults：按 (kb_id, chunk_id) 配对', () => {
     expect(diff.added).toEqual([])
     expect(diff.removed).toEqual([])
     expect(diff.unchanged).toBe(2)
+  })
+})
+
+describe('researchToCompareData：研究模式进入对比历史', () => {
+  it('将 ResearchData 映射为可参与 diffSummary / diffResults 的快照', () => {
+    const researchData: ResearchData = {
+      query: '退款与发票政策对比',
+      kb_ids: ['kb-1'],
+      answer: '退款 3 天到账[E1]',
+      citations: [{ text: '退款 3 天到账', evidence_ids: ['E1'], status: 'supported' }],
+      materials: [chunkOf({ chunk_id: 'mat-1', title: '退款政策', score: 0.91 })],
+      plan: { points: [{ point_id: 'P1', text: '退款时效' }], queries: [] },
+      rounds: { searches: 2, followup: 1 },
+      coverage: { points: [{ point_id: 'P1', status: 'covered' }], gaps: [] },
+      metadata: {
+        trace_id: 'f'.repeat(32),
+        stop_reason: 'evidence_complete',
+        evidence_state: 'complete',
+        sub_search_degraded_reasons: [],
+        tenant_policy: policyOf({ plan: 'pro', mode: 'hybrid', top_k: 6, rerank: true }),
+      },
+    }
+
+    const adapted = researchToCompareData(researchData)
+    expect(adapted.metadata.mode).toBe('research')
+    expect(adapted.metadata.top_k).toBe(6)
+    expect(adapted.metadata.trace_id).toBe('f'.repeat(32))
+    expect(adapted.metadata.tenant_policy?.plan).toBe('pro')
+    expect(adapted.retrieved_chunks.map((c) => c.chunk_id)).toEqual(['mat-1'])
+
+    const diff = diffResults(dataOf({ retrieved_chunks: [chunkOf({ chunk_id: 'chunk-1' })] }), adapted)
+    expect(diff.added.map((c) => c.chunk_id)).toEqual(['mat-1'])
+    expect(diff.removed.map((c) => c.chunk_id)).toEqual(['chunk-1'])
   })
 })

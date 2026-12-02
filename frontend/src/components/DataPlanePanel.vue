@@ -8,6 +8,7 @@
  */
 import { computed, ref } from 'vue'
 
+import InfoHint from './InfoHint.vue'
 import { ApiError } from '../lib/envelope'
 import {
   fetchDataPlaneAuthMe,
@@ -87,10 +88,15 @@ const rows = computed(() => DATA_PLANE_ENDPOINTS)
 
 <template>
   <div class="space-y-3">
-    <p class="text-xs leading-relaxed text-muted">
-      数据面接口使用 <code class="mono-tag">Authorization: Bearer</code> 传递当前 API Key 明文。
-      <strong class="text-ink">写入类端点只列出、不代跑</strong>——真实 Key 会修改真实数据，写操作请前往知识库管理页执行。
-    </p>
+    <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+      <span class="inline-flex items-center gap-1.5">
+        <span>数据面端点清单</span>
+        <InfoHint label="数据面鉴权与写操作说明" :max-width="300">
+          使用 <code class="mono-tag">Authorization: Bearer</code> 传递当前 API Key 明文；写入类端点只列出不代跑，写操作请前往知识库管理页执行。
+        </InfoHint>
+      </span>
+      <span class="text-faint">仅只读端点支持试跑</span>
+    </div>
 
     <p v-if="!hasKey" class="callout callout--warn text-xs">
       先选一把 Key —— 这些接口的身份就是那把 Key。

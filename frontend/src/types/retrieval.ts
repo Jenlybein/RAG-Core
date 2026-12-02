@@ -71,6 +71,15 @@ export interface RerankInfo {
 /** `/rag/decompose` 的执行动作：`direct` 单问题直查快路径，`decompose` 正交拆解并行路径。 */
 export type DecomposeAction = 'direct' | 'decompose'
 
+/** `metadata.retrieval.query_optimization`：`/rag/rewrite` 返回的查询改写事实。 */
+export interface QueryOptimizationInfo {
+  rewrite_applied?: boolean
+  action?: 'direct' | 'keep' | 'expand' | 'denoise' | string
+  effective_query?: string
+  recall_queries?: string[]
+  rerank_queries?: string[]
+}
+
 /** `metadata.retrieval`：降级与空结果都挂在这一层，读一个地方就够。 */
 export interface RetrievalBlock {
   /** 后端这里给的是**本次实际解析出**的检索模式。 */
@@ -81,11 +90,8 @@ export interface RetrievalBlock {
   /** `no_indexed_chunks` / `no_chunks_matched`，有结果时为 null。 */
   empty_reason: string | null
   rerank: RerankInfo | null
-  /**
-   * 只有改写真的发生时后端才加这一栏；本票不展示，留成可选是为了不把它当成
-   * 契约的一部分（字段缺失不等于响应坏了）。
-   */
-  query_optimization?: unknown
+  /** 仅 `/rag/rewrite` 返回，供结果区顶部展示原句/改写句对比条。 */
+  query_optimization?: QueryOptimizationInfo | null
   /**
    * 问题分解检索：本次执行动作与实际执行的子查询原句。只有 /rag/decompose 有。
    */

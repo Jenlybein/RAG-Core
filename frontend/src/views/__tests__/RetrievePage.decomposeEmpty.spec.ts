@@ -71,6 +71,7 @@ vi.mock('element-plus', () => ({
 vi.mock('../../lib/apiKeySession', () => ({
   readRetrieveApiKey: () => 'rc_live_test_key',
   writeRetrieveApiKey: vi.fn(),
+  clearRetrieveApiKey: vi.fn(),
 }))
 
 vi.mock('../../services/consoleTraces', () => ({
@@ -140,6 +141,8 @@ describe('RetrievePage decompose 空结果不隐藏双视图', () => {
             template: '<button :type="nativeType || \'button\'" :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
           },
           'el-tooltip': { template: '<span><slot /></span>' },
+          'el-popover': { template: '<div><slot name="reference" /><slot /></div>' },
+          InfoHint: { template: '<span />' },
           'el-radio-group': {
             props: ['modelValue'],
             emits: ['update:modelValue'],
