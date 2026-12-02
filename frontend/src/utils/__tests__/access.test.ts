@@ -69,9 +69,10 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
     },
   )
 
-  it('管理员入口恰好是已落地的八条真实路由', () => {
+  it('管理员入口恰好是已落地的九条真实路由', () => {
     // 第 13 步：语义评测搬来 /admin/evaluation；档位预设页随档位概念删除。
     // 第 14 步：/admin/usage（站点用量）紧跟观测——同一块数据的两个视角。
+    // #283：管理员侧补齐 /admin/traces（全站检索记录搜索），归入观测与评测分组。
     expect(navFor('admin').map((item) => item.to)).toEqual([
       '/admin/accounts',
       '/admin/plans',
@@ -79,6 +80,7 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
       '/admin/models',
       '/admin/retrieval',
       '/admin/observability',
+      '/admin/traces',
       '/admin/usage',
       '/admin/evaluation',
     ])

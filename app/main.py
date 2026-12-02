@@ -66,6 +66,9 @@ from app.api.routes.console_kbs import router as console_kbs_router
 from app.api.routes.console_keys import router as console_keys_router
 from app.api.routes.console_models import router as console_models_router
 from app.api.routes.console_settings import router as console_settings_router
+from app.api.routes.console_traces import (
+    admin_router as console_traces_admin_router,
+)
 from app.api.routes.console_traces import router as console_traces_router
 from app.api.routes.console_eval import router as console_eval_router
 from app.api.routes.console_observability import (
@@ -191,8 +194,9 @@ app.include_router(console_keys_router)
 app.include_router(console_settings_router)
 # 多模型配置（#94）同样自带前缀：六条接口与配置中台平级挂载。
 app.include_router(console_models_router)
-# 瀑布图（#103）：按 log_id 读回六段耗时，先本地记录、后观测服务。
+# 瀑布图与双端检索记录搜索（#103 / #283）：租户与管理员各挂一套只读路由。
 app.include_router(console_traces_router)
+app.include_router(console_traces_admin_router)
 # 语义旁证（#109）：触发一次旁证跑批并读它的状态。
 app.include_router(console_eval_router)
 # 观测总览（管理端，跨租户只读）：本地事实 + 观测栈聚合。

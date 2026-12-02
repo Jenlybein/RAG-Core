@@ -109,6 +109,29 @@ async def waterfall_of(
         # 跨租户与不存在同码：可区分的拒绝会泄露「这个 log_id 在别人那儿存在」。
         raise AppError(ErrorCode.NOT_FOUND)
 
+    return await _waterfall_for_row(row, remote_reader=remote_reader)
+
+
+async def admin_waterfall_of(
+    db: AsyncSession,
+    *,
+    log_id: str,
+    remote_reader: RemoteStageReader,
+) -> RetrievalWaterfall:
+    """管理员只读按 ``log_id`` 取瀑布（不限租户归属；不存在一律 ``NOT_FOUND`` / 20016）。"""
+
+    row = await retrieval_trace_repository.get_by_id_for_admin(db, log_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+    return await _waterfall_for_row(row, remote_reader=remote_reader)
+
+
+async def _waterfall_for_row(
+    row: UsageEvent,
+    *,
+    remote_reader: RemoteStageReader,
+) -> RetrievalWaterfall:
     enabled = settings.TRACE_SINK != "none"
     trace_id = row.trace_id
 

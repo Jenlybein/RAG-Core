@@ -10,10 +10,13 @@
  * 会让「上一次」这类引用在别处悄悄变掉，也违背「对比是会话内快照」的语义。
  */
 
+import type { ResearchData } from '../types/research'
 import type { RetrievedChunk, RetrieveData, TenantPolicy } from '../types/retrieval'
 
 /** 会话内保留的检索次数；多于这个就丢最旧的一次（issue #88 验收）。 */
 export const HISTORY_LIMIT = 5
+
+export type RetrieveCapability = 'retrieve' | 'rewrite' | 'decompose' | 'research'
 
 /**
  * 一次成功的检索记录。
@@ -27,7 +30,34 @@ export interface CompareHistoryEntry {
   seq: number
   /** 这次检索的时间（ISO 字符串；本机时区在渲染时再格式化）。 */
   at: string
+  /** 可选：发起这次检索的能力（检索 / 改写 / 分解 / 研究）。 */
+  capability?: RetrieveCapability
   data: RetrieveData
+}
+
+/** 将 Research 响应适配为可参与对比历史与结果集 diff 的快照。 */
+export function researchToCompareData(data: ResearchData): RetrieveData {
+  const degradedReasons = data.metadata.sub_search_degraded_reasons
+  const policy = data.metadata.tenant_policy ?? undefined
+  return {
+    query: data.query,
+    kb_ids: data.kb_ids,
+    retrieved_chunks: data.materials,
+    metadata: {
+      mode: 'research',
+      top_k: policy?.top_k ?? data.materials.length,
+      vector_store: '',
+      trace_id: data.metadata.trace_id,
+      retrieval: {
+        mode: 'research',
+        degraded: degradedReasons.length > 0,
+        degraded_reason: degradedReasons.length > 0 ? degradedReasons.join('、') : null,
+        empty_reason: null,
+        rerank: null,
+      },
+      ...(policy !== undefined ? { tenant_policy: policy } : {}),
+    },
+  }
 }
 
 /**

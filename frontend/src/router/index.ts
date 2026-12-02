@@ -88,6 +88,12 @@ const routes = [
     component: () => import('../views/admin/ObservabilityPage.vue'),
   },
   {
+    path: '/admin/traces',
+    name: 'admin-traces',
+    meta: { title: '检索记录' },
+    component: () => import('../views/admin/TracesPage.vue'),
+  },
+  {
     path: '/admin/usage',
     name: 'admin-usage',
     meta: { title: '站点用量' },
