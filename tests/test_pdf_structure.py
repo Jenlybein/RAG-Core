@@ -44,10 +44,11 @@ def test_native_extraction_needs_no_ocr_round_trip() -> None:
 
 
 def test_every_page_gets_a_page_marker(parsed_content: str) -> None:
-    """页标记是三页各一个 h2，供 `page_from_heading` 读页号。"""
+    """页标记是三页各一个不可见 HTML 注释锚点，供切块器读页号且不污染标题层级。"""
 
     for number in (1, 2, 3):
-        assert f"## 第 {number} 页" in parsed_content
+        assert f"<!-- rag:page={number} -->" in parsed_content
+        assert f"## 第 {number} 页" not in parsed_content
 
 
 def test_heading_levels_follow_font_size(parsed_content: str) -> None:

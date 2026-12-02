@@ -181,9 +181,11 @@ def test_pdf_parser_joins_pages_with_page_markers(monkeypatch: pytest.MonkeyPatc
 
     parsed = PdfParser().parse(b"pdf-bytes", filename="manual.pdf")
 
-    assert "## 第 1 页\n\n# 第一章" in parsed.content
-    assert "## 第 3 页\n\n扫描页 OCR 文本" in parsed.content
-    assert "## 第 2 页" not in parsed.content, "空白页不应产出页标记"
+    assert "<!-- rag:page=1 -->\n\n# 第一章" in parsed.content
+    assert "<!-- rag:page=3 -->\n\n扫描页 OCR 文本" in parsed.content
+    assert "<!-- rag:page=2 -->" not in parsed.content, "空白页不应产出页标记"
+    assert "## 第 1 页" not in parsed.content, "PDF 解析不再注入伪二级标题"
+    assert "## 第 3 页" not in parsed.content, "PDF 解析不再注入伪二级标题"
     assert parsed.source_type == "pdf"
     assert parsed.metadata["parser"] == "pdf"
     assert parsed.metadata["page_count"] == 3
@@ -196,8 +198,8 @@ def test_pdf_parser_joins_pages_with_page_markers(monkeypatch: pytest.MonkeyPatc
 def test_pdf_parser_demotes_page_that_is_only_headings(monkeypatch: pytest.MonkeyPatch) -> None:
     """整页被 OCR 识别成标题时降级成正文，否则整篇文档会切成零个切片。
 
-    实测：扫描页的 OCR 结果常是「## SCANNED PAGE」这种整页标题；直接拼上
-    「## 第 N 页」后整页全是标题行，结构化切块器按低信息块丢弃，文档索引失败。
+    实测：扫描页的 OCR 结果常是「## SCANNED PAGE」这种整页标题；若不降级，
+    整页全是标题行，结构化切块器按低信息块丢弃，文档索引失败。
     """
 
     def _heading_only(*_args: Any, **_kwargs: Any) -> _StubOcrResult:
@@ -213,13 +215,18 @@ def test_pdf_parser_demotes_page_that_is_only_headings(monkeypatch: pytest.Monke
 
     parsed = PdfParser().parse(b"pdf-bytes", filename="scan.pdf")
 
-    assert "## 第 1 页\n\nSCANNED PAGE" in parsed.content
+    assert "<!-- rag:page=1 -->\n\nSCANNED PAGE" in parsed.content
+    assert "## 第 1 页" not in parsed.content
     assert "## SCANNED PAGE" not in parsed.content
 
     from app.utils.markdown_splitter import MarkdownStructuredSplitter
 
     pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
     assert pieces, "扫描页只有标题时也必须产出切片，不能让整篇索引失败"
+    assert pieces[0].metadata["page"] == 1
+    assert pieces[0].metadata["page_start"] == 1
+    assert pieces[0].metadata["page_end"] == 1
+    assert "<!-- rag:page=" not in pieces[0].text
 
 
 def test_pdf_parser_rejects_result_with_no_extractable_text(
@@ -524,8 +531,9 @@ def test_pdf_parser_normalizes_markdown_output(monkeypatch: pytest.MonkeyPatch) 
     assert "\x0c" not in parsed.content
     assert "\r" not in parsed.content
     assert "\n\n\n" not in parsed.content
-    assert "## 第 1 页" in parsed.content
-    assert "## 第 2 页" not in parsed.content
+    assert "<!-- rag:page=1 -->" in parsed.content
+    assert "<!-- rag:page=2 -->" not in parsed.content
+    assert "## 第 1 页" not in parsed.content
     assert "| 列1 | 列2 |" in parsed.content
 
 

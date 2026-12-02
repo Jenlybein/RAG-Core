@@ -19,7 +19,31 @@ import pytest
 from app.models.document import Document
 from app.providers.parsers.pdf import PdfParser
 from app.utils.markdown_splitter import MarkdownStructuredSplitter
-from app.utils.provenance import page_from_heading
+from app.utils.provenance import format_page_anchor, page_from_anchor, page_from_heading
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("<!-- rag:page=1 -->", 1),
+        ("<!-- rag:page=12 -->", 12),
+        ("  <!--  rag:page=7  -->  ", 7),
+        ("<!--rag:page=3-->", 3),
+        ("正文 <!-- rag:page=3 -->", None),
+        ("<!-- other comment -->", None),
+        ("<!-- rag:page=abc -->", None),
+        ("", None),
+    ],
+)
+def test_page_from_anchor(line: str, expected: int | None) -> None:
+    """只认整行就是页码注释锚点的行；普通注释或带正文的引用行不改页号。"""
+
+    assert page_from_anchor(line) == expected
+
+
+def test_format_page_anchor() -> None:
+    assert format_page_anchor(1) == "<!-- rag:page=1 -->"
+    assert format_page_anchor(42) == "<!-- rag:page=42 -->"
 
 
 @pytest.mark.parametrize(
