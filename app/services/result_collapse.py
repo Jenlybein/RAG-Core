@@ -318,9 +318,7 @@ def _section_content(
     section_text, section_truncated = _shrink(
         rows, 0, len(rows) - 1, span_first, span_last, max_chars
     )
-    text, truncated = _attach_parent_intro(
-        section_text, section_truncated, parent_intro, max_chars
-    )
+    text, truncated = _attach_parent_intro(section_text, section_truncated, parent_intro, max_chars)
     return text, EXPANSION_PARENT, truncated
 
 

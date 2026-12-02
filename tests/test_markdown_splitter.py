@@ -439,6 +439,8 @@ def test_metadata_contract_is_complete() -> None:
         "table_part",
         "code_part",
         "page",
+        "page_start",
+        "page_end",
     }
     for piece in pieces:
         assert set(piece.metadata) == expected_keys
@@ -831,3 +833,537 @@ def test_multiple_tables_in_same_leaf_section_get_distinct_table_parts() -> None
     assert [r.metadata["table_part"] for r in rows] == [1, 2]
     assert rows[0].text == "接口=万兆光口，数量=4"
     assert rows[1].text == "电源=双冗余 AC，功耗=65W"
+
+
+# ─────────────────────────────── #290：受保护语法区间与表格分片前提说明
+
+
+def test_window_split_preserves_display_math_block_intact() -> None:
+    """超窗切分遇到多行 LaTeX 块级公式 $$...$$ 时，必须在公式外部断句，不产生残缺公式。"""
+    formula = (
+        "$$\n"
+        "\\text{Score}(q, d) = \\sum_{i=1}^{n} \\text{IDF}(q_i) \\cdot "
+        "\\frac{f(q_i, d) \\cdot (k_1 + 1)}{f(q_i, d) + k_1 \\cdot (1 - b + b \\cdot |d| / \\text{avgdl})}\n"
+        "$$"
+    )
+    prefix = (
+        "本节说明混合检索中的 BM25 词项打分规则，用于在召回阶段平衡词频饱和度与文档长度归一化。"
+    )
+    suffix = (
+        "在实际索引管线中，词项打分还会与向量余弦相似度按加权融合公式合并，最终输出候选排序列表。"
+    )
+    markdown = f"# 排序算法\n\n{prefix}\n\n{formula}\n\n{suffix}\n"
+
+    # 窗口大于单个公式，但小于 prefix + formula，迫使切分器在公式边界外断句
+    assert token_count(formula) <= 100 < token_count(markdown)
+    pieces = MarkdownStructuredSplitter(chunk_size=100, chunk_overlap=10).split(markdown)
+
+    assert len(pieces) >= 2
+    assert any(formula in piece.text for piece in pieces), (
+        f"块级公式必须完整落在某个切片中，实际切片：{[p.text for p in pieces]}"
+    )
+    for piece in pieces:
+        assert piece.text.count("$$") % 2 == 0, f"切片出现未配对的 $$ 标记：{piece.text!r}"
+
+
+def test_window_split_preserves_inline_math_images_and_links() -> None:
+    """超窗切分遇到行内公式 $...$、Markdown 图片与超链接时，必须保持完整语法结构。"""
+    inline_math = r"$\text{RRF}(d) = \sum_{r \in R} \frac{1}{k + \text{rank}_r(d)}$"
+    image = "![混合检索整体架构示意图](https://cdn.example.com/rag/hybrid-retrieval-arch-v2.png)"
+    link = "[RFC 9110 规范说明](https://en.wikipedia.org/wiki/HTTP_(protocol))"
+
+    markdown = (
+        "# 检索设计\n\n"
+        + "第一段背景说明，用于填充前半段窗口容量，确保后续行内公式恰好跨在默认切点上。" * 2
+        + f"核心融合得分定义为 {inline_math}，其中平滑常数默认取 60。"
+        + "第二段过渡说明，继续填充窗口容量，确保图片语法紧贴下一处切分边界。" * 2
+        + f"架构图见 {image}。"
+        + "第三段补充说明，用于确保超链接语法处于窗口边界附近而不被截断。" * 2
+        + f"协议细节参考 {link}，并遵守服务端限流约定。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(chunk_size=70, chunk_overlap=10).split(markdown)
+
+    assert len(pieces) >= 3
+    assert any(inline_math in piece.text for piece in pieces), "行内公式不得被切碎"
+    assert any(image in piece.text for piece in pieces), "Markdown 图片标记不得被切碎"
+    assert any(link in piece.text for piece in pieces), "Markdown 超链接标记不得被切碎"
+    assert all(token_count(piece.text) <= 70 for piece in pieces)
+
+
+def test_oversized_single_protected_span_degrades_safely_without_infinite_loop() -> None:
+    """单个受保护元素本身超过整窗上限时，必须安全退化切分、不死循环且不超窗。"""
+    huge_terms = " + ".join(f"w_{i} x_{i}" for i in range(40))
+    huge_formula = f"$$\n{huge_terms}\n$$"
+    huge_url = "https://cdn.example.com/" + "/".join(f"segment-{i}" for i in range(30))
+    huge_link = f"[超长归档文档索引链接]({huge_url})"
+
+    assert token_count(huge_formula) > 40
+    assert token_count(huge_link) > 40
+
+    markdown = f"# 极限边界\n\n{huge_formula}\n\n{huge_link}\n"
+    pieces = MarkdownStructuredSplitter(chunk_size=40, chunk_overlap=5).split(markdown)
+
+    assert len(pieces) >= 4
+    assert all(piece.text.strip() for piece in pieces)
+    assert all(token_count(piece.text) <= 40 for piece in pieces)
+    # 退化按字符硬切时单个词可能跨片边界，去掉拼接换行后应完整保留首尾信息
+    combined = "".join(piece.text for piece in pieces)
+    assert "w_0 x_0" in combined
+    assert "w_39 x_39" in combined
+    assert "segment-0" in combined
+    assert "segment-29" in combined
+
+
+def test_currency_dollar_signs_are_not_misread_as_inline_math() -> None:
+    """普通货币金额（如 $100 与 $200）不应被误判为跨句行内公式而阻止正常切分。"""
+    from app.utils.window_splitter import text_pieces
+
+    body = (
+        "基础套餐每月 $100 起步，包含标准知识库容量与常规技术支持服务。"
+        + "这是一段补充说明文本，用于拉长两个金额之间的距离，验证切分窗口不会被错误锁死。" * 4
+        + "企业套餐每月 $200 起步，包含专属并发配额与独立审计日志。"
+    )
+
+    pieces = text_pieces(body, size=50, overlap=5)
+
+    assert len(pieces) >= 3
+    assert all(token_count(piece) <= 50 for piece in pieces)
+    assert any("$100" in piece and "$200" not in piece for piece in pieces)
+    assert any("$200" in piece and "$100" not in piece for piece in pieces)
+
+
+def test_multipart_table_carries_short_preceding_lead_in_with_repeated_header() -> None:
+    """大表格拆分为多片时，紧邻表前的简短前提说明应随表头一起附带在每个分片中。"""
+    lead_in = "以下报价均以人民币（万元）计价，统计口径为不含税年度订阅价："
+    header = "| 型号 | 单价 |\n| --- | --- |"
+    rows = "\n".join(f"| XR-{i} | {10 + i} |" for i in range(1, 11))
+    markdown = f"# 报价目录\n\n{lead_in}\n\n{header}\n{rows}\n"
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=4).split(markdown)
+
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    row_pieces = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    assert len(tables) == 3
+    assert [t.metadata["table_part"] for t in tables] == [1, 2, 3]
+    for table in tables:
+        assert table.text.startswith(f"{lead_in}\n\n| 型号 | 单价 |"), table.text[:80]
+        assert "| --- | --- |" in table.text
+    assert len(row_pieces) == 10
+    assert row_pieces[0].text == "型号=XR-1，单价=11"
+
+
+def test_multipart_table_skips_long_or_multisentence_preceding_paragraphs() -> None:
+    """表前为长段落、多句段落或列表时，多片表格不应误拼接为前提说明。"""
+    multi_sentence = "本节介绍年度定价规则。所有企业客户均享受阶梯折扣。详情见下表："
+    long_single_sentence = "以下表格汇总了华北、华东、华南、西南四大核心区域在 2025 财年第一季度至第四季度全部标准版与企业版订阅订单的税前及税后明细数据，涵盖硬件网关、软件授权与运维服务三大产品线，统计口径按财务结算日归集并已剔除测试单据："
+    header = "| 型号 | 单价 |\n| --- | --- |"
+    rows = "\n".join(f"| M-{i} | {i * 10} |" for i in range(1, 10))
+
+    markdown = (
+        f"# 案例一\n\n{multi_sentence}\n\n{header}\n{rows}\n\n"
+        f"# 案例二\n\n{long_single_sentence}\n\n{header}\n{rows}\n\n"
+        f"# 案例三\n\n- 列表条目一\n- 列表条目二\n\n{header}\n{rows}\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=4).split(markdown)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+
+    assert len(tables) == 9
+    for table in tables:
+        assert table.text.startswith("| 型号 | 单价 |"), f"不应误拼接表前段落：{table.text[:60]!r}"
+
+
+def test_single_part_table_does_not_duplicate_preceding_lead_in() -> None:
+    """未拆分的单片表格无需在表格片内重复拼接表前说明句。"""
+    lead_in = "单位：人民币（元）："
+    markdown = (
+        f"# 价格表\n\n{lead_in}\n\n"
+        "| 套餐 | 价格 |\n"
+        "| --- | --- |\n"
+        "| 基础版 | 99 |\n"
+        "| 专业版 | 199 |\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(table_max_rows=10).split(markdown)
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+
+    assert len(tables) == 1
+    assert tables[0].text.startswith("| 套餐 | 价格 |")
+    assert lead_in not in tables[0].text
+
+
+# ─────────────────────────────── #288：PDF 页码注释锚点与切块页码区间（含历史兼容）
+
+
+def test_page_anchors_stripped_from_content_and_keep_cross_page_section_continuous() -> None:
+    """跨页同一章节保持统一 heading_path 与 section_id，正文剥离锚点注释，元数据记录 page_start..page_end。"""
+    markdown = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 系统部署指南\n\n"
+        "## 安装步骤\n\n"
+        "第 1 页内容：先检查机架导轨与供电。\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "第 2 页续写：完成设备上架并连接万兆光口。\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        "第 3 页续写：通电自检并核对指示灯状态。\n\n"
+        "## 验收标准\n\n"
+        "第 3 页独立章节：连续运行 24 小时无告警。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-pdf-cross-page").split(markdown)
+
+    assert len(pieces) == 2
+    install, accept = pieces
+
+    assert install.metadata["heading_path"] == "系统部署指南 > 安装步骤"
+    assert install.metadata["page"] == 1
+    assert install.metadata["page_start"] == 1
+    assert install.metadata["page_end"] == 3
+    assert "<!-- rag:page=" not in install.text
+    assert "\n\n\n" not in install.text
+    assert "第 1 页内容" in install.text
+    assert "第 2 页续写" in install.text
+    assert "第 3 页续写" in install.text
+
+    assert accept.metadata["heading_path"] == "系统部署指南 > 验收标准"
+    assert accept.metadata["page"] == 3
+    assert accept.metadata["page_start"] == 3
+    assert accept.metadata["page_end"] == 3
+    assert "<!-- rag:page=" not in accept.text
+    assert accept.metadata["parent_section_id"] == install.metadata["parent_section_id"]
+
+
+def test_cross_page_oversized_section_tracks_per_chunk_page_ranges() -> None:
+    """超窗跨页章节切分为多片后，共享同一 section_id 且每片准确记录自身的物理页码区间。"""
+    p1 = "第一页长段落，详细描述设备开箱验货与静电防护规范。" * 10
+    p2 = "第二页长段落，详细描述机柜上架定位与双路电源接线要求。" * 10
+    p3 = "第三页长段落，详细描述光纤熔接损耗测试与业务割接步骤。" * 10
+    markdown = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 施工规范\n\n"
+        "## 实施细则\n\n"
+        f"{p1}\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        f"{p2}\n\n"
+        "<!-- rag:page=3 -->\n\n"
+        f"{p3}\n"
+    )
+
+    pieces = MarkdownStructuredSplitter(
+        chunk_size=140,
+        chunk_overlap=20,
+        document_id="doc-cross-window",
+        section_part_max_chars=10000,
+    ).split(markdown)
+
+    assert len(pieces) >= 3
+    assert {p.metadata["heading_path"] for p in pieces} == {"施工规范 > 实施细则"}
+    assert len({p.metadata["section_id"] for p in pieces}) == 1, "跨页同节必须保持统一 section_id"
+    assert all("<!-- rag:page=" not in p.text for p in pieces)
+
+    # 首片从第 1 页开始，末片在第 3 页结束，且每片满足 page == page_start <= page_end
+    assert pieces[0].metadata["page_start"] == 1
+    assert pieces[-1].metadata["page_end"] == 3
+    for piece in pieces:
+        p_start = piece.metadata["page_start"]
+        p_end = piece.metadata["page_end"]
+        assert isinstance(p_start, int) and isinstance(p_end, int)
+        assert piece.metadata["page"] == p_start
+        assert p_start <= p_end
+
+    # 页码应随切片顺序单调不减，且并非所有片都被粗暴标成 1..3
+    starts = [int(p.metadata["page_start"]) for p in pieces]
+    assert starts == sorted(starts)
+    assert any(p.metadata["page_end"] == 1 for p in pieces), "仅含第 1 页内容的片应标为 1..1"
+    assert any(p.metadata["page_start"] == 3 for p in pieces), "仅含第 3 页内容的片应标为 3..3"
+
+
+def test_page_anchor_inside_fenced_code_block_is_preserved_as_literal_text() -> None:
+    """代码围栏内的 `<!-- rag:page=N -->` 是示例正文，不得被剥离也不得改变当前页号或触发锚点模式。"""
+    markdown = (
+        "# 文档规范\n\n"
+        "示例锚点写法：\n\n"
+        "```markdown\n"
+        "<!-- rag:page=99 -->\n"
+        "# 示例标题\n"
+        "```\n\n"
+        "正文结束。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter().split(markdown)
+
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    assert len(code_pieces) == 1
+    assert "<!-- rag:page=99 -->" in code_pieces[0].text
+    assert all(p.metadata["page"] is None for p in pieces)
+    assert all(p.metadata["page_start"] is None for p in pieces)
+    assert all(p.metadata["page_end"] is None for p in pieces)
+
+
+def test_legacy_page_heading_backward_compatibility_when_no_anchors() -> None:
+    """未包含注释锚点的历史文档仍通过 `## 第 N 页` 识别物理页码，向后兼容无回归。"""
+    legacy_markdown = (
+        "## 第 1 页\n\n"
+        "## 安装前准备\n\n"
+        "检查包装清单与配件。\n\n"
+        "## 第 2 页\n\n"
+        "## 上架步骤\n\n"
+        "使用导轨完成设备上架。\n\n"
+        "## 第 3 页\n\n"
+        "纯第 3 页正文内容。\n"
+    )
+
+    pieces = MarkdownStructuredSplitter().split(legacy_markdown)
+
+    assert len(pieces) == 3
+    assert [p.metadata["page"] for p in pieces] == [1, 2, 3]
+    assert [p.metadata["page_start"] for p in pieces] == [1, 2, 3]
+    assert [p.metadata["page_end"] for p in pieces] == [1, 2, 3]
+    assert "安装前准备" in pieces[0].text
+    assert "上架步骤" in pieces[1].text
+    assert "纯第 3 页正文内容" in pieces[2].text
+
+
+def test_end_to_end_registry_pdf_to_splitter_preserves_cross_page_section_and_pages(
+    monkeypatch,
+) -> None:
+    """端到端接缝：ParserRegistry 解析多页 PDF → MarkdownStructuredSplitter 切块。"""
+    from dataclasses import dataclass, field
+
+    import pdf_inspector
+
+    from app.providers.parsers import get_parser_registry
+
+    @dataclass
+    class _Prov:
+        page_number: int
+        source: str
+        warnings: list[str] = field(default_factory=list)
+
+    @dataclass
+    class _Pg:
+        page_number: int
+        markdown: str
+        provenance: _Prov
+
+    @dataclass
+    class _Res:
+        markdown: str
+        pages: list[_Pg]
+        page_count: int
+        pages_routed_to_ocr: list[int]
+        pages_recommending_hosted: list[int]
+
+    def _stub_pdf(*_args, **_kwargs) -> _Res:
+        return _Res(
+            markdown="",
+            pages=[
+                _Pg(
+                    1,
+                    "# 产品白皮书\n\n## 架构设计\n\n第一页阐述接入层与路由策略。",
+                    _Prov(1, "native"),
+                ),
+                _Pg(2, "第二页继续阐述存储层与索引构建机制。", _Prov(2, "native")),
+                _Pg(3, "## 性能基准\n\n第三页展示压测数据与延迟分位。", _Prov(3, "native")),
+            ],
+            page_count=3,
+            pages_routed_to_ocr=[],
+            pages_recommending_hosted=[],
+        )
+
+    monkeypatch.setattr(pdf_inspector, "process_pdf_with_ocr_bytes", _stub_pdf)
+
+    parsed = get_parser_registry().parse(b"%PDF-1.7", filename="whitepaper.pdf")
+    assert "## 第 1 页" not in parsed.content
+    assert "<!-- rag:page=1 -->" in parsed.content
+    assert "<!-- rag:page=2 -->" in parsed.content
+    assert "<!-- rag:page=3 -->" in parsed.content
+
+    pieces = MarkdownStructuredSplitter(document_id="doc-e2e-pdf").split(parsed.content)
+
+    assert len(pieces) == 2
+    arch, bench = pieces
+    assert arch.metadata["heading_path"] == "产品白皮书 > 架构设计"
+    assert arch.metadata["page"] == 1
+    assert arch.metadata["page_start"] == 1
+    assert arch.metadata["page_end"] == 2
+    assert "第一页阐述接入层" in arch.text
+    assert "第二页继续阐述存储层" in arch.text
+    assert "<!-- rag:page=" not in arch.text
+
+    assert bench.metadata["heading_path"] == "产品白皮书 > 性能基准"
+    assert bench.metadata["page"] == 3
+    assert bench.metadata["page_start"] == 3
+    assert bench.metadata["page_end"] == 3
+    assert "第三页展示压测数据" in bench.text
+    assert "<!-- rag:page=" not in bench.text
+    assert arch.metadata["parent_section_id"] == bench.metadata["parent_section_id"]
+
+
+def test_end_to_end_registry_pdf_cross_page_repairs_flow_into_splitter(monkeypatch) -> None:
+    """端到端接缝：多页 PDF 经 ParserRegistry 规整（去页眉页脚、续表合并、断句拼接、保护代码块）再切块。"""
+    from dataclasses import dataclass, field
+
+    import pdf_inspector
+
+    from app.providers.parsers import get_parser_registry
+
+    @dataclass
+    class _Prov:
+        page_number: int
+        source: str
+        warnings: list[str] = field(default_factory=list)
+
+    @dataclass
+    class _Pg:
+        page_number: int
+        markdown: str
+        provenance: _Prov
+
+    @dataclass
+    class _Res:
+        markdown: str
+        pages: list[_Pg]
+        page_count: int
+        pages_routed_to_ocr: list[int]
+        pages_recommending_hosted: list[int]
+
+    code_sample = (
+        "```markdown\n"
+        "<!-- rag:page=9 -->\n"
+        "ACME 内部文档\n"
+        "| 型号 | 单价 |\n"
+        "| --- | --- |\n"
+        "| DEMO | 0 |\n"
+        "第 9 页\n"
+        "```"
+    )
+
+    def _stub_pdf(*_args, **_kwargs) -> _Res:
+        return _Res(
+            markdown="",
+            pages=[
+                _Pg(
+                    1,
+                    "ACME 内部文档\n\n"
+                    "# 采购规范\n\n"
+                    "## 报价明细\n\n"
+                    "所有设备在交付前均需通过出厂老化测试并由质检团队\n\n"
+                    "第 1 页",
+                    _Prov(1, "native"),
+                ),
+                _Pg(
+                    2,
+                    "ACME 内部文档\n\n"
+                    "出具正式验收报告。\n\n"
+                    "| 型号 | 单价 |\n"
+                    "| --- | --- |\n"
+                    "| XR-100 | 1200 |\n\n"
+                    "2 / 4",
+                    _Prov(2, "native"),
+                ),
+                _Pg(
+                    3,
+                    "ACME 内部文档\n\n"
+                    "| 型号 | 单价 |\n"
+                    "| --- | --- |\n"
+                    "| XR-200 | 2400 |\n\n"
+                    f"{code_sample}\n\n"
+                    "- 3 -",
+                    _Prov(3, "native"),
+                ),
+                _Pg(
+                    4,
+                    "ACME 内部文档\n\n"
+                    "## 交付周期\n\n"
+                    "标准机型在合同签订后 10 个工作日内发货。\n\n"
+                    "Page 4 of 4",
+                    _Prov(4, "native"),
+                ),
+            ],
+            page_count=4,
+            pages_routed_to_ocr=[],
+            pages_recommending_hosted=[],
+        )
+
+    monkeypatch.setattr(pdf_inspector, "process_pdf_with_ocr_bytes", _stub_pdf)
+
+    parsed = get_parser_registry().parse(b"%PDF-1.7", filename="procurement.pdf")
+    pieces = MarkdownStructuredSplitter(document_id="doc-e2e-repair").split(parsed.content)
+
+    # 1. 页眉与纯页码行不得污染任何非代码切片
+    non_code = [p for p in pieces if p.metadata["chunk_type"] != "code"]
+    for piece in non_code:
+        assert "ACME 内部文档" not in piece.text
+        assert "第 1 页" not in piece.text
+        assert "2 / 4" not in piece.text
+        assert "- 3 -" not in piece.text
+        assert "Page 4 of 4" not in piece.text
+        assert "<!-- rag:page=" not in piece.text
+
+    # 2. 跨页断句柔和拼接
+    quote_prose = [
+        p
+        for p in pieces
+        if p.metadata["heading_path"] == "采购规范 > 报价明细"
+        and p.metadata["chunk_type"] == "prose"
+    ]
+    assert len(quote_prose) == 1
+    assert (
+        "所有设备在交付前均需通过出厂老化测试并由质检团队出具正式验收报告。" in quote_prose[0].text
+    )
+    assert quote_prose[0].metadata["page_start"] == 1
+    assert quote_prose[0].metadata["page_end"] == 2
+
+    # 3. 跨页续表合并 + 去重表头 + 页码跨度与逐行页码
+    tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
+    rows = [p for p in pieces if p.metadata["chunk_type"] == "table_row"]
+    assert len(tables) == 1
+    assert tables[0].text.count("| 型号 | 单价 |") == 1
+    assert "| XR-100 | 1200 |\n| XR-200 | 2400 |" in tables[0].text
+    assert tables[0].metadata["page"] == 2
+    assert tables[0].metadata["page_start"] == 2
+    assert tables[0].metadata["page_end"] == 3
+    assert [r.text for r in rows] == ["型号=XR-100，单价=1200", "型号=XR-200，单价=2400"]
+    assert [r.metadata["page"] for r in rows] == [2, 3]
+
+    # 4. 围栏代码块内容原样保留
+    code_pieces = [p for p in pieces if p.metadata["chunk_type"] == "code"]
+    assert len(code_pieces) == 1
+    assert code_pieces[0].text == code_sample
+    assert code_pieces[0].metadata["page_start"] == 3
+    assert code_pieces[0].metadata["page_end"] == 3
+
+    # 5. 第 4 页新章节独立且页码准确
+    delivery = [p for p in pieces if p.metadata["heading_path"] == "采购规范 > 交付周期"]
+    assert len(delivery) == 1
+    assert delivery[0].metadata["page_start"] == 4
+    assert delivery[0].metadata["page_end"] == 4
+
+
+def test_multiline_display_math_with_list_like_lines_is_not_split_by_list_grouper() -> None:
+    """多行 $$...$$ 公式内的 ``- x`` / ``1. y`` 不得被误判为 Markdown 列表而在送达 window_splitter 前撕裂。"""
+    from app.utils.window_splitter import make_slicer
+
+    math_block = "$$\n\\begin{aligned}\nf(x) &= a\n- x\n1. y\n\\end{aligned}\n$$"
+    text = (
+        "## 推导过程\n\n"
+        "前置说明文字用于把本节撑过窗口上限，确保触发 _split_preserving_lists 路径。\n\n"
+        f"{math_block}\n\n"
+        "- 第一条真实列表项说明边界条件\n"
+        "- 第二条真实列表项说明收敛条件\n"
+    )
+
+    splitter = MarkdownStructuredSplitter(
+        chunk_size=90,
+        chunk_overlap=10,
+        slicer=make_slicer(len),
+        document_id="doc-math-list-guard",
+    )
+    pieces = splitter.split(text)
+
+    assert len(pieces) >= 2
+    matching = [p for p in pieces if math_block in p.text]
+    assert len(matching) == 1, f"公式块被撕裂：{[p.text for p in pieces]}"
+    assert any("- 第一条真实列表项说明边界条件" in p.text for p in pieces)

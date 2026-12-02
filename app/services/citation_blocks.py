@@ -121,9 +121,7 @@ _UUID_RE: Final[re.Pattern[str]] = re.compile(
 #: 正文里的证据编号。不能用 ``\b``：中文字符在 Python 正则里也算 ``\w``，``见E9`` 里
 #: 「E」前面就没有边界，而那种写法恰恰是最想拦住的；同时排除 ``-`` / ``_`` 前后缀，
 #: 避免把领域硬件/系统故障码（如 ``NG-E4202``、``NG-E5103``、``ERR_E104``）误杀为未解析证据编号。
-_EVIDENCE_MARK_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![0-9A-Za-z_-])E(\d+)(?![0-9A-Za-z_-])"
-)
+_EVIDENCE_MARK_RE: Final[re.Pattern[str]] = re.compile(r"(?<![0-9A-Za-z_-])E(\d+)(?![0-9A-Za-z_-])")
 #: 未解析的候选编号：模型照着提示词里的序号写进了对外文本。
 _CANDIDATE_MARK_RE: Final[re.Pattern[str]] = re.compile(r"候选\s*\d+|第\s*\d+\s*条材料")
 

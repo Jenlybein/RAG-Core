@@ -729,9 +729,7 @@ def compact_materials_by_support(
             {
                 old_to_new_1based[int(eid[1:])]
                 for eid in verdict.evidence_ids
-                if eid.startswith("E")
-                and eid[1:].isdigit()
-                and int(eid[1:]) in old_to_new_1based
+                if eid.startswith("E") and eid[1:].isdigit() and int(eid[1:]) in old_to_new_1based
             }
         )
         remapped.append(

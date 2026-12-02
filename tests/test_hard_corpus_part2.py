@@ -166,7 +166,8 @@ def test_native_pdf_parses_without_ocr_and_restores_structure(filename: str) -> 
     )
     assert parsed.metadata["ocr_pages"] == [], f"{filename} 不应触发 OCR 页"
     assert parsed.metadata["page_count"] >= 2, f"{filename} 应为多页文档"
-    assert "## 第 1 页" in parsed.content and "## 第 2 页" in parsed.content
+    assert "<!-- rag:page=1 -->" in parsed.content and "<!-- rag:page=2 -->" in parsed.content
+    assert "## 第 1 页" not in parsed.content and "## 第 2 页" not in parsed.content
     assert _CHINESE_HEADING_RE.search(parsed.content), f"{filename} 缺少还原后的中文标题"
     assert "|" in parsed.content and "|---" in parsed.content.replace(" ", ""), (
         f"{filename} 缺少还原后的 Markdown 表格"

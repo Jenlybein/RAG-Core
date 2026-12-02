@@ -24,6 +24,7 @@ from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.parsers.base import DocumentParser, ParsedDocument
 from app.providers.parsers.normalize import normalize_markdown
+from app.utils.provenance import format_page_anchor
 
 # Settings 里 OCR_MODE 是普通 str（来自环境变量），库的类型存根要求字面量联合；
 # 合法值由部署配置保证，这里只做类型收窄，不做运行期校验。
@@ -86,7 +87,7 @@ class PdfParser(DocumentParser):
 
         content = normalize_markdown(
             "\n\n".join(
-                f"## 第 {number} 页\n\n{_demote_heading_only_page(markdown)}"
+                f"{format_page_anchor(number)}\n\n{_demote_heading_only_page(markdown)}"
                 for number, markdown in pages
             )
         )

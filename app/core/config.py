@@ -288,9 +288,7 @@ class Settings(BaseSettings):
         """查询分解超时必须在合理区间内，避免配成 0/负数或过长阻塞请求。"""
 
         if value < 1000 or value > 60000:
-            raise ValueError(
-                f"DECOMPOSE_TIMEOUT_MS 必须在 1000~60000 之间，当前是 {value!r}。"
-            )
+            raise ValueError(f"DECOMPOSE_TIMEOUT_MS 必须在 1000~60000 之间，当前是 {value!r}。")
         return value
 
     @field_validator("RETRIEVAL_MODE")

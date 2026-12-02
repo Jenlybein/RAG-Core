@@ -6,7 +6,7 @@
   ],
   "dataset_id": "hard-distractor-v1",
   "version": "v2",
-  "corpus_hash": "7b882d708525",
+  "corpus_hash": "2284cc9e4ccc",
   "conditions": [
     "A",
     "B",
@@ -624,8 +624,8 @@
         {
           "document": "mf_pdf_hardware_warranty",
           "heading_path": "机型质保与备件先行对照表",
-          "start": 700,
-          "end": 1226
+          "start": 722,
+          "end": 1248
         }
       ],
       "answer_points": [

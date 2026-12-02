@@ -319,9 +319,7 @@ async def fetch_neighbor_rows(
     return grouped
 
 
-def _count_by_kb_ids_statement(
-    *, tenant_id: str, kb_ids: Sequence[str]
-) -> Select[tuple[int]]:
+def _count_by_kb_ids_statement(*, tenant_id: str, kb_ids: Sequence[str]) -> Select[tuple[int]]:
     """空结果判定的计数语句：租户 + 范围 + 当前稿 + **当前代**。
 
     范围就是召回时那几个库（``kb_id IN (...)``）：口径一旦与召回不同，「库里有内容、本次
@@ -342,9 +340,7 @@ def _count_by_kb_ids_statement(
     )
 
 
-async def count_by_kb_ids(
-    db: AsyncSession, *, tenant_id: str, kb_ids: Sequence[str]
-) -> int:
+async def count_by_kb_ids(db: AsyncSession, *, tenant_id: str, kb_ids: Sequence[str]) -> int:
     """:func:`count_by_kb_ids` 的异步面（检索链路，第 11 步票 #127）。
 
     口径与召回逐字相同：同样那几个库、同一个强制租户参数、同样只数当前代 × 当前稿。
@@ -409,13 +405,10 @@ async def count_in_kb(db: AsyncSession, kb_id: str, *, tenant_id: str) -> int:
     还没有任何产物的库自然回 0（每篇的 ``current_index_generation`` 都是 NULL，一条也对不上）。
     """
 
-    statement = (
-        _join_documents(select(func.count()).select_from(Chunk))
-        .where(
-            Chunk.kb_id == kb_id,
-            Chunk.tenant_id == tenant_id,
-            *serving_chunk_filters(),
-        )
+    statement = _join_documents(select(func.count()).select_from(Chunk)).where(
+        Chunk.kb_id == kb_id,
+        Chunk.tenant_id == tenant_id,
+        *serving_chunk_filters(),
     )
     return int((await db.execute(statement)).scalar_one() or 0)
 

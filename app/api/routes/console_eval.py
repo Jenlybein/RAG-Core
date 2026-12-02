@@ -784,7 +784,9 @@ async def estimate_eval_run_budget(
     try:
         if body.run_type == EvalRunType.SUITE_R:
             sr_q_count = await _resolve_suite_r_question_count(dataset_row)
-            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            conditions = tuple(
+                c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip()
+            )
             estimate = estimate_suite_r_budget(
                 question_count=sr_q_count,
                 conditions=conditions,
@@ -820,7 +822,9 @@ async def trigger_eval_run(
     try:
         if is_suite_r:
             sr_q_count = await _resolve_suite_r_question_count(dataset_row)
-            conditions = tuple(c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip())
+            conditions = tuple(
+                c.strip().upper() for c in (body.conditions or ["A", "B", "C"]) if c.strip()
+            )
             estimate = estimate_suite_r_budget(
                 question_count=sr_q_count,
                 conditions=conditions,
@@ -848,9 +852,7 @@ async def trigger_eval_run(
     run_id = f"{new_run_id()}-{uuid4().hex[:6]}"
     resolved_top_k = body.top_k if body.top_k is not None else int(dataset_row.k)
     total_steps = (
-        max(1, sr_q_count * len(stages_list))
-        if is_suite_r
-        else len(stages_list) * max(1, q_count)
+        max(1, sr_q_count * len(stages_list)) if is_suite_r else len(stages_list) * max(1, q_count)
     )
 
     corpus_ref = (dataset_row.validation_stats or {}).get("corpus_ref")
@@ -907,9 +909,7 @@ async def trigger_eval_run(
         created_at=now(),
     )
     db.add(run_row)
-    tx.after_commit(
-        lambda: enqueue_eval_run_after_commit(publish=enqueue_eval_run, run_id=run_id)
-    )
+    tx.after_commit(lambda: enqueue_eval_run_after_commit(publish=enqueue_eval_run, run_id=run_id))
     return ok(_serialize_run(run_row))
 
 
@@ -923,12 +923,16 @@ async def _sweep_stale_eval_runs(db: AsyncSession) -> None:
     cutoff_queued = now() - _STALE_QUEUED_AGE
     cutoff_running = now() - _STALE_RUNNING_AGE
     active_rows = (
-        await db.execute(
-            select(EvalRun).where(
-                EvalRun.status.in_([EvalRunStatus.QUEUED, EvalRunStatus.RUNNING])
+        (
+            await db.execute(
+                select(EvalRun).where(
+                    EvalRun.status.in_([EvalRunStatus.QUEUED, EvalRunStatus.RUNNING])
+                )
             )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     changed = False
     for row in active_rows:
         if row.status == EvalRunStatus.QUEUED and row.created_at < cutoff_queued:
@@ -959,8 +963,10 @@ async def list_eval_runs(
 ) -> ApiResponse[dict]:
     await _sweep_stale_eval_runs(db)
     rows = (
-        await db.execute(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(limit))
-    ).scalars().all()
+        (await db.execute(select(EvalRun).order_by(EvalRun.created_at.desc()).limit(limit)))
+        .scalars()
+        .all()
+    )
     return ok({"items": [_serialize_run(r) for r in rows], "limit": limit})
 
 
@@ -988,7 +994,9 @@ async def get_eval_run(
 async def compare_eval_runs(
     base_run_id: str = Query(..., min_length=1, description="基线 Run ID"),
     target_run_id: str = Query(..., min_length=1, description="目标 Run ID"),
-    allow_cross_chunking: bool = Query(False, description="是否允许跨切块策略（size vs structure）对比"),
+    allow_cross_chunking: bool = Query(
+        False, description="是否允许跨切块策略（size vs structure）对比"
+    ),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
@@ -1023,8 +1031,10 @@ async def set_eval_run_baseline(
         raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
 
     siblings = (
-        await db.execute(select(EvalRun).where(EvalRun.dataset_id == row.dataset_id))
-    ).scalars().all()
+        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == row.dataset_id)))
+        .scalars()
+        .all()
+    )
     for sibling in siblings:
         sibling.is_baseline = sibling.id == row.id
     row.is_baseline = True

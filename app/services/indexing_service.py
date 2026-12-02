@@ -200,9 +200,7 @@ class _ContentSource(NamedTuple):
     reparsed: bool = False
 
 
-def _version_source_type(
-    version_row: DocumentVersion, *, doc: Document, is_promoting: bool
-) -> str:
+def _version_source_type(version_row: DocumentVersion, *, doc: Document, is_promoting: bool) -> str:
     """推导版本行对应的 ``source_type``：有源文件按扩展名解析，无源文件在版本切换时归为 markdown。"""
 
     if version_row.source_file_path:

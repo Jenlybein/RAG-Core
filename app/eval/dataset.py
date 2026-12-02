@@ -334,9 +334,7 @@ def validate_dataset(
 
         signature = (query, tuple(rel_spans))
         if query and signature in seen_signatures:
-            warnings.append(
-                f"{qid} 与 {seen_signatures[signature]} 共享同一问句与区间标注"
-            )
+            warnings.append(f"{qid} 与 {seen_signatures[signature]} 共享同一问句与区间标注")
         seen_signatures.setdefault(signature, qid)
 
     return ValidationReport(

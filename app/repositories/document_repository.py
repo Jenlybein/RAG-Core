@@ -1157,9 +1157,7 @@ def _escape_like(value: str) -> str:
     return escaped
 
 
-async def count_by_kb_by_status(
-    db: AsyncSession, kb_id: str, *, tenant_id: str
-) -> dict[int, int]:
+async def count_by_kb_by_status(db: AsyncSession, kb_id: str, *, tenant_id: str) -> dict[int, int]:
     """该库每个状态各有多少篇（一次 GROUP BY，四态一个都不落）。
 
     为什么要这个数：拆开读模型之后，列表接口不再带文档数组，于是「这个库里有没有在跑、
@@ -1207,8 +1205,10 @@ async def count_by_kb_filtered(
 ) -> int:
     """同一组条件下的**总行数**（分页用；与 :func:`list_page_by_kb` 共用条件）。"""
 
-    statement = select(func.count()).select_from(Document).where(
-        *_kb_scoped_conditions(kb_id, tenant_id=tenant_id, status=status, keyword=keyword)
+    statement = (
+        select(func.count())
+        .select_from(Document)
+        .where(*_kb_scoped_conditions(kb_id, tenant_id=tenant_id, status=status, keyword=keyword))
     )
     return int((await db.execute(statement)).scalar_one() or 0)
 

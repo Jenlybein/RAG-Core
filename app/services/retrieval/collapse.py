@@ -356,13 +356,11 @@ async def _with_parent_content(
     if not targets:
         return chunks
 
-    parents: dict[tuple[str, str], list[str]] = (
-        await chunk_repository.fetch_parent_rows(
-            db,
-            tenant_id=tenant_id,
-            document_ids=sorted(wanted_documents),
-            heading_paths=sorted(wanted_paths),
-        )
+    parents: dict[tuple[str, str], list[str]] = await chunk_repository.fetch_parent_rows(
+        db,
+        tenant_id=tenant_id,
+        document_ids=sorted(wanted_documents),
+        heading_paths=sorted(wanted_paths),
     )
 
     for index, (document_id, parent_path) in targets.items():

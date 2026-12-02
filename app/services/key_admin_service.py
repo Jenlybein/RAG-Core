@@ -419,9 +419,7 @@ def _key_audit_snapshot(api_key: ApiKey, policy: KeyPolicy | None) -> dict[str, 
         # 三个只在「重新生成」之后才有值的字段：审计里能看出这次是不是轮换、窗口到几点。
         # 过渡密钥的**末 5 位**也放进来（同样是打码形态，不是可用凭证）。
         "prev_key_masked": (
-            mask_api_key_tail(api_key.prev_key_tail)
-            if api_key.prev_key_tail is not None
-            else None
+            mask_api_key_tail(api_key.prev_key_tail) if api_key.prev_key_tail is not None else None
         ),
         "prev_key_expires_at": (
             api_key.prev_key_expires_at.isoformat()
