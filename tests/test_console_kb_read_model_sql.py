@@ -49,6 +49,7 @@ CREATE TABLE documents (
     source_filename VARCHAR(512),
     status INTEGER NOT NULL,
     current_version INTEGER NOT NULL DEFAULT 1,
+    pending_version INTEGER,
     -- 现场九新增的两列（模型会读它们，夹具要跟着长）。
     current_index_generation INTEGER,
     settings_hash VARCHAR(64),

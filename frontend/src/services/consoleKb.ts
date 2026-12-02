@@ -6,6 +6,7 @@ import type {
   DocumentReindexReceipt,
   DocumentRollbackReceipt,
   DocumentUploadReceipt,
+  DocumentVersionCreateReceipt,
   DocumentVersionList,
 } from '../types/document'
 import { KB_CHUNK_OVERLAP_DEFAULT, KB_SECTION_PART_DEFAULT } from '../types/knowledgeBase'
@@ -92,7 +93,7 @@ export function updateKbSettingsConsole(
  * 按**当前**切块设置重建整个库。
  *
  * 语义是「整库范围内按篇投递」：后端不再起一个库级构建，而是把每篇文档按其当前设置
- * 重新排队重切（每篇各自推进自己的索引代）。所以回执里没有构建行，只有投了多少篇
+ * 重新排队重切（每篇各自推进自己的索引版本）。所以回执里没有构建行，只有投了多少篇
  * （见 :type:`RebuildKbReceipt`）。
  *
  * 这不是「逐篇点重建」的替代品：它是一次全库操作，代价仍是全库重嵌入。
@@ -267,14 +268,34 @@ export function fetchDocumentVersionsConsole(
   })
 }
 
+/** 控制面更新文档（新建版本）的两种形态：上传新文件或在线编辑正文。 */
+export type CreateDocumentVersionPayload =
+  | { document_id: string; content: string }
+  | { document_id: string; file: File }
+
 /**
- * 回滚到某一稿。**会影响所有调用方**：面板上一次点击就会改掉整个租户检索到的内容，
- * 所以调用方必须先二次确认（`DocumentVersionsDialog` 的确认框写的就是这句话）。
+ * 提交文档新版本（`POST /console/documents/{id}/versions`）。
  *
- * 回执 `status` 恒为 4（排队中）：后端切指针 + 置排队中 + 投递重建，「已受理」不等于「已经能
- * 检索到旧内容」；终态要等树轮询看到成功。
+ * 后端以零中断方式落盘新版本并入队索引：构建期间旧在线版本持续服务检索，成功后原子切换。
+ */
+export function createDocumentVersionConsole(
+  payload: CreateDocumentVersionPayload,
+): Promise<DocumentVersionCreateReceipt> {
+  const url = `/console/documents/${payload.document_id}/versions`
+  if ('file' in payload) {
+    const form = new FormData()
+    form.append('file', payload.file)
+    return consoleHttp.post<DocumentVersionCreateReceipt>(url, form)
+  }
+  return consoleHttp.post<DocumentVersionCreateReceipt>(url, { content: payload.content })
+}
+
+/**
+ * 回滚到某一版本。**会影响所有调用方**：构建完成后会自动无感切换生效。
  *
- * 三种拒绝与数据面同码：20025 处理中 / 20030 这一稿不存在 / 20032 已经是当前稿。
+ * 回执 `status` 恒为 4（排队中）：构建期间当前在线版本保持可检索，终态由详情轮询反映。
+ *
+ * 三种拒绝与数据面同码：20025 处理中 / 20030 该版本不存在 / 20032 已是当前在线版本。
  */
 export function rollbackDocumentVersionConsole(
   documentId: string,

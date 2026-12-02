@@ -269,6 +269,11 @@ async def reindex_document(
     if not prepared:
         raise AppError(ErrorCode.DOCUMENT_IS_PROCESSING)
 
+    target_version = (
+        doc.pending_version
+        if getattr(doc, "pending_version", None) is not None
+        else doc.current_version
+    )
     after_commit(
         db,
         lambda: enqueue_document_after_commit(
@@ -278,9 +283,8 @@ async def reindex_document(
             kb_id=doc.kb_id,
             request_id=submitted_request_id(request),
             reparse=reparse,
-            # 稿号在**这里**从指针取下来、随任务走（#173）：Worker 不再读指针，所以
-            # 这次重建算哪一稿在投递那一刻就定了。指针之后被回滚改动也不影响它。
-            doc_version=doc.current_version,
+            # 待生效版本失败时重试瞄准 pending_version，否则瞄准当前在线版本。
+            doc_version=target_version,
         ),
     )
     logger.info(

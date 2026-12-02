@@ -341,12 +341,18 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
             await document_repository.clear_stale_claim(
                 db, document.id, tenant_id=str(document.tenant_id)
             )
+            pending_ver = getattr(document, "pending_version", None)
+            target_ver = (
+                int(pending_ver)
+                if pending_ver is not None
+                else int(getattr(document, "current_version", 1) or 1)
+            )
             revived_dispatches.append(
                 (
                     str(document.id),
                     str(document.tenant_id),
                     str(document.kb_id),
-                    int(getattr(document, "current_version", 1) or 1),
+                    target_ver,
                     attempts,
                 )
             )

@@ -253,7 +253,7 @@ def _aggregate_column_key(statement: Any) -> str | None:
 
 
 def _matches_where(row: Any, criterion: Any) -> bool:
-    """``WHERE`` 只认「列 = 字面量」「列 IN (...)」「列 < / > 字面量」（可 ``AND`` 组合）。
+    """``WHERE`` 只认「列 = 字面量」「列 IN (...)」「列 < / > 字面量」（支持 ``AND`` / ``OR`` 组合）。
 
     与 ``_FakeQuery._matches`` 同一条口径，只是补上了仓储层真的用到的几种写法：
     ``audit_logs.action = ?``、``usage_events.trace_id = ? AND tenant_id = ?``、
@@ -261,34 +261,33 @@ def _matches_where(row: Any, criterion: Any) -> bool:
     （``documents.index_claimed_at < cutoff`` 这一类租约判据）。
     """
 
-    clauses = getattr(criterion, "clauses", None) or (criterion,)
-    for node in clauses:
-        left = getattr(node, "left", None)
-        right = getattr(node, "right", None)
-        key = getattr(left, "key", None)
-        expected = getattr(right, "value", _MISSING)
-        if key is None or expected is _MISSING:
+    clauses = getattr(criterion, "clauses", None)
+    if clauses is not None:
+        if getattr(criterion, "operator", None) is operators.or_:
+            return any(_matches_where(row, node) for node in clauses)
+        return all(_matches_where(row, node) for node in clauses)
+
+    node = criterion
+    left = getattr(node, "left", None)
+    right = getattr(node, "right", None)
+    key = getattr(left, "key", None)
+    expected = getattr(right, "value", _MISSING)
+    if key is None or expected is _MISSING:
+        return False
+    actual = getattr(row, key, None)
+    operator = getattr(node, "operator", None)
+    if operator is operators.in_op:
+        return actual in expected
+    if operator in (operators.lt, operators.gt, operators.le, operators.ge):
+        if actual is None:
             return False
-        actual = getattr(row, key, None)
-        operator = getattr(node, "operator", None)
-        if operator is operators.in_op:
-            if actual not in expected:
-                return False
-        elif operator in (operators.lt, operators.gt, operators.le, operators.ge):
-            # 时间比较：``None`` 一律不匹配（真实 SQL 里 NULL 参与比较也不成立）。
-            if actual is None:
-                return False
-            matched = {
-                operators.lt: actual < expected,
-                operators.gt: actual > expected,
-                operators.le: actual <= expected,
-                operators.ge: actual >= expected,
-            }[operator]
-            if not matched:
-                return False
-        elif actual != expected:
-            return False
-    return True
+        return {
+            operators.lt: actual < expected,
+            operators.gt: actual > expected,
+            operators.le: actual <= expected,
+            operators.ge: actual >= expected,
+        }[operator]
+    return bool(actual == expected)
 
 
 _MISSING = object()

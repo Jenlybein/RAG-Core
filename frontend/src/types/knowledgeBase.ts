@@ -240,6 +240,14 @@ export interface KbDocumentRow {
   token_count: number
   error_message: string | null
   current_version: number
+  /** 待生效文档版本号（正在排队/索引或最近一次构建失败的目标版本）。 */
+  pending_version?: number | null
+  /** 当前在线索引版本号（null 表示尚未生成索引版本）。 */
+  current_index_generation?: number | null
+  /** 索引版本是否落后于知识库当前切块设置。 */
+  is_stale?: boolean
+  /** 当前保留的历史文档版本总数。 */
+  version_count?: number
   /** 这份文档落库的时刻（上传时写的）；刷新策略拿它判「最近一次写入」。 */
   created_at: string | null
 }

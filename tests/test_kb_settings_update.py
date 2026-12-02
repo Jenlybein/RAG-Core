@@ -564,6 +564,7 @@ CREATE TABLE documents (
     source_filename VARCHAR(512),
     status INTEGER NOT NULL DEFAULT 4,
     current_version INTEGER NOT NULL DEFAULT 1,
+    pending_version INTEGER,
     current_index_generation INTEGER,
     settings_hash VARCHAR(64),
     index_claimed_at DATETIME,

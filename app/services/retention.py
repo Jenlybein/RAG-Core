@@ -1,5 +1,5 @@
 """保留期清理（第 17 步现场八）：两个**人工脚本**转成每晚自动跑一次；现场九又加了第三件
-（索引代回收）。
+（索引版本回收）。
 
 改造前这些事都要人记得敲命令：
 
@@ -188,7 +188,7 @@ async def purge_versions(
 
 @dataclass
 class GenerationRetentionOutcome:
-    """一轮索引代回收的读数。
+    """一轮索引版本回收的读数。
 
     字段名 = 数值单位，别混：``documents`` 是**被回收的篇数**，``purged_chunks`` 是**删掉
     的切片数**。清扫器的 ``generation_chunks_purged`` 取后者（⚠️ 是片，不是代——一个读数

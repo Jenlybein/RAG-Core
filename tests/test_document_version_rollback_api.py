@@ -61,12 +61,14 @@ class _DbObservingPublisher:
         engine = create_engine(self._url)
         try:
             with engine.connect() as connection:
-                pointer = connection.execute(
-                    select(Document.current_version).where(Document.id == kwargs["document_id"])
-                ).scalar_one()
+                pointer, pending = connection.execute(
+                    select(Document.current_version, Document.pending_version).where(
+                        Document.id == kwargs["document_id"]
+                    )
+                ).one()
         finally:
             engine.dispose()
-        self.seen.append({"pointer": pointer})
+        self.seen.append({"pointer": pointer, "pending": pending})
 
 
 @pytest.fixture
@@ -212,15 +214,18 @@ def test_rollback_answers_with_the_envelope_and_leaves_an_enqueued_rebuild(
         "status": DocumentStatus.QUEUED,
     }
 
-    assert api.rows() == [(1, "current"), (2, "archived"), (3, "archived")]
+    assert api.rows() == [(1, "archived"), (2, "archived"), (3, "current")]
     doc = api.document()
-    assert doc.current_version == 1
-    assert doc.content == CONTENTS[1]
+    assert doc.current_version == 3
+    assert doc.pending_version == 1
+    assert doc.content == CONTENTS[3]
     assert doc.status == DocumentStatus.QUEUED
 
     assert [call["kwargs"]["doc_version"] for call in api.publisher.calls] == [1]
     assert api.publisher.calls[0]["task_id"] == f"doc:{DOC_ID}"
-    assert api.publisher.seen == [{"pointer": 1}], "投递发生在提交之后：它读到的已经是新指针"
+    assert api.publisher.seen == [{"pointer": 3, "pending": 1}], (
+        "投递发生在提交之后：旧在线指针仍在 3，pending_version=1 已落库"
+    )
 
 
 # ── 四种拒绝 ──

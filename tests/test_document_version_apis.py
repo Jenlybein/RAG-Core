@@ -29,7 +29,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -40,6 +40,7 @@ from app.models.document import Document
 from app.models.document_version import DocumentVersion
 from app.repositories import document_version_repository
 from app.utils.status import DocumentStatus
+from tests.support.sqlite_schema import KNOWLEDGE_BASES_DDL
 
 TENANT_ID = "tenant-a"
 DOC_ID = "doc-1"
@@ -93,9 +94,11 @@ class _DbObservingPublisher:
         engine = create_engine(self._url)
         try:
             with engine.connect() as connection:
-                pointer = connection.execute(
-                    select(Document.current_version).where(Document.id == kwargs["document_id"])
-                ).scalar_one()
+                pointer, pending = connection.execute(
+                    select(Document.current_version, Document.pending_version).where(
+                        Document.id == kwargs["document_id"]
+                    )
+                ).one()
                 versions = [
                     row[0]
                     for row in connection.execute(
@@ -106,7 +109,7 @@ class _DbObservingPublisher:
                 ]
         finally:
             engine.dispose()
-        self.seen.append({"pointer": pointer, "versions": versions})
+        self.seen.append({"pointer": pointer, "pending": pending, "versions": versions})
 
 
 @pytest.fixture
@@ -116,6 +119,19 @@ def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNames
     db_path = tmp_path / "docver.db"
     url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
     sync_engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    with sync_engine.begin() as conn:
+        conn.execute(text(KNOWLEDGE_BASES_DDL))
+        conn.execute(
+            text(
+                "INSERT INTO knowledge_bases "
+                "(id, tenant_id, name, split_strategy, allowed_formats, settings, created_at, updated_at) "
+                "VALUES ('kb-1', :tenant_id, '测试库', 'structure', "
+                '\'["markdown", "text", "docx", "pdf", "html"]\', '
+                '\'{"chunk_size": 512, "chunk_overlap": 50, "section_part_max_chars": 2000}\', '
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ),
+            {"tenant_id": TENANT_ID},
+        )
     Document.__table__.create(sync_engine)
     DocumentVersion.__table__.create(sync_engine)
 
@@ -266,20 +282,17 @@ def test_submitting_new_content_returns_the_next_draft(api: SimpleNamespace) -> 
     assert body["data"]["status"] == DocumentStatus.QUEUED
     assert len(body["data"]["checksum"]) == 64
 
-    assert api.rows() == [(1, "archived", OLD_CONTENT), (2, "current", NEW_CONTENT)]
+    assert api.rows() == [(1, "current", OLD_CONTENT), (2, "archived", NEW_CONTENT)]
     doc = api.document()
-    assert doc.current_version == 2
-    assert doc.content == NEW_CONTENT
+    assert doc.current_version == 1
+    assert doc.pending_version == 2
+    assert doc.content == OLD_CONTENT
     assert doc.status == DocumentStatus.QUEUED, "新稿要重建，所以置排队中（等 Worker 接走）"
     assert doc.index_claimed_at is None, "排队不盖租约：Worker 才是唯一抢占者"
 
 
 def test_the_rebuild_is_dispatched_only_after_the_commit(api: SimpleNamespace) -> None:
-    """重建在提交**之后**才投递：投递那一刻回读数据库，看到的是已经落地的新稿。
-
-    先投递再提交的写法在这里读到的是第 1 稿——Worker 会拿一份还没提交的文档去重建，
-    而症状是「偶发重建了旧内容」，不报错。
-    """
+    """重建在提交**之后**才投递：投递那一刻回读数据库，看到的是已落地的 pending_version 与新版本行。"""
 
     _one_version_ready(api)
 
@@ -288,9 +301,9 @@ def test_the_rebuild_is_dispatched_only_after_the_commit(api: SimpleNamespace) -
     assert len(api.publisher.calls) == 1
     call = api.publisher.calls[0]
     assert call["task_id"] == f"doc:{DOC_ID}"
-    assert call["kwargs"]["doc_version"] == 2, "投递载荷里带着这次要重建的稿号"
-    assert api.publisher.seen == [{"pointer": 2, "versions": [1, 2]}], (
-        "投递发生在提交之前：任务看到的是旧指针 / 少一条版本行"
+    assert call["kwargs"]["doc_version"] == 2, "投递载荷里带着这次要重建的版本号"
+    assert api.publisher.seen == [{"pointer": 1, "pending": 2, "versions": [1, 2]}], (
+        "投递发生在提交之后：旧指针仍在 1、pending_version=2 与 v2 版本记录均已落库"
     )
 
 
@@ -307,11 +320,7 @@ def test_nothing_is_dispatched_when_the_submission_is_rejected(api: SimpleNamesp
 def test_the_keyword_current_draft_flip_is_also_registered_after_the_commit(
     api: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """关键词索引的「当前稿」翻转也排在这一笔提交之后，而且带的是**新稿号**。
-
-    不翻的话，指针已经前移、旧稿切片却仍带着 ``is_current=true``：关键词路会继续召回旧稿，
-    而向量那一路已经只看新稿——两路对同一稿给出不同答案，症状是「同一段内容出现两次」。
-    """
+    """零中断原子切换（#284）：入队阶段绝不提前翻转 ES ``is_current``，留待 Worker Tx2 提交后翻转。"""
 
     _one_version_ready(api)
     flips: list[dict[str, Any]] = []
@@ -326,7 +335,7 @@ def test_the_keyword_current_draft_flip_is_also_registered_after_the_commit(
 
     _submit(api)
 
-    assert flips == [{"document_id": DOC_ID, "tenant_id": TENANT_ID, "doc_version": 2}]
+    assert flips == []
 
 
 def test_the_flip_is_not_scheduled_when_the_submission_is_rejected(
@@ -386,9 +395,11 @@ def test_resubmitting_an_archived_draft_creates_a_new_draft(api: SimpleNamespace
     assert response.json()["data"]["version"] == 3
     assert api.rows() == [
         (1, "archived", OLD_CONTENT),
-        (2, "archived", NEW_CONTENT),
-        (3, "current", OLD_CONTENT),
+        (2, "current", NEW_CONTENT),
+        (3, "archived", OLD_CONTENT),
     ]
+    assert api.document().current_version == 2
+    assert api.document().pending_version == 3
 
 
 # ── 冲突 ──
@@ -526,11 +537,13 @@ def test_a_file_submission_is_parsed_and_keeps_its_own_source_copy(
     body = response.json()
     assert body["code"] == 0
     assert body["data"]["version"] == 2
-    assert api.rows()[1] == (2, "current", "# 第 2 稿\n\n退款需工单号。")
+    assert api.rows()[1] == (2, "archived", "# 第 2 稿\n\n退款需工单号。")
 
-    stored = api.document().source_file_path
-    assert stored is not None and ".v2." in stored
-    assert (Path(settings.DOCUMENT_STORAGE_PATH) / stored).exists()
+    # 源文件已按 .v2 落盘；文档行上的 source_file_path 保持旧在线版本直到 Worker Tx2 切换。
+    stored_files = list((Path(settings.DOCUMENT_STORAGE_PATH) / TENANT_ID).glob(f"{DOC_ID}.v2.*"))
+    assert len(stored_files) == 1
+    assert api.document().pending_version == 2
+    assert api.document().current_version == 1
 
 
 # ── 列版本 ──
@@ -612,19 +625,18 @@ def test_listing_versions_of_a_document_without_rows_is_an_empty_list(
     body = api.client.get(VERSIONS_URL).json()
 
     assert body["code"] == 0
-    assert body["data"] == {"document_id": DOC_ID, "current_version": 1, "items": []}
+    assert body["data"] == {
+        "document_id": DOC_ID,
+        "current_version": 1,
+        "pending_version": None,
+        "items": [],
+    }
 
 
 def test_two_consecutive_submissions_get_consecutive_draft_numbers(
     api: SimpleNamespace,
 ) -> None:
-    """连着提交两次 → 第 2、第 3 稿，各自一条当前稿行。
-
-    稿号由 ``max(version) + 1`` 在**文档行锁内**算出来（见
-    ``document_repository.lock_statement``）：后一个提交读到的 ``max`` 一定是前一个写下的
-    那一行，于是两个提交永远不会算出同一个号。这条用例钉的是「串行化之后的样子」；
-    「撞上了怎么办」由冲突那条用例覆盖。
-    """
+    """连着提交两次 → 第 2、第 3 版递增落库，待生效指针推进至 3，当前在线仍为 1。"""
 
     _one_version_ready(api)
 
@@ -632,16 +644,17 @@ def test_two_consecutive_submissions_get_consecutive_draft_numbers(
     second = _submit(api, content="第二次修改。").json()
 
     assert first["code"] == 0
-    assert second["code"] == 0, "刚提交过一稿的文档是「已排队未开工」，不是「处理中」"
+    assert second["code"] == 0, "刚提交过一版的文档是「已排队未开工」，不是「处理中」"
     assert (first["data"]["version"], second["data"]["version"]) == (2, 3)
-    assert second["data"]["previous_version"] == 2
+    assert second["data"]["previous_version"] == 1
 
     assert api.rows() == [
-        (1, "archived", OLD_CONTENT),
+        (1, "current", OLD_CONTENT),
         (2, "archived", "第一次修改。"),
-        (3, "current", "第二次修改。"),
+        (3, "archived", "第二次修改。"),
     ]
-    assert api.document().current_version == 3
+    assert api.document().current_version == 1
+    assert api.document().pending_version == 3
 
 
 # ── 删文档时版本行的源文件也要走 ──

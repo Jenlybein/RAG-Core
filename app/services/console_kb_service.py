@@ -125,6 +125,8 @@ ACTION_KB_REBUILD: Final[str] = "kb.rebuild"
 ACTION_DOC_UPLOAD: Final[str] = "doc.upload"
 ACTION_DOC_REINDEX: Final[str] = "doc.reindex"
 ACTION_DOC_DELETE: Final[str] = "doc.delete"
+#: 提交新文档版本（上传新文件 / 在线编辑正文）：账本只记结构化版本号与校验和，不记正文（#284）。
+ACTION_DOC_VERSION_CREATE: Final[str] = "document.version.create"
 #: 回滚是一次指针改动（不产生新稿次）：账本里要能看出「从哪一稿退到哪一稿」（#177）。
 ACTION_DOC_ROLLBACK: Final[str] = "doc.rollback"
 
@@ -371,27 +373,41 @@ async def list_documents_page(
         status=status,
         keyword=keyword,
     )
+    doc_ids = [str(document.id) for document in documents]
     counts = await chunk_repository.count_by_document_ids(
         db,
-        [str(document.id) for document in documents],
+        doc_ids,
         tenant_id=tenant_id,
     )
+    version_counts = await document_version_repository.count_by_document_ids(db, doc_ids)
+    kb_fingerprint = settings_fingerprint(build_params_of(kb))
+
+    def _row_data(document: Document) -> KbDocumentRowData:
+        doc_id = str(document.id)
+        doc_gen = getattr(document, "current_index_generation", None)
+        doc_hash = getattr(document, "settings_hash", None)
+        doc_is_stale = int(document.status) == int(DocumentStatus.SUCCESS) and (
+            doc_gen is None or doc_hash is None or doc_hash != kb_fingerprint
+        )
+        return KbDocumentRowData(
+            document_id=doc_id,
+            title=document.title,
+            source_type=document.source_type,
+            status=int(document.status),
+            chunk_count=counts.get(doc_id, 0),
+            token_count=int(getattr(document, "token_count", 0) or 0),
+            error_message=document.error_message,
+            current_version=int(getattr(document, "current_version", 1) or 1),
+            pending_version=getattr(document, "pending_version", None),
+            current_index_generation=int(doc_gen) if doc_gen is not None else None,
+            is_stale=doc_is_stale,
+            version_count=version_counts.get(doc_id, 0),
+            created_at=_isoformat(document.created_at),
+        )
+
     return {
         "kb": summary,
-        "documents": [
-            KbDocumentRowData(
-                document_id=str(document.id),
-                title=document.title,
-                source_type=document.source_type,
-                status=int(document.status),
-                chunk_count=counts.get(str(document.id), 0),
-                token_count=int(getattr(document, "token_count", 0) or 0),
-                error_message=document.error_message,
-                current_version=int(getattr(document, "current_version", 1) or 1),
-                created_at=_isoformat(document.created_at),
-            )
-            for document in documents
-        ],
+        "documents": [_row_data(document) for document in documents],
         "total": await document_repository.count_by_kb_filtered(
             db, kb_id, tenant_id=tenant_id, status=status, keyword=keyword
         ),
@@ -1094,6 +1110,11 @@ async def reindex_document(
             "force": force,
         },
     )
+    target_version = (
+        document.pending_version
+        if getattr(document, "pending_version", None) is not None
+        else document.current_version
+    )
     after_commit(
         db,
         lambda: enqueue_document_after_commit(
@@ -1103,9 +1124,8 @@ async def reindex_document(
             kb_id=document.kb_id,
             request_id=request_id,
             reparse=reparse,
-            # 与数据面同一条约定（#173）：这次重建算哪一稿在投递那一刻从指针取下来，
-            # Worker 不再二次确认，迟到的任务因此不会把别的稿写进来。
-            doc_version=document.current_version,
+            # 若存在失败的待生效版本，重试瞄准 pending_version，否则瞄准当前在线版本。
+            doc_version=target_version,
         ),
     )
     return {
@@ -1141,6 +1161,8 @@ async def delete_document(
     stores = build_chunk_stores(get_vector_store(), get_keyword_search_provider())
     await purge_document_chunks(db, document_id, tenant_id=tenant_id, stores=stores)
     remove_document_file(document.source_file_path)
+    for version_file in await document_version_repository.source_file_paths(db, document_id):
+        remove_document_file(version_file)
     await document_version_repository.delete_for_document(db, document_id)
 
     before = _document_state_snapshot(document)
@@ -1282,6 +1304,45 @@ async def list_document_versions(
     return document_version_service.version_list_data(
         document, rows, include_content=include_content
     )
+
+
+async def create_document_version(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    document_id: str,
+    actor: ConsoleIdentity,
+    content: str = "",
+    filename: str | None = None,
+    data: bytes = b"",
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """控制面提交新文档版本（文件上传或在线正文编辑），整段委托 ``document_version_service`` 并记审计。"""
+
+    result = await document_version_service.create_version(
+        db,
+        tenant_id=tenant_id,
+        document_id=document_id,
+        content=content,
+        filename=filename,
+        data=data,
+        request_id=request_id,
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_DOC_VERSION_CREATE,
+        target=f"doc:{document_id}",
+        before={"document_id": document_id, "current_version": result["previous_version"]},
+        after={
+            "document_id": document_id,
+            "pending_version": result["version"],
+            "checksum": result["checksum"],
+            "status": result["status"],
+            "is_file": filename is not None,
+        },
+    )
+    return result
 
 
 async def rollback_document(

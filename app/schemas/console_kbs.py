@@ -85,24 +85,27 @@ class KnowledgeBaseSummaryData(BaseModel):
 
 
 class KbDocumentRowData(BaseModel):
-    """详情表的一行：文档自身状态 + 当前稿 / 切片数。
-
-    文档状态是**文档自己的生命周期**（四态），不掺任何「它与某次整库构建的关系」——那个
-    第二根轴随库级版本层删除，一篇文档现在只有「我算到第几代、正文是第几稿」这两个事实，
-    都表达在文档行自己身上。
-    """
+    """详情表的一行：文档自身状态 + 文档版本 / 待生效版本 / 索引版本 / 切片数。"""
 
     document_id: str
     title: str
     source_type: str
     #: 四态：1 成功 / 2 失败 / 3 索引中 / 4 排队中。
     status: int
-    #: 当前代 × 当前稿的切片数。
+    #: 当前在线索引版本 × 当前在线文档版本的切片数。
     chunk_count: int = 0
     token_count: int = 0
     error_message: str | None = None
-    #: 当前稿号（回滚过的那篇会往回走）。
+    #: 当前在线文档版本号（回滚后可回退）。
     current_version: int
+    #: 待生效文档版本号（排队/索引中或最近一次构建失败的目标版本；无在途更新时为 None）。
+    pending_version: int | None = None
+    #: 当前在线索引版本号（NULL 表示尚未生成任何索引版本）。
+    current_index_generation: int | None = None
+    #: 是否落后于知识库当前切块设置（与 ``kb.stale_documents`` 判据 1:1 同源）。
+    is_stale: bool = False
+    #: 当前保留的历史文档版本总数。
+    version_count: int = 0
     created_at: str | None = None
 
     model_config = ConfigDict(extra="forbid")

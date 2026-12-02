@@ -327,10 +327,10 @@ async def advance_index_generation(
     generation: int,
     settings_hash: str | None,
 ) -> None:
-    """把这篇文档的「当前代」推到 ``generation``，并记下这一代用的设置指纹（现场九·第二步）。
+    """把这篇文档的「当前索引版本」推到 ``generation``，并记下这一版用的设置指纹（现场九·第二步）。
 
-    **必须与切片写入同一笔事务**：分开写会出现「切片已经是第 3 代、文档还指着第 2 代」的
-    中间态，而那段时间这一篇在检索里对齐不上任何一个代——症状是「刚重建完，这篇查不到」，
+    **必须与切片写入同一笔事务**：分开写会出现「切片已经是第 3 版、文档还指着第 2 版」的
+    中间态，而那段时间这一篇在检索里对齐不上任何一个版本——症状是「刚重建完，这篇查不到」，
     而它不报错。
 
     租户条件不是装饰：这条 UPDATE 按 id 走，少了它一次跨租户的 id 猜测就能改别人的指针。
@@ -342,33 +342,70 @@ async def advance_index_generation(
         update(Document)
         .where(Document.id == document_id, Document.tenant_id == tenant_id)
         .values(current_index_generation=generation, settings_hash=settings_hash)
+        .execution_options(synchronize_session=False)
     )
+
+
+async def promote_pending_version(
+    db: AsyncSession,
+    document_id: str,
+    *,
+    tenant_id: str,
+    version: int,
+    content: str,
+    source_file_path: str | None,
+    source_type: str,
+) -> int:
+    """Tx2 原子切换在线文档版本指针（#284）：``current_version = version`` 且清空 ``pending_version``。
+
+    同步更新热路径快照 ``content`` / ``source_file_path`` / ``source_type``，与切片写入、
+    索引版本推进、版本状态翻转和 ``status=SUCCESS`` 落在同一笔事务内，实现更新与回滚的零中断切换。
+    """
+
+    statement = (
+        update(Document)
+        .where(Document.id == document_id, Document.tenant_id == tenant_id)
+        .values(
+            current_version=version,
+            pending_version=None,
+            content=content,
+            source_file_path=source_file_path,
+            source_type=source_type,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int((await db.execute(statement)).rowcount or 0)
 
 
 async def list_with_expired_versions(
     db: AsyncSession, *, retain: int, kb_id: str | None = None, limit: int | None = None
 ) -> list[Document]:
-    """扫出「保留窗口可能非空」的文档：当前稿号 > 保留稿数（第 12 步票 #178）。
+    """扫出「保留窗口可能非空」的文档：版本总数 > ``retain`` 或 ``current_version > retain``。
 
     ## 这条查询的纪律（ADR-0006「第 1 次修订」）
 
-    * **仅运维脚本使用**：唯一调用方是 ``scripts/purge_document_versions.py``；
-    * **跨租户是刻意的**：它没有 ``tenant_id`` 参数——清理要问的是「整库里谁的保留窗口
-      非空」，按租户切分只会让一次清理跑成 N 次、且漏掉运维没想到的那些租户；
-    * **数据面禁用**：检索 / 列表 / 管控接口一律不得调用它（也不得拿它当先例）。
+    * **仅运维脚本 / 夜间保留清理使用**（``scripts/purge_document_versions.py`` 与 ``app/services/retention.py``）；
+    * **跨租户是刻意的**：它没有 ``tenant_id`` 参数；
+    * **数据面禁用**：检索 / 列表 / 管控接口一律不得调用它。
 
-    窗口下界是 ``当前稿号 - retain``，所以只有当它 >= 1 时才可能有稿子落在窗口外——
-    一篇只长到第 3 稿、窗口又留 3 稿的文档不必被扫出来，``>=`` 会让绝大多数文档白跑。
-
-    判定用的是**指针**（``documents.current_version``）而不是版本行的 ``max``：窗口按稿数
-    从指针算起是业务定义（D10），两份真值不一致时行为要可预期，而不是随 ``max`` 漂移。
-
-    它这里是**异步**的，与 :func:`list_missing_content` 不同：清理必须走
-    ``purge_document_chunks``，那条只接受 ``AsyncSession``（异步栈第 11 步起），脚本于是
-    整条链都在异步会话上。
+    同时检查 ``COUNT(document_versions) > retain`` 与 ``current_version > retain``（#284）：
+    文档回滚到低版本号（如 v5 → v1）后 ``current_version <= retain``，但版本表中仍堆积超过
+    ``retain`` 条记录，仅按 ``current_version > retain`` 会永久漏扫这类文档。
     """
 
-    stmt = select(Document).where(Document.current_version > retain)
+    from app.models.document_version import DocumentVersion
+
+    over_retain_doc_ids = (
+        select(DocumentVersion.document_id)
+        .group_by(DocumentVersion.document_id)
+        .having(func.count(DocumentVersion.id) > retain)
+    )
+    stmt = select(Document).where(
+        or_(
+            Document.id.in_(over_retain_doc_ids),
+            Document.current_version > retain,
+        )
+    )
     if kb_id is not None:
         stmt = stmt.where(Document.kb_id == kb_id)
     stmt = stmt.order_by(Document.created_at, Document.id)

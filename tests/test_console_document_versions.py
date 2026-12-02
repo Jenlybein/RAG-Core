@@ -47,6 +47,7 @@ from app.models.document_version import (
     DOCUMENT_VERSION_CURRENT,
     DocumentVersion,
 )
+from app.models.knowledge_base import KnowledgeBase
 from app.models.plan import PLAN_CODES, PLAN_PRESETS, Plan, plan_row_of
 from app.models.tenant import Tenant
 from app.repositories import document_version_repository
@@ -158,6 +159,7 @@ def _doc(
         error_message=None,
         created_at=datetime(2026, 1, 1, 9, 0, 0),
         current_version=current_version,
+        pending_version=None,
     )
 
 
@@ -225,6 +227,24 @@ def _world() -> dict[type, list[Any]]:
         ],
         Document: documents,
         DocumentVersion: versions,
+        KnowledgeBase: [
+            KnowledgeBase(
+                id="kb-alpha",
+                tenant_id=TENANT_ALPHA,
+                name="Alpha KB",
+                split_strategy="structure",
+                allowed_formats=["markdown", "text"],
+                settings={"chunk_size": 512, "chunk_overlap": 50, "section_part_max_chars": 2000},
+            ),
+            KnowledgeBase(
+                id="kb-beta",
+                tenant_id=TENANT_BETA,
+                name="Beta KB",
+                split_strategy="structure",
+                allowed_formats=["markdown", "text"],
+                settings={"chunk_size": 512, "chunk_overlap": 50, "section_part_max_chars": 2000},
+            ),
+        ],
     }
 
 
@@ -270,10 +290,19 @@ def versions(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Harness]:
     async def _mark_current_async(db: Any, document_id: str, *, version: int) -> None:
         _mark_current(db, document_id, version=version)
 
+    async def _max_version_async(_db: Any, document_id: str) -> int:
+        matched = [
+            row.version
+            for row in session._rows.get(DocumentVersion, [])
+            if row.document_id == document_id
+        ]
+        return max(matched, default=0)
+
     monkeypatch.setattr(
         document_version_repository, "archive_current_except", _archive_except_async
     )
     monkeypatch.setattr(document_version_repository, "mark_current", _mark_current_async)
+    monkeypatch.setattr(document_version_repository, "max_version", _max_version_async)
 
     # ``rollback_to_version`` 在 ``after_commit`` 回调里用**自己模块绑定的**
     # ``enqueue_document``（函数内 import）：换模块属性就是换它。
@@ -390,23 +419,25 @@ def test_rollback_switches_the_pointer_and_enqueues_exactly_one_rebuild(
     }
 
     document = versions.document(DOC_ALPHA)
-    assert document.current_version == 1
-    assert document.content == DRAFTS[1], "文档行是当前稿的热路径快照，正文一起换"
+    assert document.current_version == CURRENT_DRAFT, "零中断回滚：构建完成前旧在线指针保持不动"
+    assert document.pending_version == 1
+    assert document.content == DRAFTS[3], "构建完成前热路径快照保持旧在线正文"
     assert document.status == DocumentStatus.QUEUED
 
-    # 版本行状态翻转是**可观测的**：再列一次版本就能看到（替身会话按真实语义改了内存行）。
+    # 列表同步暴露 pending_version=1，且当前在线仍为 v3
     data = versions.data(versions.client.get(VERSIONS_PATH.format(document_id=DOC_ALPHA)))
-    assert data["current_version"] == 1
+    assert data["current_version"] == CURRENT_DRAFT
+    assert data["pending_version"] == 1
     assert [(item["version"], item["status"]) for item in data["items"]] == [
-        (3, "archived"),
+        (3, "current"),
         (2, "archived"),
-        (1, "current"),
+        (1, "archived"),
     ]
 
     assert len(versions.enqueued) == 1, "控制面只委托一次，不许自己再投递一遍"
     assert versions.enqueued[0]["document_id"] == DOC_ALPHA
     assert versions.enqueued[0]["tenant_id"] == TENANT_ALPHA
-    assert versions.enqueued[0]["doc_version"] == 1, "载荷带目标稿号，Worker 不回读指针"
+    assert versions.enqueued[0]["doc_version"] == 1, "载荷带目标版本号，Worker 不回读指针"
 
 
 def test_rollback_leaves_one_audit_entry_with_both_versions(versions: _Harness) -> None:
@@ -518,3 +549,134 @@ def test_rollback_without_a_session_is_unauthorized(versions: _Harness) -> None:
     ).json()
 
     assert body["code"] == ErrorCode.UNAUTHORIZED
+
+
+# ─────────────────────────────────────────────────────────────── 控制台新建版本 & 删文档清磁盘
+
+
+def test_console_create_version_accepts_json_text_and_writes_audit(versions: _Harness) -> None:
+    """控制面 POST /console/documents/{id}/versions 支持在线编辑正文，零中断入队并写审计。"""
+
+    assert versions.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    body = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        json={"content": "第四版在线编辑后的正文。"},
+        headers=WRITE_HEADERS,
+    ).json()
+
+    assert body["code"] == 0, body
+    assert body["data"]["version"] == 4
+    assert body["data"]["previous_version"] == CURRENT_DRAFT
+    assert body["data"]["status"] == DocumentStatus.QUEUED
+
+    doc = versions.document(DOC_ALPHA)
+    assert doc.current_version == CURRENT_DRAFT
+    assert doc.pending_version == 4
+    assert doc.status == DocumentStatus.QUEUED
+
+    entries = [row for row in versions.audit_entries() if row.action == "document.version.create"]
+    assert len(entries) == 1
+    assert entries[0].actor_id == ALICE_ID
+    assert entries[0].target == f"doc:{DOC_ALPHA}"
+    assert entries[0].after_snapshot["pending_version"] == 4
+    assert entries[0].after_snapshot["is_file"] is False
+
+
+def test_console_create_version_accepts_file_and_enforces_allowed_formats(
+    versions: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """控制面支持 multipart 文件上传更新文档，同时严格校验知识库 allowed_formats（20028）。"""
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "DOCUMENT_STORAGE_PATH", str(tmp_path / "uploads"))
+    assert versions.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    # kb-alpha 仅允许 markdown / text -> pdf 必须被 20028 拦截
+    rejected = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        files={"file": ("manual.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert rejected["code"] == ErrorCode.UNSUPPORTED_DOCUMENT_FORMAT == 20028
+
+    # 允许的 md 文件成功创建 v4 并落盘 .v4.md
+    ok_body = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        files={"file": ("manual_v4.md", "# 第四版\n\n新规则。".encode(), "text/markdown")},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert ok_body["code"] == 0, ok_body
+    assert ok_body["data"]["version"] == 4
+    assert (tmp_path / "uploads" / TENANT_ALPHA / f"{DOC_ALPHA}.v4.md").exists()
+
+
+def test_console_create_version_rejects_unchanged_processing_csrf_and_unauth(
+    versions: _Harness,
+) -> None:
+    """控制面新建版本守卫：未登录 20010 / 缺防跨站头 20011 / 内容未变 20031 / 处理中 20025。"""
+
+    unauth = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        json={"content": "新正文"},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert unauth["code"] == ErrorCode.UNAUTHORIZED
+
+    assert versions.login("alice", USER_PASSWORD).json()["code"] == 0
+
+    no_csrf = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        json={"content": "新正文"},
+    ).json()
+    assert no_csrf["code"] == ErrorCode.FORBIDDEN
+
+    unchanged = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        json={"content": DRAFTS[3]},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert unchanged["code"] == ErrorCode.DOCUMENT_VERSION_UNCHANGED == 20031
+
+    doc = versions.document(DOC_ALPHA)
+    doc.status = DocumentStatus.PROCESSING
+    doc.index_claimed_at = now()
+    busy = versions.client.post(
+        VERSIONS_PATH.format(document_id=DOC_ALPHA),
+        json={"content": "全新内容"},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert busy["code"] == ErrorCode.DOCUMENT_IS_PROCESSING == 20025
+
+
+def test_console_delete_document_removes_all_version_source_files_on_disk(
+    versions: _Harness, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """控制台删除文档同步清理磁盘上所有历史 .v<N> 源文件（与数据面删除一致）。"""
+
+    from app.core.config import settings
+    from app.services import console_kb_service
+
+    monkeypatch.setattr(settings, "DOCUMENT_STORAGE_PATH", str(tmp_path / "uploads"))
+    monkeypatch.setattr(console_kb_service, "build_chunk_stores", lambda *_a, **_k: [])
+
+    storage = tmp_path / "uploads" / TENANT_ALPHA
+    storage.mkdir(parents=True, exist_ok=True)
+    v1_path = f"{TENANT_ALPHA}/{DOC_ALPHA}.v1.md"
+    v3_path = f"{TENANT_ALPHA}/{DOC_ALPHA}.v3.md"
+    (tmp_path / "uploads" / v1_path).write_text("v1", encoding="utf-8")
+    (tmp_path / "uploads" / v3_path).write_text("v3", encoding="utf-8")
+
+    for row in versions.db._rows[DocumentVersion]:
+        if row.document_id == DOC_ALPHA and row.version == 1:
+            row.source_file_path = v1_path
+        elif row.document_id == DOC_ALPHA and row.version == 3:
+            row.source_file_path = v3_path
+
+    assert versions.login("alice", USER_PASSWORD).json()["code"] == 0
+    body = versions.client.delete(f"/console/documents/{DOC_ALPHA}", headers=WRITE_HEADERS).json()
+
+    assert body["code"] == 0, body
+    assert not (tmp_path / "uploads" / v1_path).exists(), "历史 .v1.md 磁盘文件必须随删除清理"
+    assert not (tmp_path / "uploads" / v3_path).exists(), "当前 .v3.md 磁盘文件必须随删除清理"

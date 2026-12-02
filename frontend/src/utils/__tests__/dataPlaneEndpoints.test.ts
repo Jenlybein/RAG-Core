@@ -43,9 +43,7 @@ describe('dataPlaneEndpoints：接口清单的规矩', () => {
     }
   })
 
-  it('清单覆盖了数据面全部 12 条路由', () => {
-    // 后端路由表改动时，这条会红——提醒两边一起改，而不是让清单悄悄过期。
-    // 第 13 步新增 rewrite / decompose / research 三条检索能力端点。
+  it('清单覆盖了数据面全部 16 条路由（含文档版本接口）', () => {
     expect(DATA_PLANE_ENDPOINTS.map((endpoint) => `${endpoint.method} ${endpoint.path}`)).toEqual([
       'POST /rag/retrieve',
       'POST /rag/rewrite',
@@ -59,6 +57,10 @@ describe('dataPlaneEndpoints：接口清单的规矩', () => {
       'POST /documents/upload',
       'POST /documents/{id}/reindex',
       'DELETE /documents/{id}',
+      'GET /documents/{id}/versions',
+      'POST /documents/{id}/versions',
+      'POST /documents/{id}/versions/{version}/rollback',
+      'POST /documents/{id}/versions/{version}/search',
     ])
   })
 })

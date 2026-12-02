@@ -500,10 +500,91 @@ async def test_the_current_draft_is_never_deleted_even_when_it_falls_outside_the
             retention_db, document=document, retain=3, stores=[store]
         )
 
-    assert plan.expired_versions == (6, 5, 4, 3, 2)
+    assert plan.expired_versions == (5, 4, 3, 2)
     remaining = await _versions_of(retention_db, DOC_ID)
     assert (1, "current") in remaining, "当前稿永远在"
-    assert [version for version, _status in remaining] == [1, 7, 8]
+    assert [version for version, _status in remaining] == [1, 6, 7, 8]
+
+
+@pytest.mark.asyncio
+async def test_retention_after_rollback_uses_version_desc_and_protects_current_and_pending(
+    retention_db: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回滚至低版本后按 version DESC 保留最新 N 版，始终保护 current_version 与 pending_version 并清磁盘文件。"""
+
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "DOCUMENT_STORAGE_PATH", str(tmp_path / "uploads"))
+    storage = tmp_path / "uploads"
+    (storage / TENANT_ID).mkdir(parents=True, exist_ok=True)
+    for ver in range(1, 6):
+        (storage / TENANT_ID / f"{DOC_ID}.v{ver}.md").write_text(f"v{ver}", encoding="utf-8")
+
+    # 场景 A：5 个版本回滚到 v1，retain=3 -> 保留最新 3 个 {5, 4, 3} + 保护 current_version=1 -> 仅清 v2 及磁盘 .v2.md
+    doc = Document(
+        id=DOC_ID,
+        tenant_id=TENANT_ID,
+        kb_id=KB_ID,
+        title=DOC_ID,
+        content="v1",
+        source_file_path=f"{TENANT_ID}/{DOC_ID}.v1.md",
+        status=DocumentStatus.SUCCESS,
+        current_version=1,
+        pending_version=None,
+    )
+    await _seed(
+        retention_db,
+        doc,
+        *[
+            DocumentVersion(
+                id=f"{DOC_ID}-v{ver}",
+                document_id=DOC_ID,
+                version=ver,
+                content=f"v{ver}",
+                source_file_path=f"{TENANT_ID}/{DOC_ID}.v{ver}.md",
+                checksum="0" * 64,
+                status="current" if ver == 1 else "archived",
+                created_at=datetime(2026, 11, 16, 0, 0, 0),
+            )
+            for ver in range(1, 6)
+        ],
+    )
+    await retention_db.commit()
+
+    # list_with_expired_versions 必须能扫到已回滚的文档（即使 current_version <= retain）
+    scanned = await document_repository.list_with_expired_versions(retention_db, retain=3)
+    assert [d.id for d in scanned] == [DOC_ID]
+
+    # 场景 B：若 pending_version=2，则 v2 同样受保护，一版都不清
+    doc.pending_version = 2
+    await retention_db.commit()
+    loaded = await document_repository.get_by_id(retention_db, DOC_ID)
+    assert loaded is not None
+    plan_protected = await document_version_service.plan_retention(
+        retention_db, document=loaded, retain=3
+    )
+    assert plan_protected.expired_versions == ()
+
+    # 清除 pending_version 后执行真实清理 -> 仅淘汰 v2 并删除磁盘 .v2.md
+    loaded.pending_version = None
+    await retention_db.commit()
+    async with async_transaction(retention_db):
+        plan = await document_version_service.purge_expired_versions(
+            retention_db, document=loaded, retain=3, stores=[_RecordingStore()]
+        )
+
+    assert plan.expired_versions == (2,)
+    assert await _versions_of(retention_db, DOC_ID) == [
+        (1, "current"),
+        (3, "archived"),
+        (4, "archived"),
+        (5, "archived"),
+    ]
+    assert not (storage / TENANT_ID / f"{DOC_ID}.v2.md").exists(), "过期版本磁盘文件必须删除"
+    for kept in (1, 3, 4, 5):
+        assert (storage / TENANT_ID / f"{DOC_ID}.v{kept}.md").exists(), (
+            f"保留版本 v{kept} 文件不可误删"
+        )
 
 
 @pytest.mark.asyncio
@@ -752,7 +833,7 @@ async def test_apply_purges_each_document_in_its_own_transaction(
         return document_version_service.retention_plan(
             document_id=document.id,
             current_version=5,
-            archived_versions=[2, 1],
+            archived_versions=[4, 3, 2, 1],
             retain=retain,
         )
 
@@ -795,7 +876,7 @@ async def test_a_failing_document_is_counted_and_the_others_still_run(
         return document_version_service.retention_plan(
             document_id=document.id,
             current_version=5,
-            archived_versions=[2, 1],
+            archived_versions=[4, 3, 2, 1],
             retain=retain,
         )
 

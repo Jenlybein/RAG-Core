@@ -83,6 +83,9 @@ def _document(
     status: int = DocumentStatus.SUCCESS,
     title: str | None = None,
     current_version: int = 1,
+    pending_version: int | None = None,
+    current_index_generation: int | None = 1,
+    settings_hash: str | None = None,
     token_count: int = 100,
 ) -> SimpleNamespace:
     return SimpleNamespace(
@@ -94,6 +97,9 @@ def _document(
         status=status,
         error_message=None if status == DocumentStatus.SUCCESS else "boom",
         current_version=current_version,
+        pending_version=pending_version,
+        current_index_generation=current_index_generation,
+        settings_hash=settings_hash,
         token_count=token_count,
         created_at=datetime(2026, 1, 2, 9, 0, 0),
     )
@@ -117,6 +123,7 @@ def _install(
     stale_documents: int = 0,
     documents: list[Any] | None = None,
     chunk_totals: dict[str, int] | None = None,
+    version_totals: dict[str, int] | None = None,
     kb_chunk_total: int = 0,
     filtered_total: int | None = None,
 ) -> _Recorder:
@@ -125,6 +132,7 @@ def _install(
     recorder = _Recorder()
     rows = documents or []
     chunks = chunk_totals or {}
+    versions = version_totals or {}
 
     async def _get_kb(_db: Any, kb_id: str, *, tenant_id: str) -> Any:
         return kb if kb is not None and kb.tenant_id == tenant_id else None
@@ -150,6 +158,9 @@ def _install(
     ) -> dict[str, int]:
         recorder.count_by_document_ids.append({"document_ids": list(document_ids)})
         return {document_id: chunks.get(document_id, 0) for document_id in document_ids}
+
+    async def _count_versions_by_doc_ids(_db: Any, document_ids: list[str]) -> dict[str, int]:
+        return {document_id: versions.get(document_id, 1) for document_id in document_ids}
 
     async def _list_page(
         _db: Any,
@@ -214,6 +225,11 @@ def _install(
     monkeypatch.setattr(console_kb_service.chunk_repository, "count_in_kb", _count_in_kb)
     monkeypatch.setattr(
         console_kb_service.chunk_repository, "count_by_document_ids", _count_by_document_ids
+    )
+    monkeypatch.setattr(
+        console_kb_service.document_version_repository,
+        "count_by_document_ids",
+        _count_versions_by_doc_ids,
     )
     monkeypatch.setattr(console_kb_service.plan_service, "resolve_plan", _plan)
     monkeypatch.setattr(console_kb_service, "_tenant_plan_id", _plan_id)
@@ -436,3 +452,57 @@ async def test_the_summary_carries_the_stale_document_count(
     data = await console_kb_service.list_summaries(object(), tenant_id=TENANT)  # type: ignore[arg-type]
 
     assert data["items"][0].stale_documents == 7
+
+
+@pytest.mark.asyncio
+async def test_document_rows_expose_version_and_index_generation_axes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """详情行同时返回文档版本、待生效版本、索引版本、是否待更新索引与版本数（#284）。"""
+
+    from app.models.knowledge_base import build_params_of
+    from app.services.index_generation import settings_fingerprint
+
+    kb = _kb()
+    fresh_hash = settings_fingerprint(build_params_of(kb))
+    docs = [
+        _document(
+            "doc-fresh",
+            current_version=3,
+            pending_version=None,
+            current_index_generation=4,
+            settings_hash=fresh_hash,
+        ),
+        _document(
+            "doc-stale",
+            current_version=2,
+            pending_version=3,
+            current_index_generation=1,
+            settings_hash="old-fingerprint",
+        ),
+    ]
+    _install(
+        monkeypatch,
+        kb=kb,
+        documents=docs,
+        version_totals={"doc-fresh": 3, "doc-stale": 3},
+    )
+
+    data = await console_kb_service.list_documents_page(
+        object(),  # type: ignore[arg-type]
+        tenant_id=TENANT,
+        kb_id=KB_ID,
+    )
+    by_id = {row.document_id: row for row in data["documents"]}
+
+    assert by_id["doc-fresh"].current_version == 3
+    assert by_id["doc-fresh"].pending_version is None
+    assert by_id["doc-fresh"].current_index_generation == 4
+    assert by_id["doc-fresh"].is_stale is False
+    assert by_id["doc-fresh"].version_count == 3
+
+    assert by_id["doc-stale"].current_version == 2
+    assert by_id["doc-stale"].pending_version == 3
+    assert by_id["doc-stale"].current_index_generation == 1
+    assert by_id["doc-stale"].is_stale is True
+    assert by_id["doc-stale"].version_count == 3

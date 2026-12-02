@@ -129,6 +129,26 @@ describe('unwrapEnvelope：业务码是唯一真相，HTTP 状态不参与判断
     expect(error.message).not.toContain('最新一代')
   })
 
+  it('20029 / 20030 / 20031 / 20032 均有准确中文提示（文档版本与回滚错误码）', () => {
+    const conflict = catchError(() =>
+      unwrapEnvelope({ code: 20029, msg: 'conflict', data: null }, 'console'),
+    )
+    const missing = catchError(() =>
+      unwrapEnvelope({ code: 20030, msg: 'not found', data: null }, 'console'),
+    )
+    const unchanged = catchError(() =>
+      unwrapEnvelope({ code: 20031, msg: 'unchanged', data: null }, 'console'),
+    )
+    const active = catchError(() =>
+      unwrapEnvelope({ code: 20032, msg: 'already active', data: null }, 'console'),
+    )
+
+    expect(conflict.message).toContain('冲突')
+    expect(missing.message).toContain('不存在')
+    expect(unchanged.message).toContain('一致')
+    expect(active.message).toContain('当前在线版本')
+  })
+
   it('20014 只剩「按天调用额度」：不再提套餐上限或密钥配置', () => {
     const error = catchError(() =>
       unwrapEnvelope({ code: 20014, msg: 'daily quota exceeded', data: null }, 'data'),

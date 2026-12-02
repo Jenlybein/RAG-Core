@@ -40,7 +40,11 @@ from app.api.console_deps import (
     require_console_tenant_write,
     tenant_id_of,
 )
-from app.api.upload_parsing import parse_upload_request, submitted_request_id
+from app.api.upload_parsing import (
+    parse_upload_request,
+    parse_version_request,
+    submitted_request_id,
+)
 from app.core.console_auth import ConsoleIdentity
 from app.core.plan_cache import PlanCache
 from app.db.async_session import get_async_db, get_async_transaction
@@ -68,6 +72,8 @@ from app.schemas.console_kbs import (
 )
 from app.schemas.console_kbs import KBSettingsPreviewData
 from app.schemas.document import (
+    CreateDocumentVersionData,
+    CreateDocumentVersionRequest,
     DeleteDocumentData,
     DocumentListItem,
     DocumentVersionListData,
@@ -383,6 +389,37 @@ async def upload_document(
         request_id=upload.request_id,
     )
     return ok(UploadDocumentData.model_validate(data))
+
+
+@router.post(
+    "/documents/{document_id}/versions",
+    response_model=ApiResponse[CreateDocumentVersionData],
+    summary="更新文档（上传新文件或在线编辑正文，零中断原子切换）",
+)
+async def create_document_version(
+    request: Request,
+    document_id: str = Path(..., min_length=1),
+    file: UploadFile | None = File(None),
+    identity: ConsoleIdentity = Depends(require_console_tenant_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[CreateDocumentVersionData]:
+    """控制面提交新文档版本：同时支持 ``multipart/form-data`` 文件上传与 JSON ``{ content }``。"""
+
+    submitted = await parse_version_request(
+        request, file=file, json_model=CreateDocumentVersionRequest
+    )
+    data = await console_kb_service.create_document_version(
+        db,
+        tenant_id=tenant_id_of(identity),
+        document_id=document_id,
+        actor=identity,
+        content=submitted.content,
+        filename=submitted.filename,
+        data=submitted.data,
+        request_id=submitted.request_id,
+    )
+    return ok(CreateDocumentVersionData.model_validate(data))
 
 
 @router.get(
