@@ -549,3 +549,202 @@ def test_normalize_markdown_enforces_commonmark_0_to_3_space_closing_fence() -> 
     assert "   ```\n\n围栏外正文。" in normalized
     # 代码块内 4 空格缩进的 ``` 不能闭合围栏，因此其后的连续空行仍原样保留
     assert "    ```\n\n\n    kept_after_indented_fence = 1" in normalized
+
+
+# ── Ticket #289: 表格归一化、HTML 外壳去噪与中文编码兜底 ──
+
+
+def test_text_html_markdown_parsers_decode_gbk_and_gb18030_via_registry() -> None:
+    """TXT / HTML / Markdown 在 UTF-8 失败时回退到 GB18030 / GBK 解码，不报乱码或解码异常。"""
+    registry = get_parser_registry()
+
+    txt_gbk = "签收后 7 天内可申请退款，请保留完整包装。".encode("gbk")
+    html_gb18030 = (
+        "<html><body><h1>退款政策</h1><p>中文扩展字：镕、𠮷、€，签收后7天可退。</p></body></html>"
+    ).encode("gb18030")
+    md_gbk = "# 费用说明\n\n标准版年费 1000 元，含基础技术支持。".encode("gbk")
+
+    parsed_txt = registry.parse(txt_gbk, filename="policy.txt")
+    parsed_html = registry.parse(html_gb18030, filename="policy.html")
+    parsed_md = registry.parse(md_gbk, filename="pricing.md")
+
+    assert parsed_txt.content == "签收后 7 天内可申请退款，请保留完整包装。"
+    assert "# 退款政策" in parsed_html.content
+    assert "镕、𠮷、€" in parsed_html.content
+    assert "# 费用说明" in parsed_md.content
+    assert "标准版年费 1000 元" in parsed_md.content
+
+
+def test_markdown_and_text_parsers_reject_undecodable_binary_garbage() -> None:
+    """真正无法解码的二进制损坏字节仍明确抛出 UnicodeDecodeError，不静默替换乱码。"""
+    registry = get_parser_registry()
+    binary_garbage = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\xfd\xfc"
+
+    with pytest.raises(UnicodeDecodeError):
+        registry.parse(binary_garbage, filename="corrupt.txt")
+    with pytest.raises(UnicodeDecodeError):
+        registry.parse(binary_garbage, filename="corrupt.html")
+    with pytest.raises(UnicodeDecodeError):
+        registry.parse(binary_garbage, filename="corrupt.md")
+
+
+def test_html_parser_strips_boilerplate_chrome_and_navigation_roles() -> None:
+    """HTML 解析应剔除 nav/header/footer/aside/form/noscript 及 role=navigation 外壳，仅保留正文进入切片。"""
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    html = """<!DOCTYPE html>
+    <html>
+    <body>
+      <header>顶部站点横幅 联系客服</header>
+      <nav>首页 / 产品 / 文档</nav>
+      <div role="navigation">面包屑导航：帮助中心 &gt; 退款</div>
+      <aside>热门文章推荐侧边栏</aside>
+      <main>
+        <h1>退款政策</h1>
+        <p>签收后 7 天内可申请无理由退款。</p>
+      </main>
+      <form><label>订阅邮箱</label><input type="email" /><button>提交</button></form>
+      <noscript>请启用浏览器 JavaScript 以查看完整页面</noscript>
+      <footer>版权所有 2026 示例公司 备案号 ICP-123456</footer>
+    </body>
+    </html>
+    """
+
+    parsed = get_parser_registry().parse(html.encode("utf-8"), filename="help.html")
+    pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
+    joined = "\n".join(piece.text for piece in pieces)
+
+    assert "签收后 7 天内可申请无理由退款" in joined
+    for noise in (
+        "顶部站点横幅",
+        "首页 / 产品 / 文档",
+        "面包屑导航",
+        "热门文章推荐侧边栏",
+        "订阅邮箱",
+        "请启用浏览器 JavaScript",
+        "版权所有 2026",
+    ):
+        assert noise not in parsed.content
+        assert noise not in joined
+
+
+def test_html_parser_rejects_page_with_only_boilerplate() -> None:
+    """只剩外壳噪声、正文为空的 HTML 页面应按 DOCUMENT_CONTENT_EMPTY 拒绝。"""
+    html = b"<html><body><nav>Menu</nav><header>Logo</header><footer>Copyright</footer></body></html>"
+
+    with pytest.raises(AppError) as exc_info:
+        HtmlParser().parse(html, filename="chrome-only.html")
+
+    assert exc_info.value.code is ErrorCode.DOCUMENT_CONTENT_EMPTY
+
+
+def test_html_parser_expands_merged_cells_and_multiline_cells_end_to_end() -> None:
+    """HTML 含 colspan/rowspan 与单元格换行的表格应展开为列对齐的 GFM 表，并供下游行级展开正确消费。"""
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    html = """<!DOCTYPE html>
+    <html><body>
+      <h1>区域报价</h1>
+      <table>
+        <thead>
+          <tr><th>大区</th><th colspan="2">套餐与价格</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td rowspan="2">华东</td>
+            <td>标准版<br>含税</td>
+            <td><p>100元</p><p>每年</p></td>
+          </tr>
+          <tr>
+            <td><b>专业</b>版\n不限量</td>
+            <td>200元</td>
+          </tr>
+        </tbody>
+      </table>
+    </body></html>
+    """
+
+    parsed = get_parser_registry().parse(html.encode("utf-8"), filename="pricing.html")
+
+    assert "| 大区 | 套餐与价格 | 套餐与价格 |" in parsed.content
+    assert "| --- | --- | --- |" in parsed.content
+    assert "| 华东 | 标准版 含税 | 100元 每年 |" in parsed.content
+    assert "| 华东 | 专业版 不限量 | 200元 |" in parsed.content
+
+    pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
+    table_rows = [p.text for p in pieces if p.metadata.get("chunk_type") == "table_row"]
+    assert "大区=华东，套餐与价格=标准版 含税，套餐与价格=100元 每年" in table_rows
+    assert "大区=华东，套餐与价格=专业版 不限量，套餐与价格=200元" in table_rows
+
+
+def test_docx_parser_expands_merged_cells_and_td_only_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DOCX 中 mammoth 产出的无 th 表头、colspan/rowspan 与 <p> 换行表格应正确展开并进入 table_row。"""
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    # mammoth 对未勾「标题行」的 Word 表格默认输出全 <td> 且单元格内常包多层 <p>。
+    html = (
+        "<h1>接口配额</h1>"
+        "<table>"
+        "<tr><td><p>等级</p></td><td><p>QPS</p></td><td><p>备注</p></td></tr>"
+        "<tr><td rowspan='2'><p>企业版</p></td><td><p>100</p></td><td><p>基础<br/>线路</p></td></tr>"
+        "<tr><td><p>500</p></td><td><p>专线</p><p>加速</p></td></tr>"
+        "<tr><td colspan='2'><p>定制版</p></td><td><p>按需评估</p></td></tr>"
+        "</table>"
+    )
+    monkeypatch.setattr(mammoth, "convert_to_html", lambda _stream: _StubMarkupResult(html))
+
+    parsed = get_parser_registry().parse(b"fake-docx", filename="quota.docx")
+
+    assert "| 等级 | QPS | 备注 |" in parsed.content
+    assert "| 企业版 | 100 | 基础 线路 |" in parsed.content
+    assert "| 企业版 | 500 | 专线 加速 |" in parsed.content
+    assert "| 定制版 | 定制版 | 按需评估 |" in parsed.content
+
+    pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
+    table_rows = [p.text for p in pieces if p.metadata.get("chunk_type") == "table_row"]
+    assert "等级=企业版，QPS=100，备注=基础 线路" in table_rows
+    assert "等级=企业版，QPS=500，备注=专线 加速" in table_rows
+    assert "等级=定制版，QPS=定制版，备注=按需评估" in table_rows
+
+
+def test_markdown_parser_normalizes_inline_html_tables_and_preserves_fenced_code() -> None:
+    """Markdown 正文内联 HTML <table> 转为 GFM 管道表供切块消费；围栏代码块内 <table> 原样保留。"""
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    raw_md = (
+        "# 接口参数\n\n"
+        "说明如下：\n\n"
+        '<table class="params">\n'
+        "  <tr><th>字段</th><th colspan=\"2\">约束</th></tr>\n"
+        "  <tr><td rowspan=\"2\">timeout</td><td>必填<br>正整数</td><td>单位秒</td></tr>\n"
+        "  <tr><td>默认 30</td><td>上限 120</td></tr>\n"
+        "</table>\n\n"
+        "示例代码：\n\n"
+        "```html\n"
+        "<table>\n"
+        "  <tr><th>keep_in_code</th></tr>\n"
+        "  <tr><td>raw_value</td></tr>\n"
+        "</table>\n"
+        "```\n\n"
+        "~~~html\n"
+        "<table><tr><td>tilde_fence_kept</td></tr></table>\n"
+        "~~~\n"
+    )
+
+    parsed = get_parser_registry().parse(raw_md.encode("utf-8"), filename="api.md")
+
+    assert "| 字段 | 约束 | 约束 |" in parsed.content
+    assert "| --- | --- | --- |" in parsed.content
+    assert "| timeout | 必填 正整数 | 单位秒 |" in parsed.content
+    assert "| timeout | 默认 30 | 上限 120 |" in parsed.content
+    assert '<table class="params">' not in parsed.content
+    # 围栏代码块内部的 HTML 表格必须一字不改
+    assert "<table>\n  <tr><th>keep_in_code</th></tr>\n  <tr><td>raw_value</td></tr>\n</table>" in parsed.content
+    assert "<table><tr><td>tilde_fence_kept</td></tr></table>" in parsed.content
+
+    pieces = MarkdownStructuredSplitter(800, 100, 10).split(parsed.content)
+    table_rows = [p.text for p in pieces if p.metadata.get("chunk_type") == "table_row"]
+    assert "字段=timeout，约束=必填 正整数，约束=单位秒" in table_rows
+    assert "字段=timeout，约束=默认 30，约束=上限 120" in table_rows

@@ -19,7 +19,33 @@ from markdownify import markdownify
 
 from app.core.exceptions import AppError, ErrorCode
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.encoding import decode_text_bytes
+from app.providers.parsers.html_table import expand_html_tables
 from app.providers.parsers.normalize import normalize_markdown
+
+_BOILERPLATE_TAGS = (
+    "script",
+    "style",
+    "nav",
+    "header",
+    "footer",
+    "aside",
+    "form",
+    "noscript",
+)
+
+
+def _strip_boilerplate(root: BeautifulSoup) -> None:
+    """剔除脚本、样式与页面外壳噪声（导航、页眉、页脚、侧边栏、表单、无脚本占位及导航角色）。"""
+    for tag in list(root.find_all(_BOILERPLATE_TAGS)):
+        if tag.attrs is not None:
+            tag.decompose()
+    for tag in list(root.find_all(attrs={"role": True})):
+        if tag.attrs is None:
+            continue
+        role = tag.attrs.get("role")
+        if isinstance(role, str) and role.strip().lower() == "navigation":
+            tag.decompose()
 
 
 class HtmlParser(DocumentParser):
@@ -30,13 +56,13 @@ class HtmlParser(DocumentParser):
         )
 
     def parse(self, file_bytes: bytes, *, filename: str) -> ParsedDocument:
-        # 与 text / markdown 解析器同一口径：严格 UTF-8 解码，解码失败不吞成
-        # 「解析失败」——那是输入编码问题，冒泡出去比换一个错误码更好定位。
-        text = file_bytes.decode("utf-8")
+        # 与 text / markdown 解析器同一口径：UTF-8 严格优先，失败时回退 GB18030/GBK
+        # 编码探测；真正无法解码的字节让 UnicodeDecodeError 冒泡，便于定位编码问题。
+        text = decode_text_bytes(file_bytes)
         soup = BeautifulSoup(text, "html.parser")
         root = soup.body or soup
-        for tag in root.find_all(["script", "style"]):
-            tag.decompose()
+        _strip_boilerplate(root)
+        expand_html_tables(root)
 
         content = normalize_markdown(markdownify(str(root), heading_style="ATX"))
         if not content.strip():

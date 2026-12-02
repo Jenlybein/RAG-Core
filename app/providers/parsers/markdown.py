@@ -1,6 +1,8 @@
-"""Markdown 解析器：阶段 3 的多格式解析之一。"""
+"""Markdown 解析器：统一编码解码并做 Markdown 规范化（含内联 HTML 表格归一化）。"""
 
 from app.providers.parsers.base import DocumentParser, ParsedDocument
+from app.providers.parsers.encoding import decode_text_bytes
+from app.providers.parsers.normalize import normalize_markdown
 
 
 class MarkdownParser(DocumentParser):
@@ -12,7 +14,7 @@ class MarkdownParser(DocumentParser):
 
     def parse(self, file_bytes: bytes, *, filename: str) -> ParsedDocument:
         return ParsedDocument(
-            content=file_bytes.decode("utf-8"),
+            content=normalize_markdown(decode_text_bytes(file_bytes)),
             source_type="markdown",
             metadata={"parser": "markdown"},
         )
