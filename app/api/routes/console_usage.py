@@ -55,17 +55,25 @@ async def tenant_usage(
         # 而下面每一处 SQL 都拿它当过滤条件——漏一次就是跨租户。
         raise AppError(ErrorCode.FORBIDDEN, "tenant account required")
 
+    key_meta: dict[str, object] | None = None
     if key_id:
         key = await api_key_repository.get_by_id(db, key_id)
         if key is None or key.tenant_id != tenant_id:
             # 与「不存在」同一个答案：不告诉调用方「这把 Key 存在，但不是你的」。
             raise AppError(ErrorCode.FORBIDDEN, "api key does not belong to this tenant")
+        key_meta = {
+            "key_id": key.id,
+            "label": key.label,
+            "masked": f"rc_live_…{key.key_tail}" if key.key_tail else None,
+            "deleted": False,
+        }
 
     parsed = console_usage.parse_window(window)
     detail = await console_usage.series(db, window=parsed, tenant_id=tenant_id, key_id=key_id)
     return ok(
         {
             **detail,
+            "key": key_meta,
             # 不带 key_id 时才需要「按 Key 拆分」；带了的话它就是单 Key 视图。
             "keys": []
             if key_id

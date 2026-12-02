@@ -30,18 +30,18 @@ const query = useQuery({
 const data = computed(() => query.data.value ?? null)
 const loadError = computed(() => (query.isError.value ? errorText(query.error.value) : ''))
 
-const matchedKeyRow = computed(
-  () => data.value?.keys.find((row) => row.keyId === keyId.value) ?? null,
+const keyMeta = computed(
+  () => data.value?.key ?? data.value?.keys.find((row) => row.keyId === keyId.value) ?? null,
 )
 
 const keyDisplayName = computed(() => {
-  const label = matchedKeyRow.value?.label?.trim()
+  const label = keyMeta.value?.label?.trim()
   if (label) return label
   if (keyId.value === '') return '单把 Key'
   return keyId.value.length > 12 ? `${keyId.value.slice(0, 8)}…` : keyId.value
 })
 
-const keyBadgeText = computed(() => matchedKeyRow.value?.masked ?? keyId.value)
+const keyBadgeText = computed(() => keyMeta.value?.masked ?? keyId.value)
 
 const breadcrumbs = computed(() => [
   { label: '用量总览', to: '/usage' },
@@ -70,11 +70,7 @@ function goEditPolicy(): void {
 
 <template>
   <section class="space-y-5">
-    <PageHeader
-      :title="keyDisplayName"
-      :breadcrumbs="breadcrumbs"
-      subtitle="单把 API Key 的调用量、成功率与延迟趋势"
-    >
+    <PageHeader :title="keyDisplayName" :breadcrumbs="breadcrumbs">
       <template #badge>
         <button
           v-if="keyBadgeText !== ''"

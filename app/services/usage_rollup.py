@@ -272,6 +272,7 @@ async def rollup_day(db: AsyncSession, day: date) -> list[dict[str, Any]]:
                 target.meter_r += partial.meter_r
                 target.meter_rr += partial.meter_rr
                 target.meter_llm += partial.meter_llm
+                target.meter_chunk += partial.meter_chunk
                 target.lat_sum_ms += partial.lat_sum_ms
                 for index, count in enumerate(partial.buckets):
                     target.buckets[index] += count

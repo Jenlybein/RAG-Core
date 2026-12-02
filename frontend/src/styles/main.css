@@ -530,6 +530,11 @@ input:-webkit-autofill:focus {
   background: rgb(var(--glass-fill-strong)) !important;
   border-color: rgb(var(--c-line) / 0.9) !important;
 }
+.el-popper.info-hint-popper {
+  padding: 8px 11px !important;
+  font-size: 12px !important;
+  line-height: 1.55 !important;
+}
 
 .el-popper[data-popper-placement^='top'] {
   transform-origin: bottom center;

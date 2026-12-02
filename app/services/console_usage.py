@@ -88,6 +88,17 @@ def _now_utc_naive() -> datetime:
     return db_now()
 
 
+def _iso_utc(moment: datetime) -> str:
+    """格式化为带 ``Z`` 后缀的 UTC ISO-8601 字符串，供前端按浏览器本地时区渲染。"""
+
+    utc_naive = (
+        moment.astimezone(timezone.utc).replace(tzinfo=None)
+        if moment.tzinfo is not None
+        else moment
+    )
+    return f"{utc_naive.isoformat()}Z"
+
+
 def parse_window(raw: str | None, *, now: datetime | None = None) -> Window:
     """把 ``?window=`` 解析成对齐好的窗口；非法值收敛到 ``1d``，不报 400。"""
 
@@ -109,7 +120,7 @@ def parse_window(raw: str | None, *, now: datetime | None = None) -> Window:
         return Window(name, since, floored + timedelta(hours=1), ONE_HOUR, "1h", 24)
 
     days = WINDOWS[name]
-    today = datetime.now(timezone.utc).date()
+    today = moment.astimezone(timezone.utc).date() if moment.tzinfo is not None else moment.date()
     first = today - timedelta(days=days - 1)
     since, _ = day_bounds(first)
     _, until = day_bounds(today)
@@ -307,9 +318,11 @@ async def _buckets_from_events(
         requests = int(mapping["requests"] or 0) if mapping else 0
         ok = int(mapping["ok"] or 0) if mapping else 0
         unknown = int(mapping["unknown"] or 0) if mapping else 0
+        bucket_start = window.since + timedelta(seconds=position * window.bucket_seconds)
         out.append(
             {
                 "bucket": _label_of(position, window),
+                "bucket_start": _iso_utc(bucket_start),
                 "requests": requests,
                 "ok": ok,
                 "unknown": unknown,
@@ -436,12 +449,15 @@ async def _daily_buckets(
     found = {row._mapping["day"]: row._mapping for row in rows}
     out: list[dict[str, Any]] = []
     for position in range(window.count):
-        day: date = (window.since + timedelta(days=position)).date()
+        day_start = window.since + timedelta(days=position)
+        day: date = day_start.date()
+        bucket_start_iso = _iso_utc(day_start)
         mapping = found.get(day)
         if mapping is None:
             out.append(
                 {
                     "bucket": day.strftime("%m-%d"),
+                    "bucket_start": bucket_start_iso,
                     "requests": 0,
                     "ok": 0,
                     "unknown": 0,
@@ -460,6 +476,7 @@ async def _daily_buckets(
         out.append(
             {
                 "bucket": day.strftime("%m-%d"),
+                "bucket_start": bucket_start_iso,
                 "requests": requests,
                 "ok": ok,
                 "unknown": unknown,
@@ -567,8 +584,8 @@ async def series(
     return {
         "window": window.name,
         "bucket": window.bucket_label,
-        "since": window.since.isoformat(),
-        "until": window.until.isoformat(),
+        "since": _iso_utc(window.since),
+        "until": _iso_utc(window.until),
         # 最后一个桶永远是「还没走完」的：今天的、这个小时的、这十分钟的。
         "partial_last_bucket": True,
         "source": source,
@@ -604,6 +621,7 @@ async def keys_of_tenant(
                 UsageDaily.tenant_id == tenant_id,
                 UsageDaily.day >= window.since.date(),
                 UsageDaily.day < window.until.date(),
+                _denies_index(UsageDaily.endpoint),
             )
             .group_by(UsageDaily.key_id)
         )
@@ -619,6 +637,7 @@ async def keys_of_tenant(
                 UsageEvent.tenant_id == tenant_id,
                 UsageEvent.created_at >= window.since,
                 UsageEvent.created_at < window.until,
+                _denies_index(UsageEvent.endpoint),
             )
             .group_by(UsageEvent.key_id)
         )
@@ -676,7 +695,11 @@ async def tenants(db: AsyncSession, *, window: Window, limit: int = 20) -> list[
                     for index in range(LATENCY_BUCKET_COUNT)
                 ),
             )
-            .where(UsageDaily.day >= window.since.date(), UsageDaily.day < window.until.date())
+            .where(
+                UsageDaily.day >= window.since.date(),
+                UsageDaily.day < window.until.date(),
+                _denies_index(UsageDaily.endpoint),
+            )
             .group_by(UsageDaily.tenant_id)
             .order_by(func.sum(UsageDaily.requests).desc())
             .limit(limit)
@@ -690,7 +713,11 @@ async def tenants(db: AsyncSession, *, window: Window, limit: int = 20) -> list[
                 func.count().filter(UsageEvent.code.is_(None)).label("unknown"),
                 func.percentile_cont(0.95).within_group(UsageEvent.latency_ms).label("p95"),
             )
-            .where(UsageEvent.created_at >= window.since, UsageEvent.created_at < window.until)
+            .where(
+                UsageEvent.created_at >= window.since,
+                UsageEvent.created_at < window.until,
+                _denies_index(UsageEvent.endpoint),
+            )
             .group_by(UsageEvent.tenant_id)
             .order_by(func.count().desc())
             .limit(limit)
@@ -848,6 +875,7 @@ async def _has_events(
         .limit(1)
     )
     statement = _scope(statement, tenant_id=tenant_id, key_id=key_id)
+    statement = _exclude_index_rows(statement)
     return (await db.execute(statement)).first() is not None
 
 
@@ -861,6 +889,7 @@ async def _previous_window_rate(db: AsyncSession, *, window: Window) -> float | 
         func.count().filter(UsageEvent.code == 0).label("ok"),
         func.count().filter(UsageEvent.code.is_(None)).label("unknown"),
     ).where(UsageEvent.created_at >= start, UsageEvent.created_at < end)
+    statement = _exclude_index_rows(statement)
     mapping = (await db.execute(statement)).one()._mapping
     requests = int(mapping["requests"] or 0)
     unknown = int(mapping["unknown"] or 0)

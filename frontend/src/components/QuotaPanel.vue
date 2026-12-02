@@ -7,6 +7,7 @@
 import { useQuery } from '@tanstack/vue-query'
 import { computed } from 'vue'
 
+import InfoHint from './InfoHint.vue'
 import { SERIES_ACCENT, SERIES_TEAL, SERIES_VIOLET, SERIES_WARM } from '../lib/charts'
 import { CONSOLE_ME_QUERY_KEY, fetchMe } from '../services/console'
 import type { ConsoleUsage } from '../types/console'
@@ -111,15 +112,21 @@ const localResetClock = computed(() =>
     hour12: false,
   }),
 )
+
+const quotaHintText = computed(() => {
+  const base = `按 UTC 日界清零，对应本地时间 ${localResetClock.value} 换天。`
+  return untracked.value ? `${base} 当前限流已关闭，仅展示配置上限。` : base
+})
 </script>
 
 <template>
   <section v-if="visible" class="card card-body">
-    <div class="flex flex-wrap items-baseline justify-between gap-2">
-      <h2 class="section-title">今日额度</h2>
-      <p class="text-xs text-muted tabular-nums">
-        {{ untracked ? '限流关闭 · ' : '' }}UTC 日界 · 本地 {{ localResetClock }} 换天
-      </p>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-1.5">
+        <h2 class="section-title">今日额度</h2>
+        <InfoHint label="今日额度重置口径" :text="quotaHintText" />
+      </div>
+      <span v-if="untracked" class="text-xs text-muted">限流关闭</span>
     </div>
 
     <div class="mt-4 grid gap-3 sm:grid-cols-2">

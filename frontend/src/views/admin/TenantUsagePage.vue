@@ -8,6 +8,7 @@ import { ElMessage } from 'element-plus'
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { useRoute } from 'vue-router'
 
+import InfoHint from '../../components/InfoHint.vue'
 import PageHeader, { type PageBreadcrumb } from '../../components/PageHeader.vue'
 import UsageChart from '../../components/UsageChart.vue'
 import {
@@ -24,6 +25,7 @@ import {
   formatMs,
   formatRatio,
   formatTokens,
+  hasUsageActivity,
   p95Label,
   sourceLabel,
 } from '../../utils/usageFormat'
@@ -46,6 +48,11 @@ const query = useQuery({
 const data = computed(() => query.data.value ?? null)
 const loadError = computed(() => (query.isError.value ? errorText(query.error.value) : ''))
 const totals = computed(() => data.value?.totals ?? null)
+const hasTenantActivity = computed(() => hasUsageActivity(data.value))
+const tenantTrendHint = computed(() => {
+  const tail = data.value?.partialLastBucket ? '当前最后一桶仍在统计中。' : ''
+  return `左轴为检索、重排、大模型调用次数（堆叠）；右轴为切块消耗（token，无消耗时自动隐藏）。${tail}`
+})
 
 const ledgerItems = computed(() => {
   const t = totals.value
@@ -121,11 +128,7 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="space-y-6">
-    <PageHeader
-      title="租户用量"
-      subtitle="查看该租户的调用量、四本账分布、成功率及下属 API Key 明细。"
-      :breadcrumbs="breadcrumbs"
-    >
+    <PageHeader title="租户用量" :breadcrumbs="breadcrumbs">
       <template #badge>
         <button
           v-if="tenantId !== ''"
@@ -184,7 +187,13 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="card card-body">
-            <p class="metric-label">成功率</p>
+            <div class="flex items-center gap-1.5">
+              <p class="metric-label">成功率</p>
+              <InfoHint
+                label="成功率统计口径"
+                text="仅以结局已知的请求作为分母；历史无业务码记录不计入成功或失败。"
+              />
+            </div>
             <p
               class="metric-value mt-1 text-[26px]"
               :class="successRateClass(totals?.successRate)"
@@ -211,13 +220,12 @@ onBeforeUnmount(() => {
       <!-- 趋势 + 四本账汇总条 -->
       <section class="card card-body space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex flex-wrap items-baseline gap-2.5">
-            <h2 class="section-title">趋势</h2>
-            <span class="text-xs text-muted">
-              {{ sourceLabel(data?.source ?? 'events') }}<template v-if="data?.partialLastBucket">
-                · 最后一桶未走完</template
-              >
-            </span>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="flex items-center gap-1.5">
+              <h2 class="section-title">四本账</h2>
+              <InfoHint label="四本账图表说明" :text="tenantTrendHint" />
+            </div>
+            <span class="text-xs text-muted">{{ sourceLabel(data?.source ?? 'events') }}</span>
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
@@ -242,19 +250,30 @@ onBeforeUnmount(() => {
           class="h-[220px] animate-pulse rounded-control bg-surface-sunken"
         />
         <div
-          v-else-if="(data?.buckets.length ?? 0) === 0"
-          class="py-12 text-center text-sm text-muted"
+          v-else-if="!hasTenantActivity"
+          class="flex h-[220px] items-center justify-center rounded-control border border-dashed border-line text-sm text-faint"
         >
           这个窗口内该租户没有调用记录。
         </div>
-        <UsageChart v-else :buckets="data?.buckets ?? []" kind="stacked" :height="220" />
+        <UsageChart
+          v-else
+          :buckets="data?.buckets ?? []"
+          :bucket-width="data?.bucket"
+          kind="stacked"
+          :height="220"
+        />
       </section>
 
-      <!-- 它的 Key -->
+      <!-- API Key 消耗分布 -->
       <section class="card overflow-hidden">
-        <div class="card-body flex flex-wrap items-baseline justify-between gap-2 pb-3">
-          <h2 class="section-title">它的 Key</h2>
-          <span class="text-xs text-muted">已删除的 Key 保留历史账目</span>
+        <div class="card-body flex flex-wrap items-center justify-between gap-2 pb-3">
+          <div class="flex items-center gap-1.5">
+            <h2 class="section-title">API Key 消耗分布</h2>
+            <InfoHint
+              label="历史 Key 说明"
+              text="已删除的 API Key 仍保留历史调用账目。"
+            />
+          </div>
         </div>
 
         <div v-if="query.isPending.value" class="space-y-2.5 px-5 pb-5">
