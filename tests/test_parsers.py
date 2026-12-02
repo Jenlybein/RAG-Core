@@ -1022,3 +1022,77 @@ def test_normalize_markdown_preserves_fenced_code_blocks_verbatim_during_cross_p
     assert "第 1 页" not in outside
     assert "第 2 页" not in outside
     assert "第 3 页" not in outside
+
+
+def test_decode_text_bytes_does_not_turn_corrupted_or_non_gb_bytes_into_gb18030_mojibake() -> None:
+    """低置信度损坏字节不得静默解成 GB18030 乱码，高置信度非 GB 字节应按探测编码解码。"""
+    from app.providers.parsers.encoding import decode_text_bytes
+
+    # 该字节串在 gb18030 下语法合法（会变成乱码「abc 懒旅 def」），但探测器给出低置信度非 GB 结果，
+    # 必须直接拒绝而不是盲回退 gb18030。
+    corrupted_gb_valid = b"abc \xc0\xc1\xc2\xc3 def"
+    with pytest.raises(UnicodeDecodeError):
+        decode_text_bytes(corrupted_gb_valid)
+
+    with pytest.raises(UnicodeDecodeError):
+        decode_text_bytes(b"<h1>\xff\xfe</h1>")
+
+    # 合法的非 GB 欧文编码（高连贯性）应按探测编码解码，绝不变成中文 GB18030 乱码。
+    latin_bytes = "Überblick über die Änderungen für größere Systeme und Prüfung.".encode("latin-1")
+    decoded = decode_text_bytes(latin_bytes)
+    assert "Systeme" in decoded
+    assert not any("\u4e00" <= ch <= "\u9fff" for ch in decoded)
+
+
+def test_cross_page_sentence_join_preserves_page_end_and_multiline_continuation() -> None:
+    """跨页断句拼接后：切片末句跨页须保留 page_start=1 / page_end=2，且不人为拆断次页多行续段。"""
+    from app.providers.parsers.normalize import normalize_markdown
+    from app.utils.markdown_splitter import MarkdownStructuredSplitter
+
+    raw = (
+        "<!-- rag:page=1 -->\n\n"
+        "# 运维手册\n\n"
+        "系统在主节点失联后会自动触发选主流程并通知\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "所有在线副本切换到新的写入地址。\n"
+        "该切换过程在同一段落内继续说明超时阈值与重试退避策略。\n"
+    )
+
+    normalized = normalize_markdown(raw)
+    pieces = MarkdownStructuredSplitter(document_id="doc-cross-page-end").split(normalized)
+
+    assert len(pieces) == 1
+    piece = pieces[0]
+    assert "<!-- rag:page=" not in piece.text
+    assert "系统在主节点失联后会自动触发选主流程并通知所有在线副本切换到新的写入地址。" in piece.text
+    # 次页同一段落的第二行紧跟在拼接句之后，不被人为插入空行拆成两段
+    assert (
+        "所有在线副本切换到新的写入地址。\n"
+        "该切换过程在同一段落内继续说明超时阈值与重试退避策略。"
+        in piece.text
+    )
+    assert piece.metadata["page_start"] == 1
+    assert piece.metadata["page_end"] == 2
+
+    # 当切片恰好在跨页拼接句结尾断开（次页紧接着进入新章节）时，前一片仍须记录 page_start=1 / page_end=2
+    split_after_join = (
+        "<!-- rag:page=1 -->\n\n"
+        "## 第一节\n\n"
+        "请求经由网关鉴权后转发到\n\n"
+        "<!-- rag:page=2 -->\n\n"
+        "下游检索服务。\n\n"
+        "## 第二节\n\n"
+        "第二节独立内容。\n"
+    )
+    split_pieces = MarkdownStructuredSplitter(document_id="doc-cross-join-end").split(
+        normalize_markdown(split_after_join)
+    )
+    assert len(split_pieces) == 2
+    assert split_pieces[0].text.endswith("请求经由网关鉴权后转发到下游检索服务。")
+    assert "<!-- rag:page=" not in split_pieces[0].text
+    assert split_pieces[0].metadata["page_start"] == 1
+    assert split_pieces[0].metadata["page_end"] == 2
+    assert split_pieces[1].metadata["page_start"] == 2
+    assert split_pieces[1].metadata["page_end"] == 2
+
+

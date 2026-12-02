@@ -21,7 +21,12 @@
 import re
 from dataclasses import dataclass, field
 
-from app.utils.provenance import page_from_anchor, page_from_heading
+from app.utils.markdown_fence import is_closing_fence, match_open_fence
+from app.utils.provenance import (
+    page_from_anchor,
+    page_from_heading,
+    strip_inline_page_anchors,
+)
 from app.utils.section_identity import parent_section_id_of, section_id_of
 from app.utils.text_splitter import SplitPiece, TextSplitter
 from app.utils.tokenizer import token_count
@@ -29,13 +34,17 @@ from app.utils.window_splitter import Slicer, default_slicer
 
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.*)")
 _LIST_LINE_RE = re.compile(r"^\s*(?:[-*+]\s|\d+\.\s)")
+_DISPLAY_MATH_DELIM_RE = re.compile(r"(?<!\\)\$\$")
 _SEPARATOR_LINE = "---"
-# 代码围栏（CommonMark 0–3 空格缩进，支持 3 个及以上反引号或波浪号，与 normalize_markdown 一致）。
-_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _FENCE = "```"
 _TABLE_LEAD_IN_MAX_CHARS = 80
 _INTERNAL_SENTENCE_BREAK_RE = re.compile(r"[。！？]|[.!?] ")
+
+_LinePageRange = tuple[int, int] | None
+
+
+def _single_page_range(page: int | None) -> _LinePageRange:
+    return (page, page) if page is not None else None
 
 
 @dataclass(slots=True)
@@ -44,7 +53,7 @@ class _Block:
 
     kind: str
     lines: list[str]
-    line_pages: list[int | None] = field(default_factory=list)
+    line_pages: list[_LinePageRange] = field(default_factory=list)
     # 代码块围栏上的语言标记（```````python`` → ``python``）；其它块为空串。
     # 与切片器的 `marker` 参数是同一个东西，统一叫 language。
     language: str = ""
@@ -172,22 +181,26 @@ class MarkdownStructuredSplitter(TextSplitter):
                         page = marker
                         _push_heading(stack, level, title)
                         section_path = _join_stack(stack)
-                        blocks.append(_Block(kind="normal", lines=[line], line_pages=[page]))
+                        blocks.append(
+                            _Block(kind="normal", lines=[line], line_pages=[_single_page_range(page)])
+                        )
                         index += 1
                         continue
                 if level <= self.SECTION_LEVEL:
                     flush_section()
                     _push_heading(stack, level, title)
                     section_path = _join_stack(stack)
-                    blocks.append(_Block(kind="normal", lines=[line], line_pages=[page]))
+                    blocks.append(
+                        _Block(kind="normal", lines=[line], line_pages=[_single_page_range(page)])
+                    )
                 else:
-                    _append_normal_line(blocks, line, page)
+                    _append_normal_line(blocks, line, _single_page_range(page))
                 index += 1
                 continue
             if line.strip() == _SEPARATOR_LINE:
                 index += 1
                 continue
-            open_fence = _match_open_fence(line)
+            open_fence = match_open_fence(line)
             if open_fence is not None:
                 fence, language = open_fence
                 code_lines, index = _collect_code_block(lines, index, fence)
@@ -195,7 +208,7 @@ class MarkdownStructuredSplitter(TextSplitter):
                     _Block(
                         kind="code",
                         lines=code_lines,
-                        line_pages=[page] * len(code_lines),
+                        line_pages=[_single_page_range(page)] * len(code_lines),
                         language=language,
                         fence=fence,
                     )
@@ -210,13 +223,21 @@ class MarkdownStructuredSplitter(TextSplitter):
                         _Block(
                             kind="table",
                             lines=table_lines,
-                            line_pages=table_pages,
+                            line_pages=[_single_page_range(pg) for pg in table_pages],
                         )
                     )
                     page = table_end_page
                     index = next_index
                     continue
-            _append_normal_line(blocks, line, page)
+            if has_anchors:
+                clean_line, inline_pages = strip_inline_page_anchors(line)
+                if inline_pages:
+                    on_line = [p for p in (page, *inline_pages) if p is not None]
+                    _append_normal_line(blocks, clean_line, (min(on_line), max(on_line)))
+                    page = inline_pages[-1]
+                    index += 1
+                    continue
+            _append_normal_line(blocks, line, _single_page_range(page))
             index += 1
 
         flush_section()
@@ -451,8 +472,8 @@ class MarkdownStructuredSplitter(TextSplitter):
         return packed
 
     def _table_groups_with_pages(
-        self, rows: list[str], line_pages: list[int | None]
-    ) -> list[tuple[list[str], list[int | None]]]:
+        self, rows: list[str], line_pages: list[_LinePageRange]
+    ) -> list[tuple[list[str], list[_LinePageRange]]]:
         """把表格与对应行页号同步切成若干组；每组顶部保留表头（header + 分隔行）。"""
         pages = line_pages if len(line_pages) == len(rows) else [None] * len(rows)
         header_rows = 2 if len(rows) >= 2 and _is_table_separator(rows[1]) else 1
@@ -517,7 +538,7 @@ def _table_cells(line: str) -> list[str]:
 
 
 def _table_row_entries(
-    group: list[str], group_pages: list[int | None]
+    group: list[str], group_pages: list[_LinePageRange]
 ) -> list[tuple[str, int | None]]:
     """把一组表格的每个数据行拼成「列名=值，列名=值」，并附带该行物理页号。
 
@@ -533,7 +554,7 @@ def _table_row_entries(
     headers = _table_cells(group[0])
     pages = group_pages if len(group_pages) == len(group) else [None] * len(group)
     entries: list[tuple[str, int | None]] = []
-    for row, row_page in zip(group[header_rows:], pages[header_rows:]):
+    for row, row_page_range in zip(group[header_rows:], pages[header_rows:]):
         cells = _table_cells(row)
         pairs: list[str] = []
         for position, value in enumerate(cells):
@@ -542,6 +563,7 @@ def _table_row_entries(
             name = headers[position] if position < len(headers) else ""
             pairs.append(f"{name}={value}" if name else value)
         if pairs:
+            row_page = row_page_range[0] if row_page_range is not None else None
             entries.append(("，".join(pairs), row_page))
     return entries
 
@@ -556,31 +578,6 @@ def _join_stack(stack: list[tuple[int, str]]) -> str:
     return " > ".join(title for _, title in stack)
 
 
-def _match_open_fence(line: str) -> tuple[str, str] | None:
-    """识别 CommonMark 代码开围栏（0–3 空格缩进 + ≥3 个反引号或波浪号），返回 ``(围栏串, 语言标记)``。"""
-
-    match = _FENCE_OPEN_RE.match(line)
-    if not match:
-        return None
-    fence, rest = match.group(1), match.group(2)
-    # CommonMark：反引号围栏的 info string 不能包含反引号（否则属于行内代码，如 ```foo```）。
-    if fence[0] == "`" and "`" in rest:
-        return None
-    info = rest.strip()
-    language = info.split()[0].lower() if info else ""
-    return fence, language
-
-
-def _is_closing_fence(line: str, fence: str) -> bool:
-    """判断是否为匹配开围栏 ``fence`` 的闭围栏（0–3 空格 + 同字符且长度 ≥ 开围栏）。"""
-
-    match = _FENCE_CLOSE_RE.match(line)
-    if not match:
-        return False
-    marker = match.group(1)
-    return marker[0] == fence[0] and len(marker) >= len(fence)
-
-
 def _code_body(lines: list[str], fence: str = _FENCE) -> str:
     """剥掉首尾围栏，返回纯代码文本。
 
@@ -590,8 +587,8 @@ def _code_body(lines: list[str], fence: str = _FENCE) -> str:
 
     if not lines:
         return ""
-    head = lines[1:] if _match_open_fence(lines[0]) is not None else lines
-    tail = head[:-1] if head and _is_closing_fence(head[-1], fence) else head
+    head = lines[1:] if match_open_fence(lines[0]) is not None else lines
+    tail = head[:-1] if head and is_closing_fence(head[-1], fence) else head
     return "\n".join(tail)
 
 
@@ -605,7 +602,7 @@ def _collect_code_block(lines: list[str], start: int, fence: str) -> tuple[list[
     """从开围栏行收集到匹配的闭围栏行；未闭合时保留到文末。"""
     index = start + 1
     while index < len(lines):
-        if _is_closing_fence(lines[index], fence):
+        if is_closing_fence(lines[index], fence):
             index += 1
             break
         index += 1
@@ -617,7 +614,7 @@ def _is_table_candidate_line(candidate: str) -> bool:
         return False
     if _HEADING_RE.match(candidate) or candidate.strip() == _SEPARATOR_LINE:
         return False
-    return _match_open_fence(candidate) is None and "|" in candidate
+    return match_open_fence(candidate) is None and "|" in candidate
 
 
 def _collect_table_run(
@@ -663,61 +660,62 @@ def _is_table_separator(line: str) -> bool:
     return bool(stripped) and "-" in stripped and all(ch in "|-: \t" for ch in stripped)
 
 
-def _append_normal_line(blocks: list[_Block], line: str, page: int | None) -> None:
+def _append_normal_line(blocks: list[_Block], line: str, page_range: _LinePageRange) -> None:
     if blocks and blocks[-1].kind == "normal":
         blocks[-1].lines.append(line)
-        blocks[-1].line_pages.append(page)
+        blocks[-1].line_pages.append(page_range)
     else:
-        blocks.append(_Block(kind="normal", lines=[line], line_pages=[page]))
+        blocks.append(_Block(kind="normal", lines=[line], line_pages=[page_range]))
 
 
 def _has_page_anchors(lines: list[str]) -> bool:
     """扫描围栏代码块之外的行，判断文档是否包含 ``<!-- rag:page=N -->`` 页码注释锚点。"""
     index = 0
     while index < len(lines):
-        open_fence = _match_open_fence(lines[index])
+        open_fence = match_open_fence(lines[index])
         if open_fence is not None:
             fence, _ = open_fence
             _, index = _collect_code_block(lines, index, fence)
             continue
-        if page_from_anchor(lines[index]) is not None:
+        if page_from_anchor(lines[index]) is not None or strip_inline_page_anchors(lines[index])[1]:
             return True
         index += 1
     return False
 
 
-def _page_range(pages: list[int | None]) -> tuple[int | None, int | None]:
-    valid = [p for p in pages if p is not None]
+def _page_range(pages: list[_LinePageRange]) -> tuple[int | None, int | None]:
+    valid = [rng for rng in pages if rng is not None]
     if not valid:
         return None, None
-    return min(valid), max(valid)
+    return min(rng[0] for rng in valid), max(rng[1] for rng in valid)
 
 
 def _resolve_normal_piece_pages(
     lines: list[str],
-    line_pages: list[int | None],
+    line_pages: list[_LinePageRange],
     sub_texts: list[str],
 ) -> list[tuple[int | None, int | None]]:
     """为普通正文块切出的每个子片计算精确的 ``(page_start, page_end)``。"""
     if not sub_texts:
         return []
-    distinct = {p for p in line_pages if p is not None}
-    if not distinct:
+    valid_ranges = [rng for rng in line_pages if rng is not None]
+    if not valid_ranges:
         return [(None, None)] * len(sub_texts)
-    if len(distinct) == 1:
-        only = next(iter(distinct))
-        return [(only, only)] * len(sub_texts)
+    min_page = min(rng[0] for rng in valid_ranges)
+    max_page = max(rng[1] for rng in valid_ranges)
+    if min_page == max_page:
+        return [(min_page, max_page)] * len(sub_texts)
 
     full_text = "\n".join(lines)
-    line_spans: list[tuple[int, int, int]] = []
+    line_spans: list[tuple[int, int, int, int]] = []
     offset = 0
-    for ln, pg in zip(lines, line_pages):
+    for ln, rng in zip(lines, line_pages):
         end = offset + len(ln)
-        if ln.strip() and pg is not None:
-            line_spans.append((offset, end, pg))
+        if ln.strip() and rng is not None:
+            line_spans.append((offset, end, rng[0], rng[1]))
         offset = end + 1
 
-    fallback = (min(distinct), max(distinct))
+    fallback = (min_page, max_page)
     results: list[tuple[int | None, int | None]] = []
     cursor = 0
     for piece_text in sub_texts:
@@ -726,7 +724,11 @@ def _resolve_normal_piece_pages(
             pos = full_text.find(piece_text)
         if pos != -1:
             end_pos = pos + len(piece_text)
-            pages = [pg for s, e, pg in line_spans if e > pos and s < end_pos]
+            pages: list[int] = []
+            for s, e, p_start, p_end in line_spans:
+                if e > pos and s < end_pos:
+                    pages.append(p_start)
+                    pages.append(p_end)
             cursor = pos
         else:
             pages = []
@@ -742,7 +744,10 @@ def _resolve_normal_piece_pages(
                     if first_match is None:
                         first_match = ln_pos
                     ln_end = ln_pos + len(ln)
-                    pages.extend(pg for s, e, pg in line_spans if e > ln_pos and s < ln_end)
+                    for s, e, p_start, p_end in line_spans:
+                        if e > ln_pos and s < ln_end:
+                            pages.append(p_start)
+                            pages.append(p_end)
                     line_cursor = ln_end
             if first_match is not None:
                 cursor = first_match
@@ -798,12 +803,17 @@ def _split_at_heading_level(text: str, level: int) -> list[str]:
 
 
 def _group_prose_and_lists(text: str) -> list[str]:
-    """把一段文本按「非列表正文 / 连续列表组（含条目间空行与缩进续行）」拆成原子块序列。"""
+    """把一段文本按「非列表正文 / 连续列表组（含条目间空行与缩进续行）」拆成原子块序列。
+
+    多行 LaTeX 块级公式（``$$...$$``）内部的行（如 ``- x``、``1. y``）不会被误判为
+    Markdown 列表项，确保公式整体原样送达 ``window_splitter`` 受保护切分。
+    """
     lines = text.split("\n")
     units: list[str] = []
     current: list[str] = []
     in_list = False
     has_list = False
+    in_math_block = False
 
     def flush() -> None:
         chunk = "\n".join(current).strip("\n")
@@ -812,6 +822,20 @@ def _group_prose_and_lists(text: str) -> list[str]:
         current.clear()
 
     for idx, line in enumerate(lines):
+        math_delim_count = len(_DISPLAY_MATH_DELIM_RE.findall(line))
+        if in_math_block:
+            current.append(line)
+            if math_delim_count % 2 == 1:
+                in_math_block = False
+            continue
+        if math_delim_count % 2 == 1:
+            if in_list and line[:1] not in (" ", "\t"):
+                flush()
+                in_list = False
+            in_math_block = True
+            current.append(line)
+            continue
+
         stripped = line.strip()
         is_list_item = bool(_LIST_LINE_RE.match(line))
         if in_list:

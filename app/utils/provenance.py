@@ -14,6 +14,7 @@ import re
 
 _PAGE_TITLE_RE = re.compile(r"^第\s*(\d+)\s*页\s*$")
 _PAGE_ANCHOR_RE = re.compile(r"^\s*<!--\s*rag:page=(\d+)\s*-->\s*$")
+_INLINE_PAGE_ANCHOR_RE = re.compile(r"<!--\s*rag:page=(\d+)\s*-->")
 
 
 def format_page_anchor(page: int) -> str:
@@ -27,6 +28,18 @@ def page_from_anchor(line: str) -> int | None:
 
     match = _PAGE_ANCHOR_RE.match(line or "")
     return int(match.group(1)) if match else None
+
+
+def strip_inline_page_anchors(line: str) -> tuple[str, list[int]]:
+    """剥离行内嵌的 ``<!-- rag:page=N -->`` 锚点，返回 ``(清洗后文本, 按出现顺序的页号列表)``。"""
+
+    if not line or "rag:page=" not in line:
+        return line, []
+    pages = [int(match.group(1)) for match in _INLINE_PAGE_ANCHOR_RE.finditer(line)]
+    if not pages:
+        return line, []
+    cleaned = _INLINE_PAGE_ANCHOR_RE.sub("", line)
+    return cleaned, pages
 
 
 def page_from_heading(title: str) -> int | None:

@@ -46,6 +46,17 @@ def test_format_page_anchor() -> None:
     assert format_page_anchor(42) == "<!-- rag:page=42 -->"
 
 
+def test_strip_inline_page_anchors() -> None:
+    from app.utils.provenance import strip_inline_page_anchors
+
+    assert strip_inline_page_anchors("普通正文行") == ("普通正文行", [])
+    assert strip_inline_page_anchors("拼接句结束。<!-- rag:page=2 -->") == ("拼接句结束。", [2])
+    assert strip_inline_page_anchors("跨三页。<!-- rag:page=2 --><!-- rag:page=3 -->") == (
+        "跨三页。",
+        [2, 3],
+    )
+
+
 @pytest.mark.parametrize(
     ("title", "expected"),
     [

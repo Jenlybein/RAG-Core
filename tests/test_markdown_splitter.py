@@ -1303,6 +1303,7 @@ def test_end_to_end_registry_pdf_cross_page_repairs_flow_into_splitter(monkeypat
     assert len(quote_prose) == 1
     assert "所有设备在交付前均需通过出厂老化测试并由质检团队出具正式验收报告。" in quote_prose[0].text
     assert quote_prose[0].metadata["page_start"] == 1
+    assert quote_prose[0].metadata["page_end"] == 2
 
     # 3. 跨页续表合并 + 去重表头 + 页码跨度与逐行页码
     tables = [p for p in pieces if p.metadata["chunk_type"] == "table"]
@@ -1328,4 +1329,32 @@ def test_end_to_end_registry_pdf_cross_page_repairs_flow_into_splitter(monkeypat
     assert len(delivery) == 1
     assert delivery[0].metadata["page_start"] == 4
     assert delivery[0].metadata["page_end"] == 4
+
+
+def test_multiline_display_math_with_list_like_lines_is_not_split_by_list_grouper() -> None:
+    """多行 $$...$$ 公式内的 ``- x`` / ``1. y`` 不得被误判为 Markdown 列表而在送达 window_splitter 前撕裂。"""
+    from app.utils.window_splitter import make_slicer
+
+    math_block = "$$\n\\begin{aligned}\nf(x) &= a\n- x\n1. y\n\\end{aligned}\n$$"
+    text = (
+        "## 推导过程\n\n"
+        "前置说明文字用于把本节撑过窗口上限，确保触发 _split_preserving_lists 路径。\n\n"
+        f"{math_block}\n\n"
+        "- 第一条真实列表项说明边界条件\n"
+        "- 第二条真实列表项说明收敛条件\n"
+    )
+
+    splitter = MarkdownStructuredSplitter(
+        chunk_size=90,
+        chunk_overlap=10,
+        slicer=make_slicer(len),
+        document_id="doc-math-list-guard",
+    )
+    pieces = splitter.split(text)
+
+    assert len(pieces) >= 2
+    matching = [p for p in pieces if math_block in p.text]
+    assert len(matching) == 1, f"公式块被撕裂：{[p.text for p in pieces]}"
+    assert any("- 第一条真实列表项说明边界条件" in p.text for p in pieces)
+
 
