@@ -364,13 +364,12 @@ const dialogMessage = computed(() => {
     return `《${action.kb.name}》里还有 ${count} 篇文档，删不掉。先在这个库的详情里把文档删空，再删库。`
   }
   if (action.kind === 'rebuild') {
-    const count = action.kb.document_count
-    // 重建 = 按当前设置重切整个库：全库重嵌入 + 重写 ES，代价是服务器时间与钱。这句必须说清，
-    // 否则「一次误点」在用户心里只是一次刷新。
+    const count = action.kb.stale_documents
+    // 重建 = 按当前设置重建索引版本待更新的文档（不是全库 document_count）。
     return (
-      `按当前切块设置重切《${action.kb.name}》里的 ${count} 篇文档？` +
-      '这会把这批文档逐篇重新排队重切（全库重嵌入，需要一段时间）；' +
-      '新产物逐篇建好后自动启用，重建期间检索仍用上一代产物，不受影响。'
+      `按当前切块设置重建《${action.kb.name}》中 ${count} 篇待更新索引的文档？` +
+      '这批文档会逐篇重新排队切块与向量化；' +
+      '新索引版本逐篇建好后自动切换生效，重建期间检索仍使用当前在线的索引版本，不受影响。'
     )
   }
   if (action.kind === 'deleteDoc') {
@@ -501,11 +500,11 @@ async function rebuildKb(kb: KbSummary): Promise<void> {
     // 「还差几次」。所以说清「再点一次会接着投剩下的落后篇」，否则用户会以为漏了一部分文档。
     const dispatchedNote =
       receipt.documents_dispatched < receipt.documents_total
-        ? `（这次没投完，再点一次会接着投剩下的落后篇）`
+        ? '（本次达到单批上限，可再次点击「重建」继续投递剩余待更新文档）'
         : ''
     ElMessage.success(
-      `已开始重建：这次投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇，` +
-        `逐篇建好后生效${dispatchedNote}`,
+      `已开始重建：本次投递 ${receipt.documents_dispatched} / ${receipt.documents_total} 篇待更新文档，` +
+        `新索引版本逐篇建好后自动切换${dispatchedNote}`,
     )
     void afterWrite()
   } catch (error) {
@@ -641,6 +640,7 @@ function goRetrieve(kbId: string): void {
             </div>
             <div class="ml-auto flex flex-wrap justify-end gap-1.5 pb-0.5">
               <span class="chip text-[11px] tabular-nums">窗口 {{ row.chunk_size }}</span>
+              <span class="chip text-[11px] tabular-nums">重叠 {{ row.chunk_overlap }}</span>
               <span class="chip text-[11px] tabular-nums">节段 {{ row.section_part_max_chars }}</span>
             </div>
           </div>
@@ -681,7 +681,7 @@ function goRetrieve(kbId: string): void {
             class="rounded-small border border-indexing-border bg-indexing-bg px-2.5 py-1.5 text-xs font-medium text-indexing"
             data-testid="kb-stale-documents"
           >
-            {{ row.stale_documents }} 篇的设置与产物不一致，重建后生效
+            {{ row.stale_documents }} 篇文档的索引版本待更新，重建后生效
           </p>
 
           <!-- 按钮阻止冒泡，否则顺带触发整卡打开抽屉 -->
@@ -689,13 +689,24 @@ function goRetrieve(kbId: string): void {
             <el-button link type="primary" size="small" @click="openUpload(row.kb_id)">上传</el-button>
             <el-button link type="primary" size="small" @click="goRetrieve(row.kb_id)">检索</el-button>
             <el-button link type="primary" size="small" @click="openSettings(row)">设置</el-button>
-            <el-button
-              link
-              type="primary"
-              size="small"
-              :disabled="rebuildingKbId !== null || row.document_count === 0"
-              :loading="rebuildingKbId === row.kb_id"
-              @click="askRebuild(row)">重建</el-button>
+            <el-tooltip
+              :disabled="row.stale_documents > 0"
+              content="索引版本已全部最新"
+              placement="top"
+            >
+              <span class="inline-flex">
+                <el-button
+                  link
+                  type="primary"
+                  size="small"
+                  :disabled="rebuildingKbId !== null || row.stale_documents === 0"
+                  :loading="rebuildingKbId === row.kb_id"
+                  @click="askRebuild(row)"
+                >
+                  {{ row.stale_documents > 0 ? `重建 (${row.stale_documents})` : '重建' }}
+                </el-button>
+              </span>
+            </el-tooltip>
             <el-button class="!ml-auto" link type="danger" size="small" @click="askDeleteKb(row)">删除</el-button>
           </div>
         </div>
@@ -751,7 +762,10 @@ function goRetrieve(kbId: string): void {
             </div>
             <p v-if="detailKb !== null" class="mt-1 text-xs text-muted tabular-nums">
               {{ detailKb.document_count }} 篇文档 · {{ detailKb.chunk_count }} 个分块
-              · 窗口 {{ detailKb.chunk_size }} token · 节段上限 {{ detailKb.section_part_max_chars }} 字
+              · 窗口 {{ detailKb.chunk_size }} token · 重叠 {{ detailKb.chunk_overlap }} token · 节段上限 {{ detailKb.section_part_max_chars }} 字
+              <span v-if="detailKb.stale_documents > 0" class="ml-1.5 font-medium text-indexing">
+                · {{ detailKb.stale_documents }} 篇待更新索引
+              </span>
             </p>
             <LiveStatus
               class="mt-1.5"
@@ -762,7 +776,24 @@ function goRetrieve(kbId: string): void {
             />
           </div>
           <div v-if="detailKb !== null" class="flex shrink-0 flex-wrap items-center gap-2">
-            <el-button size="small" @click="openSettings(detailKb)">切块设置</el-button>
+            <el-tooltip
+              :disabled="detailKb.stale_documents > 0"
+              content="索引版本已全部最新"
+              placement="top"
+            >
+              <span class="inline-flex">
+                <el-button
+                  size="small"
+                  data-testid="detail-rebuild-btn"
+                  :disabled="rebuildingKbId !== null || detailKb.stale_documents === 0"
+                  :loading="rebuildingKbId === detailKb.kb_id"
+                  @click="askRebuild(detailKb)"
+                >
+                  {{ detailKb.stale_documents > 0 ? `重建待更新 (${detailKb.stale_documents})` : '重建索引' }}
+                </el-button>
+              </span>
+            </el-tooltip>
+            <el-button size="small" @click="openSettings(detailKb)">知识库设置</el-button>
             <el-button type="primary" size="small" @click="openUpload(detailKb.kb_id)">
               上传文档
             </el-button>

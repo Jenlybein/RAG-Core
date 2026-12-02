@@ -49,9 +49,11 @@ function summary(overrides: Partial<KbSummary> = {}): KbSummary {
   return {
     kb_id: 'kb-1',
     name: '库',
+    description: null,
     split_strategy: 'structure',
     allowed_formats: ['markdown'],
     chunk_size: 512,
+    chunk_overlap: 50,
     section_part_max_chars: 2000,
     document_count: 0,
     status_counts: counts(),

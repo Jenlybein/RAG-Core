@@ -317,8 +317,9 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
                 count=stale_redispatched,
             )
 
-        # ── 2) 单篇租约过期：清掉租约再重投（spec 的「接了之后没声了」）────────
+        # ── 2) 单篇租约过期：清掉租约，提交后再重投（spec 的「接了之后没声了」）────────
         stale_before = now() - timedelta(seconds=LEASE_GRACE_SECONDS)
+        revived_dispatches: list[tuple[str, str, str, int, int]] = []
         for document in await document_repository.list_stale_claims(
             db, claimed_before=stale_before
         ):
@@ -336,34 +337,41 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
                     attempts=attempts,
                 )
                 continue
-            # 先清租约再投：不清的话新任务 CAS 会看到「仍然新鲜的租约」而抢不到，
-            # 重投变成一次静默 no-op（症状与「清扫器没跑」一模一样）。
+            # 先清租约、暂存投递载荷，待事务提交后再发布任务，防止 Worker 抢先看到旧租约（#281）。
             await document_repository.clear_stale_claim(
                 db, document.id, tenant_id=str(document.tenant_id)
             )
+            revived_dispatches.append(
+                (
+                    str(document.id),
+                    str(document.tenant_id),
+                    str(document.kb_id),
+                    int(getattr(document, "current_version", 1) or 1),
+                    attempts,
+                )
+            )
+
+        # **必须先提交再投递**：不提交的话，「清租约 + 回排队中」与「重投次数加一」尚未可见，
+        # Worker 抢早了会看到旧租约直接跳过。
+        await async_commit_now(db)
+
+        for document_id, tenant_id, kb_id, doc_version, attempts in revived_dispatches:
             enqueue_document(
-                document_id=str(document.id),
-                tenant_id=str(document.tenant_id),
-                kb_id=str(document.kb_id),
+                document_id=document_id,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
                 request_id=None,
+                doc_version=doc_version,
             )
             revived += 1
             logger.info(
                 "sweeper requeued a document whose worker never reported",
-                document_id=document.id,
-                tenant_id=str(document.tenant_id),
-                kb_id=str(document.kb_id),
+                document_id=document_id,
+                tenant_id=tenant_id,
+                kb_id=kb_id,
+                doc_version=doc_version,
                 attempts=attempts,
             )
-
-        # 两步的写都在这一笔事务里（代落后的置排队中也在同一笔）。
-        # **必须提交**：不提交的话，「清租约 + 回排队中」与「重投次数加一」会随会话关闭被
-        # 回滚——症状是清扫器日志说有动作、库里一行没变，与「清扫器没跑」一模一样。
-        #
-        # 走 ``async_commit_now`` 而不是直接提交会话：提交点必须集中在一处（结构守卫见
-        # ``tests/test_transaction.py``）。清扫器是「非请求边界」的那一类调用方，与失败留痕、
-        # 心跳同一种形状。
-        await async_commit_now(db)
 
         if stale_redispatched or revived:
             logger.info(

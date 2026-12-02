@@ -54,12 +54,22 @@ CREATE TABLE documents (
 
 #: 库当前设置（`build_params_of` 的缺省输出）对应的指纹：与迁移回填时的算法同一个函数。
 CURRENT = settings_fingerprint(
-    {"split_strategy": "structure", "chunk_size": 512, "section_part_max_chars": 2000}
+    {
+        "split_strategy": "structure",
+        "chunk_size": 512,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
 )
 
 #: 「改过设置」之后的指纹：片大小不同。
 OTHER = settings_fingerprint(
-    {"split_strategy": "structure", "chunk_size": 300, "section_part_max_chars": 2000}
+    {
+        "split_strategy": "structure",
+        "chunk_size": 300,
+        "chunk_overlap": 50,
+        "section_part_max_chars": 2000,
+    }
 )
 
 
@@ -90,6 +100,7 @@ async def _document(
     document_id: str,
     *,
     status: int = 1,
+    current_version: int = 1,
     settings_hash: str | None = CURRENT,
     generation: int | None = 1,
     kb_id: str = KB,
@@ -99,13 +110,14 @@ async def _document(
         text(
             "INSERT INTO documents (id, tenant_id, kb_id, status, current_version, "
             "current_index_generation, settings_hash) VALUES "
-            "(:id, :tenant, :kb, :status, 1, :generation, :hash)"
+            "(:id, :tenant, :kb, :status, :ver, :generation, :hash)"
         ),
         {
             "id": document_id,
             "tenant": tenant_id,
             "kb": kb_id,
             "status": status,
+            "ver": current_version,
             "generation": generation,
             "hash": settings_hash,
         },
@@ -114,12 +126,7 @@ async def _document(
 
 @pytest.fixture
 def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
-    """把「置排队中」与「投递」两个副作用换成记录器。
-
-    这一层要证明的是**判据与预算**，不是状态机本身（那条走 `prepare_for_indexing` 用例）。
-    但「谁被置成排队中」必须真的被记下来：只记「投了什么」会让「投了但状态没变」这种
-    半途而废的错漏过去，而它的症状正是 Worker 抢不到、清扫器却说有动作。
-    """
+    """把「置排队中」「提交」「投递」三个副作用换成记录器，守住提交在前、投递在后的顺序。"""
 
     calls: list[dict] = []
 
@@ -129,12 +136,17 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         )
         return True
 
+    async def _commit(db) -> None:
+        calls.append({"kind": "commit"})
+        await db.commit()
+
     def _enqueue(**kwargs) -> None:
         calls.append({"kind": "enqueue", **kwargs})
 
     monkeypatch.setattr(
         generation_sweep.document_repository, "prepare_for_indexing_async", _prepare
     )
+    monkeypatch.setattr(generation_sweep, "async_commit_now", _commit, raising=False)
     monkeypatch.setattr(generation_sweep, "enqueue_document", _enqueue)
     return calls
 
@@ -143,20 +155,22 @@ def queued(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
 async def test_a_document_whose_settings_hash_lags_is_redispatched(
     session: AsyncSession, queued: list[dict]
 ) -> None:
-    """改过设置没重建：这一篇要被重投，而且是**按单篇重建那条路**（置排队中 → 投递）。"""
+    """改过设置没重建：必须先置排队中 → commit → 再投递到 build 队列并显式携带 doc_version。"""
 
-    await _document(session, "doc-stale", settings_hash=OTHER)
+    await _document(session, "doc-stale", current_version=3, settings_hash=OTHER)
     await session.commit()
 
     count = await generation_sweep.redispatch_stale_documents(session)
 
     assert count == 1
-    assert [call["kind"] for call in queued] == ["prepare", "enqueue"], (
-        "先置「排队中」再投：顺序反了 Worker 会按状态 CAS 抢不到"
+    assert [call["kind"] for call in queued] == ["prepare", "commit", "enqueue"], (
+        "必须先 prepare → commit → enqueue，防止 Worker 在提交前抢占导致 CAS 丢单"
     )
     assert queued[0]["allow_success"] is True, "要的正是「已经成功但产物过时」那一批"
-    assert queued[1]["document_id"] == "doc-stale"
-    assert queued[1]["request_id"] is None, "清扫器不是请求边界，没有 request_id 可传"
+    assert queued[2]["document_id"] == "doc-stale"
+    assert queued[2]["request_id"] is None, "清扫器不是请求边界，没有 request_id 可传"
+    assert queued[2]["doc_version"] == 3, "任务载荷必须显式携带 doc_version"
+    assert queued[2]["queue"] == "build", "落后文档重投必须路由至 build 队列"
 
 
 @pytest.mark.asyncio
@@ -264,3 +278,89 @@ async def test_a_zero_budget_does_nothing(session: AsyncSession, queued: list[di
     await session.commit()
 
     assert await generation_sweep.redispatch_stale_documents(session, limit=0) == 0
+
+
+@pytest.mark.asyncio
+async def test_commit_failure_prevents_any_stale_enqueue(
+    session: AsyncSession, queued: list[dict], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """提交失败时绝不发布 Celery 任务。"""
+
+    await _document(session, "doc-stale", settings_hash=OTHER)
+    await session.commit()
+
+    async def _boom(_db) -> None:
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(generation_sweep, "async_commit_now", _boom, raising=False)
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await generation_sweep.redispatch_stale_documents(session)
+
+    assert [call["kind"] for call in queued] == ["prepare"]
+
+
+@pytest.mark.asyncio
+async def test_index_sweeper_revives_leases_only_after_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """清扫器租约恢复必须严格在 async_commit_now 之后再 enqueue_document，且显式携带 doc_version。"""
+
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from app.tasks import index_sweeper
+
+    events: list[dict] = []
+    stale_doc = SimpleNamespace(
+        id="doc-revive",
+        tenant_id=TENANT,
+        kb_id=KB,
+        current_version=4,
+        redispatch_count=1,
+    )
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield object()
+
+    async def _no_stale(_db) -> int:
+        return 0
+
+    async def _list_stale_claims(_db, *, claimed_before) -> list:
+        return [stale_doc]
+
+    async def _clear_claim(_db, document_id: str, *, tenant_id: str) -> None:
+        events.append({"kind": "clear", "document_id": document_id, "tenant_id": tenant_id})
+
+    async def _commit(_db) -> None:
+        events.append({"kind": "commit"})
+
+    def _enqueue(**kwargs) -> None:
+        events.append({"kind": "enqueue", **kwargs})
+
+    async def _noop_rollup(**_kwargs) -> dict[str, int]:
+        return {"rolled": 0}
+
+    async def _noop_retention(**_kwargs) -> dict[str, int]:
+        return {
+            "events_deleted": 0,
+            "daily_deleted": 0,
+            "versions_purged": 0,
+            "generation_chunks_purged": 0,
+        }
+
+    monkeypatch.setattr(index_sweeper.generation_sweep, "redispatch_stale_documents", _no_stale)
+    monkeypatch.setattr(index_sweeper.document_repository, "list_stale_claims", _list_stale_claims)
+    monkeypatch.setattr(index_sweeper.document_repository, "clear_stale_claim", _clear_claim)
+    monkeypatch.setattr(index_sweeper, "async_commit_now", _commit)
+    monkeypatch.setattr(index_sweeper, "enqueue_document", _enqueue)
+    monkeypatch.setattr(index_sweeper, "rollup_usage_once", _noop_rollup)
+    monkeypatch.setattr(index_sweeper, "retention_once", _noop_retention)
+
+    stats = await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
+
+    assert stats["revived"] == 1
+    assert [e["kind"] for e in events] == ["clear", "commit", "enqueue"]
+    assert events[2]["document_id"] == "doc-revive"
+    assert events[2]["doc_version"] == 4

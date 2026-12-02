@@ -36,16 +36,19 @@
 
 from __future__ import annotations
 
+from typing import Final
+
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db.transaction import async_commit_now
 from app.models.document import Document
 from app.models.knowledge_base import KnowledgeBase, build_params_of
 from app.repositories import document_repository
-from app.services.index_generation import settings_fingerprint
 from app.repositories.document_repository import stale_documents_filter
 from app.services.index_dispatch import enqueue_document
+from app.services.index_generation import settings_fingerprint
 from app.utils.status import DocumentStatus
 
 logger = structlog.get_logger(__name__)
@@ -53,25 +56,28 @@ logger = structlog.get_logger(__name__)
 #: 夜间一次最多重投多少篇（理由见模块文档的「代价」）。
 MAX_STALE_REDISPATCH_PER_NIGHT = 50
 
+#: 批量落后重投路由至 build 队列，与常规上传/单篇重建队列隔离。
+REBUILD_QUEUE: Final[str] = "build"
+
 
 async def redispatch_stale_documents(
     db: AsyncSession, *, limit: int = MAX_STALE_REDISPATCH_PER_NIGHT
 ) -> int:
-    """把代落后的篇重新排队，返回这一轮**真的投出去**的篇数。
+    """把索引版本落后的篇重新排队，返回这一轮**真的投出去**的篇数。
 
-    只在**同一笔事务**里置「排队中」：调用方（清扫器）负责提交。不提交的话
-    「置为排队中 + 计数加一」会随会话关闭回滚，而消息已经发出去了——症状是 Worker 抢不到
-    （它按状态 CAS），清扫器日志说有动作、库里一行没变，与「清扫器没跑」一模一样。
+    严格遵守「先落库提交，再发布 Celery 任务」（#281）：所有 ``prepare_for_indexing_async``
+    完成后统一 ``await async_commit_now(db)``，提交成功后再逐篇 ``enqueue_document`` 并显式
+    携带 ``doc_version`` 与 ``queue="build"``，杜绝 Worker 抢先消费撞 CAS 丢单或落回默认队列。
     """
 
     if limit <= 0:
         return 0
 
     kbs = (await db.execute(select(KnowledgeBase))).scalars().all()
-    redispatched = 0
+    prepared_dispatches: list[tuple[str, str, str, int]] = []
 
     for kb in kbs:
-        remaining = limit - redispatched
+        remaining = limit - len(prepared_dispatches)
         if remaining <= 0:
             break
         # 指纹在 Python 里算：它要读库行的设置并过一道规范键集（`build_params_of`），
@@ -79,7 +85,7 @@ async def redispatch_stale_documents(
         fingerprint = settings_fingerprint(build_params_of(kb))
         rows = (
             await db.execute(
-                select(Document.id, Document.tenant_id)
+                select(Document.id, Document.tenant_id, Document.current_version)
                 .where(
                     Document.kb_id == str(kb.id),
                     Document.tenant_id == str(kb.tenant_id),
@@ -91,27 +97,40 @@ async def redispatch_stale_documents(
             )
         ).all()
 
-        for document_id, tenant_id in rows:
+        for document_id, tenant_id, current_version in rows:
             tenant = str(tenant_id)
-            # `allow_success=True`：这里要的正是「已经是成功、但产物过时」那一批。
+            # `allow_success=True`：这里要的正是「已经是成功、但索引版本过时」那一批。
             prepared = await document_repository.prepare_for_indexing_async(
                 db, str(document_id), tenant_id=tenant, allow_success=True
             )
             if not prepared:
                 # 刚被别处（人工重建、另一个清扫器）抢先置成排队/索引中：跳过，不改口径。
                 continue
-            enqueue_document(
-                document_id=str(document_id),
-                tenant_id=tenant,
-                kb_id=str(kb.id),
-                request_id=None,
-            )
-            redispatched += 1
-            logger.info(
-                "sweeper requeued a document whose generation is behind",
-                document_id=str(document_id),
-                tenant_id=tenant,
-                kb_id=str(kb.id),
+            prepared_dispatches.append(
+                (str(document_id), tenant, str(kb.id), int(current_version))
             )
 
-    return redispatched
+    if not prepared_dispatches:
+        return 0
+
+    # 先提交「排队中」状态，再投递 Celery 任务，避免 Worker 抢占时事务尚未可见。
+    await async_commit_now(db)
+
+    for document_id, tenant_id, kb_id, doc_version in prepared_dispatches:
+        enqueue_document(
+            document_id=document_id,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            request_id=None,
+            doc_version=doc_version,
+            queue=REBUILD_QUEUE,
+        )
+        logger.info(
+            "sweeper requeued a document whose generation is behind",
+            document_id=document_id,
+            tenant_id=tenant_id,
+            kb_id=kb_id,
+            doc_version=doc_version,
+        )
+
+    return len(prepared_dispatches)

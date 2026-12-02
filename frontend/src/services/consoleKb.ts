@@ -8,7 +8,7 @@ import type {
   DocumentUploadReceipt,
   DocumentVersionList,
 } from '../types/document'
-import { KB_SECTION_PART_DEFAULT } from '../types/knowledgeBase'
+import { KB_CHUNK_OVERLAP_DEFAULT, KB_SECTION_PART_DEFAULT } from '../types/knowledgeBase'
 import type {
   ConsoleTreeData,
   KbDocumentsPayload,
@@ -59,6 +59,7 @@ export function fetchKbSettingsPreview(
   proposed?: {
     split_strategy?: string
     chunk_size?: number
+    chunk_overlap?: number
     section_part_max_chars?: number
   },
 ): Promise<KbSettingsPreview> {
@@ -69,6 +70,9 @@ export function fetchKbSettingsPreview(
   if (proposed?.chunk_size !== undefined) {
     query.push(`chunk_size=${proposed.chunk_size}`)
   }
+  if (proposed?.chunk_overlap !== undefined) {
+    query.push(`chunk_overlap=${proposed.chunk_overlap}`)
+  }
   if (proposed?.section_part_max_chars !== undefined) {
     query.push(`section_part_max_chars=${proposed.section_part_max_chars}`)
   }
@@ -76,7 +80,7 @@ export function fetchKbSettingsPreview(
   return consoleHttp.get<KbSettingsPreview>(`${kbSettingsPath(kbId)}/preview${suffix}`)
 }
 
-/** 改设置并自动重建。`confirm=false` 时后端回 20002（不确认就不动）。 */
+/** 改设置：仅改基础信息免 confirm 不重建；改切块参数时 `confirm=false` 后端回 20015。 */
 export function updateKbSettingsConsole(
   kbId: string,
   payload: UpdateKbSettingsRequest,
@@ -294,9 +298,11 @@ export function toKnowledgeBaseNodes(data: ConsoleTreeData): KnowledgeBaseNode[]
   return data.knowledge_bases.map((node) => ({
     kb_id: node.kb_id,
     name: node.name,
+    description: node.description ?? null,
     split_strategy: node.split_strategy,
     allowed_formats: node.allowed_formats ?? [],
     chunk_size: node.chunk_size,
+    chunk_overlap: node.chunk_overlap ?? KB_CHUNK_OVERLAP_DEFAULT,
     // 第 16 步 #207：老缓存里没有这一项时给安全默认。
     section_part_max_chars: node.section_part_max_chars ?? KB_SECTION_PART_DEFAULT,
     token_usage: node.token_usage ?? null,

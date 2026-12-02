@@ -118,6 +118,17 @@ describe('unwrapEnvelope：业务码是唯一真相，HTTP 状态不参与判断
     }
   })
 
+  it('20038 使用「索引版本」表述，不含「产物」「最新一代」等内部术语', () => {
+    const error = catchError(() =>
+      unwrapEnvelope({ code: 20038, msg: 'nothing to rebuild', data: null }, 'console'),
+    )
+
+    expect(error.code).toBe(20038)
+    expect(error.message).toContain('索引版本')
+    expect(error.message).not.toContain('产物')
+    expect(error.message).not.toContain('最新一代')
+  })
+
   it('20014 只剩「按天调用额度」：不再提套餐上限或密钥配置', () => {
     const error = catchError(() =>
       unwrapEnvelope({ code: 20014, msg: 'daily quota exceeded', data: null }, 'data'),

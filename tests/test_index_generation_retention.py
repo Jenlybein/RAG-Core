@@ -59,23 +59,48 @@ async def session() -> AsyncIterator[AsyncSession]:
     await engine.dispose()
 
 
-async def _chunk(db: AsyncSession, chunk_id: str, document_id: str, generation: int) -> None:
+async def _chunk(
+    db: AsyncSession, chunk_id: str, document_id: str, generation: int, *, doc_version: int = 1
+) -> None:
     await db.execute(
         text(
             "INSERT INTO chunks (id, tenant_id, kb_id, document_id, content, embedding, "
-            "metadata, generation) VALUES (:id, :tenant, :kb, :doc, '正文', '[]', '{}', :gen)"
+            "metadata, doc_version, generation) VALUES "
+            "(:id, :tenant, :kb, :doc, '正文', '[]', '{}', :ver, :gen)"
         ),
-        {"id": chunk_id, "tenant": TENANT, "kb": KB, "doc": document_id, "gen": generation},
+        {
+            "id": chunk_id,
+            "tenant": TENANT,
+            "kb": KB,
+            "doc": document_id,
+            "ver": doc_version,
+            "gen": generation,
+        },
     )
 
 
-async def _generations_left(db: AsyncSession, document_id: str) -> list[int]:
-    rows = (
-        await db.execute(
-            text("SELECT generation FROM chunks WHERE document_id = :doc ORDER BY generation DESC"),
-            {"doc": document_id},
-        )
-    ).all()
+async def _generations_left(
+    db: AsyncSession, document_id: str, *, doc_version: int | None = None
+) -> list[int]:
+    if doc_version is None:
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT generation FROM chunks WHERE document_id = :doc ORDER BY generation DESC"
+                ),
+                {"doc": document_id},
+            )
+        ).all()
+    else:
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT generation FROM chunks WHERE document_id = :doc "
+                    "AND doc_version = :ver ORDER BY generation DESC"
+                ),
+                {"doc": document_id, "ver": doc_version},
+            )
+        ).all()
     return [row[0] for row in rows]
 
 
@@ -205,3 +230,49 @@ async def test_the_batch_cap_bounds_one_night(session: AsyncSession) -> None:
     assert sorted(len(generations) for generations in left) == [2, 4], (
         "一篇被回收，另一篇原样——下一次再扫它"
     )
+
+
+@pytest.mark.asyncio
+async def test_generations_are_retained_independently_per_doc_version(
+    session: AsyncSession,
+) -> None:
+    """按 (document_id, doc_version) 分区保留：同一文档升级或多次重建后，保留窗口内的历史文档版本切片不被误删。"""
+
+    # v1 有 2 个索引版本（<= keep=2，应全部保留）
+    await _chunk(session, "v1-g1", "doc-1", 1, doc_version=1)
+    await _chunk(session, "v1-g2", "doc-1", 2, doc_version=1)
+    # v2 有 3 个索引版本（> keep=2，仅删最旧的 gen 3，保留 5 和 4）
+    await _chunk(session, "v2-g3", "doc-1", 3, doc_version=2)
+    await _chunk(session, "v2-g4", "doc-1", 4, doc_version=2)
+    await _chunk(session, "v2-g5", "doc-1", 5, doc_version=2)
+    # v3 有 1 个索引版本（应保留）
+    await _chunk(session, "v3-g6", "doc-1", 6, doc_version=3)
+    await session.commit()
+
+    outcome = await retention.purge_generations(session, keep=2)
+    await session.commit()
+
+    assert await _generations_left(session, "doc-1", doc_version=1) == [2, 1]
+    assert await _generations_left(session, "doc-1", doc_version=2) == [5, 4]
+    assert await _generations_left(session, "doc-1", doc_version=3) == [6]
+    assert (outcome.documents, outcome.purged_chunks) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_multiple_doc_versions_each_within_keep_window_are_untouched(
+    session: AsyncSession,
+) -> None:
+    """总代数虽超过 keep，但每个 doc_version 各自都不超过 keep → 稳态，0 删除。"""
+
+    await _chunk(session, "v1-g1", "doc-1", 1, doc_version=1)
+    await _chunk(session, "v1-g2", "doc-1", 2, doc_version=1)
+    await _chunk(session, "v2-g3", "doc-1", 3, doc_version=2)
+    await _chunk(session, "v2-g4", "doc-1", 4, doc_version=2)
+    await session.commit()
+
+    outcome = await retention.purge_generations(session, keep=2)
+    await session.commit()
+
+    assert (outcome.documents, outcome.purged_chunks) == (0, 0)
+    assert await _generations_left(session, "doc-1", doc_version=1) == [2, 1]
+    assert await _generations_left(session, "doc-1", doc_version=2) == [4, 3]

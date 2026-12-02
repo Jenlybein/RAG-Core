@@ -96,7 +96,7 @@ from app.models.document import Document
 from app.models.document_version import DOCUMENT_VERSION_CURRENT, DocumentVersion
 from app.models.knowledge_base import SPLIT_SIZE, SPLIT_STRUCTURE, SplitStrategy
 from app.providers.embedding import EmbeddingProvider, get_embedding_provider
-from app.services.index_generation import next_generation
+from app.services.index_generation import next_generation, settings_fingerprint
 from app.providers.keyword_search import get_keyword_search_provider
 from app.providers.parsers.base import ParsedDocument
 from app.providers.vectorstores import get_vector_store
@@ -308,14 +308,25 @@ class IndexingService:
         return await plan_service.resolve_plan(db, tenant.plan_id)
 
     async def _resolve_splitter(self, db: AsyncSession, doc: Document) -> tuple[TextSplitter, str]:
-        """按文档所属知识库的配置构造切块器，返回 (切块器, 策略名)。
+        """按文档所属知识库的配置构造切块器，返回 (切块器, 策略名)。"""
 
-        策略与窗口必须来自知识库而不是全局配置：同一个库里混用两种切法会让片长
-        分布不一致，检索时「片长」会变成与内容无关的排序因素。
+        if self._splitter is not None:
+            injected: SplitStrategy = (
+                SPLIT_SIZE if isinstance(self._splitter, WindowTextSplitter) else SPLIT_STRUCTURE
+            )
+            return self._splitter, injected
+        splitter, strategy, _ = await self._resolve_split_snapshot(db, doc)
+        return splitter, strategy
 
-        **文档 id 一定要带下去**（#143）：节的身份证是 ``stable_hash(文档 id : 标题路径)``，
-        少了它，两份文档的「退款 > 流程」会算出同一个 ``section_id``，跨文档一对就串。
-        切块器自己看不见文档行，所以这个参数只能由这里给。
+    async def _resolve_split_snapshot(
+        self, db: AsyncSession, doc: Document
+    ) -> tuple[TextSplitter, str, str | None]:
+        """切块前一次性锁定知识库配置快照，返回 ``(切块器, 策略名, 配置指纹)``（#281）。
+
+        消除 TOCTOU 竞态：嵌入可能耗时数十秒，如果等到 Tx2 再回查 ``knowledge_bases`` 计算
+        ``settings_hash``，并发修改切块参数会让旧切块被错标为新设置指纹、永久跳过重建。
+        在切块前锁定参数并由该快照计算指纹，可保证 ``settings_hash`` 严格反映本次切块实际
+        使用的参数。
         """
 
         if self._splitter is not None:
@@ -324,19 +335,32 @@ class IndexingService:
             injected: SplitStrategy = (
                 SPLIT_SIZE if isinstance(self._splitter, WindowTextSplitter) else SPLIT_STRUCTURE
             )
-            return self._splitter, injected
+            fingerprint = await knowledge_base_repository.get_settings_fingerprint(
+                db, doc.kb_id, tenant_id=doc.tenant_id
+            )
+            return self._splitter, injected, fingerprint
         (
             strategy,
             chunk_size,
+            chunk_overlap,
             section_part_max_chars,
         ) = await knowledge_base_repository.get_split_config(db, doc.kb_id, tenant_id=doc.tenant_id)
         splitter = build_splitter(
             strategy,
             chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
             document_id=str(doc.id),
             section_part_max_chars=section_part_max_chars,
         )
-        return splitter, strategy
+        fingerprint = settings_fingerprint(
+            {
+                "split_strategy": strategy,
+                "chunk_size": chunk_size,
+                "chunk_overlap": chunk_overlap,
+                "section_part_max_chars": section_part_max_chars,
+            }
+        )
+        return splitter, strategy, fingerprint
 
     async def _content_of(
         self,
@@ -510,9 +534,8 @@ class IndexingService:
             incoming=tokens,
         )
 
-        # 切块器按**所属知识库**的配置现建：策略与窗口是库级属性，同一个库里
-        # 混用两种切法会让片长不可比。
-        splitter, split_strategy = await self._resolve_splitter(db, doc)
+        # 切块器与设置指纹快照在切块前一次性锁定（#281）：防止嵌入期间并发改库设置导致 TOCTOU。
+        splitter, split_strategy, used_settings_hash = await self._resolve_split_snapshot(db, doc)
         pieces = splitter.split(parsed.content)
         if not pieces:
             raise AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "切块之后没有可用切片")
@@ -697,16 +720,13 @@ class IndexingService:
         await document_repository.update_token_count(
             db, document_id, tenant_id=doc.tenant_id, token_count=tokens
         )
-        # 指针推进与指纹回写必须与切片同一笔事务：分开写会出现「切片已经是第 3 代、文档还
-        # 指着第 2 代」的中间态，而那段时间这一篇在检索里是**查不到的**（按代数对齐不上）。
+        # 指针推进与指纹回写必须与切片同一笔事务：指纹取切块前锁定的快照，不在此处重查库设置。
         await document_repository.advance_index_generation(
             db,
             document_id,
             tenant_id=doc.tenant_id,
             generation=generation,
-            settings_hash=await knowledge_base_repository.get_settings_fingerprint(
-                db, doc.kb_id, tenant_id=doc.tenant_id
-            ),
+            settings_hash=used_settings_hash,
         )
         written = await document_repository.update_status(db, doc, DocumentStatus.SUCCESS)
         if written != 1:

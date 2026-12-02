@@ -53,7 +53,7 @@ describe('知识库卡片的操作区', () => {
     const binding = PAGE.indexOf('@click="askRebuild(row)"')
     expect(binding).toBeGreaterThan(0)
 
-    const element = PAGE.slice(binding - 700, binding + 40)
+    const element = PAGE.slice(binding - 700, binding + 120)
     expect(element).toContain('重建')
     // 判据是**调哪个接口**：整库重切走 `/rebuild`（后端按篇投递整个库），逐篇重建走
     // `documents/{id}/reindex`。一个几百篇的库不该让用户点几百次。
@@ -61,16 +61,38 @@ describe('知识库卡片的操作区', () => {
     expect(PAGE).not.toContain('reindexAllDocuments(')
   })
 
-  it('空库与正在请求重建时禁用「重建」（别给注定失败 / 会连点的按钮）', () => {
+  it('无待更新索引或正在请求重建时禁用「重建」，并提示「索引版本已全部最新」', () => {
     const binding = PAGE.indexOf('@click="askRebuild(row)"')
-    const element = PAGE.slice(binding - 700, binding + 40)
+    const element = PAGE.slice(binding - 700, binding + 120)
 
     expect(element).toContain(':disabled=')
     expect(element).toContain('rebuildingKbId')
-    // 空库没有可投递的文档（后端会拒），正被点的那个库也不该允许再点一次。
-    expect(element).toContain('row.document_count === 0')
+    expect(element).toContain('row.stale_documents === 0')
+    expect(element).toContain('索引版本已全部最新')
     // 构建层已经退场：禁用条件里不能再出现 `build.status` 这种参照物。
     expect(element).not.toContain('build?.status')
+  })
+
+  it('详情抽屉顶部同样提供重建入口，且 0 篇待更新时禁用并提示「索引版本已全部最新」', () => {
+    const detailBtn = PAGE.indexOf('data-testid="detail-rebuild-btn"')
+    expect(detailBtn).toBeGreaterThan(0)
+    const block = PAGE.slice(detailBtn - 500, detailBtn + 250)
+    expect(block).toContain('detailKb.stale_documents === 0')
+    expect(block).toContain('索引版本已全部最新')
+    expect(block).toContain('@click="askRebuild(detailKb)"')
+  })
+
+  it('重建确认弹窗显示待更新索引篇数（stale_documents），绝不是总文档数（document_count）', () => {
+    const msgStart = PAGE.indexOf('const dialogMessage')
+    expect(msgStart).toBeGreaterThan(0)
+    const rebuildBranch = PAGE.indexOf("if (action.kind === 'rebuild')", msgStart)
+    expect(rebuildBranch).toBeGreaterThan(msgStart)
+    const snippet = PAGE.slice(rebuildBranch, rebuildBranch + 450)
+    expect(snippet).toContain('action.kb.stale_documents')
+    expect(snippet).not.toContain('action.kb.document_count')
+    expect(snippet).toContain('索引版本')
+    expect(snippet).not.toContain('产物')
+    expect(snippet).not.toContain('上一代产物')
   })
 
   it('卡片上的四个数字读**聚合字段**，不再按文档数组求和', () => {
@@ -260,12 +282,19 @@ describe('卡片上的「N 篇待更新」（第 17 步现场九·第三步）',
     expect(PAGE.slice(tagStart, stale)).not.toContain('v-else-if')
   })
 
-  it('文案说「设置与产物不一致」而不是「设置改过」', () => {
-    // 判据里也包含**从没记过指纹**的存量篇，那批不是「改过」。文案与判据对不上时，
-    // 用户会去查「谁改了设置」，而那件事根本没发生。
+  it('文案使用「索引版本待更新」，不再出现「产物」「最新一代」「上一代产物」等内部黑话', () => {
     const stale = PAGE.indexOf('data-testid="kb-stale-documents"')
-    expect(PAGE.slice(stale, stale + 300)).toContain('设置与产物不一致')
+    expect(PAGE.slice(stale, stale + 300)).toContain('索引版本待更新')
+    expect(PAGE.slice(stale, stale + 300)).not.toContain('产物')
     expect(PAGE.slice(stale, stale + 300)).not.toContain('设置改过')
+
+    // 模板与弹窗内不再残留「产物 / 最新一代 / 上一代产物」
+    const pageTemplate = PAGE.slice(PAGE.indexOf('<template>'))
+    const dialogTemplate = SETTINGS_DIALOG.slice(SETTINGS_DIALOG.indexOf('<template>'))
+    for (const legacy of ['产物', '最新一代', '上一代产物']) {
+      expect(pageTemplate).not.toContain(legacy)
+      expect(dialogTemplate).not.toContain(legacy)
+    }
   })
 })
 

@@ -20,10 +20,12 @@ from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
 from app.models.knowledge_base import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SECTION_PART_MAX_CHARS,
+    MIN_CHUNK_OVERLAP,
     KnowledgeBase,
     resolve_formats,
     settings_of,
@@ -43,6 +45,7 @@ async def create_kb(
     split_strategy: str,
     plan: PlanSpec,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int | None = None,
     section_part_max_chars: int = DEFAULT_SECTION_PART_MAX_CHARS,
     allowed_formats: Sequence[str] | None = None,
 ) -> dict:
@@ -58,6 +61,13 @@ async def create_kb(
         # 非法策略名、空白名单、重复或未知格式名都是调用方的参数问题，不是系统故障。
         raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
 
+    resolved_overlap = settings.CHUNK_OVERLAP if chunk_overlap is None else chunk_overlap
+    if not (MIN_CHUNK_OVERLAP <= resolved_overlap < chunk_size):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"chunk_overlap 必须在 {MIN_CHUNK_OVERLAP}~{chunk_size - 1} 之间",
+        )
+
     # 套餐校验在构造行之前：被拒的请求不生成 id、不落行（建第 N+1 个库是 20014）。
     await static_quota.ensure_kb_quota(db, tenant_id=tenant_id, plan=plan)
 
@@ -70,6 +80,7 @@ async def create_kb(
         allowed_formats=formats,
         settings={
             "chunk_size": chunk_size,
+            "chunk_overlap": resolved_overlap,
             # 节段上限（第 16 步 #207）：超过它就在片边界把一节切成几段。写在建库那一刻，
             # 与别的切块旋钮同处一个家（``settings``），读取统一走 ``settings_of``。
             "section_part_max_chars": section_part_max_chars,
@@ -84,6 +95,7 @@ async def create_kb(
         "split_strategy": kb.split_strategy,
         "allowed_formats": formats,
         "chunk_size": values["chunk_size"],
+        "chunk_overlap": values["chunk_overlap"],
         "section_part_max_chars": values["section_part_max_chars"],
         "created_at": kb.created_at,
     }

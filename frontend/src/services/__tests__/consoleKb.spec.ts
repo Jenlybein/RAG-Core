@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
+  patch: vi.fn(),
   delete: vi.fn(),
 }))
 
@@ -16,15 +17,18 @@ import {
   deleteDocumentConsole,
   fetchConsoleTree,
   fetchDocumentVersionsConsole,
+  fetchKbSettingsPreview,
   reindexDocumentConsole,
   rollbackDocumentVersionConsole,
   toKnowledgeBaseNodes,
+  updateKbSettingsConsole,
   uploadConsole,
 } from '../consoleKb'
 
 beforeEach(() => {
   mocks.get.mockReset()
   mocks.post.mockReset()
+  mocks.patch.mockReset()
   mocks.delete.mockReset()
 })
 
@@ -55,9 +59,11 @@ describe('toKnowledgeBaseNodes', () => {
       {
         kb_id: 'kb_empty',
         name: '空库',
+        description: null,
         split_strategy: 'size',
         allowed_formats: ['text'],
         chunk_size: 1024,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,
@@ -129,9 +135,11 @@ describe('toKnowledgeBaseNodes', () => {
       {
         kb_id: 'kb_1',
         name: '产品手册',
+        description: null,
         split_strategy: 'structure',
         allowed_formats: ['markdown'],
         chunk_size: 512,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,
@@ -151,9 +159,11 @@ describe('toKnowledgeBaseNodes', () => {
       {
         kb_id: 'kb_2',
         name: '工单记录',
+        description: null,
         split_strategy: 'size',
         allowed_formats: ['text', 'pdf'],
         chunk_size: 1024,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,
@@ -213,9 +223,11 @@ describe('toKnowledgeBaseNodes', () => {
       {
         kb_id: 'kb_old',
         name: '旧库',
+        description: null,
         split_strategy: 'size',
         allowed_formats: [],
         chunk_size: 512,
+        chunk_overlap: 50,
         section_part_max_chars: 2000,
         stale_documents: 0,
         token_usage: null,
@@ -383,5 +395,40 @@ describe('rollbackDocumentVersionConsole', () => {
 
     // 稿号在**路径**里，且必须是被点的那一稿：参数错位会让「回滚 v1」变成「回滚 v2」。
     expect(mocks.post).toHaveBeenCalledWith('/console/documents/doc_1/versions/1/rollback')
+  })
+})
+
+describe('fetchKbSettingsPreview & updateKbSettingsConsole', () => {
+  it('GET /console/knowledge-bases/{kb_id}/settings/preview 透传 chunk_overlap 等拟定参数', async () => {
+    mocks.get.mockResolvedValue({ kb_id: 'kb_1' })
+
+    await fetchKbSettingsPreview('kb_1', {
+      split_strategy: 'size',
+      chunk_size: 400,
+      chunk_overlap: 80,
+      section_part_max_chars: 1800,
+    })
+
+    expect(mocks.get).toHaveBeenCalledWith(
+      '/console/knowledge-bases/kb_1/settings/preview?split_strategy=size&chunk_size=400&chunk_overlap=80&section_part_max_chars=1800',
+    )
+  })
+
+  it('PATCH /console/knowledge-bases/{kb_id}/settings 支持基础信息与 chunk_overlap', async () => {
+    mocks.patch.mockResolvedValue({ kb_id: 'kb_1', documents_dispatched: 0, documents_total: 0 })
+
+    await updateKbSettingsConsole('kb_1', {
+      name: '新名称',
+      description: '新简介',
+      allowed_formats: ['markdown', 'pdf'],
+      confirm: false,
+    })
+
+    expect(mocks.patch).toHaveBeenCalledWith('/console/knowledge-bases/kb_1/settings', {
+      name: '新名称',
+      description: '新简介',
+      allowed_formats: ['markdown', 'pdf'],
+      confirm: false,
+    })
   })
 })

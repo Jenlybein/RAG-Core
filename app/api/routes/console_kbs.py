@@ -29,6 +29,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, Depends, File, Form, Path, Query, Request, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +45,14 @@ from app.core.console_auth import ConsoleIdentity
 from app.core.plan_cache import PlanCache
 from app.db.async_session import get_async_db, get_async_transaction
 from app.db.transaction import AsyncTransaction
+from app.models.knowledge_base import (
+    MAX_CHUNK_SIZE,
+    MAX_SECTION_PART_MAX_CHARS,
+    MIN_CHUNK_OVERLAP,
+    MIN_CHUNK_SIZE,
+    MIN_SECTION_PART_MAX_CHARS,
+    SplitStrategy,
+)
 from app.schemas.common import ApiResponse, ok
 from app.schemas.console_kbs import (
     ConsoleUploadDocumentRequest,
@@ -77,9 +87,11 @@ def _node_data(node: console_kb_service.TreeKnowledgeBase) -> KnowledgeBaseNode:
     return KnowledgeBaseNode(
         kb_id=node.kb_id,
         name=node.name,
+        description=node.description,
         split_strategy=node.split_strategy,
         allowed_formats=node.allowed_formats,
         chunk_size=node.chunk_size,
+        chunk_overlap=node.chunk_overlap,
         section_part_max_chars=node.section_part_max_chars,
         stale_documents=node.stale_documents,
         documents=[
@@ -175,17 +187,19 @@ async def list_knowledge_base_documents(
 )
 async def knowledge_base_settings_preview(
     kb_id: str = Path(..., min_length=1),
-    split_strategy: str | None = Query(None, min_length=1),
-    chunk_size: int | None = Query(None),
-    section_part_max_chars: int | None = Query(None),
+    split_strategy: SplitStrategy | None = Query(None),
+    chunk_size: int | None = Query(None, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE),
+    chunk_overlap: int | None = Query(None, ge=MIN_CHUNK_OVERLAP, lt=MAX_CHUNK_SIZE),
+    section_part_max_chars: int | None = Query(
+        None, ge=MIN_SECTION_PART_MAX_CHARS, le=MAX_SECTION_PART_MAX_CHARS
+    ),
     identity: ConsoleIdentity = Depends(require_console_tenant),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[KBSettingsPreviewData]:
     """确认弹窗要的那份事实。只读，不改任何东西。
 
-    三个可选查询参数是**将要保存的那份设置**：带上它们，回答的是「按这份设置保存，会
-    重切几篇」；不带就是「按现在的设置，库里已经落后几篇」。确认弹窗必须带——改设置之后
-    每篇的指纹都必然变，按当前设置算出来是 0，而那个 0 会被用户读成「这次改动什么都不做」。
+    四个可选查询参数是**将要保存的那份切块设置**：带上它们，回答的是「按这份设置保存，会
+    重建几篇」；不带就是「按现在的设置，库里已经落后几篇」。参数范围与保存接口同源校验。
     """
 
     data = await console_kb_service.settings_preview(
@@ -194,6 +208,7 @@ async def knowledge_base_settings_preview(
         kb_id=kb_id,
         split_strategy=split_strategy,
         chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
         section_part_max_chars=section_part_max_chars,
     )
     return ok(KBSettingsPreviewData.model_validate(data))
@@ -202,7 +217,7 @@ async def knowledge_base_settings_preview(
 @router.patch(
     "/knowledge-bases/{kb_id}/settings",
     response_model=ApiResponse[UpdateKBSettingsData],
-    summary="改切块设置并自动整库重建（需确认）",
+    summary="修改知识库基础信息或切块设置（改切块参数需确认并自动重建）",
 )
 async def update_knowledge_base_settings(
     payload: UpdateKBSettingsRequest,
@@ -212,11 +227,20 @@ async def update_knowledge_base_settings(
     db: AsyncSession = Depends(get_async_db),
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[UpdateKBSettingsData]:
-    """一次改完并按篇重建：设置、审计、逐篇投递登记同一笔事务。
+    """修改知识库设置：
 
-    ``confirm=false`` 直接 20002 —— 不确认就不动（这次改动的代价是整库重嵌入）。
+    - 仅改基础信息（``name`` / ``description`` / ``allowed_formats``）：立即生效，无需
+      ``confirm=true``，不触发重建；
+    - 改动任一切块参数（``split_strategy`` / ``chunk_size`` / ``chunk_overlap`` /
+      ``section_part_max_chars``）：``confirm=false`` 时返回 ``20015``（``PARAM_ERROR``），
+      确认后在同一笔事务内落库、记审计并按篇投递待更新文档重建。
     """
 
+    description_arg: Any = (
+        payload.description
+        if "description" in payload.model_fields_set
+        else console_kb_service.UNSET
+    )
     data = await console_kb_service.update_kb_settings(
         db,
         tenant_id=tenant_id_of(identity),
@@ -225,10 +249,12 @@ async def update_knowledge_base_settings(
         request_id=submitted_request_id(request),
         split_strategy=payload.split_strategy,
         chunk_size=payload.chunk_size,
+        chunk_overlap=payload.chunk_overlap,
         section_part_max_chars=payload.section_part_max_chars,
+        allowed_formats=payload.allowed_formats,
         confirmed=payload.confirm,
         name=payload.name,
-        description=payload.description,
+        description=description_arg,
     )
     return ok(UpdateKBSettingsData.model_validate(data))
 
@@ -288,6 +314,7 @@ async def create_knowledge_base(
         description=payload.description,
         split_strategy=payload.split_strategy,
         chunk_size=payload.chunk_size,
+        chunk_overlap=payload.chunk_overlap,
         section_part_max_chars=payload.section_part_max_chars,
         allowed_formats=payload.allowed_formats,
     )

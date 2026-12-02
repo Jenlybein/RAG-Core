@@ -18,10 +18,13 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.knowledge_base import (
+    DEFAULT_CHUNK_OVERLAP,
     MAX_CHUNK_SIZE,
     MAX_SECTION_PART_MAX_CHARS,
+    MIN_CHUNK_OVERLAP,
     MIN_CHUNK_SIZE,
     MIN_SECTION_PART_MAX_CHARS,
+    FormatKind,
     SplitStrategy,
 )
 from app.schemas.document import DocumentListItem
@@ -60,9 +63,11 @@ class KnowledgeBaseSummaryData(BaseModel):
 
     kb_id: str
     name: str
+    description: str | None = None
     split_strategy: str
     allowed_formats: list[str]
     chunk_size: int
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
     #: 节段阈值。**必填**：给默认 2000 会让「漏传」与「真的是 2000」长得一样，
     #: 而界面把它当事实显示（「节段上限 2000」）——那是在替库编一个设置。
     section_part_max_chars: int
@@ -140,9 +145,11 @@ class KnowledgeBaseNode(BaseModel):
 
     kb_id: str
     name: str
+    description: str | None = None
     split_strategy: str
     allowed_formats: list[str]
     chunk_size: int
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP
     #: 节段阈值（第 16 步 #207）：库的切块设置之一，读侧要回显才能「改了再改」。
     section_part_max_chars: int = 2000
     #: 「N 篇待更新」：按篇比设置指纹得出的篇数。0 = 全部最新。
@@ -153,21 +160,25 @@ class KnowledgeBaseNode(BaseModel):
 
 
 class UpdateKBSettingsRequest(BaseModel):
-    """改库的切块设置（第 16 步 #207）。
+    """改知识库的基础信息或切块设置（第 16 步 #207，#281 拆分基础信息与切块参数）。
 
-    只收「改了就必须重建」的那几项 + 名称/描述。**不传 = 不改**（``None`` 语义），
-    否则一次只想改阈值的请求会把策略也重置掉。
+    **不传 = 不改**（``None`` / 未传语义）。
 
-    ``confirm`` 是显式的二次确认：这次改动会触发整库重建（可能几十分钟的 Worker），
-    前端在确认弹窗里点过之后才带 ``true``。少了它，一次误点就是一次全库重嵌入。
+    - 基础信息（``name`` / ``description`` / ``allowed_formats``）：修改后立即生效，
+      不需要 ``confirm=true``，也不触发重建；
+    - 切块参数（``split_strategy`` / ``chunk_size`` / ``chunk_overlap`` /
+      ``section_part_max_chars``）：任一项发生变更时必须显式 ``confirm=true``
+      （否则回 ``20015`` / ``PARAM_ERROR``），并在保存后按篇投递待更新文档重建。
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     description: str | None = None
+    allowed_formats: list[FormatKind] | None = None
     split_strategy: SplitStrategy | None = None
     chunk_size: int | None = Field(default=None, ge=MIN_CHUNK_SIZE, le=MAX_CHUNK_SIZE)
+    chunk_overlap: int | None = Field(default=None, ge=MIN_CHUNK_OVERLAP, lt=MAX_CHUNK_SIZE)
     section_part_max_chars: int | None = Field(
         default=None, ge=MIN_SECTION_PART_MAX_CHARS, le=MAX_SECTION_PART_MAX_CHARS
     )
@@ -179,14 +190,16 @@ class UpdateKBSettingsData(BaseModel):
 
     kb_id: str
     name: str
+    description: str | None = None
     split_strategy: str
     allowed_formats: list[str]
     chunk_size: int
+    chunk_overlap: int
     section_part_max_chars: int
     #: 本次真的投进队列的篇数（``prepare_for_indexing`` 抢不到的篇不计）。
     documents_dispatched: int
-    #: **产物落后的篇数**（与单次上限无关）；大于 ``documents_dispatched`` 只表示这次没投完
-    #: （撞上限或 CAS 抢不到），再点一次会接着投剩下的落后篇。
+    #: 索引版本待更新的篇数（仅修改基础信息时为 0）；大于 ``documents_dispatched`` 只表示
+    #: 这次未投完（撞上限或 CAS 抢不到），再点一次「重建」会接着投剩下的待更新文档。
     documents_total: int
 
 
@@ -194,9 +207,8 @@ class RebuildKBData(BaseModel):
     """重建一个库的回执：**按篇投递**的结果（设置没变，所以不回吐设置）。
 
     进度不再由服务端记账：前端看每篇自己的 ``status``。回执里两个数回答「这一批投了多少、
-    还有多少篇落后」——但**两个数都不是字面那个意思**：`documents_total` 是「产物落后的
-    篇数」，不是「库里一共有多少」；`dispatched < total` 只表示这次没投完（撞上限或 CAS
-    抢不到），投完就投完了，不是「还差几次」。
+    还有多少篇索引版本待更新」：`documents_total` 是索引版本待更新的篇数，不是全库文档数；
+    `dispatched < total` 只表示这次没投完（撞上限或 CAS 抢不到），可再次点击继续投递。
     """
 
     kb_id: str
@@ -209,9 +221,11 @@ class KBSettingsPreviewData(BaseModel):
 
     kb_id: str
     name: str
+    description: str | None = None
     split_strategy: str
     allowed_formats: list[str]
     chunk_size: int
+    chunk_overlap: int
     section_part_max_chars: int
     documents_to_rebuild: int
     chunks_to_rebuild: int

@@ -3,7 +3,7 @@
 这一票里最容易「看起来没问题、实际很贵」的地方就是这里：改设置会触发**整库重建**
 （全库重嵌入 + 重写 ES）。所以守三件事：
 
-1. 没确认就拒（``20002``），不落库、不投递；
+1. 改动切块参数但没确认就拒（``20015`` / ``PARAM_ERROR``），不落库、不投递；仅改基础信息免确认且不触发重建；
 2. 确认后一次落两样——设置、审计——并**逐篇**投递重建，投递登记在**提交之后**；
 3. 库级构建的版本行 / 四计数 / 激活已经整层删除：回执不再有 ``build_id``，只有
    「投了多少篇、落后篇一共多少篇」。进度看每篇自己的 ``status``。
@@ -45,24 +45,27 @@ def _kb(
     *,
     split_strategy: str = "structure",
     chunk_size: int = 512,
+    chunk_overlap: int = 50,
     section_part_max_chars: int = DEFAULT_SECTION_PART_MAX_CHARS,
+    description: str | None = "初始描述",
 ) -> KnowledgeBase:
     return KnowledgeBase(
         id="kb-1",
         tenant_id="tenant_demo",
         name="Handbook",
-        description=None,
+        description=description,
         split_strategy=split_strategy,
         allowed_formats=["markdown"],
         settings={
             "chunk_size": chunk_size,
+            "chunk_overlap": chunk_overlap,
             "section_part_max_chars": section_part_max_chars,
         },
     )
 
 
 def test_build_params_carry_only_the_knobs_that_change_the_artifacts() -> None:
-    """构建参数只收「改了就必须重建」的那三项，名称与描述不进。
+    """构建参数只收「改了就必须重建」的那四项，名称、描述与允许格式不进。
 
     把它们算进去的话，每篇的指纹都会永远对不上库设置——一次误报就够让人学会忽略提示。
     """
@@ -70,8 +73,12 @@ def test_build_params_carry_only_the_knobs_that_change_the_artifacts() -> None:
     assert build_params_of(_kb()) == {
         "split_strategy": "structure",
         "chunk_size": 512,
+        "chunk_overlap": 50,
         "section_part_max_chars": 2000,
     }
+    assert settings_fingerprint(build_params_of(_kb(chunk_overlap=50))) != settings_fingerprint(
+        build_params_of(_kb(chunk_overlap=100))
+    ), "修改 chunk_overlap 必须改变配置指纹"
 
 
 #: ``_kb()`` 库当前设置的指纹（落后判据的「当前」那一半）。
@@ -127,7 +134,7 @@ class _DispatchRecorder:
 async def test_an_unconfirmed_change_is_rejected_and_writes_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """没确认 → 20002，且库一行没改、一篇都没投。
+    """改动切块参数但没确认 → 20015（PARAM_ERROR），且库一行没改、一篇都没投。
 
     这次改动的代价是整库重嵌入；「顺手改一下」不能悄悄变成那个代价。
     """
@@ -252,6 +259,168 @@ async def test_an_out_of_range_threshold_is_rejected_before_any_write(
     assert caught.value.code == ErrorCode.PARAM_ERROR
     assert kb.settings["section_part_max_chars"] == 2000
     assert dispatch.calls == []
+
+
+@pytest.mark.asyncio
+async def test_basic_info_changes_save_immediately_without_confirm_or_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """仅改基础信息（name / description / allowed_formats）：免 confirm、不触发重建、写审计。"""
+
+    kb = _kb()
+    repo = _KbRepo(kb)
+    audits: list[dict[str, Any]] = []
+    dispatch = _DispatchRecorder()
+
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        repo.get_by_id_for_tenant,
+    )
+    monkeypatch.setattr(
+        console_kb_service, "append_audit", lambda *a, **kw: audits.append(kw) or _noop()
+    )
+    monkeypatch.setattr(console_kb_service, "_dispatch_kb_rebuild", dispatch)
+
+    data = await console_kb_service.update_kb_settings(
+        object(),  # type: ignore[arg-type]
+        tenant_id="tenant_demo",
+        kb_id="kb-1",
+        actor=_actor(),
+        request_id=None,
+        split_strategy=None,
+        chunk_size=None,
+        chunk_overlap=None,
+        section_part_max_chars=None,
+        allowed_formats=["markdown", "pdf"],
+        confirmed=False,
+        name="产品手册（新版）",
+        description="更新后的说明",
+    )
+
+    assert kb.name == "产品手册（新版）"
+    assert kb.description == "更新后的说明"
+    assert kb.allowed_formats == ["markdown", "pdf"]
+    assert dispatch.calls == [], "仅改基础信息绝不触发整库重建"
+    assert len(audits) == 1
+    assert audits[0]["action"] == console_kb_service.ACTION_KB_SETTINGS_UPDATE
+    assert audits[0]["after"]["name"] == "产品手册（新版）"
+    assert audits[0]["after"]["allowed_formats"] == ["markdown", "pdf"]
+    assert data["name"] == "产品手册（新版）"
+    assert data["description"] == "更新后的说明"
+    assert data["allowed_formats"] == ["markdown", "pdf"]
+    assert data["chunk_overlap"] == 50
+    assert (data["documents_dispatched"], data["documents_total"]) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_chunk_overlap_change_requires_confirm_and_validates_against_chunk_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """修改 chunk_overlap 属于切块参数：confirm=False 拒 20015；>= chunk_size 拒 20015；确认后落库重建。"""
+
+    kb = _kb(chunk_size=300, chunk_overlap=50)
+    repo = _KbRepo(kb)
+    audits: list[dict[str, Any]] = []
+    dispatch = _DispatchRecorder(dispatched=2, total=2)
+
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        repo.get_by_id_for_tenant,
+    )
+    monkeypatch.setattr(
+        console_kb_service, "append_audit", lambda *a, **kw: audits.append(kw) or _noop()
+    )
+    monkeypatch.setattr(console_kb_service, "_dispatch_kb_rebuild", dispatch)
+
+    # 1. confirm=False 拒绝（即使顺带改了 name 也不能写入）
+    with pytest.raises(AppError) as unconfirmed:
+        await console_kb_service.update_kb_settings(
+            object(),  # type: ignore[arg-type]
+            tenant_id="tenant_demo",
+            kb_id="kb-1",
+            actor=_actor(),
+            request_id=None,
+            split_strategy=None,
+            chunk_size=None,
+            chunk_overlap=80,
+            section_part_max_chars=None,
+            confirmed=False,
+            name="不该写入",
+        )
+    assert unconfirmed.value.code == ErrorCode.PARAM_ERROR
+    assert kb.name == "Handbook"
+    assert kb.settings["chunk_overlap"] == 50
+    assert dispatch.calls == []
+
+    # 2. chunk_overlap >= chunk_size 拒绝
+    with pytest.raises(AppError) as bad_overlap:
+        await console_kb_service.update_kb_settings(
+            object(),  # type: ignore[arg-type]
+            tenant_id="tenant_demo",
+            kb_id="kb-1",
+            actor=_actor(),
+            request_id=None,
+            split_strategy=None,
+            chunk_size=None,
+            chunk_overlap=300,
+            section_part_max_chars=None,
+            confirmed=True,
+        )
+    assert bad_overlap.value.code == ErrorCode.PARAM_ERROR
+    assert kb.settings["chunk_overlap"] == 50
+
+    # 3. confirm=True + 合法 chunk_overlap 落库并投递重建
+    data = await console_kb_service.update_kb_settings(
+        object(),  # type: ignore[arg-type]
+        tenant_id="tenant_demo",
+        kb_id="kb-1",
+        actor=_actor(),
+        request_id=None,
+        split_strategy=None,
+        chunk_size=None,
+        chunk_overlap=80,
+        section_part_max_chars=None,
+        confirmed=True,
+    )
+    assert kb.settings["chunk_overlap"] == 80
+    assert data["chunk_overlap"] == 80
+    assert len(dispatch.calls) == 1
+    assert audits[-1]["before"]["chunk_overlap"] == 50
+    assert audits[-1]["after"]["chunk_overlap"] == 80
+
+
+@pytest.mark.asyncio
+async def test_invalid_allowed_formats_is_rejected_without_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kb = _kb()
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        _KbRepo(kb).get_by_id_for_tenant,
+    )
+    monkeypatch.setattr(console_kb_service, "append_audit", lambda *a, **kw: _noop())
+    monkeypatch.setattr(console_kb_service, "_dispatch_kb_rebuild", _DispatchRecorder())
+
+    for bad_formats in ([], ["markdown", "markdown"], ["word"]):
+        with pytest.raises(AppError) as caught:
+            await console_kb_service.update_kb_settings(
+                object(),  # type: ignore[arg-type]
+                tenant_id="tenant_demo",
+                kb_id="kb-1",
+                actor=_actor(),
+                request_id=None,
+                split_strategy=None,
+                chunk_size=None,
+                chunk_overlap=None,
+                section_part_max_chars=None,
+                allowed_formats=bad_formats,
+                confirmed=False,
+            )
+        assert caught.value.code == ErrorCode.PARAM_ERROR
+    assert kb.allowed_formats == ["markdown"]
 
 
 def _actor() -> Any:
@@ -611,6 +780,9 @@ async def test_a_library_without_stale_documents_is_nothing_to_rebuild(
 
     assert caught.value.code == ErrorCode.KB_NOTHING_TO_REBUILD
     assert "没有需要重建" in caught.value.msg, "错误码之外还要给出一句人话的下一步"
+    assert "索引版本" in caught.value.msg
+    assert "产物" not in caught.value.msg
+    assert "最新一代" not in caught.value.msg
 
 
 # ───────────────────────── 「预览说 N 篇」与「点下去投 N 篇」是同一个数
@@ -788,10 +960,36 @@ async def test_the_preview_answers_for_the_settings_that_are_about_to_be_saved(
         tenant_id=TENANT,
         kb_id=KB_ID,
         chunk_size=480,
+        chunk_overlap=60,
     )
 
     assert data["chunk_size"] == 512, "预览回的是**当前**设置（弹窗用它判断「改没改」）"
+    assert data["chunk_overlap"] == 50
+    assert data["description"] == "初始描述"
     assert seen, "判据必须按将要保存的那份设置构造"
+
+
+@pytest.mark.asyncio
+async def test_settings_preview_rejects_overlap_not_smaller_than_chunk_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kb = _kb(chunk_size=300, chunk_overlap=50)
+    monkeypatch.setattr(
+        console_kb_service.knowledge_base_repository,
+        "get_by_id_for_tenant",
+        _KbRepo(kb).get_by_id_for_tenant,
+    )
+
+    with pytest.raises(AppError) as caught:
+        await console_kb_service.settings_preview(
+            object(),  # type: ignore[arg-type]
+            tenant_id=TENANT,
+            kb_id=KB_ID,
+            chunk_size=250,
+            chunk_overlap=250,
+        )
+
+    assert caught.value.code == ErrorCode.PARAM_ERROR
 
 
 @pytest.mark.asyncio
