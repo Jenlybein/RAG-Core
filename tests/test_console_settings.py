@@ -13,13 +13,8 @@
 from __future__ import annotations
 from tests.support.policy import policy_row
 
-import importlib.util
-import re
-import sys
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -55,8 +50,6 @@ TENANT_BETA = "tenant_beta"
 WRITE_HEADERS = {"x-requested-with": "XMLHttpRequest"}
 
 SEEDED_AT = datetime(2026, 1, 1, 8, 0, 0)
-
-VERSIONS_DIR = Path(__file__).resolve().parent.parent / "migrations" / "versions"
 
 
 class _MemorySettingsCache:
@@ -652,64 +645,6 @@ def test_the_runtime_settings_table_carries_no_foreign_keys_and_no_relationships
         if isinstance(constraint, ForeignKeyConstraint)
     ]
     assert len(inspect(RuntimeSetting).relationships) == 0
-
-
-class _RecordingOp:
-    """假 ``op``：只记录建了什么、删了什么；``execute`` 一律失败（迁移不许灌数据）。"""
-
-    def __init__(self) -> None:
-        self.created: list[str] = []
-        self.dropped: list[str] = []
-
-    def f(self, name: str) -> str:
-        return name
-
-    def create_table(self, table_name: str, *_args: Any, **_kwargs: Any) -> None:
-        self.created.append(f"table:{table_name}")
-
-    def drop_table(self, table_name: str, **_kwargs: Any) -> None:
-        self.dropped.append(f"table:{table_name}")
-
-    def __getattr__(self, name: str) -> Any:
-        raise AssertionError(f"本票的迁移只建一张表，不该用到 op.{name}")
-
-
-def _load_migration() -> tuple[ModuleType, _RecordingOp]:
-    path = next(VERSIONS_DIR.glob("*_create_runtime_settings.py"))
-    spec = importlib.util.spec_from_file_location("t93_runtime_settings_migration", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(spec.name, None)
-        raise
-    recorder = _RecordingOp()
-    module.op = recorder
-    return module, recorder
-
-
-def test_the_migration_creates_exactly_the_runtime_settings_table_and_drops_it_again() -> None:
-    module, recorder = _load_migration()
-
-    module.upgrade()
-    created = sorted(recorder.created)
-    module.downgrade()
-
-    assert created == ["table:runtime_settings"]
-    assert sorted(recorder.dropped) == created
-
-
-def test_the_migration_chains_onto_the_previous_head() -> None:
-    path = next(VERSIONS_DIR.glob("*_create_runtime_settings.py"))
-    text = path.read_text(encoding="utf-8")
-    revision = re.search(r"""^revision(?::\s*str)?\s*=\s*['"]([^'"]+)['"]""", text, re.M)
-    down = re.search(r"""^down_revision(?::\s*[^=]+)?\s*=\s*['"]([^'"]+)['"]""", text, re.M)
-
-    assert revision is not None and re.fullmatch(r"[0-9a-f]{12}", revision.group(1))
-    assert down is not None and down.group(1) == "d4b7e2c5a890"
-    assert path.name == f"{revision.group(1)}_create_runtime_settings.py"
 
 
 def test_the_rate_limit_switch_defaults_to_on() -> None:

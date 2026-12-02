@@ -6,7 +6,7 @@ status 用整数（见 app/utils/status.py）。source_* 与 error_message
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, Text
+from sqlalchemy import DateTime, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, now
@@ -15,6 +15,18 @@ from app.utils.status import DocumentStatus
 
 class Document(Base):
     __tablename__ = "documents"
+    __table_args__ = (
+        Index(
+            "ix_documents_stale_claim",
+            "index_claimed_at",
+            postgresql_where=text("status = 3 AND index_claimed_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_documents_heartbeat",
+            "index_heartbeat_at",
+            postgresql_where=text("status = 3 AND index_heartbeat_at IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
