@@ -126,11 +126,10 @@ flowchart LR
 # 1. 复制环境变量并填写模型凭据（MODEL_BASE_URL / MODEL_API_KEY / LLM 等）
 cp .env.example .env
 
-# 2. 启动业务最小栈（如需附带 Langfuse v4 观测栈，追加 --profile obs）
+# 2. 启动业务最小栈（自动执行数据库迁移与四档套餐播种；如需附带 Langfuse v4 观测栈，追加 --profile obs）
 docker compose -f deploy/docker-compose.yml up -d --build
 
-# 3. 初始化四档套餐与首个平台管理员账号
-docker exec rag-api python scripts/seed_plans.py
+# 3. 引导创建首个平台管理员账号（后续租户与账号直接在管理员后台「租户与账号 → 账号注册」创建）
 docker exec -it rag-api python scripts/create_admin.py --username admin
 ```
 
@@ -151,10 +150,10 @@ docker exec -it rag-api python scripts/create_admin.py --username admin
 uv sync --all-groups
 uv run python scripts/fetch_qwen_vocab.py
 
-# 2. 启动基础设施并执行数据库迁移
-docker compose -f deploy/docker-compose.yml up -d postgres redis elasticsearch
+# 2. 启动基础设施并执行数据库迁移与默认套餐引导
+docker compose -f deploy/docker-compose.yml up -d postgres redis elasticsearch hatchet-lite hatchet-setup
 uv run alembic upgrade head
-uv run python scripts/seed_plans.py
+uv run python -m app.db.bootstrap
 uv run python scripts/create_admin.py --username admin
 
 # 3. 启动后端 API（默认锁定 AUTH_ENABLED=true & RATE_LIMIT_ENABLED=true）
@@ -217,7 +216,7 @@ pnpm build
 ├── migrations/            # Alembic 数据库迁移（已压缩为单基线 0001_initial_schema.py）
 ├── deploy/                # Docker Compose、前后端 Dockerfile、ES+IK 镜像与 Nginx SSE 反代配置
 ├── eval/                  # 离线评测语料（golden-v1 / hard-distractor-v1）与资产 SHA-256 守卫
-├── scripts/               # 运维与评测脚本（seed_plans / create_admin / create_tenant / rollup / purge）
+├── scripts/               # 底层与灾备 CLI（create_admin / fetch_qwen_vocab / rebuild_keyword_index / requeue_stuck_documents / verify_document_versions）及评测脚本
 ├── docs/                  # 架构文档、技术栈矩阵与核心设计决策（ADR）
 └── tests/                 # 后端单元与集成回归测试套件
 ```

@@ -80,7 +80,7 @@ _Avoid_：「索引代」「库级版本」。
 **重解析（reparse）、重建（reindex）与清扫器（index sweeper）**
 - **重解析**：从源文件重新解析 Markdown 再切块建索引（`?reparse=true`）。
 - **重建**：基于当前稿已解析正文按最新切块配置重切建索引；全库重建为按篇投递（单次上限 300 篇）。
-- **清扫器**：基于 Hatchet 原生定时任务（`index-sweeper`）与 Redis 节流锁驱动的后台周期任务，自动清理过期历史索引版本切片、恢复卡死租约、汇总用量并按保留窗口清理历史稿（`app/tasks/index_sweeper.py`、`app/services/generation_sweep.py`、`scripts/purge_document_versions.py`）。
+- **清扫器**：基于 Hatchet 原生定时任务（`index-sweeper`）与 Redis 节流锁驱动的后台周期任务，自动清理过期历史索引版本切片、恢复卡死租约、汇总用量并按保留窗口清理历史稿（`app/tasks/index_sweeper.py`、`app/services/generation_sweep.py`、`app/services/retention.py`）。
 
 **实时事件同步（SSE）**
 Worker 在文档索引状态变化时向 Redis Pub/Sub 发布事件，API 侧通过 `GET /console/events` 纯 ASGI SSE 实时推送至控制台。
