@@ -84,7 +84,7 @@ const stubs = {
     emits: ['update:modelValue', 'change'],
     template: '<label class="cb"><slot /></label>',
   },
-  'el-tooltip': { template: '<span><slot /></span>' },
+  'el-tooltip': { template: '<span><slot /><slot name="content" /></span>' },
   'el-collapse': { template: '<div><slot /></div>' },
   'el-collapse-item': { template: '<div><slot /><slot name="title" /></div>' },
   'el-input-number': {

@@ -8,12 +8,11 @@
 import { ElMessage } from 'element-plus'
 import { computed } from 'vue'
 
+import InfoHint from './InfoHint.vue'
 import type { ConsolePlanSnapshot } from '../types/console'
 import {
-  DECOMPOSE_MAX_SUB_QUERIES_DEFAULT,
   DECOMPOSE_MAX_SUB_QUERIES_MAX,
   DECOMPOSE_MAX_SUB_QUERIES_MIN,
-  DECOMPOSE_PER_SUB_TOP_K_DEFAULT,
   DECOMPOSE_PER_SUB_TOP_K_MAX,
   DECOMPOSE_PER_SUB_TOP_K_MIN,
   MAX_UNIT_CHARS_DEFAULT,
@@ -238,6 +237,9 @@ const QUOTA_INPUTS: readonly {
   { key: 'llm_daily', label: '模型每日上限', unit: '次/天', min: 0, step: 100 },
 ]
 
+const QUOTA_RULES_HINT =
+  '此处限额按单把密钥独立计量（共用同一策略的每把 Key 各自享有该上限，总消耗仍受租户套餐封顶）。重排与模型填 0 表示不启用；重排额度用尽时自动跳过重排并标注，模型额度为 0 时改写 / 分解 / Research 将直接失败。'
+
 const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[0].kb_id : null))
 </script>
 
@@ -309,10 +311,10 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
 
     <!-- ② 数据范围 -->
     <section class="panel p-4">
-      <div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-        <div>
+      <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-1.5">
           <h3 class="section-title">数据范围</h3>
-          <p class="mt-0.5 text-xs text-muted">设置此密钥允许检索的知识库白名单</p>
+          <InfoHint text="设置此策略允许检索的知识库白名单；未圈定任何库时无法检索。" />
         </div>
         <el-button
           v-if="onlyKbId !== null"
@@ -332,7 +334,7 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
         collapse-tags
         collapse-tags-tooltip
         class="w-full"
-        placeholder="未圈定任何库（不是全部）"
+        placeholder="选择允许检索的知识库"
       >
         <el-option
           v-for="kb in kbOptions"
@@ -379,13 +381,19 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           data-testid="decompose-params-section"
           class="mt-3 rounded-control border border-line bg-surface p-3.5"
         >
-          <h4 class="mb-2.5 text-[12.5px] font-semibold text-ink">查询分解参数</h4>
+          <div class="mb-2.5 flex items-center gap-1.5">
+            <h4 class="text-[12.5px] font-semibold text-ink">查询分解参数</h4>
+            <InfoHint
+              data-testid="decompose-params-hint"
+              :text="decomposeHint"
+              label="查询分解参数说明"
+              :max-width="320"
+            />
+          </div>
           <div class="grid gap-3 sm:grid-cols-2">
             <div>
               <label for="kp-decompose-max-sub" class="field-label mb-1 block">
-                最多分解子问题数（{{ DECOMPOSE_MAX_SUB_QUERIES_MIN }}–{{
-                  DECOMPOSE_MAX_SUB_QUERIES_MAX
-                }}，默认 {{ DECOMPOSE_MAX_SUB_QUERIES_DEFAULT }}）
+                最多分解子问题数
               </label>
               <el-input-number
                 id="kp-decompose-max-sub"
@@ -401,9 +409,7 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
             </div>
             <div>
               <label for="kp-decompose-per-sub" class="field-label mb-1 block">
-                每子问题返回条数（{{ DECOMPOSE_PER_SUB_TOP_K_MIN }}–{{
-                  DECOMPOSE_PER_SUB_TOP_K_MAX
-                }}，默认 {{ DECOMPOSE_PER_SUB_TOP_K_DEFAULT }}）
+                每子问题返回条数
               </label>
               <el-input-number
                 id="kp-decompose-per-sub"
@@ -432,7 +438,6 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
             }}
             的整数。
           </p>
-          <p v-else class="mt-2 text-xs text-muted">{{ decomposeHint }}</p>
         </div>
       </Transition>
 
@@ -442,12 +447,19 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           data-testid="research-params-section"
           class="mt-3 rounded-control border border-line bg-surface p-3.5"
         >
-          <h4 class="mb-2.5 text-[12.5px] font-semibold text-ink">受控 Research 预算参数</h4>
+          <div class="mb-2.5 flex items-center gap-1.5">
+            <h4 class="text-[12.5px] font-semibold text-ink">受控 Research 预算参数</h4>
+            <InfoHint
+              data-testid="research-params-hint"
+              :text="researchHint"
+              label="受控 Research 预算说明"
+              :max-width="340"
+            />
+          </div>
           <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             <div v-for="input in RESEARCH_INPUTS" :key="input.key">
               <label :for="`kp-${input.key}`" class="field-label mb-1 block">
-                {{ input.label }}（{{ input.min }}–{{ input.max }}{{ input.unit }}，默认
-                {{ input.defaultValue }}）
+                {{ input.label }}
               </label>
               <el-input-number
                 :id="`kp-${input.key}`"
@@ -471,7 +483,6 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
             六项预算参数须为合法区间内的整数，且最大模型调用数不得低于当前补证轮数所需的最低次数（≥
             {{ researchMinModelCalls }} 次）。
           </p>
-          <p v-else class="mt-2 text-xs text-muted">{{ researchHint }}</p>
         </div>
       </Transition>
     </section>
@@ -489,19 +500,22 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
 
           <div class="space-y-5 pt-1">
             <div>
-              <h4 class="mb-1.5 text-[12.5px] font-semibold text-ink">限额（三本账）</h4>
-              <p data-testid="per-key-quota-note" class="mb-2 text-xs leading-relaxed text-ink/80">
-                此处限额按单把密钥独立计量（共用同一策略的每把 Key 各自享有该上限，总消耗仍受租户套餐封顶）。
-              </p>
-              <p class="mb-3 text-xs leading-relaxed text-muted">
-                检索与重排的 0 表示「这本账不启用」；<strong>重排</strong>额度用尽时链路会跳过重排并如实标注，
-                而<strong>模型</strong>额度跑到 0 会让改写 / 分解 / Research 直接失败。
-              </p>
+              <div class="mb-2.5 flex items-center gap-1.5">
+                <h4 class="text-[12.5px] font-semibold text-ink">限额（三本账）</h4>
+                <InfoHint
+                  data-testid="per-key-quota-note"
+                  :text="QUOTA_RULES_HINT"
+                  label="三本账限额说明"
+                  :max-width="340"
+                />
+              </div>
               <div class="grid gap-3 sm:grid-cols-2">
                 <div v-for="input in QUOTA_INPUTS" :key="input.key">
-                  <label :for="`kp-${input.key}`" class="field-label mb-1 block">
-                    {{ input.label }}（{{ input.unit }}）
-                    <span class="text-faint tabular-nums">· 最高 {{ quotaCeiling(input.key) }}</span>
+                  <label :for="`kp-${input.key}`" class="field-label mb-1 flex items-baseline justify-between">
+                    <span>{{ input.label }}</span>
+                    <span class="text-[11px] font-normal text-faint tabular-nums">
+                      ≤ {{ quotaCeiling(input.key) }}
+                    </span>
                   </label>
                   <el-input-number
                     :id="`kp-${input.key}`"
@@ -527,10 +541,13 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
                 </el-checkbox>
               </div>
               <div class="mt-3 max-w-xs">
-                <label for="kp-max-unit-chars" class="field-label mb-1 block">
-                  单条结果正文上限（{{ MAX_UNIT_CHARS_MIN }}–{{ MAX_UNIT_CHARS_MAX }} 字，默认
-                  {{ MAX_UNIT_CHARS_DEFAULT }}）
-                </label>
+                <div class="mb-1 flex items-center gap-1.5">
+                  <label for="kp-max-unit-chars" class="field-label">单条结果正文上限</label>
+                  <InfoHint
+                    :text="`范围 ${MAX_UNIT_CHARS_MIN}–${MAX_UNIT_CHARS_MAX} 字符，默认 ${MAX_UNIT_CHARS_DEFAULT}`"
+                    label="正文上限说明"
+                  />
+                </div>
                 <el-input-number
                   id="kp-max-unit-chars"
                   v-model="form.max_unit_chars"

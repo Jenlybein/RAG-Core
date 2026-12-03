@@ -33,22 +33,22 @@ function slice(source: string, from: string, to: string): string {
   return source.slice(start, end)
 }
 
-describe('「获取 Key」入口', () => {
+describe('「重新生成」入口', () => {
   it('只出现在行内操作区，不带页面级入口', () => {
-    const binding = PAGE.indexOf('@click="openGetKey(row)"')
+    const binding = PAGE.indexOf('@click="openGetKey(item)"')
     expect(binding).toBeGreaterThan(0)
-    // 同一段的 300 字内必须有「获取 Key」：入口与它的绑定不能被拆到两处。
-    expect(PAGE.slice(binding - 200, binding + 200)).toContain('获取 Key')
-    // 反例：页面级入口（没有 row）。那会让空状态页也出现「获取」——空状态只有「签发新 Key」。
+    // 同一段的 200 字内必须有「重新生成」：入口与它的绑定不能被拆到两处。
+    expect(PAGE.slice(binding - 200, binding + 200)).toContain('重新生成')
+    // 反例：页面级入口（没有 item）。那会让空状态页也出现重新生成——空状态只有「签发新 Key」。
     expect(PAGE).not.toContain('@click="openGetKey()"')
     expect(PAGE).not.toContain('openGetKey()')
   })
 
   it('空状态继续用「签发新 Key」', () => {
-    const empty = slice(PAGE, "keys.length === 0", '</div>')
+    const empty = slice(PAGE, 'policyGroups.length === 0', '</div>')
     expect(empty).toContain('签发新 Key')
     expect(empty).toContain('openIssue')
-    expect(empty).not.toContain('获取 Key')
+    expect(empty).not.toContain('重新生成')
   })
 
   it('重新生成走 regenerateKey，签发仍走 createKey（两个端点不能混用）', () => {
@@ -75,14 +75,14 @@ describe('「获取 Key」入口', () => {
 })
 
 describe('过渡 Key 的提示与作废入口', () => {
-  it('`ⓘ` 与「作废旧 Key」的判据是 `transitionActive(row)`（时间比较），不是 masked 非空', () => {
+  it('过渡期 `InfoHint` 与「吊销过渡」的判据是 `transitionActive(item)`（时间比较），不是 masked 非空', () => {
     // 两个入口同一个条件：窗口还在才出现。
-    expect(PAGE.match(/v-if="transitionActive\(row\)"/g)?.length).toBe(2)
-    expect(PAGE).toContain('ⓘ')
+    expect(PAGE.match(/v-if="transitionActive\(item\)"/g)?.length).toBe(2)
+    expect(PAGE).toContain('<InfoHint')
     // 反例：用 masked 判空。作废/到期后 masked 仍会保留，那会让两个入口一直挂着。
-    expect(PAGE).not.toContain('v-if="row.prev_key_masked !== null"')
+    expect(PAGE).not.toContain('v-if="item.prev_key_masked !== null"')
     // 纯函数里判的是截止时刻；`prevKeyTooltip` 在窗口外返回空串。
-    expect(PAGE).toContain("import { isTransitionActive, prevKeyTooltip }")
+    expect(PAGE).toContain('import { isTransitionActive, prevKeyTooltip }')
   })
 
   it('行内不再写「旧 Key 已失效」这类追认文案', () => {

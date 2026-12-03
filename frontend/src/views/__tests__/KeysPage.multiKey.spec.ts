@@ -256,30 +256,39 @@ beforeEach(() => {
 })
 
 describe('KeysPage 多 Key 策略分组与复用（#307）', () => {
-  it('默认展示「按策略分组」卡片，包含能力徽标、白名单库数、绑定 Key 数与空闲策略提示', () => {
+  it('展示单一「按策略分组」卡片，支持展开/收起密钥列表，仅空闲策略显示删除按钮', async () => {
     const wrapper = mountKeysPage()
 
     expect(wrapper.find('[data-testid="grouped-view"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="view-mode-flat"]').exists()).toBe(false)
     const cards = wrapper.findAll('[data-testid="policy-group-card"]')
     expect(cards).toHaveLength(2)
 
-    // 第一张卡：共享策略（2 把 Key）
+    // 第一张卡：共享策略（2 把 Key），默认展开，不显示删除按钮
     expect(cards[0].text()).toContain('线上生产策略')
-    expect(cards[0].text()).toContain('2 把密钥')
+    expect(cards[0].text()).toContain('2 把 Key')
     expect(cards[0].text()).toContain('2 个知识库')
     expect(cards[0].text()).toContain('检索')
     expect(cards[0].text()).toContain('改写')
     expect(cards[0].text()).toContain('重排')
     expect(cards[0].findAll('[data-testid="policy-key-row"]')).toHaveLength(2)
-    expect(cards[0].find('[data-testid="delete-policy-btn"]').attributes('disabled')).toBeDefined()
+    expect(cards[0].find('[data-testid="delete-policy-btn"]').exists()).toBe(false)
 
-    // 第二张卡：空闲策略（0 把 Key）
+    // 点击折叠开关可收起/重新展开 Key 列表
+    const toggleBtn = cards[0].find('[data-testid="policy-group-toggle"]')
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+    await toggleBtn.trigger('click')
+    await nextTick()
+    expect(toggleBtn.attributes('aria-expanded')).toBe('false')
+    expect(cards[0].find('[data-testid="policy-keys-collapse"]').classes()).not.toContain('is-open')
+    await toggleBtn.trigger('click')
+    await nextTick()
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+
+    // 第二张卡：空闲策略（0 把 Key），显示空闲标签与删除按钮
     expect(cards[1].text()).toContain('旧版测试策略')
-    expect(cards[1].find('[data-testid="policy-idle-badge"]').text()).toContain('空闲策略')
-    expect(cards[1].find('[data-testid="policy-empty-hint"]').text()).toContain(
-      '当前策略下暂无密钥，点击右上角即可签发或删除此空闲策略',
-    )
-    expect(cards[1].find('[data-testid="delete-policy-btn"]').attributes('disabled')).toBeUndefined()
+    expect(cards[1].find('[data-testid="policy-idle-badge"]').text()).toContain('空闲')
+    expect(cards[1].find('[data-testid="delete-policy-btn"]').exists()).toBe(true)
   })
 
   it('策略卡片点击「+ 签发新 Key」走 policy_id 复用签发并直接展示一次性明文 Key', async () => {
@@ -321,8 +330,7 @@ describe('KeysPage 多 Key 策略分组与复用（#307）', () => {
     serviceMocks.deleteKeyPolicy.mockResolvedValue({ policy_id: 'policy_idle', deleted: true })
 
     const wrapper = mountKeysPage()
-    const deleteBtns = wrapper.findAll('[data-testid="delete-policy-btn"]')
-    await deleteBtns[1].trigger('click')
+    await wrapper.find('[data-testid="delete-policy-btn"]').trigger('click')
     await nextTick()
 
     await wrapper.find('[data-confirm-title="删除空闲策略"] [data-testid="confirm-ok"]').trigger('click')
@@ -367,23 +375,22 @@ describe('KeysPage 多 Key 策略分组与复用（#307）', () => {
     expect(messageMocks.success).toHaveBeenCalledWith('策略已更新，已对 2 把密钥生效')
   })
 
-  it('切换到「全部密钥」视图支持按备注名/策略名搜索，点击策略徽标打开编辑抽屉', async () => {
+  it('顶部搜索框支持按备注名或策略名过滤，命中时自动展开策略卡片', async () => {
     const wrapper = mountKeysPage()
-    await wrapper.find('[data-testid="view-mode-flat"]').trigger('click')
-    await nextTick()
 
-    expect(wrapper.find('[data-testid="flat-view"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="flat-key-row"]')).toHaveLength(2)
-
-    await wrapper.find('[data-testid="flat-search-input"]').setValue('华北')
+    // 先手动收起第一张卡片
+    await wrapper.find('[data-testid="policy-group-toggle"]').trigger('click')
     await nextTick()
-    expect(wrapper.findAll('[data-testid="flat-key-row"]')).toHaveLength(1)
-    expect(wrapper.find('[data-testid="flat-key-row"]').text()).toContain('华北节点 B')
+    expect(wrapper.find('[data-testid="policy-keys-collapse"]').classes()).not.toContain('is-open')
 
-    await wrapper.find('[data-testid="flat-policy-pill"]').trigger('click')
+    // 输入 Key 备注关键字，自动过滤且展开对应策略卡片
+    await wrapper.find('[data-testid="keys-search-input"]').setValue('华北')
     await nextTick()
-    expect(wrapper.find('[data-testid="policy-drawer"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="shared-policy-warning"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-testid="policy-group-card"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="policy-keys-collapse"]').classes()).toContain('is-open')
+    const rows = wrapper.findAll('[data-testid="policy-key-row"]')
+    expect(rows).toHaveLength(1)
+    expect(rows[0].text()).toContain('华北节点 B')
   })
 
   it('全局「+ 新建密钥」抽屉支持切换「复用已有策略」并展示只读策略预览', async () => {
@@ -400,10 +407,10 @@ describe('KeysPage 多 Key 策略分组与复用（#307）', () => {
     const preview = wrapper.find('[data-testid="reuse-policy-preview"]')
     expect(preview.exists()).toBe(true)
     expect(preview.text()).toContain('线上生产策略')
-    expect(preview.text()).toContain('白名单 2 个知识库')
+    expect(preview.text()).toContain('2 个知识库')
   })
 
-  it('KeyPolicyEditor 限额区展示单把密钥独立计量提示', () => {
+  it('KeyPolicyEditor 限额区通过 ⓘ 提示展示单把密钥独立计量说明', () => {
     const wrapper = mount(KeyPolicyEditor, {
       props: {
         kbOptions: [{ kb_id: 'kb_1', name: '知识库 A' }],
@@ -419,7 +426,7 @@ describe('KeysPage 多 Key 策略分组与复用（#307）', () => {
           'el-select': { template: '<select><slot /></select>' },
           'el-option': { template: '<option />' },
           'el-input-number': { template: '<input />' },
-          'el-tooltip': { template: '<span><slot /></span>' },
+          'el-tooltip': { template: '<span><slot /><slot name="content" /></span>' },
           'el-switch': { template: '<span />' },
           'el-checkbox': { template: '<label><slot /></label>' },
           'el-collapse': { template: '<div><slot /></div>' },

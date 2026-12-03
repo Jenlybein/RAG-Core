@@ -1,22 +1,12 @@
 <script setup lang="ts">
 /**
- * `/keys`：本租户的密钥策略分组视图 + 全部密钥速查 + 签发（新建独立策略 / 复用已有策略）
+ * `/keys`：本租户的密钥策略分组视图（可展开/收起 + 即时搜索）+ 签发（新建独立策略 / 复用已有策略）
  * + 重新生成 + 提前作废过渡 Key + 编辑共享策略（含影响警示）+ 删除空闲策略。
  *
- * 页面自己只做三件事：什么时候请求（`useQuery` / 直接 await 的写操作）、弹哪个框、
- * 把结果放到哪。请求形状归 `services/keyService.ts`，判定（哪些字段算改动、预设怎么填、
- * 过渡期还剩多久）归 `utils/keyPolicy.ts` / `utils/keyRotation.ts`——组件里不再写第二份。
- *
  * 三条与安全相关的取舍（issue #92，ADR-0004 修订版）：
- *
- * - **列表里只有打码形态**。库里只存 scrypt 哈希与末 5 位，原文只在**签发 / 重新生成
- *   那一刻**的响应里出现过一次（`key_plaintext`），所以页面没有「显示原文」这个动作可做；
- *   能做的是在弹窗里当场把那一串交给人（复制 / 直接去调试台试一把），关掉就不再保留；
- * - **重新生成 ≠ 签发**：前者给同一把 Key 换凭证，旧明文进入 24 小时过渡期；后者是新增
- *   一把，不影响任何旧 Key。两条路径的警示文案因此不能共用——签发路径里提「过渡 Key」
- *   会让用户以为签发会动到别的 Key；
- * - 管理员的 `tenant_id` 为空，用户面板接口对他一律 20011；路由守卫（#85）已经把他挡在
- *   `/admin/*`，本页不重写这道判定。
+ * - 列表里只有打码形态，原文只在签发 / 重新生成那一刻的弹窗里展示一次；
+ * - 重新生成 ≠ 签发：前者给同一把 Key 换凭证（旧明文进入 24h 过渡期），后者是新增一把；
+ * - 过渡 Key 提示与作废入口的判据是 `prev_key_expires_at > now`，不是 `prev_key_masked !== null`。
  */
 import { useQuery, useQueryClient } from '@tanstack/vue-query'
 import { ElMessage } from 'element-plus'
@@ -24,6 +14,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import ConfirmDialog from '../components/ConfirmDialog.vue'
+import InfoHint from '../components/InfoHint.vue'
 import KeyPolicyEditor from '../components/KeyPolicyEditor.vue'
 import OneTimeKeyDialog from '../components/OneTimeKeyDialog.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -78,11 +69,14 @@ const router = useRouter()
 const queryClient = useQueryClient()
 const retrieveStore = useRetrieveStore()
 
+const KEY_SECURITY_HINT =
+  'API Key 明文仅在签发或重新生成时展示一次，系统仅保存哈希值，关闭弹窗后无法再次查看。'
+const REUSE_POLICY_HINT =
+  '共用同一策略的每把 Key 各自独立享有策略限额；后续修改该策略将对全部绑定 Key 即时生效。'
+
 function errorText(error: unknown): string {
   if (error instanceof ApiError) {
     const base = error.code === -1 ? error.message : `${error.message}（业务码 ${error.code}）`
-    // 20015 的通用文案（「参数非法或配置互相矛盾」）说不出到底是哪一项；配置自洽校验的
-    // 细节只在后端原文里，排版上附在后面，用户才知道该改哪个开关。
     if (error.code === 20015 && error.backendMsg !== '') return `${base}：${error.backendMsg}`
     return base
   }
@@ -94,13 +88,7 @@ async function invalidateAllKeyQueries(): Promise<void> {
   await queryClient.invalidateQueries({ queryKey: KEY_POLICIES_QUERY_KEY })
 }
 
-// —— 视图切换：按策略分组（默认） / 全部密钥（扁平速查） ——
-
-type ViewMode = 'grouped' | 'flat'
-const viewMode = ref<ViewMode>('grouped')
-const flatSearch = ref('')
-
-// —— 读：我的套餐 / 控制面树 / 策略分组 / Key 列表 ——
+// —— 读：我的套餐 / 知识库树 / 策略分组 / Key 列表 ——
 
 const meQuery = useQuery({
   queryKey: CONSOLE_ME_QUERY_KEY,
@@ -110,7 +98,6 @@ const meQuery = useQuery({
 const plan = computed(() => meQuery.data.value?.plan ?? null)
 
 const treeQuery = useQuery({
-  // 与列表页 / 检索页共用同一份树缓存：库清单本来就是同一个接口。
   queryKey: KNOWLEDGE_BASE_TREE_QUERY_KEY,
   queryFn: fetchTree,
   retry: false,
@@ -136,22 +123,95 @@ const keysQuery = useQuery({
   retry: false,
 })
 const keys = computed<KeyData[]>(() => keysQuery.data.value ?? [])
-const keysError = computed(() =>
-  keysQuery.error.value === null ? '' : errorText(keysQuery.error.value),
-)
-// 模板只对顶层 ref 自动解包；`keysQuery.isPending` 是嵌套的 Ref，先摘出来再用。
-const keysPending = keysQuery.isPending
 
-const filteredKeys = computed<KeyData[]>(() => {
-  const kw = flatSearch.value.trim().toLowerCase()
-  if (kw === '') return keys.value
-  return keys.value.filter((item) => {
-    const label = (item.label ?? '').toLowerCase()
-    const masked = item.key_masked.toLowerCase()
-    const policyName = (item.policy?.name ?? '').toLowerCase()
-    return label.includes(kw) || masked.includes(kw) || policyName.includes(kw)
-  })
+const totalKeyCount = computed(() =>
+  policyGroups.value.reduce((sum, g) => sum + g.key_count, 0),
+)
+
+// —— 搜索与策略卡片展开/收起 ——
+
+const searchQuery = ref('')
+const expandedPolicyIds = ref<Set<string>>(new Set())
+const hasInitializedExpand = ref(false)
+
+watch(
+  policyGroups,
+  (groups) => {
+    if (hasInitializedExpand.value || groups.length === 0) return
+    hasInitializedExpand.value = true
+    const next = new Set<string>()
+    const withKeys = groups.filter((g) => g.key_count > 0)
+    if (groups.length <= 2) {
+      for (const g of withKeys) next.add(g.policy.policy_id)
+    } else if (withKeys.length > 0) {
+      next.add(withKeys[0].policy.policy_id)
+    }
+    expandedPolicyIds.value = next
+  },
+  { immediate: true },
+)
+
+const isSearching = computed(() => searchQuery.value.trim() !== '')
+
+const filteredGroups = computed<KeyPolicyGroupData[]>(() => {
+  const kw = searchQuery.value.trim().toLowerCase()
+  if (kw === '') return policyGroups.value
+  const result: KeyPolicyGroupData[] = []
+  for (const group of policyGroups.value) {
+    if (group.policy.name.toLowerCase().includes(kw)) {
+      result.push(group)
+      continue
+    }
+    const matchedKeys = group.keys.filter((item) => {
+      const label = (item.label ?? '').toLowerCase()
+      return label.includes(kw) || item.key_masked.toLowerCase().includes(kw)
+    })
+    if (matchedKeys.length > 0) {
+      result.push({ ...group, keys: matchedKeys })
+    }
+  }
+  return result
 })
+
+const expandableGroups = computed(() =>
+  filteredGroups.value.filter((g) => g.keys.length > 0),
+)
+
+const allExpanded = computed(
+  () =>
+    expandableGroups.value.length > 0 &&
+    expandableGroups.value.every((g) => expandedPolicyIds.value.has(g.policy.policy_id)),
+)
+
+function isGroupExpanded(group: KeyPolicyGroupData): boolean {
+  if (group.keys.length === 0) return false
+  if (isSearching.value) return true
+  return expandedPolicyIds.value.has(group.policy.policy_id)
+}
+
+function toggleGroup(policyId: string): void {
+  const next = new Set(expandedPolicyIds.value)
+  if (next.has(policyId)) next.delete(policyId)
+  else next.add(policyId)
+  expandedPolicyIds.value = next
+}
+
+function expandPolicy(policyId: string): void {
+  if (expandedPolicyIds.value.has(policyId)) return
+  const next = new Set(expandedPolicyIds.value)
+  next.add(policyId)
+  expandedPolicyIds.value = next
+}
+
+function toggleAllGroups(): void {
+  if (allExpanded.value) {
+    expandedPolicyIds.value = new Set()
+    return
+  }
+  const next = new Set(expandedPolicyIds.value)
+  for (const g of expandableGroups.value) next.add(g.policy.policy_id)
+  expandedPolicyIds.value = next
+}
 
 // —— 行数据与策略摘要辅助 ——
 
@@ -159,17 +219,6 @@ type KeyActionTarget = Pick<
   KeyData,
   'key_id' | 'label' | 'key_masked' | 'status' | 'prev_key_masked' | 'prev_key_expires_at' | 'rotated_at'
 >
-
-function isKeyRow(row: unknown): row is KeyData {
-  return (
-    typeof row === 'object' &&
-    row !== null &&
-    'key_id' in row &&
-    'key_masked' in row &&
-    'status' in row &&
-    'policy' in row
-  )
-}
 
 function isKeyActionTarget(row: unknown): row is KeyActionTarget {
   return (
@@ -179,12 +228,6 @@ function isKeyActionTarget(row: unknown): row is KeyActionTarget {
     'key_masked' in row &&
     'status' in row
   )
-}
-
-interface KeySpecGroups {
-  strategy: string
-  capabilities: string
-  scopeQuota: string
 }
 
 function policyCapabilityBadges(policy: KeyPolicyData): string[] {
@@ -198,25 +241,15 @@ function policyCapabilityBadges(policy: KeyPolicyData): string[] {
 }
 
 function policyBriefSummary(policy: KeyPolicyData): string {
-  return `${policy.retrieval_mode} · top_k ${policy.retrieval_top_k}${policy.retrieval_rerank ? ' · 重排' : ''} · ${policy.retrieve_qps} QPS / ${policy.retrieve_daily} 日限`
-}
-
-function keySpecGroups(row: KeyData): KeySpecGroups {
-  const policy: KeyPolicyData | null = row.policy
-  if (policy === null) {
-    return { strategy: '配置缺失', capabilities: '无', scopeQuota: '—' }
-  }
-  const capabilities: string[] = []
-  if (policy.retrieve_allowed) capabilities.push('retrieve')
-  if (policy.rewrite_allowed) capabilities.push('rewrite')
-  if (policy.decompose_allowed) capabilities.push('decompose')
-  if (policy.research_allowed) capabilities.push('research')
-  if (policy.rerank_allowed) capabilities.push('rerank')
-  return {
-    strategy: `${policy.retrieval_mode} · top_k ${policy.retrieval_top_k}${policy.retrieval_rerank ? ' · 重排' : ''}`,
-    capabilities: capabilities.length === 0 ? '无授权能力' : capabilities.join(' / '),
-    scopeQuota: `白名单 ${policy.allowed_kb_ids.length} 个库 · ${policy.retrieve_qps} 次/秒 · ${policy.retrieve_daily} 次/天`,
-  }
+  const parts = [
+    policy.retrieval_mode,
+    `top_k ${policy.retrieval_top_k}`,
+    `${policy.allowed_kb_ids.length} 个知识库`,
+    `${policy.retrieve_qps} QPS / ${policy.retrieve_daily} 日限`,
+  ]
+  const caps = policyCapabilityBadges(policy)
+  if (caps.length > 0) parts.push(caps.join(' / '))
+  return parts.join(' · ')
 }
 
 function keyLabel(row: unknown): string {
@@ -234,27 +267,18 @@ function formatCreatedAt(iso: string | null): string {
 
 /**
  * 这一行此刻还有过渡窗口吗。
- *
- * 判据是 `prev_key_expires_at > now`，**不是** `prev_key_masked !== null`：提前作废实现成
- * 「把截止时刻改到过去」，旧址的打码形态会保留（还要继续显示末 5 位、继续给审计用）。
- * 只看打码形态会让图标与「作废旧 Key」在窗口结束后继续挂着，点下去只剩一句
- * 「已经没有可作废的过渡 Key」。
+ * 判据是 `prev_key_expires_at > now`，不是 `prev_key_masked !== null`。
  */
 function transitionActive(row: Pick<KeyActionTarget, 'prev_key_expires_at'>): boolean {
   return isTransitionActive(row.prev_key_expires_at, Date.now())
 }
 
-/**
- * 状态徽标旁 `ⓘ` 的 tooltip。
- *
- * 只在窗口内调用（模板里有同一个 `transitionActive` 守着，图标与文案因此不会各自出现）。
- */
 function prevKeyTooltipOf(row: Pick<KeyActionTarget, 'prev_key_masked' | 'prev_key_expires_at'>): string {
   if (row.prev_key_masked === null) return ''
   return prevKeyTooltip(row.prev_key_masked, row.prev_key_expires_at, Date.now())
 }
 
-// —— 策略卡片内：轻量「+ 签发新 Key」单字段弹窗 ——
+// —— 策略卡片内：轻量「+ 签发 Key」单字段弹窗 ——
 
 const quickIssueOpen = ref(false)
 const quickIssueGroup = ref<KeyPolicyGroupData | null>(null)
@@ -284,6 +308,7 @@ async function submitQuickIssue(): Promise<void> {
       policy_id: group.policy.policy_id,
     })
     await invalidateAllKeyQueries()
+    expandPolicy(group.policy.policy_id)
     quickIssueOpen.value = false
     quickIssueGroup.value = null
     quickIssueLabel.value = ''
@@ -341,10 +366,7 @@ async function confirmDeletePolicy(): Promise<void> {
 
 type IssueMode = 'new' | 'reuse'
 
-/** `null` 表示「签发一把新的」，否则是在编辑这一套策略。 */
 const editingPolicy = ref<KeyPolicyData | null>(null)
-/** 从扁平列表打开编辑时的来源 Key（用于标题上下文）；从策略卡片打开时为 `null`。 */
-const editingKey = ref<KeyData | null>(null)
 const editorOpen = ref(false)
 const issueMode = ref<IssueMode>('new')
 const selectedReusePolicyId = ref('')
@@ -356,7 +378,6 @@ const selectedReuseGroup = computed<KeyPolicyGroupData | null>(
   () => policyGroups.value.find((g) => g.policy.policy_id === selectedReusePolicyId.value) ?? null,
 )
 
-/** 当前正在编辑的策略所绑定的全部 Key（用于共享策略警示条）。 */
 const sharedPolicyKeys = computed<KeySummaryItem[]>(() => {
   const policy = editingPolicy.value
   if (policy === null) return []
@@ -382,13 +403,6 @@ const sharedKeySummaryText = computed(() =>
   sharedPolicyKeys.value.map((k) => `${keyLabel(k)} ${k.key_masked}`).join('、'),
 )
 
-/**
- * 新建一套配置的初始值。
- *
- * 与后端 `KeyPolicyInput` 的默认值同义：只开基线 retrieve 一个位、加工能力的两本账
- * 全 0（新 Key 不该自带一次改写或一次 Research）、形状全开、白名单空（什么都没圈定）。
- * 检索限额默认落在套餐上限内——「忘了填」不该被一个看起来合理的硬编码掩盖。
- */
 function newPolicyForm(): PolicyForm {
   const planValue = plan.value
   return {
@@ -422,7 +436,6 @@ function newPolicyForm(): PolicyForm {
 }
 
 function openIssue(): void {
-  editingKey.value = null
   editingPolicy.value = null
   issueMode.value = 'new'
   selectedReusePolicyId.value = policyGroups.value[0]?.policy.policy_id ?? ''
@@ -431,32 +444,18 @@ function openIssue(): void {
   editorOpen.value = true
 }
 
-function openEdit(row: unknown): void {
-  if (!isKeyRow(row)) return
-  const key = row
-  if (key.policy === null) {
-    // 配置独立于 Key，可能已被删掉或指向别的租户（坏数据）。这时不编一套默认配置出来。
-    ElMessage.warning('这把 Key 没有可编辑的密钥配置（配置可能已被删除），请重新签发一把')
-    return
-  }
-  openEditPolicy(key.policy, key)
-}
-
-function openEditPolicy(policy: KeyPolicyData, sourceKey: KeyData | null = null): void {
-  editingKey.value = sourceKey
+function openEditPolicy(policy: KeyPolicyData): void {
   editingPolicy.value = policy
-  issueLabel.value = sourceKey?.label ?? ''
   form.value = policyFormFrom(policy)
   editorOpen.value = true
 }
 
 const editorTitle = computed(() =>
-  editingPolicy.value === null ? '签发 API Key' : `编辑密钥策略 · ${editingPolicy.value.name}`,
+  editingPolicy.value === null ? '签发 API Key' : `编辑策略 · ${editingPolicy.value.name}`,
 )
 
 function closeEditor(): void {
   editorOpen.value = false
-  editingKey.value = null
   editingPolicy.value = null
 }
 
@@ -476,8 +475,6 @@ async function save(): Promise<void> {
   if (!canSave.value) return
   const targetPolicy = editingPolicy.value
   if (targetPolicy === null) {
-    // 签发是不可撤销的一步，而且明文只显示一次：先把这句话摆在用户面前，确认之后才真正
-    // 发请求。警示放在请求之后，就等于把承诺写成事后通知。
     openKeyDialog('issue', null)
     return
   }
@@ -516,14 +513,7 @@ type KeyDialogMode = 'regenerate' | 'issue'
 
 const keyDialogOpen = ref(false)
 const keyDialogMode = ref<KeyDialogMode>('regenerate')
-/** 重新生成的目标行；签发路径为 `null`（新 Key 的 id 要等响应回来才知道）。 */
 const keyDialogTarget = ref<KeyActionTarget | null>(null)
-/**
- * 响应里那串**唯一**的明文。
- *
- * 它是原文在本页唯一的副本：库里没有、列表接口也不会再给。关掉弹窗即置空——不写
- * storage、不进 URL、不留在别的 ref；想再用只能重新生成或重签一把。
- */
 const keyDialogResult = ref<IssuedKeyData | null>(null)
 const keyDialogLoading = ref(false)
 
@@ -534,7 +524,6 @@ function openKeyDialog(mode: KeyDialogMode, target: KeyActionTarget | null): voi
   keyDialogOpen.value = true
 }
 
-/** 行内的「获取 Key / 重新生成」：重新生成当前这把（key_id / 配置 / 白名单都不变）。 */
 function openGetKey(row: unknown): void {
   if (!isKeyActionTarget(row)) return
   openKeyDialog('regenerate', row)
@@ -546,12 +535,6 @@ function closeKeyDialog(): void {
   keyDialogResult.value = null
 }
 
-/**
- * 警示态点了确认：这时才发请求。
- *
- * 两种模式共用同一个弹窗与同一段「关掉就看不到」的流程；区别只在调哪个接口、以及成功后
- * 列表里该出现什么（签发多一行，重新生成是同一行换了凭证并出现过渡 Key）。
- */
 async function confirmKeyDialog(): Promise<void> {
   if (keyDialogLoading.value) return
   keyDialogLoading.value = true
@@ -567,8 +550,8 @@ async function confirmKeyDialog(): Promise<void> {
               label: issueLabel.value,
               policy: toPolicyInput(form.value),
             })
-      // 失效后**等**刷新完成再切展示态：列表先跟上，用户关掉弹窗时看到的已经是新状态。
       await invalidateAllKeyQueries()
+      if (created.policy !== null) expandPolicy(created.policy.policy_id)
       closeEditor()
       keyDialogResult.value = created
       return
@@ -580,7 +563,6 @@ async function confirmKeyDialog(): Promise<void> {
     await invalidateAllKeyQueries()
     keyDialogResult.value = regenerated
   } catch (error) {
-    // 失败时留在警示态：请求没成，没有任何不可挽回的事发生，用户关掉重试即可。
     ElMessage.error({
       message: errorText(error),
       duration: 8000,
@@ -600,15 +582,11 @@ const revoking = ref(false)
 const revokeMessage = computed(() => {
   const key = pendingRevoke.value
   if (key === null || key.prev_key_masked === null) return ''
-  // 后果说在前面：仍在使用旧 Key 的业务会立即失败，而且作废不能撤销——这句话必须在点
-  // 「作废」之前被读到，而不是在失败之后才出现在错误提示里。
   return `确认让过渡 Key ${key.prev_key_masked} 立刻失效？仍在使用旧 Key 的业务会立即失败，且无法撤销。`
 })
 
 function askRevoke(row: unknown): void {
   if (!isKeyActionTarget(row) || row.prev_key_masked === null) return
-  // 入口只在窗口内出现（模板里有 `transitionActive` 守着）；这里再挡一次，是为了不依赖
-  // 「模板的条件恰好和这里一致」。窗口已关时作废没有任何可作废的东西。
   if (!transitionActive(row)) return
   pendingRevoke.value = row
   revokeOpen.value = true
@@ -621,9 +599,6 @@ async function confirmRevoke(): Promise<void> {
   try {
     const receipt = await revokePreviousKey(key.key_id)
     await invalidateAllKeyQueries()
-    // `revoked=false` 是**幂等答案**而不是错误，且有两种成因：本来就没有过渡密钥，或者
-    // 窗口已经到期 / 已经被作废过。两种对用户都是同一件事——没有可作废的东西了，所以
-    // 一句 info 就够，不该红字，也不该让人以为操作失败。
     if (receipt.revoked) ElMessage.success('旧 Key 已作废')
     else ElMessage.info('这把 Key 已经没有可作废的过渡 Key')
     revokeOpen.value = false
@@ -635,13 +610,7 @@ async function confirmRevoke(): Promise<void> {
   }
 }
 
-/**
- * 「去调试台试用」：把这串交给检索页的请求层，然后跳过去。
- *
- * 除了内存里的 `lib/activeKey`，还要写进调试台读取的 `sessionStorage` 键：刷新调试台
- * 之后它得还在——否则「签发完顺手去试」这一步会在 F5 之后变回「请粘贴 Key」，
- * 而用户刚才明明拿到的就是这一串。
- */
+/** 「去调试台试用」：把明文写进调试台读取的 sessionStorage 键并跳转。 */
 function goToDebug(): void {
   const result = keyDialogResult.value
   if (result === null) return
@@ -664,8 +633,7 @@ const deleting = ref(false)
 const deleteMessage = computed(() => {
   const key = pendingDelete.value
   if (key === null) return ''
-  // 删的是凭证不是配置：说清楚这一区别，否则用户会担心「配置也没了」。
-  return `确认删除《${keyLabel(key)}》（${key.key_masked}）？删掉后无法恢复，它的密钥配置会保留。`
+  return `确认删除《${keyLabel(key)}》（${key.key_masked}）？删掉后无法恢复，所属策略会保留。`
 })
 
 function askDelete(row: unknown): void {
@@ -680,8 +648,6 @@ async function confirmDelete(): Promise<void> {
   deleting.value = true
   try {
     await deleteKey(key.key_id)
-    // 如果检索页正选着这把，清掉选择：留着一把已删除的 Key 只会让下一次检索拿到 20010，
-    // 而那个码看起来像「Key 失效」，用户不会想到是自己刚删了它。
     if (retrieveStore.selectedKeyId === key.key_id) retrieveStore.clearKey()
     await invalidateAllKeyQueries()
     ElMessage.success('已删除这把 Key，配置已保留')
@@ -694,9 +660,8 @@ async function confirmDelete(): Promise<void> {
   }
 }
 
-// —— 「去改这把 Key 的配置」深链：`/keys?key_id=...` 直接打开它的编辑器 ——
+// —— 深链 `/keys?key_id=...` 直接打开所属策略编辑器 ——
 
-/** 只自动打开一次：打开后清掉 query，避免刷新 / 返回时再次弹出同一个框。 */
 let openedFromQuery = false
 
 watch(
@@ -709,7 +674,11 @@ watch(
     const key = keys.value.find((item) => item.key_id === keyId)
     if (key === undefined) return
     openedFromQuery = true
-    openEdit(key)
+    if (key.policy === null) {
+      ElMessage.warning('这把 Key 没有可编辑的密钥配置（配置可能已被删除），请重新签发一把')
+    } else {
+      openEditPolicy(key.policy)
+    }
     void router.replace({ path: '/keys' })
   },
   { immediate: true },
@@ -717,8 +686,8 @@ watch(
 </script>
 
 <template>
-  <section class="space-y-6">
-    <PageHeader title="API Key" subtitle="管理数据面接入凭证、共享密钥策略与三本账限额">
+  <section class="space-y-5">
+    <PageHeader title="API Key">
       <template #actions>
         <el-button type="primary" data-testid="global-issue-btn" @click="openIssue">
           + 新建密钥
@@ -726,56 +695,38 @@ watch(
       </template>
     </PageHeader>
 
-    <!-- 顶部双视图切换 + 统计 -->
+    <!-- 顶部精简工具栏：统计 + ⓘ + 搜索 + 展开/收起全部 -->
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <div
-        role="tablist"
-        aria-label="密钥视图切换"
-        class="inline-flex rounded-control border border-line bg-surface-muted p-0.5"
-      >
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="viewMode === 'grouped'"
-          data-testid="view-mode-grouped"
-          class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="
-            viewMode === 'grouped'
-              ? 'bg-surface text-ink shadow-sm'
-              : 'text-muted hover:text-ink'
-          "
-          @click="viewMode = 'grouped'"
-        >
-          按策略分组
-        </button>
-        <button
-          type="button"
-          role="tab"
-          :aria-selected="viewMode === 'flat'"
-          data-testid="view-mode-flat"
-          class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="
-            viewMode === 'flat'
-              ? 'bg-surface text-ink shadow-sm'
-              : 'text-muted hover:text-ink'
-          "
-          @click="viewMode = 'flat'"
-        >
-          全部密钥
-        </button>
+      <div class="flex items-center gap-1.5 text-xs text-muted">
+        <span class="tabular-nums">共 {{ policyGroups.length }} 套策略 · {{ totalKeyCount }} 把密钥</span>
+        <InfoHint :text="KEY_SECURITY_HINT" label="密钥安全说明" :max-width="300" />
       </div>
 
-      <div class="flex flex-wrap items-center gap-3 text-xs text-muted">
-        <span class="tabular-nums">共 {{ policyGroups.length }} 套策略 · {{ keys.length }} 把密钥</span>
-        <span class="hidden sm:inline">·</span>
-        <span>明文仅在签发或重新生成时展示一次</span>
+      <div class="flex items-center gap-2">
+        <button
+          v-if="expandableGroups.length >= 2 && !isSearching"
+          type="button"
+          data-testid="toggle-all-groups-btn"
+          class="pressable rounded-small px-2 py-1 text-xs font-medium text-muted transition-colors hover:bg-surface-muted hover:text-ink"
+          @click="toggleAllGroups"
+        >
+          {{ allExpanded ? '全部收起' : '全部展开' }}
+        </button>
+        <el-input
+          v-model="searchQuery"
+          data-testid="keys-search-input"
+          clearable
+          size="small"
+          class="!w-56"
+          placeholder="搜索策略名、备注或尾号…"
+        />
       </div>
     </div>
 
-    <!-- 视图一：按策略分组（默认） -->
-    <div v-if="viewMode === 'grouped'" data-testid="grouped-view" class="space-y-4">
+    <!-- 按策略分组（唯一视图，卡片可展开/收起） -->
+    <div data-testid="grouped-view" class="space-y-3">
       <el-card v-if="policiesPending" shadow="never">
-        <p class="py-6 text-center text-sm text-muted">正在读取策略与密钥列表…</p>
+        <p class="py-6 text-center text-sm text-muted">正在读取策略与密钥…</p>
       </el-card>
 
       <div v-else-if="policiesError !== ''" role="alert" class="callout callout--fail">
@@ -785,316 +736,207 @@ watch(
       <el-card v-else-if="policyGroups.length === 0" shadow="never">
         <div class="py-10 text-center">
           <p class="text-[15px] font-semibold text-ink">还没有密钥策略</p>
-          <p class="mt-1 text-xs text-muted">签发一把 API Key 后即可接入数据面接口或在调试台验证检索。</p>
-          <el-button type="primary" class="!mt-5" @click="openIssue">签发新 Key</el-button>
+          <el-button type="primary" class="!mt-4" @click="openIssue">签发新 Key</el-button>
         </div>
       </el-card>
 
-      <el-card
-        v-for="group in policyGroups"
+      <el-card v-else-if="filteredGroups.length === 0" shadow="never">
+        <p class="py-8 text-center text-xs text-muted">
+          没有匹配「{{ searchQuery }}」的策略或密钥
+        </p>
+      </el-card>
+
+      <article
+        v-for="group in filteredGroups"
         v-else
         :key="group.policy.policy_id"
-        shadow="never"
         data-testid="policy-group-card"
+        class="panel overflow-hidden transition-colors"
       >
-        <template #header>
-          <div class="flex flex-wrap items-start justify-between gap-3">
-            <div class="min-w-0 flex-1 space-y-2">
+        <!-- 卡片头：整行可点击展开/收起（有 Key 时） -->
+        <div
+          data-testid="policy-group-header"
+          class="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5 transition-colors"
+          :class="
+            group.keys.length > 0
+              ? 'cursor-pointer select-none hover:bg-surface-muted/40'
+              : ''
+          "
+          @click="group.keys.length > 0 && toggleGroup(group.policy.policy_id)"
+        >
+          <div class="flex min-w-0 flex-1 items-start gap-2.5">
+            <button
+              v-if="group.keys.length > 0"
+              type="button"
+              data-testid="policy-group-toggle"
+              :aria-expanded="isGroupExpanded(group)"
+              :aria-label="isGroupExpanded(group) ? '收起密钥列表' : '展开密钥列表'"
+              class="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-small text-muted transition-colors hover:bg-surface-muted hover:text-ink"
+              @click.stop="toggleGroup(group.policy.policy_id)"
+            >
+              <svg
+                class="policy-chevron h-3.5 w-3.5"
+                :class="{ 'is-open': isGroupExpanded(group) }"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M6 3.5L10.5 8L6 12.5"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <span v-else class="mt-0.5 inline-block h-5 w-5 shrink-0" aria-hidden="true" />
+
+            <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-sm font-semibold text-ink">{{ group.policy.name }}</span>
                 <span
                   v-if="group.key_count > 0"
                   data-testid="policy-key-count-badge"
-                  class="inline-flex items-center rounded-full bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent tabular-nums"
+                  class="inline-flex items-center rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent tabular-nums"
                 >
-                  {{ group.key_count }} 把密钥
+                  {{ group.key_count }} 把 Key
                 </span>
                 <span
                   v-else
                   data-testid="policy-idle-badge"
-                  class="inline-flex items-center rounded-full bg-surface-muted px-2 py-0.5 text-xs font-medium text-muted"
+                  class="inline-flex items-center rounded-full bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-muted"
                 >
-                  空闲策略
-                </span>
-                <span class="rounded-full border border-line bg-surface-muted px-2 py-0.5 text-xs text-muted tabular-nums">
-                  {{ group.policy.allowed_kb_ids.length }} 个知识库
+                  空闲
                 </span>
               </div>
 
-              <div class="flex flex-wrap items-center gap-1.5 text-xs">
-                <span
-                  v-for="cap in policyCapabilityBadges(group.policy)"
-                  :key="cap"
-                  class="inline-flex items-center rounded-small border border-line/80 bg-surface-muted px-1.5 py-0.5 text-[11px] font-medium text-ink"
-                >
-                  {{ cap }}
-                </span>
-                <span v-if="policyCapabilityBadges(group.policy).length === 0" class="text-faint">
-                  无授权能力
-                </span>
-                <span class="ml-1 text-muted tabular-nums">
-                  {{ policyBriefSummary(group.policy) }}
-                </span>
-              </div>
-            </div>
-
-            <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <el-button
-                type="primary"
-                size="small"
-                data-testid="quick-issue-btn"
-                @click="openQuickIssue(group)"
-              >
-                + 签发新 Key
-              </el-button>
-              <el-button
-                size="small"
-                data-testid="edit-policy-btn"
-                @click="openEditPolicy(group.policy)"
-              >
-                编辑策略
-              </el-button>
-              <el-tooltip
-                content="仍有绑定密钥，请先删除该策略下的全部密钥"
-                placement="top"
-                :disabled="group.key_count === 0"
-                :show-after="200"
-              >
-                <span>
-                  <el-button
-                    size="small"
-                    type="danger"
-                    plain
-                    data-testid="delete-policy-btn"
-                    :disabled="group.key_count > 0"
-                    @click="askDeletePolicy(group)"
-                  >
-                    删除空闲策略
-                  </el-button>
-                </span>
-              </el-tooltip>
+              <p class="truncate text-xs text-muted tabular-nums">
+                {{ policyBriefSummary(group.policy) }}
+              </p>
             </div>
           </div>
-        </template>
 
-        <p
-          v-if="group.key_count === 0"
-          data-testid="policy-empty-hint"
-          class="py-4 text-center text-xs text-muted"
-        >
-          当前策略下暂无密钥，点击右上角即可签发或删除此空闲策略
-        </p>
-
-        <ul v-else class="divide-y divide-line">
-          <li
-            v-for="item in group.keys"
-            :key="item.key_id"
-            data-testid="policy-key-row"
-            class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-3 first:pt-1 last:pb-1"
-          >
-            <div class="flex min-w-0 flex-wrap items-center gap-2">
-              <span class="text-sm font-medium text-ink">{{ keyLabel(item) }}</span>
-              <code class="mono-tag">{{ item.key_masked }}</code>
-              <span
-                class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium"
-                :style="statusPillStyle(item.status)"
-              >
-                {{ keyStatusLabel(item.status) }}
-              </span>
-              <el-tooltip
-                v-if="transitionActive(item)"
-                :content="prevKeyTooltipOf(item)"
-                placement="top"
-                :show-after="200"
-              >
-                <span
-                  data-testid="group-prev-key-badge"
-                  class="inline-flex items-center gap-1 rounded-full bg-indexing-bg px-2 py-0.5 text-[11px] font-medium text-indexing"
-                >
-                  过渡期中 ⓘ
-                </span>
-              </el-tooltip>
-              <span class="text-xs text-faint tabular-nums">
-                创建于 {{ formatCreatedAt(item.created_at) }}
-              </span>
-            </div>
-
-            <div class="flex shrink-0 flex-wrap items-center gap-1">
-              <el-button link type="primary" size="small" @click="openGetKey(item)">
-                重新生成
-              </el-button>
-              <el-button
-                v-if="transitionActive(item)"
-                link
-                type="primary"
-                size="small"
-                @click="askRevoke(item)"
-              >
-                吊销过渡
-              </el-button>
-              <RouterLink
-                :to="`/usage/keys/${item.key_id}`"
-                class="pressable rounded-small px-1.5 py-1 text-xs font-medium text-accent transition-colors duration-150 hover:bg-accent-soft"
-              >
-                用量
-              </RouterLink>
-              <el-button link type="danger" size="small" @click="askDelete(item)">删除</el-button>
-            </div>
-          </li>
-        </ul>
-      </el-card>
-    </div>
-
-    <!-- 视图二：全部密钥（扁平速查） -->
-    <el-card v-else shadow="never" data-testid="flat-view">
-      <template #header>
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <span class="th-label tabular-nums">共 {{ filteredKeys.length }} 把</span>
-          <el-input
-            v-model="flatSearch"
-            data-testid="flat-search-input"
-            clearable
-            size="small"
-            class="!w-64"
-            placeholder="搜索备注名、密钥尾号或策略名…"
-          />
+          <div class="flex shrink-0 items-center gap-1.5" @click.stop>
+            <el-button
+              type="primary"
+              size="small"
+              data-testid="quick-issue-btn"
+              @click="openQuickIssue(group)"
+            >
+              + 签发 Key
+            </el-button>
+            <el-button
+              size="small"
+              data-testid="edit-policy-btn"
+              @click="openEditPolicy(group.policy)"
+            >
+              编辑
+            </el-button>
+            <el-button
+              v-if="group.key_count === 0"
+              size="small"
+              type="danger"
+              plain
+              data-testid="delete-policy-btn"
+              @click="askDeletePolicy(group)"
+            >
+              删除
+            </el-button>
+          </div>
         </div>
-      </template>
 
-      <p v-if="keysPending" class="py-6 text-center text-sm text-muted">正在读取 Key 列表…</p>
-      <div v-else-if="keysError !== ''" role="alert" class="callout callout--fail">
-        {{ keysError }}
-      </div>
-
-      <div v-else-if="keys.length === 0" class="py-10 text-center">
-        <p class="text-[15px] font-semibold text-ink">还没有 Key</p>
-        <p class="mt-1 text-xs text-muted">签发一把 API Key 后即可接入数据面接口或在调试台验证检索。</p>
-        <el-button type="primary" class="!mt-5" @click="openIssue">签发新 Key</el-button>
-      </div>
-
-      <div v-else-if="filteredKeys.length === 0" class="py-8 text-center text-xs text-muted">
-        没有匹配「{{ flatSearch }}」的密钥
-      </div>
-
-      <ul v-else class="divide-y divide-line">
-        <li
-          v-for="row in filteredKeys"
-          :key="row.key_id"
-          data-testid="flat-key-row"
-          class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 py-4 first:pt-1 last:pb-1"
+        <!-- 可折叠密钥列表 -->
+        <div
+          v-if="group.keys.length > 0"
+          data-testid="policy-keys-collapse"
+          class="policy-collapse"
+          :class="{ 'is-open': isGroupExpanded(group) }"
+          :aria-hidden="!isGroupExpanded(group)"
         >
-          <div class="min-w-0 flex-1 space-y-2.5">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="text-sm font-semibold text-ink">{{ keyLabel(row) }}</span>
-              <code class="mono-tag">{{ row.key_masked }}</code>
-              <span
-                class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium"
-                :style="statusPillStyle(row.status)"
+          <div class="policy-collapse__inner">
+            <ul class="divide-y divide-line border-t border-line/80 bg-surface-muted/20 px-4">
+              <li
+                v-for="item in group.keys"
+                :key="item.key_id"
+                data-testid="policy-key-row"
+                class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-2.5 pl-7 transition-colors hover:bg-surface-muted/50"
               >
-                {{ keyStatusLabel(row.status) }}
-              </span>
-              <button
-                v-if="row.policy !== null"
-                type="button"
-                data-testid="flat-policy-pill"
-                class="pressable inline-flex items-center rounded-full border border-line bg-surface-muted px-2 py-0.5 text-xs font-medium text-accent hover:bg-accent-soft"
-                @click="openEditPolicy(row.policy, row)"
-              >
-                策略：{{ row.policy.name }}
-              </button>
-              <el-tooltip
-                v-if="transitionActive(row)"
-                :content="prevKeyTooltipOf(row)"
-                placement="top"
-                :show-after="200"
-              >
-                <button
-                  type="button"
-                  class="pressable inline-flex h-5 w-5 items-center justify-center rounded-full text-xs text-indexing hover:bg-indexing-bg"
-                  aria-label="过渡 Key 的可用情况"
-                  data-testid="prev-key-hint"
-                >ⓘ</button>
-              </el-tooltip>
-            </div>
+                <div class="flex min-w-0 flex-wrap items-center gap-2">
+                  <span class="text-sm font-medium text-ink">{{ keyLabel(item) }}</span>
+                  <code class="mono-tag">{{ item.key_masked }}</code>
+                  <span
+                    class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium"
+                    :style="statusPillStyle(item.status)"
+                  >
+                    {{ keyStatusLabel(item.status) }}
+                  </span>
+                  <span
+                    v-if="transitionActive(item)"
+                    data-testid="group-prev-key-badge"
+                    class="inline-flex items-center gap-1 rounded-full bg-indexing-bg px-2 py-0.5 text-[11px] font-medium text-indexing"
+                  >
+                    过渡期
+                    <InfoHint
+                      :text="prevKeyTooltipOf(item)"
+                      label="过渡 Key 的可用情况"
+                      :max-width="280"
+                    />
+                  </span>
+                  <span class="text-xs text-faint tabular-nums">
+                    {{ formatCreatedAt(item.created_at) }}
+                  </span>
+                </div>
 
-            <div class="grid gap-2 text-xs sm:grid-cols-3">
-              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
-                <p class="text-[11px] font-medium text-faint">检索策略</p>
-                <p class="mt-0.5 text-ink tabular-nums">{{ keySpecGroups(row).strategy }}</p>
-              </div>
-              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
-                <p class="text-[11px] font-medium text-faint">授权能力</p>
-                <p class="mt-0.5 text-ink">{{ keySpecGroups(row).capabilities }}</p>
-              </div>
-              <div class="rounded-small border border-line/75 bg-surface-muted px-2.5 py-1.5">
-                <p class="text-[11px] font-medium text-faint">范围与限额</p>
-                <p class="mt-0.5 text-ink tabular-nums">{{ keySpecGroups(row).scopeQuota }}</p>
-              </div>
-            </div>
+                <div class="flex shrink-0 flex-wrap items-center gap-1">
+                  <el-button link type="primary" size="small" @click="openGetKey(item)">
+                    重新生成
+                  </el-button>
+                  <el-button
+                    v-if="transitionActive(item)"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="askRevoke(item)"
+                  >
+                    吊销过渡
+                  </el-button>
+                  <RouterLink
+                    :to="`/usage/keys/${item.key_id}`"
+                    class="pressable rounded-small px-1.5 py-1 text-xs font-medium text-accent transition-colors duration-150 hover:bg-accent-soft"
+                  >
+                    用量
+                  </RouterLink>
+                  <el-button link type="danger" size="small" @click="askDelete(item)">
+                    删除
+                  </el-button>
+                </div>
+              </li>
+            </ul>
           </div>
-
-          <div class="flex shrink-0 flex-wrap items-center gap-1 pt-0.5">
-            <el-button link type="primary" size="small" @click="openGetKey(row)">获取 Key</el-button>
-            <el-button
-              v-if="transitionActive(row)"
-              link
-              type="primary"
-              size="small"
-              @click="askRevoke(row)"
-            >
-              作废旧 Key
-            </el-button>
-            <el-button
-              link
-              type="primary"
-              size="small"
-              :disabled="row.policy === null"
-              @click="openEdit(row)"
-            >
-              编辑配置
-            </el-button>
-            <RouterLink
-              :to="`/usage/keys/${row.key_id}`"
-              class="pressable rounded-small px-1.5 py-1 text-xs font-medium text-accent transition-colors duration-150 hover:bg-accent-soft"
-            >
-              用量
-            </RouterLink>
-            <el-button link type="danger" size="small" @click="askDelete(row)">删除 Key</el-button>
-          </div>
-        </li>
-      </ul>
-    </el-card>
+        </div>
+      </article>
+    </div>
 
     <!-- 策略卡片内：轻量一键签发新 Key 弹窗 -->
     <el-dialog
       v-model="quickIssueOpen"
       append-to-body
       title="在此策略下签发新 Key"
-      width="480px"
+      width="440px"
       :close-on-click-modal="!quickIssuing"
       :close-on-press-escape="!quickIssuing"
       :show-close="!quickIssuing"
     >
       <div v-if="quickIssueGroup !== null" class="space-y-4">
-        <div class="rounded-control border border-line bg-surface-muted p-3 text-xs space-y-1.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="rounded-control border border-line bg-surface-muted px-3 py-2.5 text-xs">
+          <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-ink">{{ quickIssueGroup.policy.name }}</span>
-            <span class="text-muted tabular-nums">
-              {{ quickIssueGroup.policy.allowed_kb_ids.length }} 个知识库 · 已有 {{ quickIssueGroup.key_count }} 把 Key
-            </span>
+            <span class="text-muted tabular-nums">已有 {{ quickIssueGroup.key_count }} 把 Key</span>
           </div>
-          <p class="text-muted tabular-nums">
+          <p class="mt-1 truncate text-muted tabular-nums">
             {{ policyBriefSummary(quickIssueGroup.policy) }}
           </p>
-          <div class="flex flex-wrap gap-1 pt-0.5">
-            <span
-              v-for="cap in policyCapabilityBadges(quickIssueGroup.policy)"
-              :key="cap"
-              class="rounded-small border border-line bg-surface px-1.5 py-0.5 text-[11px] text-ink"
-            >
-              {{ cap }}
-            </span>
-          </div>
         </div>
 
         <el-form label-position="top">
@@ -1108,10 +950,6 @@ watch(
             />
           </el-form-item>
         </el-form>
-
-        <p class="text-xs text-muted">
-          签发后将直接展示一次完整明文 Key，请当场复制保存；此 Key 独立享有策略中的单把限额。
-        </p>
       </div>
 
       <template #footer>
@@ -1129,7 +967,7 @@ watch(
       </template>
     </el-dialog>
 
-    <!-- 签发 / 编辑策略：宽敞右侧抽屉，操作按钮置于默认插槽底部确保单测与实际渲染一致 -->
+    <!-- 签发 / 编辑策略抽屉 -->
     <el-drawer
       v-model="editorOpen"
       append-to-body
@@ -1141,43 +979,51 @@ watch(
     >
       <div class="flex h-full flex-col">
         <div class="flex-1 space-y-4 overflow-y-auto pr-1">
-          <!-- 新建模式：顶部切换「新建独立策略」vs「复用已有策略」 -->
+          <!-- 新建模式：切换「新建独立策略」vs「复用已有策略」 -->
           <template v-if="editingPolicy === null">
-            <div
-              role="tablist"
-              aria-label="签发模式切换"
-              class="inline-flex rounded-control border border-line bg-surface-muted p-0.5"
-            >
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="issueMode === 'new'"
-                data-testid="issue-mode-new"
-                class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="
-                  issueMode === 'new'
-                    ? 'bg-surface text-ink shadow-sm'
-                    : 'text-muted hover:text-ink'
-                "
-                @click="issueMode = 'new'"
+            <div class="flex items-center gap-2">
+              <div
+                role="tablist"
+                aria-label="签发模式切换"
+                class="inline-flex rounded-control border border-line bg-surface-muted p-0.5"
               >
-                新建独立策略
-              </button>
-              <button
-                type="button"
-                role="tab"
-                :aria-selected="issueMode === 'reuse'"
-                data-testid="issue-mode-reuse"
-                class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
-                :class="
-                  issueMode === 'reuse'
-                    ? 'bg-surface text-ink shadow-sm'
-                    : 'text-muted hover:text-ink'
-                "
-                @click="issueMode = 'reuse'"
-              >
-                复用已有策略
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="issueMode === 'new'"
+                  data-testid="issue-mode-new"
+                  class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
+                  :class="
+                    issueMode === 'new'
+                      ? 'bg-surface text-ink shadow-sm'
+                      : 'text-muted hover:text-ink'
+                  "
+                  @click="issueMode = 'new'"
+                >
+                  新建独立策略
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="issueMode === 'reuse'"
+                  data-testid="issue-mode-reuse"
+                  class="rounded-small px-3 py-1.5 text-xs font-medium transition-colors"
+                  :class="
+                    issueMode === 'reuse'
+                      ? 'bg-surface text-ink shadow-sm'
+                      : 'text-muted hover:text-ink'
+                  "
+                  @click="issueMode = 'reuse'"
+                >
+                  复用已有策略
+                </button>
+              </div>
+              <InfoHint
+                v-if="issueMode === 'reuse'"
+                :text="REUSE_POLICY_HINT"
+                label="复用策略说明"
+                :max-width="300"
+              />
             </div>
 
             <el-form label-position="top" class="!mb-1">
@@ -1191,7 +1037,7 @@ watch(
                 />
               </el-form-item>
 
-              <el-form-item v-if="issueMode === 'reuse'" label="选择要复用的策略">
+              <el-form-item v-if="issueMode === 'reuse'" label="选择已有策略">
                 <el-select
                   v-model="selectedReusePolicyId"
                   data-testid="reuse-policy-select"
@@ -1201,21 +1047,21 @@ watch(
                   <el-option
                     v-for="group in policyGroups"
                     :key="group.policy.policy_id"
-                    :label="`${group.policy.name}（${group.key_count} 把密钥）`"
+                    :label="`${group.policy.name}（${group.key_count} 把 Key）`"
                     :value="group.policy.policy_id"
                   />
                 </el-select>
               </el-form-item>
             </el-form>
 
-            <!-- 复用已有策略：只读摘要预览 -->
+            <!-- 复用已有策略：紧凑只读摘要 -->
             <div
               v-if="issueMode === 'reuse'"
               data-testid="reuse-policy-preview"
-              class="panel space-y-2.5 p-4 text-xs"
+              class="panel space-y-2 p-3.5 text-xs"
             >
               <p v-if="policyGroups.length === 0" class="text-muted">
-                当前还没有可复用的策略，请切换到「新建独立策略」创建第一套策略。
+                暂无可复用策略，请先新建独立策略。
               </p>
               <template v-else-if="selectedReuseGroup !== null">
                 <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1223,24 +1069,11 @@ watch(
                     {{ selectedReuseGroup.policy.name }}
                   </span>
                   <span class="text-muted tabular-nums">
-                    白名单 {{ selectedReuseGroup.policy.allowed_kb_ids.length }} 个知识库 · 已有
-                    {{ selectedReuseGroup.key_count }} 把密钥
+                    已有 {{ selectedReuseGroup.key_count }} 把 Key
                   </span>
                 </div>
                 <p class="text-muted tabular-nums">
                   {{ policyBriefSummary(selectedReuseGroup.policy) }}
-                </p>
-                <div class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="cap in policyCapabilityBadges(selectedReuseGroup.policy)"
-                    :key="cap"
-                    class="rounded-small border border-line bg-surface-muted px-2 py-0.5 text-[11px] font-medium text-ink"
-                  >
-                    {{ cap }}
-                  </span>
-                </div>
-                <p class="text-faint">
-                  共用同一策略的每把 Key 各自独立享有策略限额；后续修改该策略将对全部绑定 Key 即时生效。
                 </p>
               </template>
             </div>
@@ -1264,13 +1097,6 @@ watch(
               此策略正被 {{ sharedPolicyKeys.length }} 把密钥共用（{{ sharedKeySummaryText }}），保存后将对全部
               {{ sharedPolicyKeys.length }} 把密钥即时生效。
             </div>
-
-            <p v-if="editingKey !== null" class="text-xs text-muted">
-              正在编辑《{{ keyLabel(editingKey) }}》（<code class="mono-tag">{{ editingKey.key_masked }}</code>）所属策略
-            </p>
-            <p v-else class="text-xs text-muted">
-              正在编辑策略《{{ editingPolicy.name }}》（当前绑定 {{ sharedPolicyKeys.length }} 把密钥）
-            </p>
 
             <KeyPolicyEditor
               v-model="form"
@@ -1311,7 +1137,7 @@ watch(
       @confirm="confirmDeletePolicy"
     />
 
-    <!-- 作废过渡 Key 的轻确认：说清「在用旧 Key 的业务会立即失败、且无法撤销」 -->
+    <!-- 作废过渡 Key 确认 -->
     <ConfirmDialog
       v-model="revokeOpen"
       title="作废旧 Key"
@@ -1322,10 +1148,7 @@ watch(
       @confirm="confirmRevoke"
     />
 
-    <!--
-      「获取 Key」的唯一出口：警示态 → 展示态。签发与重新生成共用这一个组件——
-      两者的共同点（明文只显示这一次、关掉不再保存）必须由同一段流程来兑现。
-    -->
+    <!-- 一次性明文 Key 弹窗 -->
     <OneTimeKeyDialog
       v-model="keyDialogOpen"
       :mode="keyDialogMode"
@@ -1337,3 +1160,39 @@ watch(
     />
   </section>
 </template>
+
+<style scoped>
+.policy-chevron {
+  transition: transform 200ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.policy-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.policy-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.23, 1, 0.32, 1),
+    opacity 180ms ease-out;
+}
+
+.policy-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.policy-collapse__inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .policy-chevron,
+  .policy-collapse {
+    transition: none;
+  }
+}
+</style>
