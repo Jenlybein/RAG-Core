@@ -68,6 +68,7 @@ function makeFixture(): SettingsListData {
     makeRow('RETRIEVAL_MODE', { value: 'hybrid' }),
     makeRow('TOP_K', { value: 5, minimum: 1 }),
     makeRow('HYBRID_RECALL_TOP_K', { value: 20, minimum: 1 }),
+    makeRow('RRF_K', { value: 60, minimum: 1, maximum: 500 }),
     makeRow('KEYWORD_SEARCH_TIMEOUT_S', { value: 2.0, minimum: 0.1, maximum: 30 }),
     makeRow('KEYWORD_SEARCH_PROVIDER', { tier: 'restart', value: 'elasticsearch' }),
     // query
@@ -78,10 +79,21 @@ function makeFixture(): SettingsListData {
     makeRow('RERANK_ENABLED', { value: true, source: 'db' }),
     makeRow('RERANK_MAX_CANDIDATES', { value: 20, minimum: 1 }),
     makeRow('RERANK_API_KEY', { tier: 'locked', editable: false, value: 'sk-***1234' }),
+    // research
+    makeRow('RESEARCH_FINALIZER_TIMEOUT_SECONDS', { value: 45, minimum: 10, maximum: 180 }),
+    makeRow('RESEARCH_DECIDER_MAX_MATERIAL_CHARS', {
+      value: 20000,
+      minimum: 4000,
+      maximum: 100000,
+    }),
+    makeRow('RESEARCH_DECIDER_MAX_ITEM_CHARS', { value: 1500, minimum: 300, maximum: 10000 }),
     // runtime
     makeRow('WORKER_SLOTS', { tier: 'restart', value: 4, minimum: 1, maximum: 64 }),
     makeRow('TENANT_MAX_CONCURRENT_INDEX', { tier: 'restart', value: 2, minimum: 1, maximum: 64 }),
     makeRow('SIDE_EVIDENCE_CONCURRENCY', { value: 4, minimum: 1, maximum: 16 }),
+    makeRow('RETENTION_DOCUMENT_VERSIONS', { value: 5, minimum: 1, maximum: 20 }),
+    makeRow('RETENTION_INDEX_GENERATIONS', { value: 2, minimum: 1, maximum: 10 }),
+    makeRow('RETENTION_USAGE_EVENTS_DAYS', { value: 90, minimum: 7, maximum: 365 }),
     // infra
     makeRow('APP_ENV', { tier: 'locked', editable: false, value: 'production' }),
     makeRow('AUTH_ENABLED', { tier: 'locked', editable: false, value: true }),
@@ -172,7 +184,7 @@ beforeEach(() => {
   settingsMocks.fetchSettings.mockResolvedValue(makeFixture())
 })
 
-describe('RetrievalPage：6 能力子页分组、筛选、单行还原与试算保存', () => {
+describe('RetrievalPage：7 能力子页分组、筛选、单行还原与试算保存', () => {
   it('按路由 section 过滤并渲染对应的语义卡片与中文标题', async () => {
     const wrapper = mountPage('rerank')
     await flushPromises()
@@ -186,6 +198,93 @@ describe('RetrievalPage：6 能力子页分组、筛选、单行还原与试算�
     expect(wrapper.find('[data-setting-key="RERANK_MAX_CANDIDATES"]').exists()).toBe(true)
     expect(wrapper.find('[data-setting-key="TOP_K"]').exists()).toBe(false)
     expect(wrapper.find('[data-setting-key="APP_ENV"]').exists()).toBe(false)
+    expect(wrapper.find('[data-card-id="research-policy-bounds"]').exists()).toBe(false)
+  })
+
+  it('受控研究子页渲染 2 张参数卡片并在底部展示只读「租户预算硬边界参考」卡片', async () => {
+    const wrapper = mountPage('research')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('受控研究 Research')
+    expect(wrapper.findAll('[data-card-id]').map((el) => el.attributes('data-card-id'))).toEqual([
+      'research-finalizer',
+      'research-decider',
+      'research-policy-bounds',
+    ])
+    expect(wrapper.find('[data-setting-key="RESEARCH_FINALIZER_TIMEOUT_SECONDS"]').exists()).toBe(
+      true,
+    )
+    expect(wrapper.find('[data-setting-key="RESEARCH_DECIDER_MAX_MATERIAL_CHARS"]').exists()).toBe(
+      true,
+    )
+    expect(wrapper.find('[data-setting-key="RESEARCH_DECIDER_MAX_ITEM_CHARS"]').exists()).toBe(true)
+
+    const boundsCard = wrapper.find('[data-card-id="research-policy-bounds"]')
+    expect(boundsCard.exists()).toBe(true)
+    expect(boundsCard.text()).toContain('租户预算硬边界参考（KeyPolicy 安全护栏）')
+    expect(boundsCard.findAll('[data-bound-key]').map((el) => el.attributes('data-bound-key'))).toEqual([
+      'research_max_points',
+      'research_max_first_round_queries',
+      'research_max_followup_rounds',
+      'research_max_followup_queries',
+      'research_max_model_calls',
+      'research_stage_budget_seconds',
+    ])
+    expect(boundsCard.text()).toContain('1 ~ 6')
+    expect(boundsCard.text()).toContain('15 ~ 180s')
+  })
+
+  it('受控研究子页支持修改超时参数并走试算后落库', async () => {
+    settingsMocks.updateSettings
+      .mockResolvedValueOnce({
+        dry_run: true,
+        updated: [],
+        hot: ['RESEARCH_FINALIZER_TIMEOUT_SECONDS'],
+        restart: [],
+        before: { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 45 },
+        after: { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 60 },
+        impact: {
+          quality_degraded: { count: 0, sample: [] },
+          keyword_channel_lost: { count: 0, sample: [] },
+        },
+        note: '试算未保存',
+      })
+      .mockResolvedValueOnce({
+        dry_run: false,
+        updated: ['RESEARCH_FINALIZER_TIMEOUT_SECONDS'],
+        hot: ['RESEARCH_FINALIZER_TIMEOUT_SECONDS'],
+        restart: [],
+        before: { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 45 },
+        after: { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 60 },
+        impact: null,
+        note: '已推送',
+      })
+
+    const wrapper = mountPage('research')
+    await flushPromises()
+
+    const timeoutInput = wrapper.find(
+      '[data-setting-key="RESEARCH_FINALIZER_TIMEOUT_SECONDS"] input.stub-el-input-number',
+    )
+    await timeoutInput.setValue('60')
+
+    expect(wrapper.text()).toContain('已修改 1 项配置')
+    const saveBtn = wrapper.findAll('button').find((b) => b.text().includes('预估并保存'))
+    expect(saveBtn).toBeDefined()
+    await saveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(settingsMocks.updateSettings).toHaveBeenNthCalledWith(
+      1,
+      { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 60 },
+      true,
+    )
+    expect(settingsMocks.updateSettings).toHaveBeenNthCalledWith(
+      2,
+      { RESEARCH_FINALIZER_TIMEOUT_SECONDS: 60 },
+      false,
+    )
+    expect(messageMocks.success).toHaveBeenCalledTimes(1)
   })
 
   it('未传或传入未知 section 时默认渲染「基础召回」子页', async () => {
