@@ -46,8 +46,11 @@ def test_settings_expose_t0_config_defaults() -> None:
     settings = Settings(_env_file=None)
 
     expected = {
-        "CELERY_BROKER_URL": "redis://localhost:6379/0",
-        "CELERY_RESULT_BACKEND": "redis://localhost:6379/1",
+        "HATCHET_CLIENT_TOKEN": "",
+        "HATCHET_CLIENT_TLS_STRATEGY": "none",
+        "HATCHET_CLIENT_HOST_PORT": "localhost:7077",
+        "WORKER_SLOTS": 4,
+        "TENANT_MAX_CONCURRENT_INDEX": 2,
         "DOCUMENT_STORAGE_PATH": "./data/uploads",
         "DOCUMENT_MAX_SIZE_MB": 20,
         "TABLE_MAX_ROWS_PER_CHUNK": 10,

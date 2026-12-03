@@ -13,7 +13,7 @@ pydantic-settings 默认忽略未声明的键（extra="ignore"），不会因多
 它只在 Dockerfile / CI 里作为环境变量设置。
 """
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.llm_vendors import LLM_VENDORS
@@ -32,6 +32,9 @@ SUPPORTED_RETRIEVAL_MODES = ("vector", "bm25", "hybrid")
 # 名字按票面写 ``none``：ADR-0021 里那个 ``null`` 指的是同一个去向（丢弃），
 # 只是当时用的是 SQL / 语料里的叫法，落地时统一成这个。
 SUPPORTED_TRACE_SINKS = ("none", "jsonl", "langfuse")
+
+# Hatchet gRPC 客户端 TLS 策略允许值：内网/本地容器默认 none，外部托管集群用 tls / mtls。
+SUPPORTED_HATCHET_TLS_STRATEGIES = ("none", "tls", "mtls")
 
 
 class Settings(BaseSettings):
@@ -66,9 +69,13 @@ class Settings(BaseSettings):
     DOCUMENT_MAX_SIZE_MB: int = 20
     TABLE_MAX_ROWS_PER_CHUNK: int = 10
 
-    # 异步（第 3 步）：Celery 走 Redis，broker 与 result backend 分库。
-    CELERY_BROKER_URL: str = "redis://localhost:6379/0"
-    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+    # 异步任务调度（Hatchet，#293/#294）：单 Worker + 按租户公平轮询。
+    # 留空 token 表示离线/测试环境，模块导入与离线单测不连引擎；真实启动 Worker 时强校验非空。
+    HATCHET_CLIENT_TOKEN: str = ""
+    HATCHET_CLIENT_TLS_STRATEGY: str = "none"
+    HATCHET_CLIENT_HOST_PORT: str = "localhost:7077"
+    WORKER_SLOTS: int = 4
+    TENANT_MAX_CONCURRENT_INDEX: int = 2
 
     # OCR（第 3 步）：off / auto / force；离线模式与模型目录主要给容器与 CI 用。
     # PDF_INSPECTOR_MODEL_CACHE 由 pdf-inspector 库自己读取，不在这里声明，
@@ -281,6 +288,37 @@ class Settings(BaseSettings):
     # 第 11 步票 #127 删掉了两个键：``RETRIEVAL_POOL_SIZE`` / ``RETRIEVAL_QUEUE_BUDGET_MS``。
     # 它们是固定规模检索执行池的旋钮，而池本身已经删除（向量分支回到普通 ``await``，
     # 见 ADR-0022「第五次修订」）。留着两个「改了也不生效」的键，比删掉更容易误导运维。
+
+    @field_validator("HATCHET_CLIENT_TLS_STRATEGY")
+    @classmethod
+    def _validate_hatchet_tls_strategy(cls, value: str) -> str:
+        """Hatchet TLS 策略必须在已知枚举内，拼错应启动即暴露。"""
+
+        allowed = SUPPORTED_HATCHET_TLS_STRATEGIES
+        normalized = value.strip().lower()
+        if normalized not in allowed:
+            raise ValueError(
+                f"HATCHET_CLIENT_TLS_STRATEGY 只支持 {allowed}，当前是 {value!r}。"
+            )
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_worker_concurrency(self) -> "Settings":
+        """单 Worker 全局槽位与单租户最大并发索引数必须满足 1 <= TENANT_MAX_CONCURRENT_INDEX <= WORKER_SLOTS。"""
+
+        if self.WORKER_SLOTS < 1:
+            raise ValueError(f"WORKER_SLOTS 必须 >= 1，当前是 {self.WORKER_SLOTS!r}。")
+        if self.TENANT_MAX_CONCURRENT_INDEX < 1:
+            raise ValueError(
+                "TENANT_MAX_CONCURRENT_INDEX 必须 >= 1，"
+                f"当前是 {self.TENANT_MAX_CONCURRENT_INDEX!r}。"
+            )
+        if self.TENANT_MAX_CONCURRENT_INDEX > self.WORKER_SLOTS:
+            raise ValueError(
+                "TENANT_MAX_CONCURRENT_INDEX 不能超过 WORKER_SLOTS"
+                f"（当前 {self.TENANT_MAX_CONCURRENT_INDEX} > {self.WORKER_SLOTS}）。"
+            )
+        return self
 
     @field_validator("DECOMPOSE_TIMEOUT_MS")
     @classmethod
