@@ -5,11 +5,14 @@ import {
   EMBEDDING_BATCH_SIZE_KEY,
   RESTART_PANEL_WRITABLE_KEYS,
   RESTART_WORKER_NOTICE,
+  TENANT_MAX_CONCURRENT_INDEX_KEY,
+  WORKER_SLOTS_KEY,
   embeddingBatchHintOf,
   groupByTier,
   isEditable,
   kindOf,
   restartNoticeOf,
+  validateCrossSettings,
   validateHotValue,
 } from '../settingsTier'
 
@@ -84,11 +87,14 @@ describe('isEditable：hot 档可写，locked 只读，restart 只放行点名�
     expect(isEditable(rowOf({ tier: 'locked', editable: true }))).toBe(false)
   })
 
-  it('restart 档里只有批大小可编辑（票 #224），其余仍只读', () => {
-    // 验收原话：「该配置项在面板上可编辑，其余『需重启』项仍保持只读」。
-    expect(
-      isEditable(rowOf({ key: EMBEDDING_BATCH_SIZE_KEY, tier: 'restart', editable: true, value: 10 })),
-    ).toBe(true)
+  it('restart 档里只有批大小与 Hatchet 并发槽位可编辑（票 #224 / #299），其余仍只读', () => {
+    for (const key of [
+      EMBEDDING_BATCH_SIZE_KEY,
+      WORKER_SLOTS_KEY,
+      TENANT_MAX_CONCURRENT_INDEX_KEY,
+    ]) {
+      expect(isEditable(rowOf({ key, tier: 'restart', editable: true, value: 4 }))).toBe(true)
+    }
     // 同一档的其它键：后端接受写库，但面板不给入口（改了要重建数据 / 重起整条链路）。
     for (const key of ['CHUNK_SIZE', 'CHUNK_OVERLAP', 'EMBEDDING_MODEL', 'EMBEDDING_DIMENSIONS']) {
       expect(isEditable(rowOf({ key, tier: 'restart', editable: true }))).toBe(false)
@@ -97,7 +103,11 @@ describe('isEditable：hot 档可写，locked 只读，restart 只放行点名�
 
   it('例外是逐键名单，不是「restart 档整体可写」的开关', () => {
     // 名单本身也钉一下：把它扩成 .env 里那一整档，等于拆掉 #93/#96 的规则。
-    expect(RESTART_PANEL_WRITABLE_KEYS).toEqual([EMBEDDING_BATCH_SIZE_KEY])
+    expect(RESTART_PANEL_WRITABLE_KEYS).toEqual([
+      EMBEDDING_BATCH_SIZE_KEY,
+      WORKER_SLOTS_KEY,
+      TENANT_MAX_CONCURRENT_INDEX_KEY,
+    ])
   })
 
   it('批大小这一行在后端 editable=false 时仍只读（后端收紧时页面跟着收紧）', () => {
@@ -244,5 +254,105 @@ describe('批大小那一行的两句提示（票 #224）', () => {
     expect(restartNoticeOf(rowOf({ key: 'CHUNK_SIZE', tier: 'restart' }))).toBeNull()
     expect(restartNoticeOf(rowOf({ tier: 'hot' }))).toBeNull()
     expect(restartNoticeOf(rowOf({ tier: 'locked', editable: false }))).toBeNull()
+  })
+
+  it('WORKER_SLOTS 与 TENANT_MAX_CONCURRENT_INDEX 同样挂「保存后需重启 Worker 生效」', () => {
+    expect(
+      restartNoticeOf(rowOf({ key: WORKER_SLOTS_KEY, tier: 'restart', value: 4 })),
+    ).toBe(RESTART_WORKER_NOTICE)
+    expect(
+      restartNoticeOf(rowOf({ key: TENANT_MAX_CONCURRENT_INDEX_KEY, tier: 'restart', value: 2 })),
+    ).toBe(RESTART_WORKER_NOTICE)
+  })
+})
+
+describe('新增 8 项参数边界校验与 WORKER_SLOTS 跨键联合校验（票 #299）', () => {
+  it('校验新增热生效参数的上下界（含小数与整数）', () => {
+    const kwTimeout = rowOf({
+      key: 'KEYWORD_SEARCH_TIMEOUT_S',
+      value: 2.0,
+      minimum: 0.1,
+      maximum: 30,
+    })
+    expect(validateHotValue(kwTimeout, 0.5)).toEqual({ ok: true, value: 0.5 })
+    expect(validateHotValue(kwTimeout, 0.05).ok).toBe(false)
+    expect(validateHotValue(kwTimeout, 31).ok).toBe(false)
+
+    const decomposeTimeout = rowOf({
+      key: 'DECOMPOSE_TIMEOUT_MS',
+      value: 8000,
+      minimum: 500,
+      maximum: 60000,
+    })
+    expect(validateHotValue(decomposeTimeout, 500)).toEqual({ ok: true, value: 500 })
+    expect(validateHotValue(decomposeTimeout, 499).ok).toBe(false)
+    expect(validateHotValue(decomposeTimeout, 60001).ok).toBe(false)
+
+    const sideConc = rowOf({
+      key: 'SIDE_EVIDENCE_CONCURRENCY',
+      value: 4,
+      minimum: 1,
+      maximum: 16,
+    })
+    expect(validateHotValue(sideConc, 16)).toEqual({ ok: true, value: 16 })
+    expect(validateHotValue(sideConc, 17).ok).toBe(false)
+
+    const keyCache = rowOf({
+      key: 'KEY_VERIFY_CACHE_TTL_SECONDS',
+      value: 60,
+      minimum: 1,
+      maximum: 3600,
+    })
+    expect(validateHotValue(keyCache, 120)).toEqual({ ok: true, value: 120 })
+    expect(validateHotValue(keyCache, 3601).ok).toBe(false)
+
+    const retention = rowOf({
+      key: 'TRACE_JSONL_RETENTION_DAYS',
+      value: 7,
+      minimum: 1,
+      maximum: 365,
+    })
+    expect(validateHotValue(retention, 30)).toEqual({ ok: true, value: 30 })
+    expect(validateHotValue(retention, 366).ok).toBe(false)
+
+    const lockedHatchetUrl = rowOf({
+      key: 'HATCHET_CLIENT_SERVER_URL',
+      tier: 'locked',
+      editable: false,
+      value: 'http://hatchet:8888',
+    })
+    expect(validateHotValue(lockedHatchetUrl, 'http://other:8888').ok).toBe(false)
+  })
+
+  it('validateCrossSettings 拦住 TENANT_MAX_CONCURRENT_INDEX > WORKER_SLOTS（单改与同改均生效）', () => {
+    const rows = [
+      rowOf({ key: WORKER_SLOTS_KEY, tier: 'restart', value: 4, minimum: 1, maximum: 64 }),
+      rowOf({
+        key: TENANT_MAX_CONCURRENT_INDEX_KEY,
+        tier: 'restart',
+        value: 2,
+        minimum: 1,
+        maximum: 64,
+      }),
+    ]
+
+    // 只调大单租户并发超过当前 WORKER_SLOTS=4 → 拦截
+    const overCurrent = validateCrossSettings({ [TENANT_MAX_CONCURRENT_INDEX_KEY]: 5 }, rows)
+    expect(overCurrent.ok).toBe(false)
+
+    // 只调小 WORKER_SLOTS 低于当前 TENANT_MAX_CONCURRENT_INDEX=2 → 拦截
+    const shrinkSlots = validateCrossSettings({ [WORKER_SLOTS_KEY]: 1 }, rows)
+    expect(shrinkSlots.ok).toBe(false)
+
+    // 同时修改且满足 <= → 放行
+    expect(
+      validateCrossSettings(
+        { [WORKER_SLOTS_KEY]: 8, [TENANT_MAX_CONCURRENT_INDEX_KEY]: 6 },
+        rows,
+      ),
+    ).toEqual({ ok: true })
+
+    // 未触及并发键 → 直接放行
+    expect(validateCrossSettings({ TOP_K: 10 }, rows)).toEqual({ ok: true })
   })
 })

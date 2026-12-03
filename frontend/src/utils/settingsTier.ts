@@ -40,21 +40,28 @@ export function groupByTier(rows: readonly SettingRow[]): TierGroup[] {
 
 /** 面板上以可编辑控件渲染的批大小键名（提示文案、保存提示与例外名单都认这一个常量）。 */
 export const EMBEDDING_BATCH_SIZE_KEY = 'EMBEDDING_BATCH_SIZE'
+/** Hatchet 单 Worker 全局并发槽位键名（需重启 Worker 生效，不改变已落库数据形状）。 */
+export const WORKER_SLOTS_KEY = 'WORKER_SLOTS'
+/** Hatchet 单租户最大并发索引数键名（须 ≤ WORKER_SLOTS，需重启 Worker 生效）。 */
+export const TENANT_MAX_CONCURRENT_INDEX_KEY = 'TENANT_MAX_CONCURRENT_INDEX'
 
 /**
- * 「需重启」档里**在面板上**放开编辑的那几个键（票 #224）。
+ * 「需重启」档里**在面板上**放开编辑的那几个键（票 #224 / #299）。
  *
- * 为什么要开这个例外：`EMBEDDING_BATCH_SIZE` 只决定「一次 HTTP 请求塞几条切片」，不改
- * 任何已落库数据的形状（`CHUNK_SIZE` / `EMBEDDING_DIMENSIONS` 那种「换了就要重建」
- * 的键不在此列），而它典型的调优场景是「线上在烧钱、要立刻压下来」——让管理员去改 `.env`
- * 再重起整条链路，恰恰在最急的时候最慢。后端的白名单里对这一个键给了上界（25）与
- * 供应商事实（单批上限），复核责任仍在白名单那一侧。
+ * 为什么要开这份逐键例外：
+ * - `EMBEDDING_BATCH_SIZE` 只决定「一次 HTTP 请求塞几条切片」；
+ * - `WORKER_SLOTS` / `TENANT_MAX_CONCURRENT_INDEX` 只决定单 Worker 并发槽位与公平并发上限。
+ * 三者都不改任何已落库数据的形状（`CHUNK_SIZE` / `EMBEDDING_DIMENSIONS` / `EMBEDDING_MODEL`
+ * 这类「换了就要全量重建」的键绝不在此列），且重启 Worker 即可生效。
  *
  * **是一份逐键的名单，不是「restart 档整体可写」这个开关**：后者等于把 #93/#96 定下的
- * 「需重启档在面板上只读」整条规则拆掉，而真正危险的是 `CHUNK_SIZE` / `EMBEDDING_MODEL`
- * 这类会让新旧数据形状混在一起的键。多放开一个键，就往这里加一行。
+ * 「需重启档在面板上只读」整条规则拆掉。多放开一个键，就往这里加一行。
  */
-export const RESTART_PANEL_WRITABLE_KEYS: readonly string[] = [EMBEDDING_BATCH_SIZE_KEY]
+export const RESTART_PANEL_WRITABLE_KEYS: readonly string[] = [
+  EMBEDDING_BATCH_SIZE_KEY,
+  WORKER_SLOTS_KEY,
+  TENANT_MAX_CONCURRENT_INDEX_KEY,
+]
 
 /**
  * 这一行在面板上能不能编辑。
@@ -157,6 +164,40 @@ export function validateHotValue(row: SettingRow, input: unknown): HotValueCheck
     return { ok: false, message: '这一项必须是文本' }
   }
   return { ok: true, value: input }
+}
+
+/** 跨键联合校验结果。 */
+export type CrossSettingCheck =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly message: string }
+
+/**
+ * 跨键联合校验：在发请求前拦住已知的键间冲突，避免往返 20015。
+ *
+ * 当前覆盖：`TENANT_MAX_CONCURRENT_INDEX <= WORKER_SLOTS`（#299）。
+ * 无论本次只改其中一项（拿另一项的当前生效值比对），还是两项同时修改，都按即将生效的组合判定。
+ */
+export function validateCrossSettings(
+  values: Readonly<Record<string, SettingValue>>,
+  rows: readonly SettingRow[],
+): CrossSettingCheck {
+  const touchedSlots = WORKER_SLOTS_KEY in values
+  const touchedTenantMax = TENANT_MAX_CONCURRENT_INDEX_KEY in values
+  if (!touchedSlots && !touchedTenantMax) return { ok: true }
+
+  const rowByKey = new Map(rows.map((row) => [row.key, row]))
+  const rawSlots = touchedSlots ? values[WORKER_SLOTS_KEY] : rowByKey.get(WORKER_SLOTS_KEY)?.value
+  const rawTenantMax = touchedTenantMax
+    ? values[TENANT_MAX_CONCURRENT_INDEX_KEY]
+    : rowByKey.get(TENANT_MAX_CONCURRENT_INDEX_KEY)?.value
+
+  if (typeof rawSlots === 'number' && typeof rawTenantMax === 'number' && rawTenantMax > rawSlots) {
+    return {
+      ok: false,
+      message: `单租户最大并发索引（${rawTenantMax}）不能超过单 Worker 并发槽位（${rawSlots}）`,
+    }
+  }
+  return { ok: true }
 }
 
 /** 「需重启」档一旦可写，旁边就必须写清「保存不是生效」（票 #224 的验收原话）。 */
