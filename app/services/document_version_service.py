@@ -642,18 +642,18 @@ def _queue_index_task(
 ) -> None:
     """登记「提交之后」投递重建任务（不再提前翻转 ES ``is_current``，由 Worker Tx2 提交后翻转）。"""
 
-    from app.services.index_dispatch import enqueue_document, enqueue_document_after_commit
+    from app.services.index_dispatch import DispatchPriority, enqueue_document
 
     after_commit(
         db,
-        lambda: enqueue_document_after_commit(
-            publish=enqueue_document,
+        lambda: enqueue_document(
             document_id=document_id,
             tenant_id=tenant_id,
             kb_id=kb_id,
             request_id=request_id,
             reparse=False,
             doc_version=doc_version,
+            priority=DispatchPriority.HIGH,
         ),
     )
     schedule_console_event(

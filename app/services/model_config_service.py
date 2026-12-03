@@ -496,7 +496,7 @@ async def resolve_role_config(role: str, db: AsyncSession | None = None) -> Mode
 async def role_endpoint(role: str) -> RoleEndpoint | None:
     """``resolve_role_config`` 的适配器：服务层形状 → Provider 层的 ``RoleEndpoint``。
 
-    这是**唯一**的翻译点，也是 ``app/main.py`` 与 Celery Worker 注入给
+    这是**唯一**的翻译点，也是 ``app/main.py`` 与 Hatchet Worker 注入给
     :func:`app.providers.llm.set_role_resolver` 的那个函数。放在服务层而不是 Provider 里：
     Provider 不认识 ``ModelConfigSpec``（``app/providers/**`` 不许 import ``app.services``，
     #82 修复的层向倒置），而服务层认识 Provider 的类型是正当的方向。

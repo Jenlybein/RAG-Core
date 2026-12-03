@@ -1,4 +1,4 @@
-# 本地起 API 服务：数据面**认真实 API Key**（而不是内置的 dev-key）。
+﻿# 本地起 API 服务：数据面**认真实 API Key**（而不是内置的 dev-key）。
 #
 # 为什么把这两个开关固定在脚本里：它们平时是命令行前缀传的
 # （`AUTH_ENABLED=true RATE_LIMIT_ENABLED=true uv run uvicorn ...`），一旦哪次忘了，
@@ -8,7 +8,7 @@
 #
 # 参数：
 #   -Port     端口，默认 8000
-#   -NoReload 关掉 --reload（跑压测或调 Celery 时用）
+#   -NoReload 关掉 --reload（跑压测或调后台 Worker 时用）
 param(
     [int]$Port = 8000,
     [switch]$NoReload

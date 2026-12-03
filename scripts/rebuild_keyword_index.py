@@ -48,7 +48,7 @@ from app.db.session_factory import async_session_factory
 from app.db.transaction import async_transaction
 from app.models.knowledge_base import KnowledgeBase
 from app.repositories import document_repository
-from app.services.index_dispatch import enqueue_document
+from app.services.index_dispatch import DispatchPriority, enqueue_document
 from app.utils.status import DocumentStatus
 
 logger = structlog.get_logger(__name__)
@@ -145,15 +145,13 @@ async def _apply(rows: Sequence[tuple[str, str, str]]) -> int:
                 if not prepared:
                     # 刚被别处投过（或正在跑）：跳过，不计入——「重建篇数必须是真数字」。
                     continue
-                enqueue_document(
+                await enqueue_document(
                     document_id=document_id,
                     tenant_id=tenant_id,
                     kb_id=kb_id,
                     request_id=None,
-                    # 走 `build` 队列：这是**批量重建**，不该把常规队列占满、让上传与单篇重建
-                    # 排在它后面（ADR-0034 决策八的隔离；`deploy/` 的 `worker-build` 是消费者）。
-                    # 代价：部署里没有 `worker-build` 时消息会留在 broker 里等着（不丢，但也不动）。
-                    queue="build",
+                    # 批量重建统一走低优先级，让日常上传与单篇重建（HIGH）优先调度。
+                    priority=DispatchPriority.LOW,
                 )
                 dispatched += 1
     return dispatched

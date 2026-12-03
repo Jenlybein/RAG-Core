@@ -56,7 +56,8 @@ docker compose 起过容器），套件就会真的去连 ES：结果取决于�
 import asyncio
 import os
 import sys
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -95,6 +96,16 @@ os.environ["AUTH_ENABLED"] = "false"
 # 需要限流那一路的用例会**显式**把开关拨过去（`monkeypatch.setattr(settings, ...)`，
 # 见 tests/test_quota_wiring.py / test_console_api.py），所以这里写死 false 不掩盖任何东西。
 os.environ["RATE_LIMIT_ENABLED"] = "false"
+# 强制清空 Hatchet 凭据：离线套件绝不连接本机或远端 Hatchet 引擎（即使开发机 .env 配了真 Token）。
+os.environ["HATCHET_CLIENT_TOKEN"] = ""
+os.environ["HATCHET_CLIENT_TOKEN_FILE"] = ""
+# 强制固定切块窗口与模型端点默认值：离线套件不依赖开发机 .env，避免本地 CHUNK_OVERLAP=100
+# 或真实 MODEL_BASE_URL 污染测试（且避免每次 TestClient 启动触发真实计费 Embedding 预热请求）。
+os.environ["CHUNK_SIZE"] = "512"
+os.environ["CHUNK_OVERLAP"] = "50"
+if not os.environ.get("RUN_LIVE_EMBEDDING_TEST"):
+    os.environ["MODEL_BASE_URL"] = ""
+    os.environ["MODEL_API_KEY"] = ""
 # 强制清空：**代理环境变量不进套件**。httpx 0.28 在构造 AsyncClient 时把 NO_PROXY 逐条
 # 解析成 mounts，IPv6 条目（`[::1]` / `::1`）会被解析成非法 URL（Invalid port），于是
 # 机器上只要装着代理工具写下的 NO_PROXY，一批 Provider / 客户端用例就整片红——而代码
@@ -125,54 +136,63 @@ class _MemorySettingsCache:
         self._overrides = None
 
 
-#: 离线 publisher：只记账 ``apply_async`` 的实参，不连 Broker。
-#: 桩打在**最底层**，于是 ``enqueue_document`` 里 kwargs 组装与 ``task_id`` 形状仍被真实
-#: 代码执行——「投递接线」不是一句空话（票 #137 评审的第 3 条）。
-class _RecordingPublisher:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, object]] = []
+#: 离线异步 publisher：只记账 ``aio_dispatch`` 与 ``aio_cancel`` 的实参，不连 Hatchet 引擎。
+#: 桩打在最底层的发布器槽上，于是三条投递缝的载荷组装、优先级映射与取消转发仍走真实代码。
+class _AsyncRecordingPublisher:
+    def __init__(self, *, name: str) -> None:
+        self.name = name
+        self.calls: list[dict[str, Any]] = []
+        self.cancelled: list[str] = []
 
-    def apply_async(
-        self, *, kwargs: dict[str, Any], task_id: str, queue: str | None = None
-    ) -> None:
-        # ``queue`` 是可选的：``enqueue_document`` 只在**真的换队列**时才带这个关键字，
-        # 不带时这里收到 ``None``——记账时把它原样记下来，用例才能断言「默认队列」与
-        # 「批量重建走 build」这两种投递形状的区别。
-        record: dict[str, object] = {"kwargs": dict(kwargs), "task_id": task_id}
-        if queue is not None:
-            record["queue"] = queue
-        self.calls.append(record)
+    async def aio_dispatch(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        priority: Any = None,
+    ) -> str:
+        run_id = f"hatchet-run-{self.name}-{len(self.calls) + 1}"
+        self.calls.append(
+            {
+                "payload": dict(payload),
+                "priority": priority,
+                "run_id": run_id,
+            }
+        )
+        return run_id
+
+    async def aio_cancel(self, run_id: str) -> None:
+        self.cancelled.append(run_id)
+
+
+class OfflineDispatchRecorders(NamedTuple):
+    """三槽离线异步记账发布器集合（支持按属性访问，也支持三元组解包）。"""
+
+    index: _AsyncRecordingPublisher
+    eval: _AsyncRecordingPublisher
+    side_evidence: _AsyncRecordingPublisher
 
 
 @pytest.fixture(autouse=True)
 def _offline_dispatch():
-    """默认套件**不许连 Broker**：把两条投递缝的底层发布器换成记账版。
+    """默认套件**不许连 Hatchet 引擎**：把全部三条投递缝的发布器换成异步记账替身。"""
 
-    为什么是 autouse 而不是「用例自己记得桩」：漏桩的用例在**开发机上**会静默连上本机
-    Redis、一路绿；到了没有 Redis 的 CI 才变成 `Connection refused` 与 500。票 #137 的
-    CI 就是这么红的——本机 6379 在听，用例看起来完全正常。**「默认套件离线」必须是构造上
-    的属性，不能是「大家记得」的约定。**
+    from app.services import eval_dispatch, index_dispatch, side_evidence_dispatch
 
-    整库构建的第三条缝（#143：`build_index_version_task`）、以及第 17 步的派活 / 构建
-    子任务两条缝（#215）已经随库级版本层整层删除；全库重建现在就是逐篇投递
-    ``enqueue_document``，走的就是本夹具已经盖住的那一条缝。
-
-    与 tests/README「外部能力只换工厂函数」对齐：这里换的是**发布器这一个注入点**，不是
-    monkeypatch 三个模块的私有全局。`enqueue_document` / `enqueue_side_evidence` 仍是
-    **真**的实现，用例照旧可以 monkeypatch 它们来断言业务层传了什么（「投进真 Worker
-    循环」的 e2e 替身因此不受影响）。
-    """
-
-    from app.services import index_dispatch, side_evidence_dispatch
-
-    index_recorder = _RecordingPublisher()
-    side_evidence_recorder = _RecordingPublisher()
+    index_recorder = _AsyncRecordingPublisher(name="index")
+    eval_recorder = _AsyncRecordingPublisher(name="eval")
+    side_evidence_recorder = _AsyncRecordingPublisher(name="side-evidence")
     index_dispatch.set_task_publisher(index_recorder)
+    eval_dispatch.set_eval_publisher(eval_recorder)
     side_evidence_dispatch.set_side_evidence_publisher(side_evidence_recorder)
     try:
-        yield index_recorder.calls, side_evidence_recorder.calls
+        yield OfflineDispatchRecorders(
+            index=index_recorder,
+            eval=eval_recorder,
+            side_evidence=side_evidence_recorder,
+        )
     finally:
         index_dispatch.set_task_publisher(None)
+        eval_dispatch.set_eval_publisher(None)
         side_evidence_dispatch.set_side_evidence_publisher(None)
 
 
@@ -192,8 +212,8 @@ def _offline_process_state():
     ``Event loop is closed``，症状与「登录坏了」一模一样。这同样不是套件自己的事实。
     """
 
+    from app import hatchet_app
     from app.core.http_clients import reset_http_clients
-    from app.db.worker_loop import reset_worker_loop
     from app.core.runtime_settings_cache import reset_settings_cache, set_settings_cache
     from app.db import session_factory as factory_mod
     from app.observability import reset_trace_sink
@@ -227,10 +247,7 @@ def _offline_process_state():
     reset_rerank_provider_cache()
     reset_embedding_provider_cache()
     reset_http_clients()
-    # Worker 常驻循环（#131 / ADR-0023）同样是**进程级**状态：它在自己的线程里持有一个
-    # 事件循环与一个引擎的连接池。用例忘了清场，下一个用例就会看到一个属于**上一个**
-    # 用例的循环——症状与「上一个用例留下的连接池」那条一字不差。没用过时是安静的 no-op。
-    reset_worker_loop()
+    hatchet_app.reset_hatchet()
     try:
         yield
     finally:
@@ -247,4 +264,4 @@ def _offline_process_state():
         reset_rerank_provider_cache()
         reset_embedding_provider_cache()
         reset_http_clients()
-        reset_worker_loop()
+        hatchet_app.reset_hatchet()

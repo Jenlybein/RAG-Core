@@ -143,8 +143,7 @@ def build_retriever():
     kb_ids = [layout.kb_id for layout in layouts]
 
     async def _run(question: str) -> list[str]:
-        # 检索链路在异步栈上（第 11 步票 #127）：旁证由 Worker 执行，会话跟着 Worker 的
-        # 常驻循环走（``app/db/worker_loop.py``），连接池因此跨任务复用。
+        # 检索链路在异步栈上：旁证由 Hatchet 原生异步 Worker 执行，连接池跨任务复用。
         async with AsyncSessionLocal() as db:
             response = await retrieve(
                 db,
@@ -185,7 +184,7 @@ async def run_once(
     ``tenant_id`` 只在控制台触发时传：它决定状态文件里记多少归属信息，不参与「怎么跑」。
 
     **它是异步的**，因为整轮要共用一个事件循环（见 ``RagasJudge._score`` 的注释）。
-    同步的调用方（Celery 任务、命令行脚本）各自 ``asyncio.run(run_once(...))`` 一次。
+    Hatchet 任务直接 ``await run_once(...)``，命令行脚本在自己进程里用 ``asyncio.run`` 桥接。
     """
 
     from app.core.config import settings

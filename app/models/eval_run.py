@@ -50,6 +50,7 @@ class EvalRun(Base):
     progress: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     summary_metrics: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     artifact_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    hatchet_run_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_baseline: Mapped[bool] = mapped_column(Boolean, default=False)
     error: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)

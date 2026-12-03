@@ -247,6 +247,8 @@ def test_reindex_route_then_worker_produces_chunks_and_success(
         "chunk_count": 0,
         "reparse": False,
     }
+    from app.services.index_dispatch import DispatchPriority
+
     assert reindex_env.enqueued == [
         {
             "document_id": DOC_ID,
@@ -256,6 +258,7 @@ def test_reindex_route_then_worker_produces_chunks_and_success(
             "reparse": False,
             # 稿号在**投递那一刻**从指针取下来、随任务走（#173）：Worker 不再去读指针。
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
     ]
 

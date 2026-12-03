@@ -35,7 +35,7 @@ from app.repositories import document_repository
 from app.services import static_quota
 from app.services.console_events import EVENT_DOCUMENT_QUEUED, schedule_console_event
 from app.services.document_storage import source_type_of, store_document_file
-from app.services.index_dispatch import enqueue_document, enqueue_document_after_commit
+from app.services.index_dispatch import DispatchPriority, enqueue_document
 
 from app.services.knowledge_base_access import ensure_visible
 from app.utils.id_generator import new_document_id
@@ -141,8 +141,7 @@ async def upload(
     # 后的重试 / 重建。
     after_commit(
         db,
-        lambda: enqueue_document_after_commit(
-            publish=enqueue_document,
+        lambda: enqueue_document(
             document_id=document_id,
             tenant_id=tenant_id,
             kb_id=kb_id,
@@ -151,6 +150,7 @@ async def upload(
             # 新登记的文档从第 1 稿开始：create 已经 flush，指针是这一行上的真值（#173）。
             # 随任务带上它，于是「这次索引算哪一稿」写进了载荷，Worker 不必回读指针。
             doc_version=doc.current_version,
+            priority=DispatchPriority.HIGH,
         ),
     )
     schedule_console_event(

@@ -34,6 +34,7 @@ Worker 的 CAS 会因租约新鲜而拒绝执行，恢复动作变成静默 no-o
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ from app.core.logging import setup_logging
 from app.db.session import SessionLocal
 from app.repositories import document_repository
 from app.repositories.document_repository import DOCUMENT_LEASE_SECONDS
-from app.services.index_dispatch import enqueue_document
+from app.services.index_dispatch import DispatchPriority, enqueue_document
 
 # scripts* 不在安装包里，把自身目录放进 sys.path 才能导入 _ops_common（见该模块文档）。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -78,7 +79,7 @@ class RequeueStats:
         return self.requeued
 
 
-def requeue_documents(
+async def requeue_documents(
     db: Session,
     *,
     kb_id: str | None = None,
@@ -109,7 +110,7 @@ def requeue_documents(
                 skipped += 1
                 continue
             db.commit()
-            enqueue_document(
+            await enqueue_document(
                 document_id=doc.id,
                 tenant_id=doc.tenant_id,
                 kb_id=doc.kb_id,
@@ -118,6 +119,7 @@ def requeue_documents(
                 # 与脚本入口同一条约定（#173）：稿号在投递那一刻从指针取下来。被卡住的
                 # 任务算的还是当初那一稿，救援不该把它改写成「现在这一稿」。
                 doc_version=doc.current_version,
+                priority=DispatchPriority.LOW,
             )
         except Exception:
             failed += 1
@@ -164,11 +166,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     db = SessionLocal()
     try:
-        stats = requeue_documents(
-            db,
-            kb_id=args.kb_id,
-            lease_seconds=args.lease_seconds,
-            dry_run=args.dry_run,
+        stats = asyncio.run(
+            requeue_documents(
+                db,
+                kb_id=args.kb_id,
+                lease_seconds=args.lease_seconds,
+                dry_run=args.dry_run,
+            )
         )
     finally:
         db.close()

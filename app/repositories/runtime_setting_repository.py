@@ -8,7 +8,7 @@
 
 **两种会话并存是迁移期的形状**（第 11 步票 #129 / #130）：控制面面板的读（``GET
 /console/settings``）与写（``PATCH``）在异步栈上（:func:`list_all_async` /
-:func:`get_by_key` / :func:`upsert`），而**刷新中间件与 Celery 任务**仍在同步会话上
+:func:`get_by_key` / :func:`upsert`），而**刷新中间件与 Worker 同步刷新路径**仍在同步会话上
 （:func:`list_all`）——它们跑在事件循环之外（见 ``app/core/runtime_settings_cache``）。
 """
 
@@ -25,7 +25,7 @@ from app.models.runtime_setting import RuntimeSetting
 
 
 def list_all(db: Session) -> list[RuntimeSetting]:
-    """全部覆盖行（同步面：刷新中间件与 Celery 任务——它们跑在事件循环之外）。
+    """全部覆盖行（同步面：刷新中间件与后台任务启动期配置同步）。
 
     这张表**天生很小**（只存被显式覆盖的键），所以一次取回不设上限。
     """
@@ -37,8 +37,8 @@ async def list_all_async(db: AsyncSession) -> list[RuntimeSetting]:
     """:func:`list_all` 的异步孪生（配置中台面板读与角色指针解析，票 #129 / #137）。
 
     面板读的是**库里的真相**、不经过缓存（见 ``runtime_settings.describe_settings``），
-    所以它必须真的发一次查询；同步版仍被刷新中间件与 Celery 用着（那两条跑在事件循环
-    之外，见 ``app/core/runtime_settings_cache``）。
+    所以它必须真的发一次查询；同步版仍被刷新中间件与同步配置刷新路径使用（见
+    ``app/core/runtime_settings_cache``）。
     """
 
     return list(

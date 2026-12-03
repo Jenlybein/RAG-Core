@@ -13,7 +13,7 @@
 
 **两个动作都是 ``async``，且只有一份**（第 11 步票 #129 / #130）：缓存背后是
 ``redis.asyncio``（见 :mod:`app.core.plan_cache`），套餐行读的是 ``AsyncSession``——
-判定内核、控制面、检索链路与 Celery 侧调用方全部在事件循环上 ``await``。迁移期那两个
+判定内核、控制面、检索链路与 Hatchet Worker 侧调用方全部在事件循环上 ``await``。迁移期那两个
 「在同步上下文里把协程跑完」的过渡桥（``resolve_plan_blocking`` / ``invalidate_plan_blocking``）
 随最后一个同步调用点一起删掉了：它们存在的唯一理由是「有函数还不是 ``async``」，
 而这个理由在票 #130 之后不再成立。

@@ -1,7 +1,7 @@
 """索引流水线（Worker 侧）：解析 → 切块 → 拼检索文本 → 向量化 → 先删后写 → 状态回写。
 
 上传请求线程只登记并投递任务，绝不进来这里；进程内的耗时（尤其是 embedding 的
-网络往返）完全由 Celery Worker 承担。
+网络往返）完全由 Hatchet Worker 承担。
 
 **两段事务**是这里最重要的不变量：
 1. ``try_claim_for_indexing`` 抢到索引权后立刻 ``commit``。若把整条流水线包在
@@ -10,27 +10,28 @@
    ``index_claimed_at``，Tx2 的开头用它核对「这一行还是不是我的」。
 2. 解析 / 切块 / 向量化之后，purge（先删旧切片）+ 写入新切片 + ``status=SUCCESS``
    在同一段事务里提交：调用方永远不会看到「旧切片没了、新切片还没写」或
-   「切片写好了、状态还是处理中」的中间态。异常时由调用方（Celery 任务）回滚。
+   「切片写好了、状态还是处理中」的中间态。异常时由调用方（Hatchet 索引任务）回滚。
 
 **Tx2 开头核对租约令牌（#213）**：Tx1 提交之后、Tx2 提交之前，租约可能过期并被另一个任务
 接走。若不管，旧任务醒来会 purge 掉新主人刚写的切片、再把自己的内容写回去，最后把状态从
 「索引中」改回「成功」——现象是「重建完了，检索到的却是旧内容」。令牌不等就整笔放弃
 （回滚 + warning + 返回 0），调用方按「跳过」处理，不重试。
 
-**第 11 步票 #132 起，这条流水线跑在异步栈上**：会话是 ``AsyncSession``（Worker 常驻
-循环里那一个，见 ``app/db/worker_loop.py``），两次提交走 ``async_commit_now``——提交点
-仍然只来自 ``app.db.transaction``。**解析仍然同步**（``prepare_document_content`` 与解析
-库不改）：Celery prefork 每个子进程同一时刻只跑一个任务，把 CPU 活丢进线程只会多一层，
-换不来任何并发（ADR-0023「并发由进程数给，不由循环数给」）。
+**全链路原生异步执行**：会话是 ``AsyncSession``（运行在 Hatchet Worker 原生 ``asyncio``
+事件循环中，见 ``app/hatchet_app.py``），两次提交走 ``async_commit_now``——提交点
+仍然只来自 ``app.db.transaction``。**磁盘文件读取与解析/OCR**（``_reparse_source`` 与
+``prepare_document_content``）在 :meth:`IndexingService._content_of` 中通过
+``asyncio.to_thread`` 卸载至工作线程池，避免重型 PDF/OCR 解析阻塞共享 Worker 事件循环内
+的其他并发槽位或 ``index-sweeper`` 定时任务。
 
 **索引权只由 Worker 抢占。** 入队侧（上传 / 重建 / 建版本 / 回滚 / 运维脚本）已经用
 ``prepare_for_indexing`` 把文档置成「排队中」（``status=4``，不盖租约），Worker 进来后
 用 ``try_claim_for_indexing(allow_success=False)`` 盖租约。``allow_success=False``
-是必须的：force 重建的路由已经做过「成功 → 排队中」的状态准备，ACK 丢失导致的
-迟到重复投递不能在 SUCCESS 之后重新抢占并重写切片。
+是必须的：force 重建的路由已经做过「成功 → 排队中」的状态准备，迟到重复投递不能在
+SUCCESS 之后重新抢占并重写切片。
 
-并发去重靠数据库 CAS，不靠 Celery 的 ``task_id``：``acks_late`` 让投递至少一次，
-而 ``try_claim_for_indexing`` 让重复投递里的后来者抢不到，直接返回 0。这两者是
+并发去重靠数据库 CAS，不靠调度器运行 ID：在至少一次投递语义下，
+``try_claim_for_indexing`` 让重复投递里的后来者抢不到，直接返回 0。这两者是
 配套的，不要只留一半。
 
 所有依赖（切块器 / embedding / 存储列表）都从构造参数注入，任务里绝不在方法体
@@ -51,7 +52,7 @@
 **双写遍历的是同一个列表。** 向量存储与关键词检索都满足
 ``app.services.chunk_store.ChunkStore`` 的写入契约，默认接线由
 ``build_chunk_stores`` 组装；加第三个存储只需要往列表里再加一个元素。索引阶段
-不做降级：任一处写失败就是索引失败（由 Celery 任务回滚并置为失败），否则会留下
+不做降级：任一处写失败就是索引失败（由 Hatchet 索引任务回滚并置为失败），否则会留下
 「向量库有、关键词库没有」的数据不一致。
 
 **这一片属于第几代（现场九·第二步）**：切片字典顶层的 ``generation`` 落 ``chunks.generation``
@@ -83,6 +84,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -400,10 +402,11 @@ class IndexingService:
 
         version_row = await document_version_repository.get_by_version(db, str(doc.id), draft)
 
-        # 分支 1：显式要求重解析。
+        # 分支 1：显式要求重解析（同步读盘 + PDF/OCR 解析卸载至线程池，避免阻塞 Worker 事件循环）。
         if reparse:
+            parsed = await asyncio.to_thread(_reparse_source, doc, version_row)
             return _ContentSource(
-                parsed=_reparse_source(doc, version_row),
+                parsed=parsed,
                 version_row=version_row,
                 reparsed=True,
             )
@@ -418,14 +421,15 @@ class IndexingService:
                 version_row=version_row,
             )
 
-        # 分支 3：没有版本行。
+        # 分支 3：没有版本行（首次上传文件需读盘与 PDF/OCR 解析，同样卸载至线程池）。
         if requested_draft is not None and requested_draft != doc.current_version:
             raise AppError(
                 ErrorCode.DOCUMENT_VERSION_NOT_FOUND,
                 "要重建的稿次不存在",
                 data={"version": requested_draft},
             )
-        return _ContentSource(parsed=prepare_document_content(doc, reparse=False))
+        parsed = await asyncio.to_thread(prepare_document_content, doc, reparse=False)
+        return _ContentSource(parsed=parsed)
 
     async def index_existing_document(
         self,

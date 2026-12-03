@@ -1,43 +1,42 @@
-"""T4 · Celery 索引任务：离线验收（无 Broker、无网络、无 PostgreSQL）。
+"""文档索引 Hatchet 原生异步任务：离线验收（无引擎、无网络、无 PostgreSQL）。
 
 三个接缝：
   * ``IndexingService.index_existing_document`` —— Worker 流水线：CAS 抢占后立刻
     提交（两段事务），purge → 写入 → SUCCESS 在同一段事务里；切块器 / embedding /
     存储全部可注入，测试不碰网络。
-  * ``app.tasks.indexing._run_indexing`` —— 任务体：重试白名单、失败留痕、
-    request_id 关联与两条固定日志名。
+  * ``app.tasks.indexing.index_document_task`` —— Hatchet 原生 ``async def`` 任务：
+    按 ``input.tenant_id`` 的 ``GROUP_ROUND_ROBIN`` 并发限流声明、重试白名单与退避策略、
+    失败留痕与 20036 中文容量文案、SSE 事件发布、``request_id`` 关联与两条固定日志名。
   * ``app.tasks.indexing._is_retryable`` —— 可重试判定的真值表。
 
-第 11 步票 #132 起，这条流水线跑在**异步栈**上（Worker 常驻循环 + ``AsyncSession``）：
-会话替身因此是异步面，仓储替身是 ``*_async`` 孪生。任务体用的是**真的** ``WorkerLoop``
-（一条常驻线程 + 一个循环），只有会话工厂与仓储被换掉——于是「投工厂函数进去、在常驻循环
-里跑完、异常原样抛回任务线程」这条接线本身也在被断言。
-
-``self`` 用轻量替身（``request.retries`` / ``max_retries`` / ``retry()`` 抛异常），
-不启动 Celery 的 broker 与 Worker 主循环。
+离线执行直接走 Hatchet SDK 内建的 ``index_document_task.aio_mock_run(...)``，不启动
+外部 Hatchet 引擎；会话工厂与仓储换为异步内存替身。
 """
 
 from __future__ import annotations
 
 import asyncio
-import threading
+from datetime import timedelta
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from hatchet_sdk import NonRetryableError
 import pytest
 from structlog.contextvars import clear_contextvars, get_contextvars
 from structlog.testing import capture_logs
 
-from app.celery_app import celery_app
+from app import hatchet_app
+from app.core.config import settings
 from app.core.exceptions import AppError, ErrorCode
 from app.db.base import now
 from app.providers.parsers.base import ParsedDocument
 from app.repositories import document_repository
-from app.services import indexing_service
+from app.services import console_events, indexing_service
 from app.services.indexing_service import INDEXING_FAILED_MESSAGE, IndexingService
 from app.tasks import indexing as tasks
-from app.tasks.indexing import _is_retryable, _run_indexing
+from app.tasks.indexing import IndexDocumentInput, _is_retryable, index_document_task
 from app.utils.status import DocumentStatus
 from app.utils.text_splitter import SplitPiece
 from tests.fake_db import ZERO_COUNT
@@ -582,56 +581,7 @@ def test_service_rejects_embedding_count_mismatch(monkeypatch: pytest.MonkeyPatc
     assert env.session.commits == 1
 
 
-# ------------------------------------------------------------- 任务体（_run_indexing）
-
-
-class _RetrySignal(Exception):
-    """``self.retry()`` 的替身异常：真实 Celery 的 Retry 同样是异常。"""
-
-
-class _FakeTask:
-    """轻量 ``self``：只提供任务体用到的三个接口。"""
-
-    def __init__(self, *, retries: int = 0, max_retries: int = 2) -> None:
-        self.request = SimpleNamespace(retries=retries)
-        self.max_retries = max_retries
-        self.retry_calls: list[BaseException] = []
-
-    def retry(self, *, exc: BaseException) -> None:
-        self.retry_calls.append(exc)
-        raise _RetrySignal
-
-
-class _ThreadBoundTask:
-    """``request`` 只在自己的线程里可读的 ``self``（模拟 Celery 的线程局部请求）。
-
-    真实 Celery 里 ``self.request`` 来自 ``task.request_stack``（线程局部）。任务体一旦在
-    **别的线程**（常驻循环）里读它或调 ``retry()``，看到的是一个空请求：``retries`` 恒为
-    0、没有 task id——症状是重试被静默跳过，或者投出一条没有 id 的消息。这个替身把那条
-    纪律变成一条会在离线套件里当场炸的断言。
-    """
-
-    def __init__(self, *, retries: int = 0, max_retries: int = 2) -> None:
-        self._owner_thread = threading.current_thread()
-        self._request = SimpleNamespace(retries=retries)
-        self.max_retries = max_retries
-        self.retry_calls: list[BaseException] = []
-        self.retry_threads: list[threading.Thread] = []
-
-    @property
-    def request(self) -> Any:
-        assert threading.current_thread() is self._owner_thread, (
-            "Celery 的 request 是线程局部的：判定必须回到任务线程再做"
-        )
-        return self._request
-
-    def retry(self, *, exc: BaseException) -> None:
-        assert threading.current_thread() is self._owner_thread, (
-            "self.retry() 只能在任务线程里调（它会读 request.id / request.headers）"
-        )
-        self.retry_threads.append(threading.current_thread())
-        self.retry_calls.append(exc)
-        raise _RetrySignal
+# ------------------------------------------------------------- Hatchet 原生异步任务
 
 
 class _FailingService:
@@ -653,11 +603,7 @@ class _FailingService:
 def _patch_task_runtime(
     monkeypatch: pytest.MonkeyPatch, *, service: Any, session: _FakeSession
 ) -> list[dict[str, Any]]:
-    """任务体替身装配；返回 ``release_index_claim`` 的调用记录。
-
-    换掉的是**会话工厂**（``tasks.async_session_factory``）与仓储的异步孪生；常驻循环
-    本身是真的——任务体那句 ``get_worker_loop().run(...)`` 因此仍然被真的执行一遍。
-    """
+    """任务体替身装配；返回 ``release_index_claim_async`` 的调用记录。"""
 
     monkeypatch.setattr(tasks, "async_session_factory", lambda: lambda: session)
     monkeypatch.setattr(tasks, "IndexingService", lambda: service)
@@ -671,10 +617,11 @@ def _patch_task_runtime(
     return releases
 
 
-def test_task_retries_whitelisted_error_while_retries_remain(
+@pytest.mark.asyncio
+async def test_task_retries_whitelisted_error_while_retries_remain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """可重试错误且还有次数 → 调用 self.retry，不写失败状态。"""
+    """可重试错误且还有次数 → 释放租约并提交，再原样抛出交由 Hatchet 退避重试，不写失败状态。"""
 
     session = _FakeSession()
     failure = AppError(ErrorCode.EMBEDDING_FAILED, "embedding upstream timeout")
@@ -685,63 +632,47 @@ def test_task_retries_whitelisted_error_while_retries_remain(
         marked.append(args)
 
     monkeypatch.setattr(tasks, "_mark_failed", _mark_failed)
-    task = _FakeTask(retries=0, max_retries=2)
 
     with capture_logs() as logs:
-        with pytest.raises(_RetrySignal):
-            _run_indexing(
-                task,
-                DOC_ID,
-                tenant_id=TENANT_ID,
-                kb_id=KB_ID,
-                request_id="req-1",
-                reparse=True,
+        with pytest.raises(AppError) as exc_info:
+            await index_document_task.aio_mock_run(
+                IndexDocumentInput(
+                    document_id=DOC_ID,
+                    tenant_id=TENANT_ID,
+                    kb_id=KB_ID,
+                    request_id="req-1",
+                    reparse=True,
+                ),
+                retry_count=0,
             )
 
+    assert exc_info.value is failure, "必须原样抛出可重试异常，而不是包装为 NonRetryableError"
+    assert not isinstance(exc_info.value, NonRetryableError)
     assert session.calls == [
         "rollback",
         "release-claim",
         "commit",
-    ], "必须先释放租约并提交，再 self.retry；否则重试的 CAS 永远抢不到"
+    ], "必须先释放租约并提交再交由 Hatchet 重试；否则重试的 CAS 永远抢不到"
     assert releases == [{"document_id": DOC_ID, "tenant_id": TENANT_ID}]
-    assert task.retry_calls == [failure]
     assert marked == [], "可重试时不应写 status=2"
     assert [entry for entry in logs if entry.get("event") == FAILED_MESSAGE] == []
-    assert session.closed, "即使抛出 retry，也必须关掉 Worker 自己的会话"
-    assert "request_id" not in get_contextvars(), "retry 路径同样要清掉关联标识"
+    assert session.closed, "即使触发重试，也必须关掉 Worker 自己的会话"
+    assert "request_id" not in get_contextvars(), "重试路径同样要清掉关联标识"
 
 
-def test_retry_is_decided_and_raised_on_the_task_thread(
+@pytest.mark.asyncio
+async def test_task_marks_failed_and_raises_non_retryable_for_permanent_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """重试的判定与 ``self.retry()`` 都发生在**任务线程**，不是常驻循环那条线程。
-
-    Celery 的 ``self.request`` 是线程局部的：在循环里读它得到的是空请求（``retries`` 恒
-    为 0、没有 task id），``retry()`` 会静默失效。所以循环里只做「回滚 → 释放租约 →
-    提交」并抛一个信号，判定与 ``retry()`` 回到任务线程再做。
-    """
-
-    session = _FakeSession()
-    failure = AppError(ErrorCode.EMBEDDING_FAILED, "embedding upstream timeout")
-    releases = _patch_task_runtime(monkeypatch, service=_FailingService(failure), session=session)
-    task = _ThreadBoundTask(retries=0, max_retries=2)
-
-    with pytest.raises(_RetrySignal):
-        _run_indexing(task, DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID)
-
-    assert releases == [{"document_id": DOC_ID, "tenant_id": TENANT_ID}]
-    assert task.retry_calls == [failure]
-    assert task.retry_threads == [threading.current_thread()]
-    assert session.closed
-
-
-def test_task_marks_failed_for_non_retryable_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """不可重试错误：不重试，写 status=2 + 脱敏固定文案 + 清租约，异常原文只进日志。
+    """不可重试错误：不重试，写 status=2 + 脱敏固定文案 + 清租约 + 推 SSE，抛 NonRetryableError。
 
     **状态本身不在这条缝断言**：离线替身不模拟写语句对行的效果（它只证明「那条 UPDATE
     发出去了、写的是失败 + 固定文案」），库里那三列的值由真库用例
     ``test_marking_failed_really_writes_the_row_and_clears_the_lease`` 断言。
     """
+
+    broker = console_events.InMemoryConsoleEventBroker()
+    console_events.set_event_broker(broker)
 
     session = _FakeSession()
     document = _document()
@@ -753,14 +684,20 @@ def test_task_marks_failed_for_non_retryable_error(monkeypatch: pytest.MonkeyPat
         return document
 
     monkeypatch.setattr(document_repository, "get_by_id", _get_by_id)
-    task = _FakeTask(retries=0, max_retries=2)
 
     with capture_logs() as logs:
-        _run_indexing(
-            task, DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID, request_id=None, reparse=False
-        )
+        with pytest.raises(NonRetryableError):
+            await index_document_task.aio_mock_run(
+                IndexDocumentInput(
+                    document_id=DOC_ID,
+                    tenant_id=TENANT_ID,
+                    kb_id=KB_ID,
+                    request_id=None,
+                    reparse=False,
+                ),
+                retry_count=0,
+            )
 
-    assert task.retry_calls == []
     assert session.rollbacks == 1, "先回滚半成品事务"
     assert session.calls == [
         "rollback",
@@ -773,6 +710,12 @@ def test_task_marks_failed_for_non_retryable_error(monkeypatch: pytest.MonkeyPat
     assert f"error_message='{INDEXING_FAILED_MESSAGE}'" in failed_write, "只写脱敏固定文案"
     assert PARSE_FAILURE_TEXT not in failed_write, "异常原文不得落库"
     assert session.commits == 1
+    assert session.closed
+
+    assert len(broker.published) == 1
+    event_tenant, raw_event = broker.published[0]
+    assert event_tenant == TENANT_ID
+    assert json.loads(raw_event)["type"] == console_events.EVENT_DOCUMENT_FAILED
 
     failed = [entry for entry in logs if entry.get("event") == FAILED_MESSAGE]
     assert len(failed) == 1
@@ -781,8 +724,14 @@ def test_task_marks_failed_for_non_retryable_error(monkeypatch: pytest.MonkeyPat
     assert failed[0]["kb_id"] == KB_ID
 
 
-def test_task_marks_failed_when_retries_are_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """可重试错误但次数已用尽：不再 retry，转为失败留痕。"""
+@pytest.mark.asyncio
+async def test_task_marks_failed_when_retries_are_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """可重试错误但次数已用尽（retry_count=2）：不再重试，写失败终态并抛 NonRetryableError。"""
+
+    broker = console_events.InMemoryConsoleEventBroker()
+    console_events.set_event_broker(broker)
 
     session = _FakeSession()
     document = _document()
@@ -793,20 +742,68 @@ def test_task_marks_failed_when_retries_are_exhausted(monkeypatch: pytest.Monkey
         return document
 
     monkeypatch.setattr(document_repository, "get_by_id", _get_by_id)
-    task = _FakeTask(retries=2, max_retries=2)
 
     with capture_logs() as logs:
-        _run_indexing(
-            task, DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID, request_id=None, reparse=False
-        )
+        with pytest.raises(NonRetryableError):
+            await index_document_task.aio_mock_run(
+                IndexDocumentInput(
+                    document_id=DOC_ID,
+                    tenant_id=TENANT_ID,
+                    kb_id=KB_ID,
+                    request_id=None,
+                    reparse=False,
+                ),
+                retry_count=2,
+            )
 
-    assert task.retry_calls == []
     assert "status=2" in session.statements[0], "库里写的是失败（值本身在真库用例上验）"
     assert f"error_message='{INDEXING_FAILED_MESSAGE}'" in session.statements[0]
     assert len([entry for entry in logs if entry.get("event") == FAILED_MESSAGE]) == 1
+    assert len(broker.published) == 1
+    assert json.loads(broker.published[0][1])["type"] == console_events.EVENT_DOCUMENT_FAILED
+    assert session.closed
 
 
-def test_task_passes_the_draft_number_from_the_payload_to_the_pipeline(
+@pytest.mark.asyncio
+async def test_task_preserves_quota_chinese_message_for_20036_and_stops_retrying(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """容量超限（20036）不可重试：保留后端中文容量提示落库、推送 SSE，并立即抛 NonRetryableError。"""
+
+    broker = console_events.InMemoryConsoleEventBroker()
+    console_events.set_event_broker(broker)
+
+    quota_msg = "这一篇占 12.0 万 token，库上限 3 万 token（free 档），删掉旧文档或提额"
+    session = _FakeSession()
+    document = _document()
+    failure = AppError(ErrorCode.KB_TOKEN_QUOTA_EXCEEDED, quota_msg)
+    _patch_task_runtime(monkeypatch, service=_FailingService(failure), session=session)
+
+    async def _get_by_id(_db: Any, _id: str) -> Any:
+        return document
+
+    monkeypatch.setattr(document_repository, "get_by_id", _get_by_id)
+
+    with pytest.raises(NonRetryableError):
+        await index_document_task.aio_mock_run(
+            IndexDocumentInput(
+                document_id=DOC_ID,
+                tenant_id=TENANT_ID,
+                kb_id=KB_ID,
+            ),
+            retry_count=0,
+        )
+
+    assert "status=2" in session.statements[0]
+    assert quota_msg in session.statements[0], "20036 必须保留中文容量提示"
+    assert INDEXING_FAILED_MESSAGE not in session.statements[0]
+    assert len(broker.published) == 1
+    assert json.loads(broker.published[0][1])["type"] == console_events.EVENT_DOCUMENT_FAILED
+    assert session.closed
+
+
+@pytest.mark.asyncio
+async def test_task_passes_the_draft_number_from_the_payload_to_the_pipeline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """载荷里的稿号原样交给流水线（#173）：任务体**不读指针**。
@@ -834,12 +831,22 @@ def test_task_passes_the_draft_number_from_the_payload_to_the_pipeline(
 
     _patch_task_runtime(monkeypatch, service=_RecordingService(), session=session)
 
-    _run_indexing(_FakeTask(), DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID, doc_version=3)
+    result = await index_document_task.aio_mock_run(
+        IndexDocumentInput(
+            document_id=DOC_ID,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            doc_version=3,
+        )
+    )
 
     assert observed == [3], "载荷带的稿号必须原样进流水线"
+    assert result == {"document_id": DOC_ID, "chunk_count": 1}
+    assert session.closed
 
 
-def test_task_passes_no_draft_when_the_payload_carries_none(
+@pytest.mark.asyncio
+async def test_task_passes_no_draft_when_the_payload_carries_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """载荷没带稿号时传 ``None``：流水线据此回落文档行的当前指针（老投递点）。"""
@@ -862,12 +869,20 @@ def test_task_passes_no_draft_when_the_payload_carries_none(
 
     _patch_task_runtime(monkeypatch, service=_RecordingService(), session=session)
 
-    _run_indexing(_FakeTask(), DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID)
+    await index_document_task.aio_mock_run(
+        IndexDocumentInput(
+            document_id=DOC_ID,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+        )
+    )
 
     assert observed == [None]
+    assert session.closed
 
 
-def test_task_binds_request_id_for_the_duration_of_the_run(
+@pytest.mark.asyncio
+async def test_task_binds_request_id_for_the_duration_of_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """request_id 在任务运行期间可见（串起上传日志与 Worker 日志），结束后清空。"""
@@ -891,8 +906,14 @@ def test_task_binds_request_id_for_the_duration_of_the_run(
     _patch_task_runtime(monkeypatch, service=_RecordingService(), session=session)
     clear_contextvars()
 
-    _run_indexing(
-        _FakeTask(), DOC_ID, tenant_id=TENANT_ID, kb_id=KB_ID, request_id="req-1", reparse=False
+    await index_document_task.aio_mock_run(
+        IndexDocumentInput(
+            document_id=DOC_ID,
+            tenant_id=TENANT_ID,
+            kb_id=KB_ID,
+            request_id="req-1",
+            reparse=False,
+        )
     )
 
     assert observed == [{"request_id": "req-1"}]
@@ -922,6 +943,7 @@ def test_is_retryable_accepts_whitelisted_codes(code: ErrorCode) -> None:
         AppError(ErrorCode.DOCUMENT_PARSE_FAILED, "bad document"),
         AppError(ErrorCode.DOCUMENT_CONTENT_EMPTY, "empty document"),
         AppError(ErrorCode.NOT_FOUND, "missing document"),
+        AppError(ErrorCode.KB_TOKEN_QUOTA_EXCEEDED, "quota exceeded"),
         ValueError("embedding count mismatch"),
         RuntimeError("unexpected"),
     ],
@@ -930,46 +952,36 @@ def test_is_retryable_rejects_everything_else(exc: BaseException) -> None:
     assert not _is_retryable(exc)
 
 
-# ---------------------------------------------------------- Celery 应用的任务接线
+# ---------------------------------------------------- Hatchet 并发策略与注册契约
 
 
-def test_celery_app_includes_task_module() -> None:
-    """Worker 从 app.celery_app 启动时必须自带任务模块，否则任务无人认领。
+def test_index_document_task_declares_tenant_round_robin_concurrency_and_retry_policy() -> None:
+    """文档索引任务必须声明按 ``input.tenant_id`` 的 ``GROUP_ROUND_ROBIN`` 并发限流与重试退避。"""
 
-    没有 include，Worker 进程根本不 import ``app.tasks.indexing``，
-    ``enqueue_document`` 投出去的任务会被当作 "Received unregistered task" 消费掉，
-    整条索引流水线静默不跑。
-    """
+    assert index_document_task.name == "index-document"
+    assert index_document_task.input_validator_type is IndexDocumentInput
+    assert index_document_task._config.default_priority == "HIGH"
 
-    assert "app.tasks.indexing" in list(celery_app.conf.include or [])
+    strategies = index_document_task._task._concurrency or []
+    assert len(strategies) == 1, f"expected single tenant ConcurrencyStrategy, got {strategies}"
+    strategy = strategies[0]
+    assert strategy.expression == "input.tenant_id"
+    assert strategy.strategy == "GROUP_ROUND_ROBIN"
+    assert strategy.max_runs == settings.TENANT_MAX_CONCURRENT_INDEX
+
+    assert index_document_task._task._retries == 2
+    assert index_document_task._task._backoff_factor == 2.0
+    assert index_document_task._task._backoff_max == timedelta(seconds=60)
 
 
-def test_importing_task_module_registers_task_on_app() -> None:
-    """导入任务模块后，任务必须以 Celery 派生的全名注册在 app 上。"""
+def test_hatchet_collect_workflows_registers_index_document_task() -> None:
+    """Hatchet 单 Worker 注册清单可离线发现 ``app.tasks.indexing.index_document_task``。"""
 
-    key = "app.tasks.indexing.index_document_task"
-    assert key in celery_app.tasks, f"registered tasks: {sorted(celery_app.tasks)}"
-
-
-def test_worker_process_signals_bind_and_release_the_resident_loop() -> None:
-    """两个 Celery 信号各一行接线（ADR-0023 决策二）：起循环、确定性释放。
-
-    启动信号必须**真的把线程起起来**——只拿单例的话「起不来」要等第一条任务才暴露，
-    而那正是 ADR 要避免的形状。关停信号必须在循环还活着的时候收掉它名下的资源。
-    """
-
-    from app import celery_app as celery_module
-    from app.db.worker_loop import get_worker_loop
-
-    celery_module._start_worker_loop(sender=None)
-    loop = get_worker_loop()
-    try:
-        assert loop.alive is True, "启动信号必须把常驻循环的线程起起来"
-    finally:
-        celery_module._stop_worker_loop(sender=None)
-
-    assert loop.closed is True
-    assert loop.alive is False, "关停信号之后线程必须已经退出"
+    assert ("app.tasks.indexing", "index_document_task") in hatchet_app.TASK_SPECS
+    workflows = hatchet_app.collect_workflows(
+        task_specs=[("app.tasks.indexing", "index_document_task")]
+    )
+    assert workflows == [index_document_task]
 
 
 # ------------------------------------------------- 首个版本行（#175：每篇成功文档恰好一条）

@@ -93,7 +93,7 @@ from app.services.console_events import (
 from app.services.data_scope import ensure_kb_scope
 from app.services.document_storage import remove_document_file
 from app.services.knowledge_base_access import ensure_visible
-from app.services.index_dispatch import enqueue_document, enqueue_document_after_commit
+from app.services.index_dispatch import DispatchPriority, enqueue_document
 from app.services.indexing_service import purge_document_chunks
 from app.utils.status import DocumentStatus
 
@@ -281,8 +281,7 @@ async def reindex_document(
     )
     after_commit(
         db,
-        lambda: enqueue_document_after_commit(
-            publish=enqueue_document,
+        lambda: enqueue_document(
             document_id=document_id,
             tenant_id=key.tenant_id,
             kb_id=doc.kb_id,
@@ -290,6 +289,7 @@ async def reindex_document(
             reparse=reparse,
             # 待生效版本失败时重试瞄准 pending_version，否则瞄准当前在线版本。
             doc_version=target_version,
+            priority=DispatchPriority.HIGH,
         ),
     )
     schedule_console_event(

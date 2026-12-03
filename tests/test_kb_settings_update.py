@@ -474,7 +474,7 @@ async def test_the_dispatch_helper_prepares_and_registers_one_enqueue_per_docume
         prepared.append(document_id)
         return True
 
-    def _enqueue(**kwargs: Any) -> None:
+    async def _enqueue(**kwargs: Any) -> None:
         enqueued.append(kwargs)
 
     monkeypatch.setattr(console_kb_service.document_repository, "count_stale_for_rebuild", _count)
@@ -497,12 +497,14 @@ async def test_the_dispatch_helper_prepares_and_registers_one_enqueue_per_docume
     for thunk in scheduled:
         await thunk()
 
+    from app.services.index_dispatch import DispatchPriority
+
     assert dispatched == 2
     assert total == 5, "total 是落后篇总数，不是投出去的篇数"
     assert prepared == ["doc-0", "doc-1"]
     assert [call["document_id"] for call in enqueued] == ["doc-0", "doc-1"], "每篇一个提交后动作"
-    assert all(call["queue"] == console_kb_service.REBUILD_QUEUE for call in enqueued), (
-        "批量重建走 build 队列：退回默认队列就与上传 / 单篇重建抢同一批槽位"
+    assert all(call["priority"] is DispatchPriority.LOW for call in enqueued), (
+        "批量重建必须走 LOW 优先级，避免阻塞日常上传与单篇重建（HIGH）"
     )
 
 
@@ -631,7 +633,7 @@ def _record_enqueues(
     enqueued: list[dict[str, Any]] = []
     scheduled: list[Any] = []
 
-    def _enqueue(**kwargs: Any) -> None:
+    async def _enqueue(**kwargs: Any) -> None:
         enqueued.append(kwargs)
 
     monkeypatch.setattr(console_kb_service, "enqueue_document", _enqueue)
@@ -753,7 +755,9 @@ async def test_a_second_click_continues_with_the_remaining_stale_documents(
     assert [call["document_id"] for call in enqueued] == ["doc-2", "doc-3", "doc-4"], (
         "第二次点击必须推进到剩下的落后篇，而不是重投前两篇"
     )
-    assert all(call["queue"] == console_kb_service.REBUILD_QUEUE for call in enqueued)
+    from app.services.index_dispatch import DispatchPriority
+
+    assert all(call["priority"] is DispatchPriority.LOW for call in enqueued)
 
 
 @pytest.mark.asyncio

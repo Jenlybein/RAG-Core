@@ -31,7 +31,7 @@ Awaitable[RoleEndpoint | None]]``），由 :func:`set_role_resolver` 写入。``
 解析器的形状因此也是 ``async``：同步替身在 ``await`` 处当场坏掉，而不是被悄悄接受。
 
 注入点在各运行进程的组合根：``app/main.py``（API 进程启动处）、``app/tasks/indexing.py``
-与 ``app/tasks/eval_tasks.py``（Celery Worker 入口），以及 ``app/eval/cli.py``
+与 ``app/tasks/eval_tasks.py``（Hatchet Worker 入口），以及 ``app/eval/cli.py``
 （真实端到端评测 CLI 的 ``run-stage`` / ``run-ladder`` 子命令）。纯离线脚本与离线校验
 子命令（如 ``validate``）不注入，即走「没有角色指针」的 ``.env`` / 空实现路径。
 
@@ -193,7 +193,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
 
     **协程**（票 #137）：角色指针只能当场读库，而这次读库走 ``AsyncSession``——同步工厂
     会把每一次装配都变成事件循环上的一次同步库读。调用点因此一律 ``await``（请求路径、
-    Celery 任务），脚本在自己的进程里用 ``asyncio.run`` 桥接（那里不是请求路径）。
+    Hatchet 异步任务），脚本在自己的进程里用 ``asyncio.run`` 桥接（那里不是请求路径）。
 
     缺任何一环（供应商未知、key 没配）都退回空实现或立刻报错，不做「半装配」——
     半装配的症状是发出去了但一直 401，比启动就缺能力难查得多。

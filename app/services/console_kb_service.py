@@ -108,10 +108,7 @@ from app.services.index_generation import settings_fingerprint
 from app.services.console_service import append_audit
 from app.services.document_ingestion import prepare_document_content
 from app.services.document_storage import remove_document_file
-from app.services.index_dispatch import (
-    enqueue_document,
-    enqueue_document_after_commit,
-)
+from app.services.index_dispatch import DispatchPriority, enqueue_document
 
 from app.services.indexing_service import purge_document_chunks
 from app.utils.status import DocumentStatus
@@ -477,14 +474,6 @@ async def create_kb(
 #: ``20038``（没有需要重建的篇），而不是一直回 ``0 / 0``。
 MAX_REBUILD_DOCUMENTS_PER_REQUEST: Final[int] = 300
 
-#: 批量重建投递用的队列名。
-#:
-#: 与上传 / 单篇重建分开：一次全库重建是 N 条任务、可能连续占满常规 Worker 好几轮，而用户
-#: 的上传与单篇重建不该排在它后面。部署侧 ``worker-build`` 只消费这条队列（``-Q build``），
-#: 于是「构建再长，也只占它自己那一槽」（ADR-0034 决策八）。**只有批量重建走它**：上传与
-#: 单篇重建保持 ``queue=None``（常规队列），否则一次上传也要为「一次全库重建」付隔离的代价。
-REBUILD_QUEUE: Final[str] = "build"
-
 #: 可投 0 篇时的对外提示。
 #:
 #: 与「投递 0 / 0 篇」的回执相比，这个码给了用户一个原因与下一步；前端已有 20038 的翻译。
@@ -564,9 +553,8 @@ async def _dispatch_kb_rebuild(
     不盖租约 → 投递登记在提交之后），只是省掉了逐篇审计：一次全库重建写一条 ``kb.rebuild``
     就够，写 N 条既撑爆账本，也把「这是一次操作」拆成了 N 次看不出关系的改动。
 
-    投递走 ``build`` 队列（:data:`REBUILD_QUEUE`）：批量重建不该把常规队列占满，让用户的上传
-    与单篇重建排在它后面（ADR-0034 决策八的隔离承诺；``deploy/`` 里的 ``worker-build`` 就是
-    这条队列的唯一消费者）。上传 / 单篇重建仍是常规队列，不付这份隔离代价。
+    投递使用 ``DispatchPriority.LOW``：全库批量重建不该抢占日常上传与单篇重建（``HIGH``）
+    的调度优先级，由单一 Hatchet Worker 按租户 ``GROUP_ROUND_ROBIN`` 与高低优先级统一调度。
 
     为什么没有配额入口预检：逐篇预检 = N 次查询（一个 5000 篇的库就是 5000 次往返），而
     Worker 里的真值容量判据仍然照跑（``ensure_kb_token_quota``）。重建不新增内容量，预检
@@ -598,14 +586,13 @@ async def _dispatch_kb_rebuild(
             # ``partial`` 而不是带默认参数的 lambda：默认参数让 mypy 推不出这个
             # ``Callable`` 的类型（而 ``after_commit`` 需要它可判类型）。
             partial(
-                enqueue_document_after_commit,
-                publish=enqueue_document,
+                enqueue_document,
                 document_id=str(document.id),
                 tenant_id=tenant_id,
                 kb_id=str(kb.id),
                 request_id=request_id,
                 doc_version=int(document.current_version),
-                queue=REBUILD_QUEUE,
+                priority=DispatchPriority.LOW,
             ),
         )
     return dispatched, total
@@ -1135,8 +1122,7 @@ async def reindex_document(
     )
     after_commit(
         db,
-        lambda: enqueue_document_after_commit(
-            publish=enqueue_document,
+        lambda: enqueue_document(
             document_id=document_id,
             tenant_id=tenant_id,
             kb_id=document.kb_id,
@@ -1144,6 +1130,7 @@ async def reindex_document(
             reparse=reparse,
             # 若存在失败的待生效版本，重试瞄准 pending_version，否则瞄准当前在线版本。
             doc_version=target_version,
+            priority=DispatchPriority.HIGH,
         ),
     )
     schedule_console_event(

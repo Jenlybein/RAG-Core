@@ -23,7 +23,7 @@
 :func:`get_sync_redis_client` 是**同步上下文专用的第二个客户端**，票 #129 之后只剩一个用户：
 
 * 运行时配置缓存（:mod:`app.core.runtime_settings_cache`）：刷新发生在请求中间件里
-  （``run_in_threadpool``），Celery 任务（``app.tasks.indexing``）也直接同步调用它——
+  （``run_in_threadpool``）以及 Worker / 脚本同步配置装载路径——
   两条都不在事件循环上，所以同步 Redis 在那里不会阻塞任何请求。
 
 套餐缓存（:mod:`app.core.plan_cache`）在 #129 就改成了异步；它的全部调用方（判定内核、

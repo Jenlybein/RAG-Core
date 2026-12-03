@@ -35,7 +35,6 @@ from sqlalchemy.sql import operators
 
 from app.core.config import settings
 from app.db.base import now
-from app.db.worker_loop import get_worker_loop
 from app.models.document import Document
 from app.models.knowledge_base import FORMAT_MARKDOWN, SPLIT_STRUCTURE
 from app.repositories import document_repository
@@ -326,18 +325,16 @@ def pipeline_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Si
 
     monkeypatch.setattr(document_repository, "get_by_id_for_tenant_async", _get_by_id_for_tenant)
 
-    def _consume_index_task(**kwargs: Any) -> None:
-        """投递替身：把任务投进**真的** Worker 常驻循环（与生产同形，不另起线程）。
+    async def _consume_index_task(**kwargs: Any) -> None:
+        """原生异步投递替身：直接在事件循环上运行真实索引流水线（与 Hatchet Worker 同形）。
 
         ``reparse`` 原样透传：重建入口的选择位要一路走到解析那一层，替身把它吞掉
         就等于把「重建读库内正文 / 重解析磁盘」这条差别测掉了。
         """
 
         service = IndexingService(splitter=SPLITTER, embeddings=embeddings, stores=[store])
-        get_worker_loop().run(
-            lambda: service.index_existing_document(
-                session, kwargs["document_id"], reparse=kwargs.get("reparse", False)
-            )
+        await service.index_existing_document(
+            session, kwargs["document_id"], reparse=kwargs.get("reparse", False)
         )
 
     monkeypatch.setattr(document_service, "enqueue_document", _consume_index_task)
@@ -595,11 +592,9 @@ def test_same_markdown_loses_heading_path_in_a_size_kb(
     store = pipeline_env.store
     embeddings = pipeline_env.embeddings
 
-    def _consume(**kwargs: Any) -> None:
+    async def _consume(**kwargs: Any) -> None:
         service = IndexingService(splitter=None, embeddings=embeddings, stores=[store])
-        get_worker_loop().run(
-            lambda: service.index_existing_document(session, kwargs["document_id"])
-        )
+        await service.index_existing_document(session, kwargs["document_id"])
 
     monkeypatch.setattr(document_service, "enqueue_document", _consume)
 

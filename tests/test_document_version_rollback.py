@@ -190,13 +190,15 @@ async def test_rollback_queues_a_rebuild_for_the_target_draft_after_commit(
 
     await _rollback(env, 1)
 
-    index_calls, _ = _offline_dispatch
-    assert [call["kwargs"]["doc_version"] for call in index_calls] == [1]
-    assert index_calls[0]["kwargs"]["document_id"] == DOC_ID
-    assert index_calls[0]["kwargs"]["tenant_id"] == TENANT_ID
-    assert index_calls[0]["kwargs"]["kb_id"] == "kb-1"
-    assert index_calls[0]["kwargs"]["reparse"] is False
-    assert index_calls[0]["task_id"] == f"doc:{DOC_ID}"
+    from app.services.index_dispatch import DispatchPriority
+
+    index_calls = _offline_dispatch.index.calls
+    assert [call["payload"]["doc_version"] for call in index_calls] == [1]
+    assert index_calls[0]["payload"]["document_id"] == DOC_ID
+    assert index_calls[0]["payload"]["tenant_id"] == TENANT_ID
+    assert index_calls[0]["payload"]["kb_id"] == "kb-1"
+    assert index_calls[0]["payload"]["reparse"] is False
+    assert index_calls[0]["priority"] is DispatchPriority.HIGH
 
 
 @pytest.mark.asyncio

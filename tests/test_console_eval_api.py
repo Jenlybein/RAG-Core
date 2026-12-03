@@ -15,7 +15,7 @@ from app.db.session_factory import set_async_session_factory
 from app.models.account import Account
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun
-from app.services import eval_dispatch, runtime_settings
+from app.services import runtime_settings
 from tests.fake_db import AsyncRecordingSession, RecordingSession, override_all_db
 
 
@@ -59,7 +59,7 @@ def _world() -> dict[type, list[Any]]:
 
 
 @pytest.fixture
-def console_env(monkeypatch: pytest.MonkeyPatch) -> Any:
+def console_env(monkeypatch: pytest.MonkeyPatch, _offline_dispatch: Any) -> Any:
     main = importlib.import_module("app.main")
     console_deps = importlib.import_module("app.api.console_deps")
 
@@ -73,19 +73,12 @@ def console_env(monkeypatch: pytest.MonkeyPatch) -> Any:
     override_all_db(main.app, db)
     main.app.dependency_overrides[console_deps.get_runtime_settings_cache] = lambda: cache
 
-    dispatched: list[dict[str, Any]] = []
-
-    class _FakePublisher:
-        def apply_async(self, *, kwargs: dict[str, Any], task_id: str, **_rest: Any) -> None:
-            dispatched.append({"kwargs": kwargs, "task_id": task_id})
-
-    eval_dispatch.set_eval_publisher(_FakePublisher())
+    eval_recorder = _offline_dispatch.eval
 
     try:
         with TestClient(main.app) as client:
-            yield client, db, dispatched
+            yield client, db, eval_recorder
     finally:
-        eval_dispatch.set_eval_publisher(None)
         main.app.dependency_overrides.clear()
         runtime_settings.reset_runtime_state()
         runtime_settings.set_session_factory(None)
@@ -201,9 +194,9 @@ def test_admin_dataset_import_validation_and_list(
 
 
 def test_admin_budget_estimate_and_run_dispatch(
-    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    console_env: tuple[TestClient, RecordingSession, Any],
 ) -> None:
-    client, db, dispatched = console_env
+    client, db, eval_recorder = console_env
     _login(client, "admin", "AdminPass123!")
 
     # 预置一个 200 题的数据集，使 stage6 触发预算超限确认（200 * 1 = 200 LLM calls > 150）
@@ -228,15 +221,15 @@ def test_admin_budget_estimate_and_run_dispatch(
     assert est_resp["data"]["requires_confirmation"] is True
     assert est_resp["data"]["total_llm_calls"] == 200
 
-    # 未确认预算 -> 被拦截且不投递 Celery
+    # 未确认预算 -> 被拦截且不投递 Hatchet
     blocked = client.post(
         "/console/eval/runs",
         json={"dataset_id": "ds-large", "select": "stage6", "confirm_budget": False},
     ).json()
     assert blocked["code"] != 0
-    assert len(dispatched) == 0
+    assert len(eval_recorder.calls) == 0
 
-    # 显式确认后 -> 创建 EvalRun 并投递 Celery
+    # 显式确认后 -> 创建 EvalRun、投递 Hatchet 并持久化 hatchet_run_id
     ok_resp = client.post(
         "/console/eval/runs",
         json={"dataset_id": "ds-large", "select": "stage6", "confirm_budget": True},
@@ -244,11 +237,13 @@ def test_admin_budget_estimate_and_run_dispatch(
     assert ok_resp["code"] == 0
     run_id = ok_resp["data"]["id"]
     assert ok_resp["data"]["status"] == "queued"
-    assert len(dispatched) == 1
-    assert dispatched[0]["kwargs"] == {"run_id": run_id}
-    assert dispatched[0]["task_id"] == f"eval:{run_id}"
+    assert len(eval_recorder.calls) == 1
+    assert eval_recorder.calls[0]["payload"] == {"run_id": run_id, "resume": False}
+    expected_hatchet_run_id = eval_recorder.calls[0]["run_id"]
+    assert expected_hatchet_run_id
+    assert ok_resp["data"]["hatchet_run_id"] == expected_hatchet_run_id
 
-    # 列表与详情可读
+    # 列表与详情可读，且已持久化 hatchet_run_id
     runs_list = client.get("/console/eval/runs").json()
     assert runs_list["code"] == 0
     assert any(r["id"] == run_id for r in runs_list["data"]["items"])
@@ -257,6 +252,7 @@ def test_admin_budget_estimate_and_run_dispatch(
     assert run_detail["code"] == 0
     assert run_detail["data"]["id"] == run_id
     assert run_detail["data"]["stages"] == ["stage6"]
+    assert run_detail["data"]["hatchet_run_id"] == expected_hatchet_run_id
 
 
 def test_admin_export_feedback_draft(
@@ -420,10 +416,10 @@ def test_admin_compare_runs_baseline_and_report(
 
 
 def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
-    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+    console_env: tuple[TestClient, RecordingSession, Any],
 ) -> None:
     """空库下自动列出内置 201 题 golden-v1，且支持默认 dataset_id 与 suite_r 预估/触发。"""
-    client, _db, dispatched = console_env
+    client, _db, eval_recorder = console_env
     _login(client, "admin", "AdminPass123!")
 
     # 空库下 GET /console/eval/datasets 自动补齐 golden-v1
@@ -452,20 +448,18 @@ def test_admin_datasets_auto_provides_builtin_golden_v1_and_suite_r_dispatch(
     assert trig_resp["data"]["run_type"] == "suite_r"
     assert trig_resp["data"]["dataset_id"] == "golden-v1"
     assert trig_resp["data"]["stages"] == ["A", "B"]
-    assert len(dispatched) == 1
-    assert dispatched[0]["kwargs"] == {"run_id": trig_resp["data"]["id"]}
+    assert len(eval_recorder.calls) == 1
+    assert eval_recorder.calls[0]["payload"] == {"run_id": trig_resp["data"]["id"], "resume": False}
 
 
-def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
-    console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
+def test_admin_trigger_cancel_and_resume_persist_hatchet_run_id_and_cancel_natively(
+    console_env: tuple[TestClient, RecordingSession, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """触发 / 续跑 / 中断评测均通过 asyncio.to_thread 卸载阻塞的 Celery Broker I/O。"""
+    """触发 / 取消 / 续跑评测走原生异步 Hatchet 投递，持久化并精准取消 hatchet_run_id（无 to_thread）。"""
     import asyncio
 
-    from app.api.routes import console_eval
-
-    client, db, dispatched = console_env
+    client, db, eval_recorder = console_env
     _login(client, "admin", "AdminPass123!")
 
     to_thread_calls: list[str] = []
@@ -477,10 +471,7 @@ def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
 
     monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
 
-    revoked: list[str] = []
-    monkeypatch.setattr(console_eval, "revoke_eval_run", lambda *, run_id: revoked.append(run_id))
-
-    # 1) trigger_eval_run
+    # 1) trigger_eval_run -> 持久化首个 hatchet_run_id
     db._rows[EvalDataset].append(
         EvalDataset(
             id="ds-small",
@@ -499,21 +490,92 @@ def test_admin_trigger_resume_and_cancel_offload_celery_calls_via_to_thread(
     ).json()
     assert trig["code"] == 0
     run_id = trig["data"]["id"]
-    assert dispatched[-1]["kwargs"] == {"run_id": run_id}
+    assert eval_recorder.calls[-1]["payload"] == {"run_id": run_id, "resume": False}
+    first_hatchet_id = eval_recorder.calls[-1]["run_id"]
+    assert trig["data"]["hatchet_run_id"] == first_hatchet_id
 
-    # 2) cancel_eval_run
+    row = next(r for r in db._rows[EvalRun] if r.id == run_id)
+    assert row.hatchet_run_id == first_hatchet_id
+
+    # 2) cancel_eval_run -> 按持久化的 hatchet_run_id 调用 Hatchet 原生异步取消
     cancel = client.post(f"/console/eval/runs/{run_id}/cancel").json()
     assert cancel["code"] == 0
     assert cancel["data"]["status"] == "failed"
-    assert revoked == [run_id]
+    assert eval_recorder.cancelled == [first_hatchet_id]
 
-    # 3) resume_eval_run（失败态允许续跑）
+    # 3) resume_eval_run -> 续跑派发新 run，并覆写持久化为新的 hatchet_run_id，POST 响应直接返回新 ID
     resume = client.post(f"/console/eval/runs/{run_id}/resume").json()
     assert resume["code"] == 0
     assert resume["data"]["status"] == "queued"
-    assert dispatched[-1]["kwargs"] == {"run_id": run_id, "resume": True}
+    assert eval_recorder.calls[-1]["payload"] == {"run_id": run_id, "resume": True}
+    second_hatchet_id = eval_recorder.calls[-1]["run_id"]
+    assert second_hatchet_id != first_hatchet_id
+    assert resume["data"]["hatchet_run_id"] == second_hatchet_id
+    assert row.hatchet_run_id == second_hatchet_id
 
-    assert len(to_thread_calls) == 3
+    # 4) 再次取消 -> 取消的是续跑后的新 hatchet_run_id
+    cancel_again = client.post(f"/console/eval/runs/{run_id}/cancel").json()
+    assert cancel_again["code"] == 0
+    assert eval_recorder.cancelled == [first_hatchet_id, second_hatchet_id]
+
+    # 5) 历史记录无 hatchet_run_id 时取消仍正常落库失败，不发起空取消请求
+    legacy_row = EvalRun(
+        id="run-legacy-no-hatchet",
+        dataset_id="ds-small",
+        run_type="stage",
+        stages=["stage1"],
+        status="queued",
+        config_snapshot={"top_k": 5},
+        comparability_key={"dataset_id": "ds-small"},
+        hatchet_run_id=None,
+    )
+    db._rows[EvalRun].append(legacy_row)
+    cancel_legacy = client.post("/console/eval/runs/run-legacy-no-hatchet/cancel").json()
+    assert cancel_legacy["code"] == 0
+    assert cancel_legacy["data"]["status"] == "failed"
+    assert eval_recorder.cancelled == [first_hatchet_id, second_hatchet_id]
+
+    assert to_thread_calls == []
+
+
+def test_admin_cancel_eval_run_returns_200_when_hatchet_cancel_fails(
+    console_env: tuple[TestClient, RecordingSession, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """远端 Hatchet 取消接口异常时，DB 终态已提交，cancel 接口仍返回 HTTP 200 且状态为 failed。"""
+    from app.api.routes import console_eval
+
+    client, db, _eval_recorder = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    run_row = EvalRun(
+        id="run-cancel-remote-err",
+        dataset_id="ds-small",
+        run_type="stage",
+        stages=["stage1"],
+        status="running",
+        config_snapshot={"top_k": 5},
+        comparability_key={"dataset_id": "ds-small"},
+        hatchet_run_id="hatchet-run-unreachable-1",
+    )
+    db._rows[EvalRun].append(run_row)
+
+    cancel_attempts: list[str] = []
+
+    async def _failing_cancel(*, hatchet_run_id: str) -> None:
+        cancel_attempts.append(hatchet_run_id)
+        raise RuntimeError("hatchet REST endpoint unreachable")
+
+    monkeypatch.setattr(console_eval, "cancel_dispatched_eval_run", _failing_cancel)
+
+    resp = client.post("/console/eval/runs/run-cancel-remote-err/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["error"] == "cancelled by admin"
+    assert run_row.status == "failed"
+    assert cancel_attempts == ["hatchet-run-unreachable-1"]
 
 
 def test_admin_get_datasets_and_estimate_do_not_mutate_existing_golden_v1(
@@ -692,7 +754,7 @@ def test_admin_get_datasets_is_strictly_read_only_and_sync_endpoint_persists_mul
     import app.eval.registry as reg_mod
     from app.eval.registry import BuiltinDatasetSpec
 
-    client, db, dispatched = console_env
+    client, db, eval_recorder = console_env
 
     # 未登录与非管理员调用 sync 端点 -> 20010 / 20011
     assert client.post("/console/eval/datasets/sync").json()["code"] == 20010
@@ -779,7 +841,7 @@ def test_admin_get_datasets_is_strictly_read_only_and_sync_endpoint_persists_mul
     assert trig["code"] == 0
     assert trig["data"]["dataset_id"] == "hard-distractor-v1"
     assert trig["data"]["comparability_key"]["dataset_id"] == "hard-distractor-v1"
-    assert len(dispatched) == 1
+    assert len(eval_recorder.calls) == 1
 
 
 def test_import_eval_dataset_strictly_validates_corpus_ref(
@@ -877,7 +939,7 @@ def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
     console_env: tuple[TestClient, RecordingSession, list[dict[str, Any]]],
 ) -> None:
     """hard-distractor-v1 触发 Suite R 时按 suite_r_hard.json 的 25 题（而非 130 题）预估预算与初始化进度总数。"""
-    client, _db, dispatched = console_env
+    client, _db, eval_recorder = console_env
     _login(client, "admin", "AdminPass123!")
 
     est = client.post(
@@ -905,7 +967,7 @@ def test_suite_r_budget_estimate_and_trigger_use_suite_r_question_count(
     assert trig["code"] == 0
     assert trig["data"]["budget_estimate"]["question_count"] == 25
     assert trig["data"]["progress"]["total"] == 75
-    assert len(dispatched) == 1
+    assert len(eval_recorder.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -1005,7 +1067,7 @@ def test_admin_budget_estimate_and_trigger_support_stage7_and_full_0_to_7_ladder
     """管理员评测 API 支持 stage7 单阶段与 0-7 / all 全阶梯预估与触发。"""
     from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
 
-    client, db, dispatched = console_env
+    client, db, eval_recorder = console_env
     _login(client, "admin", "AdminPass123!")
 
     db._rows[EvalDataset].append(
@@ -1048,4 +1110,29 @@ def test_admin_budget_estimate_and_trigger_support_stage7_and_full_0_to_7_ladder
         "stage6",
         "stage7",
     ]
-    assert len(dispatched) == 1
+    assert len(eval_recorder.calls) == 1
+
+
+def test_eval_run_model_exposes_nullable_hatchet_run_id_column() -> None:
+    col = EvalRun.__table__.c["hatchet_run_id"]
+    assert col.nullable is True
+    assert col.type.length == 128
+
+
+def test_trigger_side_evidence_endpoint_dispatches_via_async_hatchet_slot(
+    console_env: tuple[TestClient, RecordingSession, Any],
+    _offline_dispatch: Any,
+) -> None:
+    client, _db, _eval_recorder = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    resp = client.post("/console/eval/side-evidence?limit=5").json()
+    assert resp["code"] == 0
+    run_id = resp["data"]["run_id"]
+    assert resp["data"]["status"] == "queued"
+    assert len(_offline_dispatch.side_evidence.calls) == 1
+    dispatched_payload = _offline_dispatch.side_evidence.calls[0]["payload"]
+    assert dispatched_payload["run_id"] == run_id
+    assert dispatched_payload["limit"] == 5
+    assert dispatched_payload["out_dir"].endswith(run_id)
+    assert dispatched_payload["tenant_id"] == settings.DEV_TENANT_ID

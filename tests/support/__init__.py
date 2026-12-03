@@ -280,8 +280,8 @@ def test_the_suite_never_reaches_a_real_broker() -> None:
     断言走**公开入口**（`index_publisher_is_injected`），不摸私有字段；它抓的是
     「将来有人把夹具删掉」。
 
-    桩打在 ``apply_async`` 那一层，所以 ``enqueue_document`` 里 kwargs 组装与
-    ``task_id`` 形状**仍然被真实代码执行**（下一条用例证明这一点）。
+    桩打在最底层异步发布器槽（``AsyncTaskPublisher``）上，所以 ``enqueue_document`` 里
+    ``payload`` 组装与 ``priority`` 映射**仍然被真实代码执行**（下一条用例证明这一点）。
     """
 
     from app.services import index_dispatch, side_evidence_dispatch
@@ -292,19 +292,21 @@ def test_the_suite_never_reaches_a_real_broker() -> None:
     assert side_evidence_dispatch.side_evidence_publisher_is_injected(), "旁证投递缝同上"
 
 
-def test_dispatch_wiring_is_real_even_when_offline(_offline_dispatch: tuple) -> None:
-    """离线替身**不许**把「投递接线」一起盖掉：kwargs 与 task_id 得由真实代码组装。
+@pytest.mark.asyncio
+async def test_dispatch_wiring_is_real_even_when_offline(_offline_dispatch: Any) -> None:
+    """离线替身**不许**把「投递接线」一起盖掉：载荷与优先级得由真实代码组装。
 
-    构造一条最小的调用，然后读记账器：``task_id`` 必须是 ``doc:<id>`` 形状，``kwargs``
-    六个键一个不少。这条用例证明我们桩在 ``apply_async``，而不是桩在 ``enqueue_document``。
+    构造一条最小的调用，然后读记账器：``priority`` 默认为 ``HIGH``，``payload``
+    七个键一个不少。这条用例证明我们桩在发布器槽，而不是桩在 ``enqueue_document``。
 
-    ``doc_version`` 是第 6 个键（#173）：稿号在**投递那一刻**就定下来，随任务一起走。
+    ``doc_version`` 显式随任务一起走（#173）：稿号在**投递那一刻**就定下来。
     不接受「Worker 自己读当前指针」——回滚刚切完指针时，一个迟到的任务会写错稿。
     """
 
     from app.services import index_dispatch
+    from app.services.index_dispatch import DispatchPriority
 
-    index_dispatch.enqueue_document(
+    await index_dispatch.enqueue_document(
         document_id="doc-wiring",
         tenant_id="t-1",
         kb_id="kb-1",
@@ -313,22 +315,23 @@ def test_dispatch_wiring_is_real_even_when_offline(_offline_dispatch: tuple) -> 
         doc_version=2,
     )
 
-    index_calls, _side_calls = _offline_dispatch
-    calls = index_calls
+    calls = _offline_dispatch.index.calls
     assert len(calls) == 1
-    assert calls[0]["task_id"] == "doc:doc-wiring"
-    assert calls[0]["kwargs"] == {
+    assert calls[0]["priority"] is DispatchPriority.HIGH
+    assert calls[0]["payload"] == {
         "document_id": "doc-wiring",
         "tenant_id": "t-1",
         "kb_id": "kb-1",
         "request_id": "req-1",
         "reparse": True,
         "doc_version": 2,
+        "allow_success": False,
     }
 
 
-def test_dispatch_sends_no_draft_when_the_caller_does_not_know_one(
-    _offline_dispatch: tuple,
+@pytest.mark.asyncio
+async def test_dispatch_sends_no_draft_when_the_caller_does_not_know_one(
+    _offline_dispatch: Any,
 ) -> None:
     """不知道稿号的调用方（运维脚本的老调用点）投递 ``None``：Worker 回落当前指针。
 
@@ -338,12 +341,11 @@ def test_dispatch_sends_no_draft_when_the_caller_does_not_know_one(
 
     from app.services import index_dispatch
 
-    index_dispatch.enqueue_document(
+    await index_dispatch.enqueue_document(
         document_id="doc-wiring",
         tenant_id="t-1",
         kb_id="kb-1",
         request_id=None,
     )
 
-    index_calls, _side_calls = _offline_dispatch
-    assert index_calls[0]["kwargs"]["doc_version"] is None
+    assert _offline_dispatch.index.calls[0]["payload"]["doc_version"] is None

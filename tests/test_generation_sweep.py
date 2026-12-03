@@ -276,11 +276,12 @@ async def test_a_zero_budget_does_nothing(session: AsyncSession, queued: list[di
 async def test_index_sweeper_commits_before_enqueue_and_sse_events_and_throttles_generation_sweep(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """清扫器统一拥有提交边界：先 commit，再向 build 队列投递并广播 SSE（queued/failed），且节流代落后扫描。"""
+    """清扫器统一拥有提交边界：先 commit，再按 LOW 优先级异步投递并广播 SSE（queued/failed），且节流代落后扫描。"""
 
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
+    from app.services.index_dispatch import DispatchPriority
     from app.tasks import index_sweeper
 
     events: list[dict] = []
@@ -332,8 +333,9 @@ async def test_index_sweeper_commits_before_enqueue_and_sse_events_and_throttles
     async def _commit(_db) -> None:
         events.append({"kind": "commit"})
 
-    def _enqueue(**kwargs) -> None:
+    async def _enqueue(**kwargs) -> str:
         events.append({"kind": "enqueue", **kwargs})
+        return "hatchet-run-sweep"
 
     async def _publish_event(**kwargs) -> None:
         events.append({"kind": "sse", **kwargs})
@@ -375,10 +377,11 @@ async def test_index_sweeper_commits_before_enqueue_and_sse_events_and_throttles
     assert all(k in {"enqueue", "sse"} for k in kinds[commit_idx + 1 :])
 
     enqueues = [e for e in events if e["kind"] == "enqueue"]
-    assert [(e["document_id"], e["doc_version"], e["queue"]) for e in enqueues] == [
-        ("doc-stale-gen", 3, "build"),
-        ("doc-revive", 4, "build"),
+    assert [(e["document_id"], e["doc_version"], e["priority"]) for e in enqueues] == [
+        ("doc-stale-gen", 3, DispatchPriority.LOW),
+        ("doc-revive", 4, DispatchPriority.LOW),
     ]
+    assert all("queue" not in e for e in enqueues)
 
     sse_events = [e for e in events if e["kind"] == "sse"]
     assert [(e["document_id"], e["event_type"]) for e in sse_events] == [
@@ -404,7 +407,7 @@ async def test_index_sweeper_commits_before_enqueue_and_sse_events_and_throttles
 async def test_index_sweeper_commit_failure_prevents_enqueue_and_sse(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """清扫器 commit 失败时绝不投递 Celery 任务或广播 SSE 事件。"""
+    """清扫器 commit 失败时绝不投递 Hatchet 任务或广播 SSE 事件。"""
 
     from contextlib import asynccontextmanager
 
@@ -432,13 +435,14 @@ async def test_index_sweeper_commit_failure_prevents_enqueue_and_sse(
     async def _boom_commit(_db) -> None:
         raise RuntimeError("commit failed")
 
+    async def _enqueue(**_kw) -> None:
+        side_effects.append("enqueue")
+
     monkeypatch.setattr(index_sweeper, "_last_generation_sweep_at", None)
     monkeypatch.setattr(index_sweeper.generation_sweep, "redispatch_stale_documents", _stale_gen)
     monkeypatch.setattr(index_sweeper.document_repository, "list_stale_claims", _no_claims)
     monkeypatch.setattr(index_sweeper, "async_commit_now", _boom_commit)
-    monkeypatch.setattr(
-        index_sweeper, "enqueue_document", lambda **_kw: side_effects.append("enqueue")
-    )
+    monkeypatch.setattr(index_sweeper, "enqueue_document", _enqueue)
 
     async def _sse(**_kw) -> None:
         side_effects.append("sse")

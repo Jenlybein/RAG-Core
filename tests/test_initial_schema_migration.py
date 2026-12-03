@@ -64,6 +64,19 @@ class _RecordingOp:
     def drop_table(self, table_name: str, **_kwargs: Any) -> None:
         self.dropped_tables.append(table_name)
 
+    def add_column(self, table_name: str, column: sa.Column[Any], **_kwargs: Any) -> None:
+        assert table_name in self.created_tables, f"向不存在的表加列: {table_name}"
+        existing = {col.name for col in self.created_tables[table_name]}
+        assert column.name not in existing, f"重复加列: {table_name}.{column.name}"
+        self.created_tables[table_name].append(column)
+
+    def drop_column(self, table_name: str, column_name: str, **_kwargs: Any) -> None:
+        assert table_name in self.created_tables, f"从不存在的表删列: {table_name}"
+        cols = self.created_tables[table_name]
+        remaining = [col for col in cols if col.name != column_name]
+        assert len(remaining) == len(cols) - 1, f"删除不存在的列: {table_name}.{column_name}"
+        self.created_tables[table_name] = remaining
+
     def create_index(
         self,
         index_name: str,
@@ -85,10 +98,10 @@ class _RecordingOp:
         self.dropped_indexes.append((table_name, index_name))
 
 
-def _load_baseline_module(dialect_name: str = "postgresql") -> tuple[ModuleType, _RecordingOp]:
-    assert BASELINE_FILE.is_file(), f"缺少初始基线迁移文件: {BASELINE_FILE}"
-    module_name = f"_test_initial_schema_migration_{dialect_name}"
-    spec = importlib.util.spec_from_file_location(module_name, BASELINE_FILE)
+def _load_revision_module(path: Path, recorder: _RecordingOp) -> ModuleType:
+    assert path.is_file(), f"缺少迁移文件: {path}"
+    module_name = f"_test_migration_{path.stem}_{recorder._bind.dialect.name}"
+    spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
@@ -96,9 +109,26 @@ def _load_baseline_module(dialect_name: str = "postgresql") -> tuple[ModuleType,
         spec.loader.exec_module(module)
     finally:
         sys.modules.pop(module_name, None)
-    recorder = _RecordingOp(dialect_name=dialect_name)
     module.op = recorder
+    return module
+
+
+def _load_baseline_module(dialect_name: str = "postgresql") -> tuple[ModuleType, _RecordingOp]:
+    recorder = _RecordingOp(dialect_name=dialect_name)
+    module = _load_revision_module(BASELINE_FILE, recorder)
     return module, recorder
+
+
+def _load_migration_chain(
+    dialect_name: str = "postgresql",
+) -> tuple[list[ModuleType], _RecordingOp]:
+    """按 base -> head 顺序加载整条 Alembic 迁移链并共享同一个记录器。"""
+
+    script = ScriptDirectory.from_config(_alembic_config())
+    revisions = list(reversed(list(script.walk_revisions(base="base", head="heads"))))
+    recorder = _RecordingOp(dialect_name=dialect_name)
+    modules = [_load_revision_module(Path(rev.path), recorder) for rev in revisions]
+    return modules, recorder
 
 
 def _alembic_config() -> Config:
@@ -126,10 +156,11 @@ def test_alembic_graph_has_single_root_starting_at_initial_schema() -> None:
 
 
 def test_initial_schema_matches_orm_metadata_tables_columns_and_indexes() -> None:
-    """``0001_initial_schema`` 建出的表、列与索引必须与 ``Base.metadata`` 逐项一致。"""
+    """从 ``0001_initial_schema`` 升级到 ``head`` 建出的表、列与索引必须与 ``Base.metadata`` 逐项一致。"""
 
-    module, recorder = _load_baseline_module("postgresql")
-    module.upgrade()
+    modules, recorder = _load_migration_chain("postgresql")
+    for module in modules:
+        module.upgrade()
 
     assert recorder.executed == ["CREATE EXTENSION IF NOT EXISTS vector"]
 
@@ -171,11 +202,13 @@ def test_initial_schema_matches_orm_metadata_tables_columns_and_indexes() -> Non
 
 
 def test_initial_schema_upgrade_and_downgrade_are_symmetric() -> None:
-    """``downgrade()`` 必须把 ``upgrade()`` 建出的所有表与索引对称删净。"""
+    """整条迁移链 ``upgrade()`` 到 ``head`` 再逆序 ``downgrade()`` 必须对称删净所有表、列与索引。"""
 
-    module, recorder = _load_baseline_module("postgresql")
-    module.upgrade()
-    module.downgrade()
+    modules, recorder = _load_migration_chain("postgresql")
+    for module in modules:
+        module.upgrade()
+    for module in reversed(modules):
+        module.downgrade()
 
     assert set(recorder.dropped_tables) == set(recorder.created_tables.keys())
     assert len(recorder.dropped_tables) == len(recorder.created_tables)
@@ -195,15 +228,16 @@ def test_initial_schema_skips_pgvector_extension_on_non_postgresql_dialect() -> 
 def test_initial_schema_renders_valid_offline_postgresql_ddl(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """离线 ``--sql`` 模式可完整渲染升级与降级 PostgreSQL DDL。"""
+    """离线 ``--sql`` 模式可完整渲染升级到 ``head`` 与降级回 ``base`` 的 PostgreSQL DDL。"""
 
-    command.upgrade(_alembic_config(), BASELINE_REVISION, sql=True)
+    command.upgrade(_alembic_config(), "head", sql=True)
     up_sql = capsys.readouterr().out
 
     assert "CREATE EXTENSION IF NOT EXISTS vector" in up_sql
     assert "VECTOR(1536)" in up_sql
     for table_name in Base.metadata.tables:
         assert f"CREATE TABLE {table_name} (" in up_sql
+    assert "ALTER TABLE eval_runs ADD COLUMN hatchet_run_id VARCHAR(128)" in up_sql
     assert (
         "CREATE INDEX ix_documents_stale_claim ON documents (index_claimed_at) WHERE status = 3 AND index_claimed_at IS NOT NULL"
         in up_sql
@@ -213,8 +247,9 @@ def test_initial_schema_renders_valid_offline_postgresql_ddl(
         in up_sql
     )
 
-    command.downgrade(_alembic_config(), f"{BASELINE_REVISION}:base", sql=True)
+    command.downgrade(_alembic_config(), "head:base", sql=True)
     down_sql = capsys.readouterr().out
 
+    assert "ALTER TABLE eval_runs DROP COLUMN hatchet_run_id" in down_sql
     for table_name in Base.metadata.tables:
         assert f"DROP TABLE {table_name};" in down_sql

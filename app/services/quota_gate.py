@@ -137,7 +137,7 @@ RERANK_NAMESPACE: Final[str] = "quota:rerank"
 CHUNK_NAMESPACE: Final[str] = "quota:chunk"
 LLM_NAMESPACE: Final[str] = "quota:llm"
 
-#: 键形状。``quota:`` 前缀与套餐缓存（``plan:``）、Celery 的 0/1 号库都分开——
+#: 键形状。``quota:`` 前缀与套餐缓存（``plan:``）等业务键空间严格分开——
 #: 同一个 Redis 实例上，前缀是唯一能让人分清「哪些键可以清」的东西。
 QPS_KEY_TEMPLATE: Final[str] = "{namespace}:qps:{level}:{ident}:{window}"
 DAILY_KEY_TEMPLATE: Final[str] = "{namespace}:daily:{level}:{ident}:{window}"

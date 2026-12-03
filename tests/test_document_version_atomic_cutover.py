@@ -180,8 +180,11 @@ async def test_create_version_keeps_live_pointer_until_worker_tx2_commits(
     assert receipt["status"] == DocumentStatus.QUEUED
     assert flips == [], "入队阶段绝不提前翻转 ES is_current"
 
-    index_calls, _ = _offline_dispatch
-    assert [c["kwargs"]["doc_version"] for c in index_calls] == [2]
+    from app.services.index_dispatch import DispatchPriority
+
+    index_calls = _offline_dispatch.index.calls
+    assert [c["payload"]["doc_version"] for c in index_calls] == [2]
+    assert [c["priority"] for c in index_calls] == [DispatchPriority.HIGH]
 
     # 入队后、Worker 执行前：旧在线版本 v1 丝毫未动
     async with env.sessions() as check:

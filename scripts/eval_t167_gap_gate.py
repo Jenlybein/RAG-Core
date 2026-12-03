@@ -1219,8 +1219,6 @@ async def _resolve_scope(db: Any, *, tenant_id: str, kb_ids: Sequence[str]) -> l
     return [str(kb.id) for kb in rows]
 
 
-
-
 async def _db_evidence_fetch(sql: str, params: Mapping[str, Any]) -> Mapping[str, int]:
     """证据查询的真实现：一次只读查询，``kb_ids`` 用 expanding 绑定。"""
 
@@ -1328,9 +1326,7 @@ async def run_case(
     return record
 
 
-async def _run_without_rejudge(
-    case: EvalCase, *, kb_scope: Sequence[str]
-) -> dict[str, Any]:
+async def _run_without_rejudge(case: EvalCase, *, kb_scope: Sequence[str]) -> dict[str, Any]:
     """跑一次**关掉 ⑤** 的 Research——对照条件，只在评测进程内生效。
 
     关法：把 ``research._Run._rejudge`` 换成一个直接返回的 async no-op，跑完在 ``finally``

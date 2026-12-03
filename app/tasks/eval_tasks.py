@@ -1,21 +1,23 @@
-"""Celery 阶梯评测异步任务（#231）：执行单阶段或渐进式阶梯并实时更新进度。"""
+"""Hatchet 原生异步阶梯评测任务（#231 / #296）：执行单阶段、渐进式阶梯或 Suite R 并实时更新进度。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from collections.abc import Callable, Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import structlog
+from hatchet_sdk import Context
+from pydantic import BaseModel
 
-from app.celery_app import celery_app
 from app.core.config import settings
 from app.db.async_session import AsyncSessionLocal
 from app.db.base import now
 from app.db.transaction import async_commit_now
-from app.db.worker_loop import run_in_worker_loop
+from app.hatchet_app import hatchet
 from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
 from app.eval.isolation import EvalIsolationBackend
 from app.eval.ladder import compute_small2big_delta, render_ladder_report
@@ -490,14 +492,27 @@ async def execute_eval_run(
             return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": run_row.error}
 
 
-@celery_app.task(bind=True, max_retries=0)
-def run_eval_task(self, *, run_id: str, resume: bool = False) -> dict[str, Any]:
-    """Celery 任务入口：在 Worker 常驻事件循环中执行评测跑批。"""
+class EvalRunInput(BaseModel):
+    """Hatchet 阶梯评测与 Suite R 跑批任务入参契约。"""
+
+    run_id: str
+    resume: bool = False
+
+
+@hatchet.task(
+    name="run-eval",
+    input_validator=EvalRunInput,
+    retries=0,
+    execution_timeout=timedelta(hours=4),
+    schedule_timeout=timedelta(hours=24),
+)
+async def run_eval_task(input: EvalRunInput, ctx: Context) -> dict[str, Any]:
+    """Hatchet 原生异步任务入口：在 Worker 事件循环中直接执行评测跑批（不自动重试）。"""
 
     from app.providers.llm import set_role_resolver
     from app.services import model_config_service, runtime_settings
 
-    # Worker 进程不经过 FastAPI 中间件与 lifespan，必须同步加载控制台保存的运行时配置与模型角色解析器。
-    runtime_settings.ensure_runtime_overrides()
+    # Worker 进程不经过 FastAPI 中间件与 lifespan，加载控制台保存的运行时配置与模型角色解析器。
+    await asyncio.to_thread(runtime_settings.ensure_runtime_overrides)
     set_role_resolver(model_config_service.role_endpoint)
-    return run_in_worker_loop(lambda: execute_eval_run(run_id=run_id, resume=resume))
+    return await execute_eval_run(run_id=input.run_id, resume=input.resume)

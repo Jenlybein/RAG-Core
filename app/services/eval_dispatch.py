@@ -1,80 +1,66 @@
-"""评测跑批的 Celery 投递缝（#231）：与旁证任务同型，支持离线注入假发布器。"""
+"""阶梯评测跑批的原生异步 Hatchet 投递与取消缝（#293 / #294）。"""
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Callable
-from typing import Any
+from app.services.index_dispatch import (
+    AsyncCancellableTaskPublisher,
+    HatchetCancellableTaskPublisher,
+    PublisherSlot,
+)
 
-from app.services.index_dispatch import PublisherSlot, TaskPublisher
 
-
-def _eval_task() -> TaskPublisher:
+def _eval_task_publisher() -> AsyncCancellableTaskPublisher:
     from app.tasks.eval_tasks import run_eval_task
 
-    return run_eval_task
+    return HatchetCancellableTaskPublisher(run_eval_task)
 
 
-#: 评测子系统任务的发布器槽。
-_eval_slot = PublisherSlot(_eval_task, name="eval-run")
+#: 阶梯评测任务的发布器槽（支持原生异步分发与取消）。
+_eval_slot: PublisherSlot[AsyncCancellableTaskPublisher] = PublisherSlot(
+    _eval_task_publisher, name="eval-run"
+)
 
 
-def set_eval_publisher(publisher: TaskPublisher | None) -> None:
-    """注入评测任务的发布器（离线单测设为记账版；``None`` 复原生产实现）。"""
+def set_eval_publisher(publisher: AsyncCancellableTaskPublisher | None) -> None:
+    """注入评测任务的发布器（离线单测设为异步记账替身；``None`` 复原生产实现）。"""
 
     _eval_slot.set(publisher)
 
 
+def get_eval_publisher() -> AsyncCancellableTaskPublisher:
+    """取评测任务当前生效的发布器。"""
+
+    return _eval_slot.current()
+
+
 def eval_publisher_is_injected() -> bool:
-    """评测投递缝是否处于注入状态。"""
+    """评测投递缝是否处于替身注入状态。"""
 
     return _eval_slot.is_injected()
 
 
-def enqueue_eval_run(*, run_id: str, resume: bool = False) -> None:
-    """把一次单阶段或阶梯评测投递给 Worker。"""
+async def enqueue_eval_run(*, run_id: str, resume: bool = False) -> str | None:
+    """原生异步触发一次单阶段或渐进式阶梯评测，返回 Hatchet workflow run ID。"""
 
-    kwargs: dict[str, object] = {"run_id": run_id}
-    if resume:
-        kwargs["resume"] = True
-    _eval_slot.current().apply_async(
-        kwargs=kwargs,
-        task_id=f"eval:{run_id}",
-    )
+    return await get_eval_publisher().aio_dispatch({"run_id": run_id, "resume": resume})
 
 
-def revoke_eval_run(*, run_id: str) -> None:
-    """向 Celery 发送撤销信号，中断排队中或运行中的评测任务。"""
+async def cancel_eval_run(*, hatchet_run_id: str) -> None:
+    """按持久化的 ``hatchet_run_id`` 调用 Hatchet 原生异步取消接口中断评测任务。
 
-    if _eval_slot.is_injected():
+    空字符串或纯空白直接视为无操作，便于调用方安全处理尚未落库 ``hatchet_run_id`` 的记录。
+    """
+
+    cleaned = hatchet_run_id.strip()
+    if not cleaned:
         return
-    try:
-        from app.celery_app import celery_app
-
-        celery_app.control.revoke(f"eval:{run_id}", terminate=True)
-    except Exception:  # noqa: BLE001
-        pass
+    await get_eval_publisher().aio_cancel(cleaned)
 
 
-async def enqueue_eval_run_after_commit(
-    *,
-    publish: Callable[..., Any],
-    run_id: str,
-    resume: bool = False,
-) -> None:
-    """``after_commit`` 用的异步版本：将阻塞的 Celery Broker 写入移交线程池，避免占住事件循环。"""
-
-    kwargs: dict[str, Any] = {"run_id": run_id}
-    if resume:
-        kwargs["resume"] = True
-    await asyncio.to_thread(publish, **kwargs)
-
-
-async def revoke_eval_run_after_commit(
-    *,
-    revoke: Callable[..., Any],
-    run_id: str,
-) -> None:
-    """``after_commit`` 用的异步版本：将阻塞的 Celery 撤销信号移交线程池，避免占住事件循环。"""
-
-    await asyncio.to_thread(revoke, run_id=run_id)
+__all__ = [
+    "cancel_eval_run",
+    "enqueue_eval_run",
+    "eval_publisher_is_injected",
+    "get_eval_publisher",
+    "set_eval_publisher",
+]

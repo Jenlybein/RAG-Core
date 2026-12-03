@@ -15,7 +15,7 @@ token 再拼批，同一段文本在两套实现里会被送成不同的输入�
 
 **模型对象每次现装，连接池不是**（第 10 步票 4）：Provider 对象是进程级缓存的，而框架
 的 ``OpenAIEmbeddings`` 在构造时就把连接池焊在某个事件循环上。缓存它 = 把第一个 loop
-的连接池交给第二个 loop（混合检索的向量分支有自己的 loop、Celery 每个任务一个），代价是
+的连接池交给第二个 loop（不同测试循环或后台异步上下文），代价是
 ``RuntimeError: Event loop is closed``。所以 Provider 只持有**装配动作**，每次调用向
 ``app.core.http_clients`` 要「当前 loop 的客户端」再装一层薄包装（实测 <1 ms）。
 """

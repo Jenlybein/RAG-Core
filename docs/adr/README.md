@@ -10,7 +10,7 @@
 | [ADR-0004](0004-provider-abstraction-and-langchain-boundary.md) | Provider 六类抽象与 LangChain 边界 | 已采纳 | 按外部依赖分六类 Provider；LangChain 仅用于 LLM/Embedding 适配，不进入检索链路 |
 | [ADR-0005](0005-document-parsing-and-chunking-admission.md) | 高保真 Markdown 解析管线与切块准入 | 已采纳 | 全格式统一规整为高保真 Markdown 开放结构化切块；按 Qwen 官方词表计长且启动即校验 |
 | [ADR-0006](0006-retrieval-endpoints-and-section-collapse.md) | 检索四端点、混合融合与叶子节折叠 | 已采纳 | 四条端点显式表达加工方式；pgvector + ES RRF 融合 + 重排；结果按最深叶子节折叠 |
-| [ADR-0007](0007-end-to-end-async-and-worker-runtime.md) | 端到端异步架构与 Worker 运行时 | 已采纳 | 全链路异步会话 + 纯 ASGI 中间件；Celery Worker 单进程常驻事件循环；OCR 限 Linux 容器 |
+| [ADR-0007](0007-end-to-end-async-and-worker-runtime.md) | 端到端异步架构与单 Hatchet Worker 运行时 | 已采纳 | 全链路异步会话 + 纯 ASGI 中间件；Hatchet 单 Worker 按租户公平轮询与原生 Cron 清扫；OCR 限 Linux 容器 |
 | [ADR-0008](0008-document-and-index-versioning.md) | 文档版本与索引版本正交设计及收敛 | 已采纳 | `doc_version` × `index_version` 正交；`pending_version` 原子切换；按篇四态收敛重建 |
 | [ADR-0009](0009-plans-capacity-and-usage-ledgers.md) | 套餐存库、容量上限与四本用量账 | 已采纳 | 套餐存库热更新 + `dry_run` 预览；检索/重排/大模型/切块四本独立账；先判后记账 |
 | [ADR-0010](0010-observability-data-boundary.md) | 可观测性数据边界 | 已采纳 | 业务库归属索引不存问句与切片原文；观测全旁路 Fail-Open |

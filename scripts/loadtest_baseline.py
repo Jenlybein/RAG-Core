@@ -463,9 +463,7 @@ def _shape_of(statement: Any) -> str:
             # 归属索引那一列按篇取当前代（`delivered_generations`）与缺代计数
             # （`count_missing_generation_documents`）。两条都在**结果不足**或交付之后
             # 才发，形状按「有没有 count」分开。
-            names = {
-                getattr(column, "name", "") or "" for column in statement.selected_columns
-            }
+            names = {getattr(column, "name", "") or "" for column in statement.selected_columns}
             return "missing_generation_count" if "count" in names else "doc_generations"
         return "unknown"
     names = {getattr(column, "name", "") or "" for column in statement.selected_columns}

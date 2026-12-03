@@ -48,7 +48,7 @@
 - `rag_service.retrieve(..., rerank_factory=...)` → `hybrid_retrieve` → `rerank_stage(provider_factory=...)`：重排实现由组合根交进来，评测才能在不碰生产工厂的前提下装旧的大模型重排做对照。
 - `Qwen3RerankProvider(client=...)`：HTTP 客户端可注入（测试用 `httpx.MockTransport`，不发网络）。
 - `LangChainEmbedding(embeddings_factory=...)` / `LangChainLLMProvider(chat_model_factory=...)`：模型每次现装，工厂可换。
-- `app.core.http_clients.reset_http_clients()` 与 `app.db.worker_loop.reset_worker_loop()`：**进程级**，前后各清一次——那一槽里挂着一个属于已关闭循环的客户端（`reset` 只丢引用，不尝试关闭）、或一个属于上一个用例的常驻循环，都会让下一个用例莫名其妙地红。（`app.core.loop_pool.reset_retrieval_pool()` 在 #127 随执行池一起删除；按 loop 的注册表在 #134 收敛成一个槽，见 ADR-0024。）
+- `app.core.http_clients.reset_http_clients()` 与 `app.hatchet_app.reset_hatchet()`：**进程级**，前后各清一次——那一槽里挂着一个属于已关闭循环的客户端（`reset` 只丢引用，不尝试关闭）或上一个用例的 Hatchet 客户端缓存，都会让下一个用例莫名其妙地红。（`app.core.loop_pool.reset_retrieval_pool()` 在 #127 随执行池一起删除；按 loop 的注册表在 #134 收敛成一个槽，见 ADR-0007。）
 - `reset_llm_provider_cache` / `reset_rerank_provider_cache` / `reset_embedding_provider_cache`：三个 Provider 工厂按配置指纹缓存，同样每例清场。
 - `tests/conftest.py` 另外**强制** `RERANK_BASE_URL=""`：开发机 `.env` 里写着真实端点与真 key，不钉死的话任何「打开重排」的用例都会真发一次**计费**请求。
 
@@ -62,17 +62,17 @@
 
 - `app.db.session_factory.set_async_session_factory`（**进程级**）：异步会话工厂的注入点，与同步那条 `set_session_factory` 是孪生（刻意分开，见该模块文档）。`tests/conftest.py` 的 autouse 夹具把它固定成 `AsyncRecordingSession` 并在结束时复位——不注入的话，反馈那条**旁路短事务**会真的去连 PostgreSQL，套件就会取决于「这台机器今天开没开库」。
 - `Depends(get_async_db)` + `Depends(get_async_transaction)`（`app/db/async_session.py`）：读 / 写两条请求级入口，控制面读、写、登录与数据面全走它们。用例用 `tests/fake_db.override_all_db(app, session)` 一次把两个异步入口收口：覆写 `get_async_db`，并清掉 `get_async_transaction` 上可能残留的 no-op 覆写、让它走**生产实现**（它靠 FastAPI 的依赖缓存取同一个会话）。于是只读、写入与登录看到的是同一个假库，没有第二套同步入口要挡。
-- `app.db.worker_loop.get_worker_loop()`（**进程级**，conftest 每例前后 `reset_worker_loop()`）：任务体把工厂投进常驻循环。`test_indexing_task.py` / `test_document_pipeline_e2e.py` / `test_http_clients.py` 用的是**真的** `WorkerLoop`，只换会话工厂与仓储——于是「投工厂、在常驻循环里跑、客户端跨任务复用、关停才关」这条接线本身也在被断言。
-- `app.services.index_dispatch.set_task_publisher` / `side_evidence_dispatch.set_side_evidence_publisher`
-  （**进程级**，autouse 注入记账版）：把 Celery 的 broker 写换成记账，于是「默认套件离线」是构造上的
-  属性，而 `kwargs` 组装与 `task_id` 形状仍由真实代码执行。**这条是父 spec「不新增生产缝」的例外**，
+- `app.hatchet_app`（**进程级**，conftest 每例前后 `reset_hatchet()`）：单 Worker 原生异步任务底座，离线默认使用占位 JWT 避免触发网络连接。`test_indexing_task.py` / `test_document_pipeline_e2e.py` / `test_http_clients.py` 直接 `await` 原生异步任务并通过 `aio_mock_run` 验证执行与连接池生命周期。
+- `app.services.index_dispatch.set_task_publisher` / `eval_dispatch.set_eval_publisher` / `side_evidence_dispatch.set_side_evidence_publisher`
+  （**进程级**，autouse 注入异步记账版）：把 Hatchet 任务投递换成异步记账替身，于是「默认套件离线」是构造上的
+  属性，而载荷组装、优先级映射与 `run_id` 形状仍由真实代码执行。**这条是父 spec「不新增生产缝」的例外**，
   理由与取舍见本节末尾。
 
 对应的替身与契约：`tests/fake_db.AsyncRecordingSession`（同一份语义的异步面；`add` 是**同步**方法，因为真 `AsyncSession` 上只有它没变成 `await`）与 `tests/test_session_double_contract.py`。请求路径（含 `/console/retrieval-traces*` 与 `/api/v1/rag/feedback`）已全部走异步会话；`test_console_waterfall.py` / `test_console_trace_lookup.py` 的夹具把行放进**同一个假库**，登录写下的会话行在只读请求里必须读得到——「这条读退回同步会话」会让用例当场红，而不是悄悄照样绿。
 
 收口时删掉的过渡脚手架（`app/db/dual_session.py`、`app/core/sync_bridge.py`、`tests/test_dual_session.py`）与替身函数（`fake_db.async_mirror` / `share_rows_with` / `no_transaction`）都已不在代码里，`app/core/loop_pool.py` 也随 #127 的执行池一起删除；上面只列**现役**接缝。
 
-写路径的 SQL 级证据不在离线套件里（内存 SQLite 只覆盖同步孪生）：`tests/test_integration_cas.py` 有两条 `AsyncSession` 上的 CAS / 重试生命周期用例，`tests/test_integration_worker_loop.py` 有一条并发 24 任务、池上限 15 的连接数用例，都走 `RAG_INTEGRATION_DATABASE_URL` 门禁。
+写路径的 SQL 级证据不在离线套件里（内存 SQLite 只覆盖同步孪生）：`tests/test_integration_cas.py` 有两条 `AsyncSession` 上的 CAS / 重试生命周期用例，走 `RAG_INTEGRATION_DATABASE_URL` 门禁。
 
 **第 12 步（文档版本管理）新增的测试落点**：这一轮**零新增生产接缝**（父 spec 写死的：三处接缝全部既有），测试散在四层，每一层守的东西不同——**表形状那一层回答「库长什么样」，ASGI 那一层回答「调用方看到什么」，Worker 那一层回答「写进去的是不是同一件事」，脚本那一层回答「运维的命令说话算不算数」**：
 
@@ -222,10 +222,10 @@ docker compose -f deploy/docker-compose.yml up -d
   `enqueue_document` 本身——那会把 `kwargs` 组装与 `task_id` 形状一起盖掉，让接线永远
   没被断言过。两害相权，选一个显式注入点 + 一条守卫用例。
 
-  **发布器这一条为什么要 autouse**：漏桩的用例在开发机上会静默连上本机 Redis、一路绿，
-  到了没有 Redis 的 CI 才变成 500 + `Connection refused`。桩打在**最底层** `apply_async`
-  处，于是 `enqueue_document` 里 kwargs 组装与 `task_id` 形状仍由真实代码执行——
-  「投递接线」不会被离线夹具盖掉（守卫见 `tests/test_write_atomicity.py` 的两条用例）。
+  **发布器这一条为什么要 autouse**：漏桩的用例在开发机上会静默连上本机 Hatchet 引擎、一路绿，
+  到了没有引擎的 CI 才变成 500 + 连接失败。桩打在**最底层**异步发布器槽（`AsyncTaskPublisher`）
+  处，于是 `enqueue_document` 里 `payload` 组装与优先级映射仍由真实代码执行——
+  「投递接线」不会被离线夹具盖掉（守卫见 `tests/support/__init__.py` 与 `tests/test_hatchet_foundation.py`）。
 - **读写登录只用同一个 `AsyncSession`**（第 11 步收口之后）：控制面的读、写、登录全在异步栈
   上，`tests/fake_db.override_all_db(app, session)` 一次把 `get_async_db` /
   `get_async_transaction` 两个异步入口收口到同一个假库——登录刚写下的会话行，下一个只读
