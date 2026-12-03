@@ -5,6 +5,8 @@ import type {
   AccountPatchRequest,
   AuditLogFilters,
   AuditLogListData,
+  CreateAccountData,
+  CreateAccountRequest,
   PlanListData,
   PlanPatchBody,
   PlanPatchData,
@@ -54,6 +56,11 @@ export function auditLogsQueryKey(
 /** 管理员跨租户看全部账号；每行带所属租户与该租户当前的套餐。 */
 export function fetchAccounts(): Promise<AccountListData> {
   return consoleHttp.get<AccountListData>('/console/accounts')
+}
+
+/** 管理员注册租户与初始登录账号（原子创建租户、默认策略、账号与审计日志）。 */
+export function createAccount(payload: CreateAccountRequest): Promise<CreateAccountData> {
+  return consoleHttp.post<CreateAccountData>('/console/accounts', payload)
 }
 
 /** 全部套餐（按 `updated_at` 的时间语义展示，不做前端排序）。 */

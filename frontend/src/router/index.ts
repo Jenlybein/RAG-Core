@@ -52,6 +52,12 @@ const routes = [
     component: () => import('../views/UsagePage.vue'),
   },
   {
+    path: '/admin/accounts/register',
+    name: 'admin-accounts-register',
+    meta: { requiresAuth: true, role: 'admin', title: '账号注册' },
+    component: () => import('../views/admin/AccountRegisterPage.vue'),
+  },
+  {
     path: '/admin/accounts',
     name: 'admin-accounts',
     meta: { title: '账号管理' },
@@ -77,8 +83,16 @@ const routes = [
   },
   {
     path: '/admin/retrieval',
-    name: 'admin-retrieval',
-    meta: { title: '检索参数' },
+    redirect: '/admin/settings/retrieval',
+  },
+  {
+    path: '/admin/settings',
+    redirect: '/admin/settings/retrieval',
+  },
+  {
+    path: '/admin/settings/:section(retrieval|query|rerank|indexing|runtime|infra)',
+    name: 'admin-settings-section',
+    meta: { requiresAuth: true, role: 'admin', title: '系统参数' },
     component: () => import('../views/admin/RetrievalPage.vue'),
   },
   {

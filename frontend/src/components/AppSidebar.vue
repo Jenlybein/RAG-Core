@@ -1,14 +1,21 @@
 <script setup lang="ts">
 /**
- * 左侧导航栏（桌面可折叠 232px / 64px，窄屏 <1024px 切换为玻璃抽屉）。
- * 彻底解决 8 项管理导航在 920–1120px 顶栏横向裁切与拥挤问题。
+ * 左侧导航栏（桌面可折叠 236px / 68px，窄屏 <1024px 切换为玻璃抽屉）。
+ * 支持管理台可展开/收起二级子菜单（命中子路由自动展开，图标折叠态直达首个子项）。
  */
 import { useQuery } from '@tanstack/vue-query'
-import { computed, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import { CONSOLE_ME_QUERY_KEY, fetchMe } from '../services/console'
-import { homePathFor, navGroupsFor, type NavIconKey } from '../utils/access'
+import {
+  homePathFor,
+  isNavParentActive,
+  isNavPathActive,
+  navGroupsFor,
+  type NavIconKey,
+  type NavItem,
+} from '../utils/access'
 
 const props = defineProps<{
   collapsed: boolean
@@ -39,15 +46,59 @@ const roleBadge = computed(() => {
   return '控制台'
 })
 
+/** 记录每个带子菜单父级项的展开状态（key 为 item.to）。 */
+const expandedParents = ref<Record<string, boolean>>({})
+
 function isCurrent(to: string): boolean {
-  if (to === '/usage') {
-    return route.path === '/usage' || route.path.startsWith('/usage/')
-  }
-  if (to === '/admin/usage') {
-    return route.path === '/admin/usage' || route.path.startsWith('/admin/usage/')
-  }
-  return to === '/' ? route.path === '/' : route.path.startsWith(to)
+  return isNavPathActive(to, route.path)
 }
+
+function isParentActive(item: NavItem): boolean {
+  return isNavParentActive(item, route.path)
+}
+
+function hasChildren(item: NavItem): boolean {
+  return Array.isArray(item.children) && item.children.length > 0
+}
+
+function firstChildPath(item: NavItem): string {
+  return item.children && item.children.length > 0 ? item.children[0].to : item.to
+}
+
+function isExpanded(item: NavItem): boolean {
+  return Boolean(expandedParents.value[item.to])
+}
+
+function toggleParent(item: NavItem): void {
+  expandedParents.value = {
+    ...expandedParents.value,
+    [item.to]: !expandedParents.value[item.to],
+  }
+}
+
+function syncExpandedForCurrentRoute(): void {
+  let changed = false
+  const next = { ...expandedParents.value }
+  for (const group of groups.value) {
+    for (const item of group.items) {
+      if (hasChildren(item) && isParentActive(item) && !next[item.to]) {
+        next[item.to] = true
+        changed = true
+      }
+    }
+  }
+  if (changed) {
+    expandedParents.value = next
+  }
+}
+
+watch(
+  [() => route.path, groups],
+  () => {
+    syncExpandedForCurrentRoute()
+  },
+  { immediate: true },
+)
 
 watch(
   () => route.fullPath,
@@ -143,32 +194,118 @@ function iconPath(icon?: NavIconKey): string {
         <div v-else-if="idx > 0" class="mx-2 mb-2.5 border-t border-line/70" />
 
         <div class="space-y-0.5">
-          <RouterLink
-            v-for="item in group.items"
-            :key="item.to"
-            :to="item.to"
-            class="sidebar-item"
-            :class="[
-              isCurrent(item.to) ? 'is-active' : '',
-              collapsed ? 'justify-center px-0' : '',
-            ]"
-            :title="collapsed ? item.label : undefined"
-            :aria-current="isCurrent(item.to) ? 'page' : undefined"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              class="h-[17px] w-[17px] shrink-0"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
+          <template v-for="item in group.items" :key="item.to">
+            <!-- 带二级子菜单的父级项 -->
+            <template v-if="hasChildren(item)">
+              <!-- 68px 图标折叠态：点击直达首个子项 -->
+              <RouterLink
+                v-if="collapsed"
+                :to="firstChildPath(item)"
+                class="sidebar-item justify-center px-0"
+                :class="isParentActive(item) ? 'is-active' : ''"
+                :title="item.label"
+                :aria-current="isParentActive(item) ? 'page' : undefined"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  class="h-[17px] w-[17px] shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path :d="iconPath(item.icon)" />
+                </svg>
+              </RouterLink>
+
+              <!-- 展开态：可折叠父级按钮 + 垂直引导线子列表 -->
+              <div v-else>
+                <button
+                  type="button"
+                  class="sidebar-item w-full justify-between hover:bg-surface-muted hover:text-ink"
+                  :class="isParentActive(item) ? 'font-medium text-ink' : ''"
+                  :aria-expanded="isExpanded(item)"
+                  @click="toggleParent(item)"
+                >
+                  <span class="flex min-w-0 items-center gap-2.5">
+                    <svg
+                      viewBox="0 0 24 24"
+                      class="h-[17px] w-[17px] shrink-0"
+                      :class="isParentActive(item) ? 'text-accent' : ''"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path :d="iconPath(item.icon)" />
+                    </svg>
+                    <span class="truncate">{{ item.label }}</span>
+                  </span>
+                  <svg
+                    viewBox="0 0 24 24"
+                    class="h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-200"
+                    :class="isExpanded(item) ? 'rotate-90 text-muted' : ''"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M9 6l6 6-6 6" />
+                  </svg>
+                </button>
+
+                <div class="accordion-grid" :class="isExpanded(item) ? 'is-open' : ''">
+                  <div class="accordion-inner">
+                    <div class="ml-[21px] mt-0.5 space-y-0.5 border-l border-line/80 py-0.5 pl-2.5">
+                      <RouterLink
+                        v-for="child in item.children"
+                        :key="child.to"
+                        :to="child.to"
+                        class="sidebar-item py-1.5 text-[13px] hover:bg-surface-muted hover:text-ink"
+                        :class="isCurrent(child.to) ? 'is-active' : ''"
+                        :aria-current="isCurrent(child.to) ? 'page' : undefined"
+                      >
+                        <span class="truncate">{{ child.label }}</span>
+                      </RouterLink>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <!-- 普通单级叶子项 -->
+            <RouterLink
+              v-else
+              :to="item.to"
+              class="sidebar-item hover:bg-surface-muted hover:text-ink"
+              :class="[
+                isCurrent(item.to) ? 'is-active' : '',
+                collapsed ? 'justify-center px-0' : '',
+              ]"
+              :title="collapsed ? item.label : undefined"
+              :aria-current="isCurrent(item.to) ? 'page' : undefined"
             >
-              <path :d="iconPath(item.icon)" />
-            </svg>
-            <span v-if="!collapsed" class="truncate">{{ item.label }}</span>
-          </RouterLink>
+              <svg
+                viewBox="0 0 24 24"
+                class="h-[17px] w-[17px] shrink-0"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path :d="iconPath(item.icon)" />
+              </svg>
+              <span v-if="!collapsed" class="truncate">{{ item.label }}</span>
+            </RouterLink>
+          </template>
         </div>
       </div>
     </nav>
@@ -229,28 +366,86 @@ function iconPath(icon?: NavIconKey): string {
             {{ group.title }}
           </p>
           <div class="space-y-0.5">
-            <RouterLink
-              v-for="item in group.items"
-              :key="item.to"
-              :to="item.to"
-              class="sidebar-item"
-              :class="isCurrent(item.to) ? 'is-active' : ''"
-              :aria-current="isCurrent(item.to) ? 'page' : undefined"
-            >
-              <svg
-                viewBox="0 0 24 24"
-                class="h-[17px] w-[17px] shrink-0"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                aria-hidden="true"
+            <template v-for="item in group.items" :key="item.to">
+              <div v-if="hasChildren(item)">
+                <button
+                  type="button"
+                  class="sidebar-item w-full justify-between hover:bg-surface-muted hover:text-ink"
+                  :class="isParentActive(item) ? 'font-medium text-ink' : ''"
+                  :aria-expanded="isExpanded(item)"
+                  @click="toggleParent(item)"
+                >
+                  <span class="flex min-w-0 items-center gap-2.5">
+                    <svg
+                      viewBox="0 0 24 24"
+                      class="h-[17px] w-[17px] shrink-0"
+                      :class="isParentActive(item) ? 'text-accent' : ''"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.75"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path :d="iconPath(item.icon)" />
+                    </svg>
+                    <span class="truncate">{{ item.label }}</span>
+                  </span>
+                  <svg
+                    viewBox="0 0 24 24"
+                    class="h-3.5 w-3.5 shrink-0 text-faint transition-transform duration-200"
+                    :class="isExpanded(item) ? 'rotate-90 text-muted' : ''"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M9 6l6 6-6 6" />
+                  </svg>
+                </button>
+
+                <div class="accordion-grid" :class="isExpanded(item) ? 'is-open' : ''">
+                  <div class="accordion-inner">
+                    <div class="ml-[21px] mt-0.5 space-y-0.5 border-l border-line/80 py-0.5 pl-2.5">
+                      <RouterLink
+                        v-for="child in item.children"
+                        :key="child.to"
+                        :to="child.to"
+                        class="sidebar-item py-1.5 text-[13px] hover:bg-surface-muted hover:text-ink"
+                        :class="isCurrent(child.to) ? 'is-active' : ''"
+                        :aria-current="isCurrent(child.to) ? 'page' : undefined"
+                      >
+                        <span class="truncate">{{ child.label }}</span>
+                      </RouterLink>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <RouterLink
+                v-else
+                :to="item.to"
+                class="sidebar-item hover:bg-surface-muted hover:text-ink"
+                :class="isCurrent(item.to) ? 'is-active' : ''"
+                :aria-current="isCurrent(item.to) ? 'page' : undefined"
               >
-                <path :d="iconPath(item.icon)" />
-              </svg>
-              <span class="truncate">{{ item.label }}</span>
-            </RouterLink>
+                <svg
+                  viewBox="0 0 24 24"
+                  class="h-[17px] w-[17px] shrink-0"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path :d="iconPath(item.icon)" />
+                </svg>
+                <span class="truncate">{{ item.label }}</span>
+              </RouterLink>
+            </template>
           </div>
         </div>
       </nav>
