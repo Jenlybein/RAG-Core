@@ -56,7 +56,7 @@
 - **ASGI（②）**：写库失败仍返回 `trace_id`、观测旁路失败只 warning、瀑布图与反馈的归属校验、评分反查、控制台旁证触发 → `test_retrieval_observability.py`、`test_feedback.py`、`test_console_waterfall.py`、`test_console_trace_lookup.py`。
 - **表形状 / 迁移（⑧）**：`retrieval_traces` 十列与逐列原文哨兵、`retrieval_feedback` 一表一迁移 → `test_retrieval_trace_migration.py`、`test_console_migrations.py`、`test_identity_migrations.py`。
 
-四条回归红线（响应逐字节不变、`trace_id` 恒非空、归属索引无原文、观测挂掉反馈仍成功）分别钉在上述文件里，汇总见 `docs/step9-acceptance.md`。
+四条回归红线（响应逐字节不变、`trace_id` 恒非空、归属索引无原文、观测挂掉反馈仍成功）分别钉在上述文件里，边界决策见 `docs/adr/0010-observability-data-boundary.md`。
 
 **第 11 步（端到端异步）新增的接缝**共四条（第四条是票 #137 评审后加的，属例外，见下），其中三条是**进程级**状态（conftest 每例前后清场）；票 #132 把**写路径**也搬进同一栈之后，请求路径上只剩 `get_async_db` / `get_async_transaction` 两个异步入口，同步的 `get_db` / `get_transaction` 已从代码里删除：
 

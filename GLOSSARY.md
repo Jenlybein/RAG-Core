@@ -5,11 +5,11 @@
 ## 边界
 
 **检索（retrieve）**：
-中台对外的一组业务能力，四条端点共用一份检索内核：`/rag/retrieve`（原句直查，零模型调用）、`/rag/rewrite`（换说法后查）、`/rag/decompose`（独立极简分解器判定 `direct` 快路径或 `decompose` 多子查询并行检索，交付双视图 `DecomposeData`）、`/rag/research`（受控 Research，生成引用块）。输入都是 `kb_ids + query`，返回的主体都是切片；不生成给终端用户的答案（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+中台对外的一组业务能力，四条端点共用一份检索内核：`/rag/retrieve`（原句直查，零模型调用）、`/rag/rewrite`（换说法后查）、`/rag/decompose`（独立极简分解器判定 `direct` 快路径或 `decompose` 多子查询并行检索，交付双视图 `DecomposeData`）、`/rag/research`（受控 Research，生成引用块）。输入都是 `kb_ids + query`，返回的主体都是切片；不生成给终端用户的答案（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)）。
 _Avoid_: 搜索, 问答, chat, 对话, 检索服务（指单条端点时）
 
 **问题分解双视图（DecomposeData）**：
-`/rag/decompose`（HTTP 与 MCP `rag_decompose`）专属的结构化响应契约：同时携带 `action`（`direct` 单问题直查快路径或 `decompose` 正交拆解并行路径；`direct` 路径在口语/噪音单问题下可附带可选单句改写 `rewritten_query` 走对称双路召回与并发双路重排，清洁精确单问题则保留 `rewritten_query=null` 走零改写单路）、按子查询分组且组内分数严格可比的 `sub_results`（每组含 `sub_query` / `chunks` / `degraded_reason`，上限由 `KeyPolicy.decompose_per_sub_top_k` 控制）与跨子查询按 `(section_id, section_part)` 轮转保底去重后的全局 `retrieved_chunks`（保留 `matched_queries`，第 1 轮每流保底 1 条，第 2 轮起跳过已交付项补齐 `matched_queries`，同轮候选按「跨流共识度 → 是否具重排分分桶 + 分值 → 原流序号」排序，上限为 `N × decompose_per_sub_top_k`）。与 `ResearchPlan` 彻底解耦（[ADR-0010](docs/adr/0010-retrieval-contract.md)、[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+`/rag/decompose`（HTTP 与 MCP `rag_decompose`）专属的结构化响应契约：同时携带 `action`（`direct` 单问题直查快路径或 `decompose` 正交拆解并行路径；`direct` 路径在口语/噪音单问题下可附带可选单句改写 `rewritten_query` 走对称双路召回与并发双路重排，清洁精确单问题则保留 `rewritten_query=null` 走零改写单路）、按子查询分组且组内分数严格可比的 `sub_results`（每组含 `sub_query` / `chunks` / `degraded_reason`，上限由 `KeyPolicy.decompose_per_sub_top_k` 控制）与跨子查询按 `(section_id, section_part)` 轮转保底去重后的全局 `retrieved_chunks`（保留 `matched_queries`，第 1 轮每流保底 1 条，第 2 轮起跳过已交付项补齐 `matched_queries`，同轮候选按「跨流共识度 → 是否具重排分分桶 + 分值 → 原流序号」排序，上限为 `N × decompose_per_sub_top_k`）。与 `ResearchPlan` 彻底解耦（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)、[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)）。
 _Avoid_: 扁平分解列表, Research 规划结果
 
 **授权位（capability bit）**：
@@ -21,7 +21,7 @@ _Avoid_: 能力开关（旧称）, 权限位, 档位（不是一回事）
 _Avoid_: 配额（只指其中一格）, 限流（那是 QPS 一道）, 两本账（旧口径）
 
 **生成答案**：
-租户的职责：把检索结果拼成给用户的回答。中台不做这件事。**唯一例外是「引用块」**：受控 Research 的 `/rag/research` 会生成引用块（文本 + 证据下标 + supported/insufficient），它仍不是「给终端用户的回答」，也不叫答案——顶层 `answer` 只是引用块的渲染串，校验不过就是 `null`（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。
+租户的职责：把检索结果拼成给用户的回答。中台不做这件事。**唯一例外是「引用块」**：受控 Research 的 `/rag/research` 会生成引用块（文本 + 证据下标 + supported/insufficient），它仍不是「给终端用户的回答」，也不叫答案——顶层 `answer` 只是引用块的渲染串，校验不过就是 `null`（[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)）。
 _Avoid_: 回答生成, 对话生成, 问答
 
 ## 身份与权限
@@ -43,19 +43,19 @@ _Avoid_: 超管, 系统账号, 后台用户
 _Avoid_: 终端用户（可以说，但不是正名）, 访客, 客户
 
 **套餐（Plan）**：
-租户被授予的档位（free / plus / pro / max），决定**上限**：五个授权位、四本账的额度（检索 / 重排 / 大模型 / 切块）、`max_top_k` 与规模上限（库数、单库文档数、单库 token）。它是**可编辑的授权数据，不是代码里的常量**：管理员能改它的内容，改之前能先看影响面，改完即时生效，每次改动留档（[ADR-0017](docs/adr/0017-plans-in-database.md)）。具体到每个外部应用的授权，由 API Key 引用的密钥配置在租户套餐的上限内分配。
+租户被授予的档位（free / plus / pro / max），决定**上限**：五个授权位、四本账的额度（检索 / 重排 / 大模型 / 切块）、`max_top_k` 与规模上限（库数、单库文档数、单库 token）。它是**可编辑的授权数据，不是代码里的常量**：管理员能改它的内容，改之前能先看影响面，改完即时生效，每次改动留档（[ADR-0009](docs/adr/0009-plans-capacity-and-usage-ledgers.md)）。具体到每个外部应用的授权，由 API Key 引用的密钥配置在租户套餐的上限内分配。
 _Avoid_: 版本, 等级, tier, 计划
 
 **档位（Profile，已退役）**：
-speed / balanced / quality / custom 曾是四个命名质量档位，第 13 步起**后端不再有档位这个概念**：一次调用用多好由密钥配置里直存的 `mode / top_k / rerank` 三项参数决定，改档位名不再改变任何行为。这三个名字只活在前端编辑器的「参数预设按钮」与文档评测里的参数组合别名中；`profile` 字段可能还在旧缓存里，但不参与判定（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。
+speed / balanced / quality / custom 曾是四个命名质量档位，第 13 步起**后端不再有档位这个概念**：一次调用用多好由密钥配置里直存的 `mode / top_k / rerank` 三项参数决定，改档位名不再改变任何行为。这三个名字只活在前端编辑器的「参数预设按钮」与文档评测里的参数组合别名中；`profile` 字段可能还在旧缓存里，但不参与判定（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)）。
 _Avoid_: 套餐（混用时）, 模式, preset, 级别, 质量档位（指已退役的判定概念）
 
 **数据范围组**：
-描述「查哪份数据」的一组概念，**当前只剩 `kb_ids`**：请求只说查哪些库。**「哪一份索引版本在服务」不再是范围的一部分**——库级 `index_version` 与它的配对映射已在第 17 步现场九退场，那件事现在由每篇文档自己的**当前索引版本 × 当前文档版本**表达（见「索引版本」与 [ADR-0025](docs/adr/0025-index-as-build-artifact.md) 第 2 次修订）。它**永远不是请求参数**——让调用方指定版本，等于让它绕过重建，并让不同调用方看到不同的事实。能用哪些知识库由 API Key 的密钥配置圈定（数据范围白名单），请求只能在范围内收窄、不能扩大；越界与跨租户一律返回「不存在」。
+描述「查哪份数据」的一组概念，**当前只剩 `kb_ids`**：请求只说查哪些库。**「哪一份索引版本在服务」不再是范围的一部分**——库级 `index_version` 与它的配对映射已在第 17 步现场九退场，那件事现在由每篇文档自己的**当前索引版本 × 当前文档版本**表达（见「索引版本」与 [ADR-0008](docs/adr/0008-document-and-index-versioning.md) 第 2 次修订）。它**永远不是请求参数**——让调用方指定版本，等于让它绕过重建，并让不同调用方看到不同的事实。能用哪些知识库由 API Key 的密钥配置圈定（数据范围白名单），请求只能在范围内收窄、不能扩大；越界与跨租户一律返回「不存在」。
 _Avoid_: 查询参数, 过滤条件
 
 **质量档位组**：
-描述「这套集成用多好」的一组参数：检索方式、返回条数、是否重排、是否查询改写。它们**不再出现在请求里**，而是密钥配置上的字段：命名档位是完整替换，只有 custom 档才读那批手动参数。**同义词扩展不属于这一组**：它是部署级开关（`SYNONYM_EXPANSION_ENABLED`），不按 Key 分配。召回深度与融合池同样**不属于这一组**——它们是链路上的服务端常数，既不进请求，也不按 Key 分配。`k=60` 永远写死，任何层都不能改（见 [ADR-0010](docs/adr/0010-retrieval-contract.md) 的「第三次修订」）。
+描述「这套集成用多好」的一组参数：检索方式、返回条数、是否重排、是否查询改写。它们**不再出现在请求里**，而是密钥配置上的字段：命名档位是完整替换，只有 custom 档才读那批手动参数。**同义词扩展不属于这一组**：它是部署级开关（`SYNONYM_EXPANSION_ENABLED`），不按 Key 分配。召回深度与融合池同样**不属于这一组**——它们是链路上的服务端常数，既不进请求，也不按 Key 分配。`k=60` 永远写死，任何层都不能改（见 [ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md) 的「第三次修订」）。
 _Avoid_: 调参项, 检索参数
 
 **结果形状组**：
@@ -67,11 +67,11 @@ _Avoid_: 返回格式, 输出样式, 展示选项
 _Avoid_: 生效配置（口语）, effective_config
 
 **API Key**：
-数据面的**唯一**凭证 —— 请求里只靠它认人，没有别的验证参数。由租户管理员通过运维脚本（本步）或控制台（第 8 步）签发，**一把 Key 引用一套密钥配置**（数据范围、能力开关、限额、默认档位、结果形状偏好），配置由中台调控，**Key 本身就是应用身份**（不再有单独的 `app_id`）。一个租户可以有多把，分发给不同外部应用；同一把 Key 既调 HTTP 入口，也调 MCP 入口。原文形如 `rc_live_<key_id>.<32 位密钥>`，**库里只有哈希**（见「Key 哈希」）：完整的那一串只在签发那一刻出现一次，此后前端只看得到 `rc_live_…4f3a2`（[ADR-0004](docs/adr/0004-api-key-hashed-storage.md)）。
+数据面的**唯一**凭证 —— 请求里只靠它认人，没有别的验证参数。由租户管理员通过运维脚本（本步）或控制台（第 8 步）签发，**一把 Key 引用一套密钥配置**（数据范围、能力开关、限额、默认档位、结果形状偏好），配置由中台调控，**Key 本身就是应用身份**（不再有单独的 `app_id`）。一个租户可以有多把，分发给不同外部应用；同一把 Key 既调 HTTP 入口，也调 MCP 入口。原文形如 `rc_live_<key_id>.<32 位密钥>`，**库里只有哈希**（见「Key 哈希」）：完整的那一串只在签发那一刻出现一次，此后前端只看得到 `rc_live_…4f3a2`（[ADR-0003](docs/adr/0003-auth-policy-and-key-lifecycle.md)）。
 _Avoid_: 密钥, AppKey, token, 租户密钥（一个租户可以有多把）, Key 原文（指库里那一列时——那里没有原文）
 
 **Key 哈希**：
-`api_keys` 里那把 Key 存下来的东西：密钥本体的 `scrypt$<n>$<r>$<p>$<salt>$<hash>`，与控制面口令同一套规则、同一份实现（[ADR-0004](docs/adr/0004-api-key-hashed-storage.md)）。它是**不可逆**的，所以「按原文查一行」不可能——行定位靠 Key 串里自带的 `key_id`（主键），鉴权先按 id 命中再校验哈希。旁边那一列 `key_tail` 是末 5 位，只服务面板展示，不算凭证的一部分。
+`api_keys` 里那把 Key 存下来的东西：密钥本体的 `scrypt$<n>$<r>$<p>$<salt>$<hash>`，与控制面口令同一套规则、同一份实现（[ADR-0003](docs/adr/0003-auth-policy-and-key-lifecycle.md)）。它是**不可逆**的，所以「按原文查一行」不可能——行定位靠 Key 串里自带的 `key_id`（主键），鉴权先按 id 命中再校验哈希。旁边那一列 `key_tail` 是末 5 位，只服务面板展示，不算凭证的一部分。
 它与「Key 原文」是两个东西：原文只在签发响应里存在过一次，哈希永远推导不回它。也说「Key 的校验串」。
 _Avoid_: 加密（它不是可逆的，没有密文）、密文、Key 摘要（那是 sha256 的说法，这里不是）、指纹
 
@@ -92,7 +92,7 @@ _Avoid_: 旧 Key（口语，容易与「另一把已删除的 Key」混淆）, �
 _Avoid_: Key 参数, 应用配置, 授权信息
 
 **自洽校验**：
-一套密钥配置被创建时的**逐级包含**检查：档位展开所需的能力，必须是这套配置自己的能力开关的子集；配置的能力开关，又必须是租户套餐允许的能力的子集；数值同理，配置的限额不得超过套餐上限。不自洽的配置**根本不允许被创建**（当场失败），而不是留着等运行时爆——创建是一瞬间、有人盯着的动作，运行时报错则是客户的生产调用在半夜开始失败。运行时不重复判这三层，**只复核套餐**：管理员把套餐调低，下一次调用就按新套餐判（[ADR-0018](docs/adr/0018-three-layer-authority.md)）。
+一套密钥配置被创建时的**逐级包含**检查：档位展开所需的能力，必须是这套配置自己的能力开关的子集；配置的能力开关，又必须是租户套餐允许的能力的子集；数值同理，配置的限额不得超过套餐上限。不自洽的配置**根本不允许被创建**（当场失败），而不是留着等运行时爆——创建是一瞬间、有人盯着的动作，运行时报错则是客户的生产调用在半夜开始失败。运行时不重复判这三层，**只复核套餐**：管理员把套餐调低，下一次调用就按新套餐判（[ADR-0003](docs/adr/0003-auth-policy-and-key-lifecycle.md)）。
 _Avoid_: 配置检查, 合法性校验, 参数校验（指配置自洽时）
 
 **配额两级**：
@@ -108,11 +108,11 @@ _Avoid_: 库, KB, 数据集, 索引
 **单库容量上限（max_tokens_per_kb）**：
 一个知识库能装多少的**体量**上限，单位是 token，量的是**正文 token**（整篇文档解析后的正文，与版本行正文同源），不是「几篇文档」——一篇五万 token 的文档和一篇两百字的不再算一样多。
 判据是「**其他**文档的正文 token 之和 + 本篇 ≤ 上限」，**排除本篇自身**：一篇已经顶到上限的文档去重建时不能把自己也算进「已用」，否则重建会自锁。检查有两处：**入口预检**在落行之前判「库是不是已经满了」，**解析后硬拦**在调嵌入之前判「其他文档 + 本篇是不是装不下」——后者把这一篇置失败、给出带数字的文案，且不写切片、不花嵌入。
-**存量超限只禁新增**：已经超限的库照常检索，只是不能再加东西；容量上限是准入规则，不是清算规则。与「每日切块额度」是两个独立的口径，不许互相换算（[ADR-0035](docs/adr/0035-capacity-limits-and-chunk-ledger.md)）。
+**存量超限只禁新增**：已经超限的库照常检索，只是不能再加东西；容量上限是准入规则，不是清算规则。与「每日切块额度」是两个独立的口径，不许互相换算（[ADR-0009](docs/adr/0009-plans-capacity-and-usage-ledgers.md)）。
 _Avoid_: 库大小上限, 容量配额（模糊）, 文档数上限（那是另一条）, token 额度（那是日额度）
 
 **文档（Document）**：
-知识库中的一份原始资料，经解析与切片后进入索引。带**索引状态**，四态：`1 成功` / `2 失败` / `3 索引中` / `4 排队中`（[ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md)）。
+知识库中的一份原始资料，经解析与切片后进入索引。带**索引状态**，四态：`1 成功` / `2 失败` / `3 索引中` / `4 排队中`（[ADR-0008](docs/adr/0008-document-and-index-versioning.md)）。
 四态回答的是「这篇此刻在谁手上」，不是「它试过几次」：**排队中**＝已经收下、没有 Worker 在跑，可以删除或重新提交；**索引中**＝有一个 Worker 拿着它在跑（证据是租约，租约过期即视为没人跑），不接受操作；**失败**＝试过没成，原因落在文档行；**成功**＝当前文档版本的切片已按**当前索引版本**建好（见「索引版本」）。旧的三态（处理中 / 成功 / 失败）里那个「处理中」同时装着排队与在跑两种事实，已拆开。
 _Avoid_: 文件, 语料, 资料, 处理中（这个词已退役：分不清在排队还是在跑）
 
@@ -122,11 +122,11 @@ _Avoid_: 文件, 语料, 资料, 处理中（这个词已退役：分不清在�
 _Avoid_: 处理中, 等待中, 待处理, 已提交
 
 **索引中（indexing）**：
-文档状态四态里的 `3`，含义是**此刻**有一个 Worker 拿着这一篇在跑。**唯一权威证据是租约**（抢占时间戳落在租约窗口内）：租约过期即视为「没人跑」，谁也不能再拿状态字面值当证据。它由 Worker 在抢占时写，跑完回 `1`（或 `2`）。构建的子任务不在这里停留——它投递后保持 `1`，被抢占时才进 `3`（[ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md)）。
+文档状态四态里的 `3`，含义是**此刻**有一个 Worker 拿着这一篇在跑。**唯一权威证据是租约**（抢占时间戳落在租约窗口内）：租约过期即视为「没人跑」，谁也不能再拿状态字面值当证据。它由 Worker 在抢占时写，跑完回 `1`（或 `2`）。构建的子任务不在这里停留——它投递后保持 `1`，被抢占时才进 `3`（[ADR-0008](docs/adr/0008-document-and-index-versioning.md)）。
 _Avoid_: 处理中, 后台索引中, 已提交正在后台索引（四种旧说法统一为「排队中」与「索引中」两个词）
 
 **生效版本（active version）**（**已不存在**：第 17 步现场九把它与整层库级版本一起删掉，词条只用于读历史 ADR 与老日志）：
-曾经指「这个库此刻在服务的那一版索引」（`knowledge_bases.active_index_version` 指向的构建行）。一个库可以同时留着多版（旧版为回滚保留，[ADR-0025](docs/adr/0025-index-as-build-artifact.md)），但那时只有一版在服务。
+曾经指「这个库此刻在服务的那一版索引」（`knowledge_bases.active_index_version` 指向的构建行）。一个库可以同时留着多版（旧版为回滚保留，[ADR-0008](docs/adr/0008-document-and-index-versioning.md)），但那时只有一版在服务。
 **「哪一份索引版本在服务」现在是每篇文档自己的事**（见「索引版本」）。所以「这个库有多少片」的答案是 **当前索引版本 × 当前文档版本**，不是「生效版本 × 当前文档版本」。列与构建行状态机已在库级版本层退场时删除。
 _Avoid_: 当前版本, 线上版本（有歧义）
 
@@ -135,8 +135,8 @@ _Avoid_: 当前版本, 线上版本（有歧义）
 _Avoid_: 旧版本（含糊：旧稿也用这个词）, 历史版本
 
 **本次构建（build_state）**（**已不存在**：第 17 步现场九随库级构建层一起退场，词条只用于读历史 ADR 与老日志）：
-曾经表达文档与**当前这一版构建**的关系，与文档自己的四态**正交**：`done` 已重建进这一版 / `pending` 还没进去 / `failed` 这一版明确没收它 / `null` 没有构建可参照。它不是数据库列——是控制面读模型在内存里由构建行算出来的第二根轴，随构建行一起消失的是那段计算与响应字段（[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 第 2 次修订·第五批）。
-它当时存在的理由：构建期间文档状态几乎一直是「成功」（每篇只有自己那一秒是「索引中」），状态列**表达不出**「正在重建」；而把「构建没收它」写进文档状态又会让失败污染状态机（[ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md) 决策九：构建失败不改文档状态）。
+曾经表达文档与**当前这一版构建**的关系，与文档自己的四态**正交**：`done` 已重建进这一版 / `pending` 还没进去 / `failed` 这一版明确没收它 / `null` 没有构建可参照。它不是数据库列——是控制面读模型在内存里由构建行算出来的第二根轴，随构建行一起消失的是那段计算与响应字段（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 第 2 次修订·第五批）。
+它当时存在的理由：构建期间文档状态几乎一直是「成功」（每篇只有自己那一秒是「索引中」），状态列**表达不出**「正在重建」；而把「构建没收它」写进文档状态又会让失败污染状态机（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策九：构建失败不改文档状态）。
 **「在途」的唯一真值现在是每篇自己的四态**（排队中 / 索引中 / 成功 / 失败）：按篇投递之后，一篇从排队中到成功 / 失败都是真状态迁移，不需要第二本账，也就不需要第二根轴。
 _Avoid_: 重建状态（会被听成文档状态）, 构建进度（那是数字）
 
@@ -158,11 +158,11 @@ _Avoid_: 标题路径, 章节链
 _Avoid_: chunk 类型, 内容类型
 
 **重解析（reparse）**：
-绕过库里已存的文档正文、从磁盘源文件重新解析。读的是**这一稿自己的**源文件（版本行上的 `source_file_path`，按稿号落盘；这一稿还没有版本行的存量文档才回落读文档行）——照文档行那份读会拿到别一稿的文件，写出「标签是这一稿、正文是另一稿」的切片。**稿次不变**：产物写回同一稿的版本行（正文 + 校验和），不新增稿次——换解析器是技术升级，不该污染「这篇文档改过几次」（[ADR-0031](docs/adr/0031-document-version-management.md) 决策八）。
+绕过库里已存的文档正文、从磁盘源文件重新解析。读的是**这一稿自己的**源文件（版本行上的 `source_file_path`，按稿号落盘；这一稿还没有版本行的存量文档才回落读文档行）——照文档行那份读会拿到别一稿的文件，写出「标签是这一稿、正文是另一稿」的切片。**稿次不变**：产物写回同一稿的版本行（正文 + 校验和），不新增稿次——换解析器是技术升级，不该污染「这篇文档改过几次」（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策八）。
 _Avoid_: 重新解析, 重读文件
 
 **重建（reindex）**：
-保留正文，重新切块与向量化。正文取自**版本行**（`document_versions.content`，按各文档自己的当前稿取），不读 `documents.content` 那份快照——指针刚切过时两者会不一致，而错的那一份恰好是文档行，拿它切块会写出「标着第 N 稿、装着别的稿正文」的切片（[ADR-0031](docs/adr/0031-document-version-management.md) 决策八）。
+保留正文，重新切块与向量化。正文取自**版本行**（`document_versions.content`，按各文档自己的当前稿取），不读 `documents.content` 那份快照——指针刚切过时两者会不一致，而错的那一份恰好是文档行，拿它切块会写出「标着第 N 稿、装着别的稿正文」的切片（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策八）。
 _Avoid_: 重新索引, 全量重建（口语）
 
 **清除（purge）**：
@@ -174,17 +174,17 @@ _Avoid_: 清理, 删除切片（指整体时）, 删除索引
 _Avoid_: 索引文本, 检索字段
 
 **文档正文（document content）**：
-`documents.content`，整篇文档经解析后的 Markdown 风格全文。**解析成功后由 Worker 在索引那一笔事务里回写**（第 12 步 #170 补上；此前文件上传的文档这一列一直是空串），所以它不再是「写了就不管」的空壳。**真值在版本行**（`document_versions.content`）：重建、重解析、回滚一律从版本行读正文，`documents.content` 降级为**当前稿的快照**，只服务热路径（列表、调试台看正文）与老调用点——两者由写入事务保证一致，漂移由对账脚本的「文档正文 == 当前稿正文」判据数出来（[ADR-0031](docs/adr/0031-document-version-management.md) 决策八与其上下文）。与切片原文不是一回事。
+`documents.content`，整篇文档经解析后的 Markdown 风格全文。**解析成功后由 Worker 在索引那一笔事务里回写**（第 12 步 #170 补上；此前文件上传的文档这一列一直是空串），所以它不再是「写了就不管」的空壳。**真值在版本行**（`document_versions.content`）：重建、重解析、回滚一律从版本行读正文，`documents.content` 降级为**当前稿的快照**，只服务热路径（列表、调试台看正文）与老调用点——两者由写入事务保证一致，漂移由对账脚本的「文档正文 == 当前稿正文」判据数出来（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策八与其上下文）。与切片原文不是一回事。
 _Avoid_: 文档原文, 原始文本（指整篇时）
 
 **markdown 文档（markdown document）**：
 用户上传的 `.md` / `.markdown` 文件，或 JSON 上传入口传进来的正文——即 `source_type = markdown` 的那一类输入。
-它是**输入格式**的概念，用于标识原始来源；自 [ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订（#234）起，它不再是 `structure` 知识库的独占准入条件。
+它是**输入格式**的概念，用于标识原始来源；自 [ADR-0005](docs/adr/0005-document-parsing-and-chunking-admission.md) 第 1 次修订（#234）起，它不再是 `structure` 知识库的独占准入条件。
 _Avoid_: md 文件（模糊）, 结构化文档
 
 **markdown 化文本（markdownized text）**：
 解析器把任意已支持格式（PDF / DOCX / HTML / TXT）统一规整后产出的规范化 Markdown 文本（保留标题、表格、代码围栏与列表，清除控制字符与多余空行），是切块器的统一输入形态。
-它们的 `source_type` 仍记录原始格式（不是 `markdown`），但均可直接进入 `structure` 或 `size` 知识库进行切块与索引（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
+它们的 `source_type` 仍记录原始格式（不是 `markdown`），但均可直接进入 `structure` 或 `size` 知识库进行切块与索引（[ADR-0005](docs/adr/0005-document-parsing-and-chunking-admission.md) 第 1 次修订）。
 _Avoid_: 解析文本, md 内容（与 markdown 文档混淆）
 
 **固定切块（size chunking）**：
@@ -213,7 +213,7 @@ _Avoid_: 基线切块, 对照组
 
 **切块策略（split strategy）**：
 知识库级配置，只有 `structure` / `size` 两种，建库时必填、无默认值。
-两种策略决定切块方式（结构化 vs 固定窗口），但不再绑定格式准入——默认均放行全部五种已支持格式，用户可按库单独收窄 `allowed_formats`（[ADR-0014](docs/adr/0014-split-strategy-is-admission.md) 第 1 次修订）。
+两种策略决定切块方式（结构化 vs 固定窗口），但不再绑定格式准入——默认均放行全部五种已支持格式，用户可按库单独收窄 `allowed_formats`（[ADR-0005](docs/adr/0005-document-parsing-and-chunking-admission.md) 第 1 次修订）。
 _Avoid_: 切块模式, 分词策略
 
 **语料准入（admission）**：
@@ -227,7 +227,7 @@ _Avoid_: 格式校验, 上传限制
 _Avoid_: 正文（模糊）, 切块文本, 原文（指切片时）
 
 **构建版本（index build version）**（**已不存在**：第 17 步现场九删掉了整层库级版本，见「索引版本」）：
-**曾指**一次索引构建产出的那一行**不可变版本**，状态机 `building → ready → active → archived / failed`。同一库同一时刻最多一个 `active`、一个 `building`；`ready` 的前置条件是**四项计数相等**（知识库、切片、向量、关键词文档），不相等不许上线；激活是**单事务**（旧版本归档 + 新版本生效 + 库的生效版本列更新，同成同败）；失败只落 `failed`，线上照旧查旧的 active（[ADR-0025](docs/adr/0025-index-as-build-artifact.md)）。
+**曾指**一次索引构建产出的那一行**不可变版本**，状态机 `building → ready → active → archived / failed`。同一库同一时刻最多一个 `active`、一个 `building`；`ready` 的前置条件是**四项计数相等**（知识库、切片、向量、关键词文档），不相等不许上线；激活是**单事务**（旧版本归档 + 新版本生效 + 库的生效版本列更新，同成同败）；失败只落 `failed`，线上照旧查旧的 active（[ADR-0008](docs/adr/0008-document-and-index-versioning.md)）。
 那一行状态与状态机已删除：**现在看「索引版本」**——单位是「一篇文档的一个索引版本」，没有库级的可上线 / 可回滚版本。
 _Avoid_: 索引批次, 构建号, build（口语）, 版本号（模糊）
 
@@ -254,7 +254,7 @@ _Avoid_: 定时任务, cron, 守护进程, beat
 判「死了没」看心跳，`COALESCE(心跳, 抢占时间)` 回落兼容改造前的老行。
 
 **按篇投递（per-document fan-out，曾叫「派活」）**：
-全库重建现在不是一个任务，而是**一批消息**：把一个库**产物落后**的篇逐篇置「排队中」（`prepare_for_indexing`，只写状态、不写租约），在提交之后把每一篇投给**现有的单篇索引任务**——批量重建走 `build` 队列（由 `worker-build` 消费），单篇重建与上传走常规队列（隔离见 [ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md) 决策三 / 决策八）。一次最多 300 篇，回执只说「投了几篇 / 一共几篇」（`documents_dispatched` / `documents_total`，后者是**落后篇总数**）；`dispatched < total` 只说明这次没投完（撞上单次上限，或个别篇刚被别处投走、CAS 抢不到），不是「还差几次」的计数器；可投的落后篇投完就投完了，没有哪一篇落后时直接回 `20038`（不需要重建），不空投一批注定白跑的消息。
+全库重建现在不是一个任务，而是**一批消息**：把一个库**产物落后**的篇逐篇置「排队中」（`prepare_for_indexing`，只写状态、不写租约），在提交之后把每一篇投给**现有的单篇索引任务**——批量重建走 `build` 队列（由 `worker-build` 消费），单篇重建与上传走常规队列（隔离见 [ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策三 / 决策八）。一次最多 300 篇，回执只说「投了几篇 / 一共几篇」（`documents_dispatched` / `documents_total`，后者是**落后篇总数**）；`dispatched < total` 只说明这次没投完（撞上单次上限，或个别篇刚被别处投走、CAS 抢不到），不是「还差几次」的计数器；可投的落后篇投完就投完了，没有哪一篇落后时直接回 `20038`（不需要重建），不空投一批注定白跑的消息。
 重建不另写一套索引逻辑——全库重建、夜间清扫重投、单篇重建走同一条流水线，于是只有一套状态语义。
 **「派活任务」那一层已随库级构建层删除**：它曾经是一个短命任务分页读参与文档、载荷多带构建 id 与目标索引版本；现在那一层没有了，投递的就是单篇任务本身。
 
@@ -262,10 +262,10 @@ _Avoid_: 定时任务, cron, 守护进程, beat
 曾经指重投或重试时，目标版本 + 稿号下**已经有切片**的文档直接跳过，不重复计算——让「同一次重建」不会为同一批内容付两遍嵌入费用，判据是**真值**（切片表里有它），不是计数器。
 现在用**「落后代」判据**：设置指纹与库当前设置不一致 / 从没记过 / 压根没有产物才重投（`app/services/generation_sweep.py`），**同一份判据也服务夜间清扫**；「同一篇已经被别人接手」由数据库 CAS 挡掉，不再需要一份「这一版这一稿已经建过」的记账。
 
-**构建收敛（build convergence）**（**已退场**：整库构建这个单位不存在了，「算不算完成」现在只剩每篇自己的四态。历史语义见 [ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md) 的修订节）：
+**构建收敛（build convergence）**（**已退场**：整库构建这个单位不存在了，「算不算完成」现在只剩每篇自己的四态。历史语义见 [ADR-0008](docs/adr/0008-document-and-index-versioning.md) 的修订节）：
 曾经是给一次构建「下结论」的那个动作：**够了就收 `ready`，不够就收 `failed`**。判据只有一条**真值**——「这一版、这一稿下已经有切片的文档数」，与构建开始时快照的篇数比较；够了且没有未处理的失败明细才允许 `ready`。
 **不用进度计数器判定**，因为计数器可丢、可重复、可漂高：漂低会让构建永远转圈，漂高会让**一篇都没真正重建的空版本上线**（「版本正常、检索全空」）。进度计数器当时仍存在，但只做进度条，不参与判定。
-收敛当时是**幂等**的（由状态真值表守门），所以「谁看见谁收尾」：最后一篇跑完的那一方、清扫器、运维脚本三者都可以触发，同时触发也不会收两次尾；构建行自己也有一份**收敛期限**（构建行的租约），过期就按真值收（[ADR-0034](docs/adr/0034-queue-state-and-build-convergence.md)）。整库构建退场后这一整套（`settled` 收尾、期限、补投）一并删除，没有「这一批算不算完成」可答。
+收敛当时是**幂等**的（由状态真值表守门），所以「谁看见谁收尾」：最后一篇跑完的那一方、清扫器、运维脚本三者都可以触发，同时触发也不会收两次尾；构建行自己也有一份**收敛期限**（构建行的租约），过期就按真值收（[ADR-0008](docs/adr/0008-document-and-index-versioning.md)）。整库构建退场后这一整套（`settled` 收尾、期限、补投）一并删除，没有「这一批算不算完成」可答。
 _Avoid_: 收尾（口语可以，但不是正名）, 构建完成判定, 对账（那是指四项计数）
 
 **未入新版本（not in target version）**（**已不存在**：随库级构建层在迁移 `e8b2c47d91f5` 退场，词条只用于读历史 ADR 与老日志）：
@@ -275,7 +275,7 @@ _Avoid_: 收尾（口语可以，但不是正名）, 构建完成判定, 对账�
 _Avoid_: 构建缺失标记, 文档行红旗, 未重建（口语，且那会让人以为文档状态能表达它）
 
 **索引版本（index generation，`#1, #2...`）**：
-一篇文档的切块与向量索引是第几次构建出来的，由真实列 `documents.current_index_generation`（这篇当前在线的索引版本）与 `chunks.generation`（这一片所属的索引版本）表达。它替代了历史上已删除的库级 `index_version` 构建层（[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 第 2 次修订）。`NULL` = **这篇还没有任何索引版本**——与「第 1 个索引版本但恰好零片」是两件事：前者检索跳过并计数，后者是一次正常的空结果。
+一篇文档的切块与向量索引是第几次构建出来的，由真实列 `documents.current_index_generation`（这篇当前在线的索引版本）与 `chunks.generation`（这一片所属的索引版本）表达。它替代了历史上已删除的库级 `index_version` 构建层（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 第 2 次修订）。`NULL` = **这篇还没有任何索引版本**——与「第 1 个索引版本但恰好零片」是两件事：前者检索跳过并计数，后者是一次正常的空结果。
 
 它与「文档版本（`v1, v2...`）」**正交**：文档版本管正文修订过几次，索引版本管切块索引重建过几次，两轴各自闭环。
 读路径按同一条谓词取数：向量召回、界面分块数、折叠取整节、补父节、空结果判定都要求 `chunks.generation = documents.current_index_generation`（`current_generation_filter()`，与当前文档版本谓词同时出现）。**关键词路不用这条谓词**：ES 无法 JOIN 文档表，靠每篇文档每个文档版本一份镜像与 `is_current` 标记表达当前在线版本。旧索引版本按 `(document_id, doc_version)` 分区各保留最近 2 个，供按版本直查与人工对比，超出窗口的由夜间清扫器集合式回收；重建与回滚期间旧索引版本保持在线服务检索，待 Worker Tx2 写完新切片后原子切换生效。
@@ -286,11 +286,11 @@ _Avoid_: 产物, 上一代产物, 版本号（模糊）, 构建号
 _Avoid_: 设置版本（号只增不减，答不了「改回去」那种情形）, 配置哈希
 
 **文档版本（doc_version，`v1, v2...`）**：
-**切片与文档内容所属的修订版本**——这一片属于这篇文档的第几版正文。它是切片的属性，由真实列 `chunks.doc_version` 提供并建 `(document_id, doc_version)` 复合索引。与**索引版本**正交：索引版本管「哪一次切块重建（`#1, #2...`）」，文档版本管「哪一版正文（`v1, v2...`）」。**检索只查当前在线文档版本，而且这个条件必须落在 SQL 与关键词 filter 里**（向量侧 JOIN 文档表现算，关键词侧过滤 `is_current`），更新与回滚通过 `documents.pending_version` 在 Worker Tx2 原子切换，保证构建期间旧在线文档版本零中断可检索（[ADR-0031](docs/adr/0031-document-version-management.md) 第 1 次修订）。
+**切片与文档内容所属的修订版本**——这一片属于这篇文档的第几版正文。它是切片的属性，由真实列 `chunks.doc_version` 提供并建 `(document_id, doc_version)` 复合索引。与**索引版本**正交：索引版本管「哪一次切块重建（`#1, #2...`）」，文档版本管「哪一版正文（`v1, v2...`）」。**检索只查当前在线文档版本，而且这个条件必须落在 SQL 与关键词 filter 里**（向量侧 JOIN 文档表现算，关键词侧过滤 `is_current`），更新与回滚通过 `documents.pending_version` 在 Worker Tx2 原子切换，保证构建期间旧在线文档版本零中断可检索（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 第 1 次修订）。
 _Avoid_: 文档稿, version, 版本号, 当前在线版本指针（那是文档行上的整数，不是切片的属性）
 
 **当前在线版本指针（current_version）与待生效版本指针（pending_version）**：
-`documents.current_version` 是文档行上「当前在线服务检索的是第几版」的整数指针（原列名 `doc_version`，票 #171 改名，见 [ADR-0031](docs/adr/0031-document-version-management.md) 决策二），与切片归属列 `chunks.doc_version` 严格区分。
+`documents.current_version` 是文档行上「当前在线服务检索的是第几版」的整数指针（原列名 `doc_version`，票 #171 改名，见 [ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策二），与切片归属列 `chunks.doc_version` 严格区分。
 新建版本或回滚入队时**不再提前前移 `current_version`**，而是将目标版本号写入 `documents.pending_version` 并置文档为 `QUEUED`；构建期间线上检索仍持续命中 `current_version` 与 `current_index_generation`。仅在 Worker Tx2 写完新切片后在单笔事务内原子推进 `current_version`、清空 `pending_version` 并翻转版本状态；若构建失败，`current_version` 保持不动，保留 `pending_version` 供前端重试或取消草稿恢复成功态（ADR-0031 第 1 次修订）。
 _Avoid_: 文档版本（那是指针指向的东西，不是指针本身）, 稿号, 版本号（模糊）
 
@@ -315,7 +315,7 @@ _Avoid_: 预处理, query 处理
 _Avoid_: 搜索词, 查询串（指单句时）, vector_queries（第 15 步前的旧名）, keyword_query（同上）
 
 **改写（rewrite）**：
-`/rag/rewrite` 端点上由单次 `default` 模型调用完成意图判定、三态分流（`keep` / `expand` / `denoise`）与精炼书面短句生成的步骤。清晰精确句走 `keep` 快路径（原句单次召回、单次原句重排、`rerank` 计量账与 `meter_rr` 记 1）；无毒口语/现象/缩写问句走 `expand` 双句路径：召回侧由原句与改写句对称双路并池（池内按名次 RRF `k=60`），重排侧对同一融合池并发执行原句重排与改写句重排并按同尺度最高分 `max(score_raw, score_rewritten)` 取优（`meter_rr` 记 2）；含显式否定/排除实体或高密度无关噪音的长工单问句走 `denoise` 单句替换路径：召回与重排均仅使用剥离噪音与被排除实体后的改写句（单次召回、单次重排、`meter_rr` 记 1），彻底阻断有毒原句污染召回池与重排排序（零正则防改坏）。重排跳过或全路失败均不扣账（`meter_rr=0`）。改写失败仍是整单失败（`50003`），不静默回退原句（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md) 后续修订）。
+`/rag/rewrite` 端点上由单次 `default` 模型调用完成意图判定、三态分流（`keep` / `expand` / `denoise`）与精炼书面短句生成的步骤。清晰精确句走 `keep` 快路径（原句单次召回、单次原句重排、`rerank` 计量账与 `meter_rr` 记 1）；无毒口语/现象/缩写问句走 `expand` 双句路径：召回侧由原句与改写句对称双路并池（池内按名次 RRF `k=60`），重排侧对同一融合池并发执行原句重排与改写句重排并按同尺度最高分 `max(score_raw, score_rewritten)` 取优（`meter_rr` 记 2）；含显式否定/排除实体或高密度无关噪音的长工单问句走 `denoise` 单句替换路径：召回与重排均仅使用剥离噪音与被排除实体后的改写句（单次召回、单次重排、`meter_rr` 记 1），彻底阻断有毒原句污染召回池与重排排序（零正则防改坏）。重排跳过或全路失败均不扣账（`meter_rr=0`）。改写失败仍是整单失败（`50003`），不静默回退原句（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md) 后续修订）。
 _Avoid_: 同义改写, 查询扩展（那是两回事）, 富化
 
 **召回（Recall）**：
@@ -348,11 +348,11 @@ _Avoid_: 混合分, 相似度（指融合分时）, 加权分
 
 **分列字段（score columns）**：
 结果里并列给出的 `vector_score` / `bm25_score` / `vector_rank` / `bm25_rank` / `rrf_score` 五个通道字段，重排发生时再加 `rerank_score`。未命中的那一路是 `null` 而不是 0；调用方要判断「哪一路命中、排第几」只能读它们。
-折叠之后 `score` 不再恒等于 `rrf_score`：前者是**单元内命中片的最高分**，后者是代表片那条结果的融合分。要融合排序依据读 `rrf_score`，别把 `score` 当相似度做阈值（见 [ADR-0010](docs/adr/0010-retrieval-contract.md)「后续修订」）。
+折叠之后 `score` 不再恒等于 `rrf_score`：前者是**单元内命中片的最高分**，后者是代表片那条结果的融合分。要融合排序依据读 `rrf_score`，别把 `score` 当相似度做阈值（见 [ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)「后续修订」）。
 _Avoid_: 附加字段, 明细分, metadata 分（口语）
 
 **检索内核**：
-检索链路里**可被多次调用**的那一段：召回 → 融合 → 重排 → TopK → 折叠。查询改写、可见性校验、配额记账、归属索引写入、观测提交**都在内核之外**——它们是「每次调用只做一次」的事，而内核是「每条子查询各做一次」的事（[ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)）。`/rag/retrieve` 与受控 Research 共用同一份内核实现。
+检索链路里**可被多次调用**的那一段：召回 → 融合 → 重排 → TopK → 折叠。查询改写、可见性校验、配额记账、归属索引写入、观测提交**都在内核之外**——它们是「每次调用只做一次」的事，而内核是「每条子查询各做一次」的事（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)）。`/rag/retrieve` 与受控 Research 共用同一份内核实现。
 _Avoid_: 检索引擎, 完整检索服务, retrieve 服务
 
 **重排（Rerank）**：
@@ -373,8 +373,8 @@ _Avoid_: 空原因, 无结果原因（口语）
 
 **父块（parent section）**：
 上下文恢复里「拼回去」的那个目标块。切块先分成节（h1/h2/h3），再在节内按正文 / 表格 / 代码拆片；片是小块，节是父块。每个切片都带 `section_id`（自己所属的节，h3 级）与 `parent_section_id`（上一级节，h2 级），**两者都是溯源元数据**。
-节的身份证（#143，[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 决策五）是 `stable_hash(文档 id : 标题路径)`：**带文档 id**，所以两份文档的同名章节是两个 id（不带就会跨文档撞）；**不含版本**，所以重建后同一节仍是同一个 id（否则新旧构建无法逐节对比）。版本由引用方的数据范围表达，不进 id。父 id 用同一份算法、同一个文档 id 算「上一级路径」，于是父节自己有正文时它等于父节那一片的 `section_id`；父节只有标题、正文全在子节里时，父节不产切片，那个 id 在本版本里没有切片与之对应（切块器的既有行为，核对脚本按这一档单独统计）。
-折叠的归组键**不是** `parent_section_id`，而是规范化后的**最深语义叶子节完整路径 + `section_part`**（`unit_path_of(heading_path)`，#236 修订）：不再截断到 `h2` 前两段，避免同一 `h2` 下多个 `h3` 互相覆盖或混入无关兄弟子节。`section_id` 在折叠响应里是该叶子节的单元身份（`unit_id_of(heading_path)`）。见 [ADR-0013](docs/adr/0013-collapse-to-sections.md)「后续修订（#236）」。
+节的身份证（#143，[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 决策五）是 `stable_hash(文档 id : 标题路径)`：**带文档 id**，所以两份文档的同名章节是两个 id（不带就会跨文档撞）；**不含版本**，所以重建后同一节仍是同一个 id（否则新旧构建无法逐节对比）。版本由引用方的数据范围表达，不进 id。父 id 用同一份算法、同一个文档 id 算「上一级路径」，于是父节自己有正文时它等于父节那一片的 `section_id`；父节只有标题、正文全在子节里时，父节不产切片，那个 id 在本版本里没有切片与之对应（切块器的既有行为，核对脚本按这一档单独统计）。
+折叠的归组键**不是** `parent_section_id`，而是规范化后的**最深语义叶子节完整路径 + `section_part`**（`unit_path_of(heading_path)`，#236 修订）：不再截断到 `h2` 前两段，避免同一 `h2` 下多个 `h3` 互相覆盖或混入无关兄弟子节。`section_id` 在折叠响应里是该叶子节的单元身份（`unit_id_of(heading_path)`）。见 [ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)「后续修订（#236）」。
 _Avoid_: 大块, 母块, 上级切片
 
 **上下文恢复**：
@@ -384,7 +384,7 @@ _Avoid_: 上下文扩展, 父块回溯
 
 **交付单元（delivery unit）**：
 一条检索结果所代表的东西。切块产物是切片（小），交付单元是折叠后的一个**叶子节段**或一张表（大）——两者粒度不同，所以「命中了几片」与「返回了几条」不是一回事。
-折叠规则（[ADR-0013](docs/adr/0013-collapse-to-sections.md) 及其 #236 修订）：
+折叠规则（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md) 及其 #236 修订）：
 - 行级表片（`table_row`）归到其所属叶子节的整表 `(UNIT_TABLE, document_id, section_id, table_part)`，同一张表的多行只占一个名额；
 - 其余有标题切片按**最深语义叶子节与节段号** `(UNIT_SECTION, document_id, section_id, section_part)` 归组（`unit_path_of(heading_path)` 保留完整叶子路径，不按 `h2` 前两段合并兄弟 `h3`），命中 `h3` 时自动前置父 `h2` 引言正文（超 `max_unit_chars` 时按「命中片 > 本节其余片 > 父引言」优先级收缩），返回的 `heading_path` 与交付正文严格一致；
 - 无标题文档或 `size` 固定切块（`heading_path` 为空）各自成单元 `(UNIT_CHUNK, document_id, chunk_id)`，开启折叠时优雅退回命中片 `±1` 文档顺序滑动窗口（受 `max_unit_chars` 约束）。
@@ -410,14 +410,14 @@ _Avoid_: 导入链路, 写入链路, 文档链路
 _Avoid_: 查询链路, 读取链路, 搜索链路
 
 **端到端异步**：
-请求路径上从路由到数据库驱动只有**一种**写法：`async def` 一路到底、每一次 I/O 都 `await`，没有线程、没有第二套会话、没有第二个事件循环（[ADR-0024](docs/adr/0024-end-to-end-async.md)）。三层含义要分开：①**形状**——请求路径上只有 `AsyncSession`，同步的请求级依赖（`get_db` / `get_transaction`）已经删除；②**循环归属**——API 进程一个主循环，Worker 进程一个常驻循环（见「Worker 常驻循环」）；③**它不承诺更快**——单请求延迟与吞吐不因此变好，换到的是并发下的可预测性（不再有「排队超预算就降级」）与取消能一路传导到驱动。
+请求路径上从路由到数据库驱动只有**一种**写法：`async def` 一路到底、每一次 I/O 都 `await`，没有线程、没有第二套会话、没有第二个事件循环（[ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）。三层含义要分开：①**形状**——请求路径上只有 `AsyncSession`，同步的请求级依赖（`get_db` / `get_transaction`）已经删除；②**循环归属**——API 进程一个主循环，Worker 进程一个常驻循环（见「Worker 常驻循环」）；③**它不承诺更快**——单请求延迟与吞吐不因此变好，换到的是并发下的可预测性（不再有「排队超预算就降级」）与取消能一路传导到驱动。
 **边界：它不等于「仓库里没有同步代码」。** 运行时配置热刷新（线程池里）、运维脚本与启动期档位装载仍是同步的，逐个列在 ADR-0024 里；它们都不在请求路径上。Provider 装配期的角色指针曾经是第四处（`get_llm_provider` 是同步工厂），票 #137 已把它搬到异步栈（工厂与角色解析都是协程）。
 _Avoid_: 全异步, 异步化（当名词）, 异步改造
 
 **Worker 常驻循环**：
-Celery 子进程里那**一个**常驻事件循环（`app/db/worker_loop.py`）：异步引擎的连接池跟着它活，任务用工厂函数投进去、连接跨任务复用，退出时在循环**还活着的时候** `dispose()`（[ADR-0023](docs/adr/0023-worker-event-loop-and-async-pool.md)）。
+Celery 子进程里那**一个**常驻事件循环（`app/db/worker_loop.py`）：异步引擎的连接池跟着它活，任务用工厂函数投进去、连接跨任务复用，退出时在循环**还活着的时候** `dispose()`（[ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）。
 **边界：一个进程一个。** 并发由 Celery 的进程数给，不由循环数给。它与 API 进程的主循环是两套：各自持有自己的客户端与连接池，谁也不许把对方的东西带过来。也叫「常驻事件循环」——两个说法指同一件事，正式行文用「Worker 常驻循环」。
-_Avoid_: 后台线程, 异步 worker, 事件循环池（第 11 步之前那个「检索执行池」的旧叫法；那个池已经删除，见 [ADR-0022](docs/adr/0022-rerank-endpoint-and-loop-isolation.md)）
+_Avoid_: 后台线程, 异步 worker, 事件循环池（第 11 步之前那个「检索执行池」的旧叫法；那个池已经删除，见 [ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）
 
 **数据面**：
 面向业务系统的接口面，身份由 API Key 认定。HTTP 与 MCP 两种入口都属于数据面。
@@ -435,11 +435,11 @@ _Avoid_: 七类, 七个子类, 七个子目录
 
 **模型配置（ModelConfig）**：
 一行 = 一套可用的模型接入：供应商、端点、模型名与凭证。它是**可增删的配置数据，不是部署常量**——管理员在控制台增删多条，再由唯一的**模型角色 `default`** 指向其中一条。它与「模型角色」不是一回事：角色是用途，配置是这台机器上有哪些接入可用。
-**重排既没有独立的模型配置，也不进这张表**：它是 chat 供应商语义的表，重排走的是部署配置（`RERANK_*` 一组，见「重排端点」）（[ADR-0022](docs/adr/0022-rerank-endpoint-and-loop-isolation.md)）。库里一行都没有时，回落 `.env` 的单供应商；`.env` 也没配，就是空实现（离线与 CI 行为不变）。
+**重排既没有独立的模型配置，也不进这张表**：它是 chat 供应商语义的表，重排走的是部署配置（`RERANK_*` 一组，见「重排端点」）（[ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）。库里一行都没有时，回落 `.env` 的单供应商；`.env` 也没配，就是空实现（离线与 CI 行为不变）。
 _Avoid_: 模型列表, provider 配置, 模型源
 
 **模型角色（model role）**：
-第 13 步起只有**一个**角色 `default`（配置名 `LLM_MODEL`）：改写、分解、Research 四阶段共用它。原先的 `fast` / `strong` 双角色与「强模型兜底」已删除——模型调用失败整单 `50003`，不再分工「快/准」（[ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）。它与「套餐」「档位」都不是一回事。**重排不在其中**：重排打自己的端点（见「重排端点」）。
+第 13 步起只有**一个**角色 `default`（配置名 `LLM_MODEL`）：改写、分解、Research 四阶段共用它。原先的 `fast` / `strong` 双角色与「强模型兜底」已删除——模型调用失败整单 `50003`，不再分工「快/准」（[ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)）。它与「套餐」「档位」都不是一回事。**重排不在其中**：重排打自己的端点（见「重排端点」）。
 _Avoid_: tier, 档位, 级别, 套餐, fast, strong
 
 **重排端点**：
@@ -472,15 +472,15 @@ _Avoid_: 配置级别, 配置等级, 热更新级别
 它与标题层级无关，也与「详见 X 节」这类指路无关——它不回答「哪一节引用哪一节」，
 只回答「哪些东西跟哪些东西有关」。作用域**在知识库内封闭**，不跨库。
 它**不是**已退役的「节级关系边」：那张图靠确定性规则抽、节点是节、边只有引用/兄弟/父三种
-（[ADR-0027](docs/adr/0027-graph-section-edges.md)，已被 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 否决）。
+（[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)，已被 [ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md) 否决）。
 _Avoid_: 轻量图谱（那是已撤销的节级关系边）, 结构图, 章节图, GraphRAG（那是某个具体实现的名字，不是本项目的正名）
 
 **切片编排（已撤销）**：
-第 11 步曾经的一个可选步骤：把候选切片整理成「要点 → 核心片 / 辅助片」的结构化结果。**它已被撤销**（[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策二）：材料一条没少、每题多付 22.5 秒与两次模型调用，而「要点 + 角色」这个中间结构**对外没有消费者**。撤销后它只作为**历史概念**存在——`eval/reports/t159/` 里那批测量是「它不值得留」的证据，读那些报告时需要这个词；代码里已经没有它。它真正有价值的两样东西搬进了 Research：「模型只点序号、正文回库重建」（见「引用块」）与「完整度 / 覆盖率」（见 `evidence_state`）。
+第 11 步曾经的一个可选步骤：把候选切片整理成「要点 → 核心片 / 辅助片」的结构化结果。**它已被撤销**（[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md) 决策二）：材料一条没少、每题多付 22.5 秒与两次模型调用，而「要点 + 角色」这个中间结构**对外没有消费者**。撤销后它只作为**历史概念**存在——`eval/reports/t159/` 里那批测量是「它不值得留」的证据，读那些报告时需要这个词；代码里已经没有它。它真正有价值的两样东西搬进了 Research：「模型只点序号、正文回库重建」（见「引用块」）与「完整度 / 覆盖率」（见 `evidence_state`）。
 _Avoid_: 证据编排, Evidence Pack, evidence_pack（对外文案里）
 
 **受控 Research**：
-叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0028](docs/adr/0028-retrieval-kernel-boundary.md)、[ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md)、[ADR-0039](docs/adr/0039-langgraph-for-controlled-research.md)），生成边界见「引用块」。
+叠加在检索内核之上的延伸能力：基于「有界证据图谱状态机」把一次查询按 `direct`（单事实快路径，2 次模型调用）/ `parallel`（多要点并行）/ `multihop`（带 `depends_on` 依赖边与 `extracted_fact` 桥接的 2~3 跳补证）逐步补证，预算上限由 `KeyPolicy` 在全局硬封顶内独立配置（默认 `max_points=5 / max_first_round_queries=4 / max_followup_rounds=2 / max_followup_queries=2 / max_model_calls=5 / stage_budget_seconds=90`）。并发子检索通过共享 `_LockedAsyncSession` 读锁串行化数据库回表，材料池按 `(section_id, section_part)` 去重并按轮转共识与重排分融合，交付前按「Tier 1 支撑核心证据 → Tier 2 剩余候选」重排。它跑的是**检索内核**（改写、可见性校验、配额、归属索引、观测都在内核之外，一次调用只做一次，见 [ADR-0006](docs/adr/0006-retrieval-endpoints-and-section-collapse.md)、[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)、[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)），生成边界见「引用块」。
 _Avoid_: Agentic RAG, 自由 Agent, ReAct 循环, 多跳检索, 深度研究
 
 **引用指针（reference pointer，历史片型）**：
@@ -492,7 +492,7 @@ _Avoid_: Agentic RAG, 自由 Agent, ReAct 循环, 多跳检索, 深度研究
 _Avoid_: 路标片, 指针片（口语）
 
 **引用块（citation block）**：
-受控 Research 生成的**唯一**产物：一段文本（单块 ≤200 字，支持多条件汇总与基于材料原文的数值推导）+ 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源且不单边裁决）与缺口闸任一不过或结构拒答时均干净落回 `answer = null`，材料照给（[ADR-0026](docs/adr/0026-research-citation-blocks.md)）。编号按支撑优先重排后的最终材料顺序分配、同一次调用内与 `coverage` 严格一致，调用方可以直接在自己的答复里引用「E3」。
+受控 Research 生成的**唯一**产物：一段文本（单块 ≤200 字，支持多条件汇总与基于材料原文的数值推导）+ 它引用的证据下标（E1、E2…）+ 状态 `supported` / `insufficient`。它是「可回溯的最小单位」，**不是答案**——顶层 `answer` 只是引用块的渲染串；四条硬校验（有结论必须引核心片、材料不足不许伪造引用、不出现内部切片标识、冲突分别保留来源且不单边裁决）与缺口闸任一不过或结构拒答时均干净落回 `answer = null`，材料照给（[ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)）。编号按支撑优先重排后的最终材料顺序分配、同一次调用内与 `coverage` 严格一致，调用方可以直接在自己的答复里引用「E3」。
 _Avoid_: 证据块, 答案片段, 引用片段, Evidence Pack
 
 **停止原因（stop_reason）**：
@@ -505,7 +505,7 @@ Research 响应 `metadata.evidence_state` 里的三态完整度：`complete`（�
 _Avoid_: completeness（旧编排块的字段名，已随撤销消失）, 覆盖度（那是 `coverage` 的事，与这里的三态完整度不是同一个词）, 置信度, 自评得分
 
 **覆盖判定（coverage）**：
-Research 响应 `coverage` 里的**逐要点**结论（票 #164 / #269，落地 [ADR-0029](docs/adr/0029-scope-down-to-controlled-research.md) 决策三及其 v2 修订）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号，内部另提炼精简 `extracted_fact` 供下游多跳桥接）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到新材料后尚未完成复查）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（规划输入只含问题与可选中性知识库语境，不含任何检索材料），补证捞回新材料后会重评全部未支撑要点（对已 `supported` 保持单调）；`evidence_state` 的基准是材料侧的核心片。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
+Research 响应 `coverage` 里的**逐要点**结论（票 #164 / #269，落地 [ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md) 决策三及其 v2 修订）：每个要点是 `supported`（材料里能**直接读出**它的事实，附支撑它的证据编号，内部另提炼精简 `extracted_fact` 供下游多跳桥接）、`none`（材料里没有能直接读出它的事实——**缺口**）还是 `unknown`（判定没跑成，或补证捞到新材料后尚未完成复查）。`coverage.gaps` 就是 `none` 的那些要点编号。它的基准是**问题侧**的要点（规划输入只含问题与可选中性知识库语境，不含任何检索材料），补证捞回新材料后会重评全部未支撑要点（对已 `supported` 保持单调）；`evidence_state` 的基准是材料侧的核心片。**「支撑」的定义写死**：材料里能直接读出该事实，不是「相关」。
 _Avoid_: 完整度自评, 覆盖率（评测侧的口径）, confidence
 
 **sub_search_degraded_reasons**：
@@ -521,7 +521,7 @@ _Avoid_: 失败原因（那是异常，这是降级）, degraded_reason（那是
 业务系统后端直接调用检索的接入面。
 
 **MCP 入口**：
-面向 AI Agent 的接入面，暴露检索与知识库列表两个工具，另加第三个工具 `rag_research`（受控 Research，随第 11 步 C 票落地，见 [ADR-0026](docs/adr/0026-research-citation-blocks.md)；它与 HTTP 侧共用同一份实现，工具描述里写明「约 30 秒、有额外模型成本、普通问题先用 `rag_retrieve`」）。检索工具的入参只有 `kb_ids` 与 `query`（与 HTTP 入口字面一致），配置全部挂在 API Key 引用的密钥配置上。
+面向 AI Agent 的接入面，暴露检索与知识库列表两个工具，另加第三个工具 `rag_research`（受控 Research，随第 11 步 C 票落地，见 [ADR-0001](docs/adr/0001-service-boundary-and-controlled-research.md)；它与 HTTP 侧共用同一份实现，工具描述里写明「约 30 秒、有额外模型成本、普通问题先用 `rag_retrieve`」）。检索工具的入参只有 `kb_ids` 与 `query`（与 HTTP 入口字面一致），配置全部挂在 API Key 引用的密钥配置上。
 _Avoid_: MCP 服务, 工具网关
 
 **控制台**：
@@ -530,7 +530,7 @@ _Avoid_: MCP 服务, 工具网关
 ## 观测与评测
 
 **归属索引**：
-每次检索在中台业务库里留下的**结构记录**：谁调用的、查了哪些知识库、交付的每一篇在第几代产物上、命中的是第几稿、命中哪些切片（只记 id）、多慢、有没有降级、为什么为空、有几篇因为还没有产物被跳过。**列**（[ADR-0021](docs/adr/0021-observability-data-boundary.md) 决策 2 的十列 + 三次契约变更）：身份（`id` / `tenant_id` / `trace_id`）、范围与规模（`kb_ids` / `top_k`）、产物与稿次（`index_generations`、`doc_versions`）、结果指针（`chunk_ids`）、结局（`latency_ms` / `degraded_reason` / `empty_reason`）、被跳过的篇数（`missing_generation_documents`）、时间（`created_at`）。两个映射列**形状同构**：`index_generations` 是 `{document_id: 代数}`（哪一篇在第几代交付），`doc_versions` 是 `{document_id: doc_version}`（哪几稿）——**绝不能写成两个平行数组**，错位就是静默错归因（ADR-0010 §5）。第 17 步现场九把它从「哪一次构建」（`{kb_id: version}`）改成「每篇在第几代」：版本轴退场之后，「这次查的是哪一版」在新模型里没有对应物（[ADR-0025](docs/adr/0025-index-as-build-artifact.md) 第 2 次修订）。它**只存结构，不存原文**——问句、改写句、切片正文一律不在其中，所以它答不了「那次问了什么」，只答「那次发生了什么」。对外的身份是 `log_id`，一次检索一行，与响应里的 `trace_id` 一一对应。`doc_versions` 的存在理由：片会被保留策略物理删掉，删掉之后 `chunk_ids` 再也答不出「那次查的是第几稿」。
+每次检索在中台业务库里留下的**结构记录**：谁调用的、查了哪些知识库、交付的每一篇在第几代产物上、命中的是第几稿、命中哪些切片（只记 id）、多慢、有没有降级、为什么为空、有几篇因为还没有产物被跳过。**列**（[ADR-0010](docs/adr/0010-observability-data-boundary.md) 决策 2 的十列 + 三次契约变更）：身份（`id` / `tenant_id` / `trace_id`）、范围与规模（`kb_ids` / `top_k`）、产物与稿次（`index_generations`、`doc_versions`）、结果指针（`chunk_ids`）、结局（`latency_ms` / `degraded_reason` / `empty_reason`）、被跳过的篇数（`missing_generation_documents`）、时间（`created_at`）。两个映射列**形状同构**：`index_generations` 是 `{document_id: 代数}`（哪一篇在第几代交付），`doc_versions` 是 `{document_id: doc_version}`（哪几稿）——**绝不能写成两个平行数组**，错位就是静默错归因（ADR-0010 §5）。第 17 步现场九把它从「哪一次构建」（`{kb_id: version}`）改成「每篇在第几代」：版本轴退场之后，「这次查的是哪一版」在新模型里没有对应物（[ADR-0008](docs/adr/0008-document-and-index-versioning.md) 第 2 次修订）。它**只存结构，不存原文**——问句、改写句、切片正文一律不在其中，所以它答不了「那次问了什么」，只答「那次发生了什么」。对外的身份是 `log_id`，一次检索一行，与响应里的 `trace_id` 一一对应。`doc_versions` 的存在理由：片会被保留策略物理删掉，删掉之后 `chunk_ids` 再也答不出「那次查的是第几稿」。
 _Avoid_: 记录表, 调用记录, 埋点表
 
 **trace**：
@@ -560,15 +560,15 @@ _Avoid_: 引用准确率, 引用命中率, citation accuracy（会与「引用�
 _Avoid_: 软指标, 主观指标, 参考指标, 辅助指标
 
 **渐进式阶段阶梯（stage ladder）**：
-在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）→ Stage 7（+ 受控 Research 多跳补证，同步输出 `@k=5` / `@delivered` 双口径、引用回溯率、答案通过率与缺口诚实度）；另有受控静态池回归套件 Suite R（覆盖判定与缺口闸单元测试，复用同一套覆盖控制器与引用块校验逻辑）。用于产出每一步改进的真实因果证据链（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+在同一份评测集与同一把尺子上，按「每次只改一个变量」的纪律依次叠加检索能力的标准对照组序列：Stage 0（固定切块 + 单向量）→ Stage 1（结构化切块 + 单向量）→ Stage 2（+ 关键词混合检索 RRF）→ Stage 3（+ 重排）→ Stage 4（+ 父节折叠 / small2big）→ Stage 5（+ 查询改写）→ Stage 6（+ 子问题分解）→ Stage 7（+ 受控 Research 多跳补证，同步输出 `@k=5` / `@delivered` 双口径、引用回溯率、答案通过率与缺口诚实度）；另有受控静态池回归套件 Suite R（覆盖判定与缺口闸单元测试，复用同一套覆盖控制器与引用块校验逻辑）。用于产出每一步改进的真实因果证据链（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: 跑批列表, 消融脚本集合
 
 **直观排序指标（ranking metrics）**：
-按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 与 Stage 7 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)、[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
+按返回列表顺序与命中结果计算的确定性检索质量读数：`hit@1`（首条即命中答案单元的题目占比）、`hit@5`（前 5 条内命中至少一个答案单元的题目占比，即常说的 Top-5 命中率）、`full_hit@k`（单题全部金标答案单元均被完整命中的题目占比，部分命中计 `0.0`，用于识别多要点题的「半残召回」）、`MRR`（首个命中位置的倒数均值）、`R@5`（前 5 条召回答案单元数 / 标注答案单元总数）与 `NDCG@k`（去重二元相关性归一化折损累计增益，每条返回切片仅对首次命中的金标单元计 `new_hits / log2(rank + 1)`，归一化并收敛至 `[0, 1]`，同时奖励多要点靠前排序并防止重复切片刷分）。Stage 6 与 Stage 7 另额外计算完整去重交付口径 `@delivered`（`R@delivered` / `full_hit@delivered` / `avg_delivered_chunks` / `avg_delivered_tokens`）与主阶梯 `@k=5` 并列对照（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)、[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。与「集合门禁指标」正交，不以返回条数作分母。
 _Avoid_: 准确率（太泛）, 精确率（易与集合 CP 混淆）
 
 **能力分层（Capability Slice）**：
-评测题库按目标检索能力划分的四档分析子集（字段名 `slice`，聚合键 `by_slice`）：`core_regression`（常规精确/结构基线回归）、`rewrite_target`（口语化/噪音/症状转术语等改写目标题）、`decompose_target`（多实体对比/跨文档复合等分解目标题）与 `negative_guard`（`absent` / `false_premise` 负向防线题，无金标故排序指标留空 `-` 并附 `absent_false_positive_rate` 与交付体积）。它描述的是**评测题目的能力分组**，与检索返回单元**切片（Chunk）**毫无关系，行文中禁止把两者混称为「切片」（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+评测题库按目标检索能力划分的四档分析子集（字段名 `slice`，聚合键 `by_slice`）：`core_regression`（常规精确/结构基线回归）、`rewrite_target`（口语化/噪音/症状转术语等改写目标题）、`decompose_target`（多实体对比/跨文档复合等分解目标题）与 `negative_guard`（`absent` / `false_premise` 负向防线题，无金标故排序指标留空 `-` 并附 `absent_false_positive_rate` 与交付体积）。它描述的是**评测题目的能力分组**，与检索返回单元**切片（Chunk）**毫无关系，行文中禁止把两者混称为「切片」（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: 能力切片（与「切片 Chunk」撞词）, 题型（题型是更细的原始标签，能力分层是面向 Stage × Slice 矩阵的 4 档归并）
 
 **集合门禁指标（set gate metrics）**：
@@ -576,25 +576,25 @@ _Avoid_: 能力切片（与「切片 Chunk」撞词）, 题型（题型是更细
 _Avoid_: 检索准确率（当 CP=0.22 时极易引起误解）
 
 **跨粒度区间判据（span overlap criterion）**：
-跨切块策略与折叠形态的统一命中判定规则：每道题的金标记录文档内原文字符区间（`[start, end)`），无论切片来自固定切块、结构化切块还是父节折叠（small2big），只要返回切片对应的原文区间与金标区间重叠达到阈值，即判定命中同一答案单元；表格行级片继承所属整表的原文区间（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+跨切块策略与折叠形态的统一命中判定规则：每道题的金标记录文档内原文字符区间（`[start, end)`），无论切片来自固定切块、结构化切块还是父节折叠（small2big），只要返回切片对应的原文区间与金标区间重叠达到阈值，即判定命中同一答案单元；表格行级片继承所属整表的原文区间（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: heading_path 匹配（固定切块没有章节路径，无法跨粒度比较）
 
 **交付上下文体积（delivered context volume）**：
-一次检索最终交付给下游的切片总字符数（`avg_delivered_chars`）、总 token 数均值（`avg_delivered_tokens`）及 Token 效率指标 `full_hit_per_1k_tokens`（每千交付 token 换取的 `full_hit@k`，即 `full_hit@k / (avg_delivered_tokens / 1000)`；只要 `avg_delivered_tokens > 0` 即有定义，零全命中时为 `0.0`，无交付正文时为 `null`）。它是父节折叠（small2big）与普通切片对比时的必测代价尺子——只看召回提升不看上下文膨胀，会把「塞入更多正文」误判为纯收益（[ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+一次检索最终交付给下游的切片总字符数（`avg_delivered_chars`）、总 token 数均值（`avg_delivered_tokens`）及 Token 效率指标 `full_hit_per_1k_tokens`（每千交付 token 换取的 `full_hit@k`，即 `full_hit@k / (avg_delivered_tokens / 1000)`；只要 `avg_delivered_tokens > 0` 即有定义，零全命中时为 `0.0`，无交付正文时为 `null`）。它是父节折叠（small2big）与普通切片对比时的必测代价尺子——只看召回提升不看上下文膨胀，会把「塞入更多正文」误判为纯收益（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: 切片长度（那是单片平均，不是单次请求交付总量）
 
 **评测隔离空间（eval isolation scope）**：
-评测系统在评测专用租户下按「评测集 × 切块策略」隔离的知识库与关键词索引命名空间。不同切块策略各自建库与建索引，支持索引复用与一键重建，与业务租户数据完全物理/逻辑隔离（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+评测系统在评测专用租户下按「评测集 × 切块策略」隔离的知识库与关键词索引命名空间。不同切块策略各自建库与建索引，支持索引复用与一键重建，与业务租户数据完全物理/逻辑隔离（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: 测试库（容易与单测临时库混淆）, 开发库
 
 **可比性校验（comparability check）**：
-在计算两次评测运行（Run）的指标差值（Δ）前强制执行的前置条件校验：只有当两次 Run 的评测集版本、语料内容哈希、切块策略（针对非跨切块对比时）与判据口径一致时才允许算 Δ；否则标记为「不可比」，禁止给出变好/变坏结论（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md)）。
+在计算两次评测运行（Run）的指标差值（Δ）前强制执行的前置条件校验：只有当两次 Run 的评测集版本、语料内容哈希、切块策略（针对非跨切块对比时）与判据口径一致时才允许算 Δ；否则标记为「不可比」，禁止给出变好/变坏结论（[ADR-0011](docs/adr/0011-eval-subsystem-and-span-overlap.md)）。
 _Avoid_: 基线对比（跳过校验直接相减是误导来源）
 
 ## 用量
 
 **用量（usage）**：
-某个时间窗内**发生过的调用**及其结果：调用了多少次、成功多少、慢在哪、四本账各用掉多少。它回答「用了多少、好不好」，**不回答「问了什么」**——问句原文不进业务库（[ADR-0021](docs/adr/0021-observability-data-boundary.md)）。窗口口径见 [ADR-0033](docs/adr/0033-usage-ledger-and-windows.md)。
+某个时间窗内**发生过的调用**及其结果：调用了多少次、成功多少、慢在哪、四本账各用掉多少。它回答「用了多少、好不好」，**不回答「问了什么」**——问句原文不进业务库（[ADR-0010](docs/adr/0010-observability-data-boundary.md)）。窗口口径见 [ADR-0009](docs/adr/0009-plans-capacity-and-usage-ledgers.md)。
 _Avoid_: 统计, 监控, 报表（那两件事是观测与审计）, 流量（只说量时）
 
 **用量事件（usage_events）**：
@@ -602,13 +602,13 @@ _Avoid_: 统计, 监控, 报表（那两件事是观测与审计）, 流量（�
 _Avoid_: 日志（它只存结构，不存原文）, 埋点, trace 表（`trace_id` 只是它的一列）
 
 **账（meter）**：
-计量的那一本。四本各自独立：**检索账**（内核调用次数，分解检索是 N）、**重排账**（重排实际发生的次数）、**大模型账**（真实的模型调用次数），这三本都是次数、都分两级；第四本是**切块账**（按 token 计的索引消耗，见「每日切块额度」），它**只有租户级**——索引任务里没有密钥身份这个主语。被拒绝的请求**不记账**——「先判、后记账」是硬约束（[ADR-0018](docs/adr/0018-three-layer-authority.md)）。
+计量的那一本。四本各自独立：**检索账**（内核调用次数，分解检索是 N）、**重排账**（重排实际发生的次数）、**大模型账**（真实的模型调用次数），这三本都是次数、都分两级；第四本是**切块账**（按 token 计的索引消耗，见「每日切块额度」），它**只有租户级**——索引任务里没有密钥身份这个主语。被拒绝的请求**不记账**——「先判、后记账」是硬约束（[ADR-0003](docs/adr/0003-auth-policy-and-key-lifecycle.md)）。
 _Avoid_: 配额（那是上限）, 计数（太泛）, 计量桶
 
 **每日切块额度（chunk_daily_tokens）**：
 每天能烧多少切块，单位是 **token**，量的是**真正发给嵌入模型的检索文本 token**（文档名 + 标题路径 + 正文 + 可选的节说明 / 型号前缀），不是正文 token——检索文本比正文多 10–20%，而账单认的是它。
 **只有租户级**：索引任务是租户级的后台工作，不经过任何一把 Key 的凭证判定，Worker 里没有密钥身份的概念。它进用量页的**独立一栏**，不进「调用次数 / 成功率 / 耗时分位」——那是检索的指标，混进去会让成功率凭空掉一截。
-**绝对上限，不是容量倍数**：它不由单库容量推出来，两者是两条独立可调的旋钮。「大档套餐单日做不完一次整租户全量重建」是接受的取舍（能一天重建完的额度等于没有额度）。窗口与既有日额度同构：**UTC 零点（本地 08:00）重置**。记账沿用硬约束：先判后记账、被拒不记账、记账在提交成功之后（[ADR-0035](docs/adr/0035-capacity-limits-and-chunk-ledger.md)）。
+**绝对上限，不是容量倍数**：它不由单库容量推出来，两者是两条独立可调的旋钮。「大档套餐单日做不完一次整租户全量重建」是接受的取舍（能一天重建完的额度等于没有额度）。窗口与既有日额度同构：**UTC 零点（本地 08:00）重置**。记账沿用硬约束：先判后记账、被拒不记账、记账在提交成功之后（[ADR-0009](docs/adr/0009-plans-capacity-and-usage-ledgers.md)）。
 _Avoid_: 切块配额（口语可以，但别与「单库容量上限」混）, 每日 embedding 额度, token 配额（太泛）
 
 **直方图桶（latency bucket）**：

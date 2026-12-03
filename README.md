@@ -25,29 +25,29 @@ RAG-Core 严守检索与生成的边界：它不替业务方拼装最终对话�
 | **Web 控制台** | 18 页 Vue 3 调试台与管理后台（租户工作台 / 平台管理台，Redis Pub/Sub + SSE 实时推送） | 知识库运维、效果调试、评测与多租户治理 |
 
 ### 2. 四端点渐进式检索栈
-按复杂度与成本分层提供四条数据面检索入口，全部共用鉴权、白名单、限流与降级契约（[ADR-0010](docs/adr/0010-retrieval-contract.md) / [ADR-0032](docs/adr/0032-four-retrieval-endpoints.md)）：
+按复杂度与成本分层提供四条数据面检索入口，全部共用鉴权、白名单、限流与降级契约：
 - **`POST /api/v1/rag/retrieve`**：向量（pgvector）+ 关键词（Elasticsearch 8.17 + IK 分词）双路并池 → RRF (`k=60`) 融合 → Cross-Encoder 重排 → Small-to-Big 父节折叠，零生成模型调用，P95 约 `400ms`。
 - **`POST /api/v1/rag/rewrite`**：意图门禁（拦截无信息提问）+ 极简去噪改写 + 原句/改写句双路并池召回。
 - **`POST /api/v1/rag/decompose`**：独立规划器将复合/多实体问题拆解为并行子查询，轮内共识置信排序合并。
-- **`POST /api/v1/rag/research`**：基于 LangGraph 有界 `StateGraph`（[ADR-0039](docs/adr/0039-langgraph-for-controlled-research.md)）的受控多跳补证，输出带 `[E#]` 可回溯引用角标与诚实缺口声明（`coverage.gaps`）。
+- **`POST /api/v1/rag/research`**：基于 LangGraph 有界 `StateGraph` 的受控多跳补证，输出带 `[E#]` 可回溯引用角标与诚实缺口声明（`coverage.gaps`）。
 
 ### 3. 高保真 Markdown 文档处理链路
 全链路坚持以**规范化 Markdown** 为唯一消费载体（零额外 IR 表结构、预览与 Diff 直观可读）：
 - **多格式解析与源头去噪**：支持 `.md` / `.pdf` / `.docx` / `.html` / `.txt`；PDF 内置 `pdf-inspector` + 离线 PP-OCRv6，使用不可见标准注释 `<!-- rag:page=N -->` 标记页码（不再用伪标题劈断跨页章节）；DOCX/HTML 自动展开 `colspan` / `rowspan` 合并单元格并剔除 `<nav>/<header>/<footer>/<aside>` 导航外壳；Markdown 内联 HTML `<table>` 自动归一化为 GFM 管道表；TXT/HTML/MD 支持 UTF-8 优先 + GB18030/GBK 自动回退。
 - **PDF 跨页规整**：自动清洗多页高频重复页眉/页脚与纯页码行、合并跨页同列数续表并去重表头、柔和拼接跨页未完结断句，同时严格保护围栏代码块原样不动。
-- **结构化切块与 Qwen Token 窗口**：`h1/h2/h3` 维护稳定 `section_id` 与 `heading_path`；按 DashScope Qwen 官方词表计长（[ADR-0015](docs/adr/0015-token-window-and-vocab.md)）；超窗切分避开 `$$...$$` 公式块、图片与链接等受保护语法区间；大表格分片自动保留表头与表前说明句，并同步产出 `table_row` 行级检索切片。
+- **结构化切块与 Qwen Token 窗口**：`h1/h2/h3` 维护稳定 `section_id` 与 `heading_path`；按 DashScope Qwen 官方词表计长；超窗切分避开 `$$...$$` 公式块、图片与链接等受保护语法区间；大表格分片自动保留表头与表前说明句，并同步产出 `table_row` 行级检索切片。
 
 ### 4. 零停机文档版本与索引版本管理
-- **原子切换（`documents.pending_version`）**：更新文档时后台构建新稿索引，期间线上旧稿保持可检，构建成功后单事务原子切换指针；支持随时取消待切版本、查看历史版本预览与行级 Diff（[ADR-0031](docs/adr/0031-document-version-management.md)）。
+- **原子切换（`documents.pending_version`）**：更新文档时后台构建新稿索引，期间线上旧稿保持可检，构建成功后单事务原子切换指针；支持随时取消待切版本、查看历史版本预览与行级 Diff。
 - **防 TOCTOU 与自动清扫**：切块前对知识库配置（含库级 `chunk_size` / `chunk_overlap` / `section_part_max_chars`）拍下 `settings_hash` 快照；按 `(document_id, doc_version)` 分区保留历史索引版本，后台清扫器在事务提交后异步清理过期产物。
 
 ### 5. 多租户三层授权、四本账与全链路观测
-- **三层授权**（[ADR-0018](docs/adr/0018-three-layer-authority.md)）：请求只传 `kb_ids` + `query`；密钥配置（`KeyPolicy`）控制白名单、能力位与检索参数；四档套餐（`free / plus / pro / max`）存库热更新并支持 `dry_run` 影响预览。
-- **四本账计量与配额**（[ADR-0033](docs/adr/0033-usage-ledger-and-windows.md) / [ADR-0035](docs/adr/0035-capacity-limits-and-chunk-ledger.md)）：独立计量检索、重排、大模型与切块 Token；控制台提供租户/全站多窗口趋势看板。
+- **三层授权**：请求只传 `kb_ids` + `query`；密钥配置（`KeyPolicy`）控制白名单、能力位与检索参数；四档套餐（`free / plus / pro / max`）存库热更新并支持 `dry_run` 影响预览。
+- **四本账计量与配额**：独立计量检索、重排、大模型与切块 Token；控制台提供租户/全站多窗口趋势看板。
 - **实时同步与可观测**：纯 ASGI 中间件 + Redis Pub/Sub + `GET /console/events` SSE 实时推送文档索引状态；租户 `/traces` 与管理员 `/admin/traces` 双端检索记录搜索、6 阶段耗时瀑布图与多维审计日志；支持 `jsonl` 本地落盘或可选自托管 Langfuse v4 旁路追踪。
 
 ### 6. 内置独立评测子系统（Evaluation Studio）
-- 支持 `Stage 0 ~ Stage 7` 任意多选组合与 `Suite R` 受控研究专项评测、运行前预算预估门禁、双 Run 显著性对比与报告导出（[ADR-0037](docs/adr/0037-standalone-eval-subsystem.md) / [ADR-0038](docs/adr/0038-cross-granularity-span-overlap.md)）。
+- 支持 `Stage 0 ~ Stage 7` 任意多选组合与 `Suite R` 受控研究专项评测、运行前预算预估门禁、双 Run 显著性对比与报告导出。
 
 ---
 
@@ -219,17 +219,17 @@ pnpm build
 ├── deploy/                # Docker Compose、前后端 Dockerfile、ES+IK 镜像与 Nginx SSE 反代配置
 ├── eval/                  # 离线评测语料（golden-v1 / hard-distractor-v1）与资产 SHA-256 守卫
 ├── scripts/               # 运维与评测脚本（seed_plans / create_admin / create_tenant / rollup / purge）
-├── docs/                  # 架构文档、技术栈矩阵与 39 篇 ADR 架构决策记录
+├── docs/                  # 架构文档、技术栈矩阵与核心设计决策（ADR）
 └── tests/                 # 后端单元与集成回归测试套件
 ```
 
 ### 延伸阅读
+- [文档中心](docs/README.md) —— 核心文档导航与目录索引
 - [项目综述](docs/项目综述.md) —— 定位边界、核心问题与竞争力亮点
 - [系统架构](docs/架构.md) —— 五层全景、模块职责与降级约定
 - [技术栈与版本矩阵](docs/技术栈.md) —— 分层选型、版本锁定原因与环境变量说明
 - [设计决策与错误码全表](docs/设计决策.md) —— 关键架构权衡与统一业务错误码
 - [领域术语表（GLOSSARY）](GLOSSARY.md) —— 统一正名与禁用词
-- [架构决策记录（ADR-0001 ~ ADR-0039）](docs/adr/) —— 完整演进决策脉络
 - [Agent 协作约定](AGENTS.md) —— Issue 流程、标签体系与开发规范
 
 ---
