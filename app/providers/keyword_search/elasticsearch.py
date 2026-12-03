@@ -75,9 +75,9 @@ class ElasticsearchKeywordSearchProvider(KeywordSearchProvider):
         #: 失败的不记，于是下一次写入会重试。
         self._mapping_patched = False
         self._timeout_s = timeout_s
-        # **一个事件循环一个客户端**。见 `_get_client` 的注释：Celery 每个任务各
-        # `asyncio.run` 一次，跨 loop 复用同一个 `AsyncElasticsearch` 会让连接池绑在
-        # 一个已经关闭的 loop 上，任务直接 `RuntimeError: Event loop is closed`。
+        # **一个事件循环一个客户端**。见 `_get_client` 的注释：跨事件循环复用同一个
+        # `AsyncElasticsearch` 会让连接池绑在一个已经关闭的 loop 上，直接报
+        # `RuntimeError: Event loop is closed`。
         # 用弱引用键：loop 被回收后条目自动消失，不会把死循环留在字典里。
         self._clients: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
@@ -94,10 +94,10 @@ class ElasticsearchKeywordSearchProvider(KeywordSearchProvider):
     def _get_client(self) -> AsyncElasticsearch:
         """取当前事件循环该用的客户端。
 
-        **必须按 loop 隔离**（一次真实事故换来的）：Provider 现在是进程级缓存，
-        而 Celery 每个任务都 `asyncio.run(...)` 一次——也就是每个任务一个新事件循环，
-        循环结束即关闭。如果整个进程只留一个 `AsyncElasticsearch`，它的连接池就绑在
-        **第一个**循环上；第二个任务拿它发请求会立刻炸：
+        **必须按 loop 隔离**（一次真实事故换来的）：Provider 是进程级缓存，
+        在独立脚本或测试频繁创建/销毁事件循环的场景下，每个循环结束即关闭。
+        如果整个进程只留一个 `AsyncElasticsearch`，它的连接池就绑在
+        **第一个**循环上；后续循环拿它发请求会立刻炸：
 
             RuntimeError: Event loop is closed
 

@@ -1,6 +1,6 @@
 """文档数据访问：创建、状态回写、索引抢占（CAS）与租约判定。
 
-并发去重靠数据库，不靠 Celery：``try_claim_for_indexing`` 是一条
+并发去重靠数据库，不靠调度器：``try_claim_for_indexing`` 是一条
 ``UPDATE ... WHERE``，两个 Worker 同时抢时，Postgres 的行锁 + READ COMMITTED
 重评估会让后到者 ``rowcount=0``，于是它直接跳过。
 

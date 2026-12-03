@@ -162,7 +162,7 @@ async def app_lifespan(app: FastAPI):
 
     **第 11 步票 #127 起这里少了一件事**：检索执行池（``app/core/loop_pool.py``）已经删除，
     向量分支不再跑在池里的常驻循环上，所以没有「池名下的客户端」要收。剩下的是主循环
-    自己的那一份——Celery Worker 有它自己的一套，绝不能把这里的客户端带过去。
+    自己的那一份——Hatchet Worker 在独立进程中由其 ``worker_lifespan`` 管理自己的客户端。
     """
 
     # 切块的窗口口径依赖 Qwen 词表：缺它就只能换近似词表，而近似会让同一个库在
@@ -177,11 +177,12 @@ async def app_lifespan(app: FastAPI):
     # `keyword search failed` 的假降级。放到启动期付一次，请求路径就没有这段停顿。
     # 失败只记 warning：预热是优化不是启动前提（真有问题会在请求时暴露，那时的报错
     # 带着请求上下文，比启动日志更好查）。
-    try:
-        embedding_warmer = get_embedding_provider()
-        await embedding_warmer.embed_query("warmup")
-    except Exception as exc:  # noqa: BLE001 - 预热失败不该让服务起不来
-        logger.warning("embedding warmup skipped", error=type(exc).__name__)
+    if settings.MODEL_BASE_URL.strip():
+        try:
+            embedding_warmer = get_embedding_provider()
+            await embedding_warmer.embed_query("warmup")
+        except Exception as exc:  # noqa: BLE001 - 预热失败不该让服务起不来
+            logger.warning("embedding warmup skipped", error=type(exc).__name__)
     # 重置控制面 SSE 停机信号，确保多轮 lifespan（如测试或重启）以未置位状态启动。
     console_events.reset_shutdown_event()
     # 在 uvicorn 收到 SIGINT/SIGTERM 后、等待在途 HTTP 连接结束之前就广播停机信号，

@@ -997,7 +997,7 @@ const sideEvidenceQueuedFor = computed(() => {
 
 const sideEvidenceQueueHint = computed(() => {
   if (sideEvidenceQueuedFor.value < SIDE_EVIDENCE_QUEUE_HINT_SECONDS) return ''
-  return `已排队 ${sideEvidenceQueuedFor.value} 秒还没开始跑：多半是队列里没有 Worker 在消费（检查 worker 容器 / celery 进程）。`
+  return `已排队 ${sideEvidenceQueuedFor.value} 秒还没开始跑：多半是队列里没有 Worker 在消费（检查 rag-worker 容器 / Hatchet 调度服务）。`
 })
 
 const sideEvidenceRuns = ref<SideEvidenceRun[]>([])

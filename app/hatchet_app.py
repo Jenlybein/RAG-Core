@@ -1,8 +1,9 @@
 """Hatchet 客户端与单 Worker 注册入口（#293 / #294）。
 
-本模块彻底取代旧的 Celery 应用与常驻事件循环线程，承担四项职责：
+本模块承担单 Worker 原生异步调度的四项职责：
 
-1. **离线安全的 Hatchet 客户端装配**：``HATCHET_CLIENT_TOKEN`` 为空时使用本地离线占位 JWT
+1. **离线安全的 Hatchet 客户端装配**：``HATCHET_CLIENT_TOKEN``（及可选的
+   ``HATCHET_CLIENT_TOKEN_FILE``）均为空时使用本地离线占位 JWT
    构造 ``ClientConfig``（``Hatchet.__init__`` 仅本地解析 JWT 声明、不发网络请求），确保
    FastAPI 导入、任务模块声明与离线单元测试在无 Hatchet 引擎时绝不崩溃；真实启动 Worker
    时由 :func:`require_live_token` 强制拦截空凭据。
@@ -22,6 +23,7 @@ import base64
 from contextlib import contextmanager
 import importlib
 import json
+from pathlib import Path
 import signal
 import sys
 import threading
@@ -87,21 +89,38 @@ _hatchet_lock = threading.Lock()
 _hatchet_client: Hatchet | None = None
 
 
-def has_live_token(cfg: Settings | None = None) -> bool:
-    """是否已配置真实 ``HATCHET_CLIENT_TOKEN``（离线单测环境下为 ``False``）。"""
+def resolve_client_token(cfg: Settings | None = None) -> str:
+    """解析真实 Hatchet API Token：优先 ``HATCHET_CLIENT_TOKEN``，为空时读取 ``HATCHET_CLIENT_TOKEN_FILE``。"""
 
     active = cfg or settings
-    return bool(active.HATCHET_CLIENT_TOKEN.strip())
+    direct = active.HATCHET_CLIENT_TOKEN.strip()
+    if direct:
+        return direct
+
+    token_file = active.HATCHET_CLIENT_TOKEN_FILE.strip()
+    if not token_file:
+        return ""
+
+    path = Path(token_file)
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
+
+
+def has_live_token(cfg: Settings | None = None) -> bool:
+    """是否已配置真实 ``HATCHET_CLIENT_TOKEN`` 或有效 Token 文件（离线单测环境下为 ``False``）。"""
+
+    return bool(resolve_client_token(cfg))
 
 
 def require_live_token(cfg: Settings | None = None) -> str:
-    """要求配置真实 ``HATCHET_CLIENT_TOKEN``，缺失时立即 Fail-Fast。"""
+    """要求配置真实 ``HATCHET_CLIENT_TOKEN`` 或有效 Token 文件，缺失时立即 Fail-Fast。"""
 
-    active = cfg or settings
-    token = active.HATCHET_CLIENT_TOKEN.strip()
+    token = resolve_client_token(cfg)
     if not token:
         raise RuntimeError(
-            "HATCHET_CLIENT_TOKEN 未配置：启动 Hatchet Worker 前必须提供有效的 API Token。"
+            "HATCHET_CLIENT_TOKEN 未配置（且 HATCHET_CLIENT_TOKEN_FILE 无可用凭据）："
+            "启动 Hatchet Worker 前必须提供有效的 API Token。"
         )
     return token
 
@@ -110,7 +129,7 @@ def build_client_config(cfg: Settings | None = None) -> ClientConfig:
     """按运行时配置构造 ``ClientConfig``；未配 token 时安全回落至离线占位凭据。"""
 
     active = cfg or settings
-    token = active.HATCHET_CLIENT_TOKEN.strip() or _OFFLINE_PLACEHOLDER_TOKEN
+    token = resolve_client_token(active) or _OFFLINE_PLACEHOLDER_TOKEN
     tls_strategy = cast(_TLSStrategy, active.HATCHET_CLIENT_TLS_STRATEGY)
     host_port = active.HATCHET_CLIENT_HOST_PORT.strip()
 
@@ -296,6 +315,7 @@ __all__ = [
     "hatchet",
     "require_live_token",
     "reset_hatchet",
+    "resolve_client_token",
     "run_worker",
     "worker_lifespan",
 ]

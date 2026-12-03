@@ -56,6 +56,7 @@ class TestHatchetConfig:
         cfg = Settings(_env_file=None)
 
         assert cfg.HATCHET_CLIENT_TOKEN == ""
+        assert cfg.HATCHET_CLIENT_TOKEN_FILE == ""
         assert cfg.HATCHET_CLIENT_TLS_STRATEGY == "none"
         assert cfg.HATCHET_CLIENT_HOST_PORT == "localhost:7077"
         assert cfg.WORKER_SLOTS == 4
@@ -115,6 +116,46 @@ class TestHatchetAppLifecycle:
         assert live_client.tenant_id == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         assert live_client.config.host_port == "hatchet-lite:7077"
 
+        hatchet_app.reset_hatchet()
+
+    def test_token_file_fallback_and_env_precedence(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+    ) -> None:
+        from app import hatchet_app
+        from app.core.config import settings
+
+        missing_file = tmp_path / "missing-token"
+        monkeypatch.setattr(settings, "HATCHET_CLIENT_TOKEN", "")
+        monkeypatch.setattr(settings, "HATCHET_CLIENT_TOKEN_FILE", str(missing_file))
+        hatchet_app.reset_hatchet()
+
+        assert not hatchet_app.has_live_token()
+        with pytest.raises(RuntimeError, match="HATCHET_CLIENT_TOKEN"):
+            hatchet_app.require_live_token()
+
+        # 空文件同样视为未配置
+        token_file = tmp_path / "token"
+        token_file.write_text("   \n\t  ", encoding="utf-8")
+        monkeypatch.setattr(settings, "HATCHET_CLIENT_TOKEN_FILE", str(token_file))
+        hatchet_app.reset_hatchet()
+        assert not hatchet_app.has_live_token()
+
+        # 非空文件生效（自动去除首尾空白与换行）
+        file_jwt = _make_fake_jwt(tenant_id="12345678-1234-1234-1234-1234567890ab")
+        token_file.write_text(f"  {file_jwt}\n", encoding="utf-8")
+        hatchet_app.reset_hatchet()
+
+        assert hatchet_app.has_live_token()
+        assert hatchet_app.require_live_token() == file_jwt
+        assert hatchet_app.get_hatchet().tenant_id == "12345678-1234-1234-1234-1234567890ab"
+
+        # 显式环境变量 HATCHET_CLIENT_TOKEN 优先于文件
+        env_jwt = _make_fake_jwt(tenant_id="fedcba98-7654-3210-fedc-ba9876543210")
+        monkeypatch.setattr(settings, "HATCHET_CLIENT_TOKEN", env_jwt)
+        hatchet_app.reset_hatchet()
+
+        assert hatchet_app.require_live_token() == env_jwt
+        assert hatchet_app.get_hatchet().tenant_id == "fedcba98-7654-3210-fedc-ba9876543210"
         hatchet_app.reset_hatchet()
 
     def test_build_worker_verifies_tokenizer_fail_fast_before_creating_worker(

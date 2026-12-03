@@ -17,7 +17,7 @@
 ## 调度方式：Hatchet 原生定时任务 + Redis 节流锁（#296）
 
 本模块已升级为 Hatchet 原生 ``on_crons`` 定时任务（:data:`index_sweeper_task`，每分钟触发，
-不自动重试），彻底移除旧 Celery 时代的进程内守护线程与常驻循环桥接：
+不自动重试），取代早期进程内守护线程与同步事件循环桥接：
 
 * 单一 Worker 进程直接原生 ``async / await`` 执行四项清扫动作；
 * 仍保留 Redis ``SET NX EX`` 单实例锁（:data:`SWEEP_LOCK_KEY`）与用量汇总 / 保留期清理

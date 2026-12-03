@@ -4,7 +4,7 @@
 
 | 栈 | 起法 | 里面有什么 |
 | --- | --- | --- |
-| 业务栈（默认） | `docker compose -f deploy/docker-compose.yml up -d` | postgres（pgvector）、redis、worker、api、frontend、elasticsearch |
+| 业务栈（默认） | `docker compose -f deploy/docker-compose.yml up -d` | postgres（pgvector）、redis、elasticsearch、hatchet-lite、hatchet-setup、migrate、worker、api、frontend |
 | 观测栈（`obs`） | `docker compose -f deploy/docker-compose.yml --profile obs up -d` | langfuse-web、langfuse-worker、clickhouse、minio |
 
 **打开 `http://localhost:8080` 就是控制台**：`frontend` 容器（nginx）把静态资源与 `/api`、
@@ -39,17 +39,22 @@ compose 定义）。这是刻意的：观测栈要用的 Postgres 就是业务�
 | 服务 | 容器名 | 端口 | 从哪一步需要 |
 | --- | --- | --- | --- |
 | **migrate**（一次性，同一个镜像） | `rag-migrate` | — | 每次起栈 |
+| **hatchet-lite**（任务调度引擎 + Web Dashboard） | `rag-hatchet` | **8888**（Dashboard）、**7077**（gRPC） | 每次起栈 |
+| **hatchet-setup**（一次性 Token 引导） | `rag-hatchet-setup` | — | 每次起栈 |
 | postgres（`pgvector/pgvector:pg16`） | `pg16-pgvector` | 5432 | 阶段 1 |
 | redis（`redis:7-alpine`） | `rag-center-redis` | 6379 | 阶段 3 |
-| worker（`deploy/Dockerfile` 自建） | `rag-worker` | — | 阶段 3 |
+| worker（`deploy/Dockerfile` 自建，单 Hatchet Worker） | `rag-worker` | — | 阶段 3 |
 | **api**（同一个镜像，`uvicorn` 启动） | `rag-api` | **8000** | 阶段 9 |
 | **frontend**（`deploy/frontend.Dockerfile` 自建，nginx） | `rag-console` | **8080** | 阶段 9 |
 | elasticsearch（官方 8.17.10 + 自建 IK） | `rag-es` | 9200 | 阶段 4 |
 
-### 起栈即迁移：`migrate` 是一次性服务
+### 起栈即迁移与自动 Token 引导：`migrate` / `hatchet-setup`
 
-`docker compose up -d` 会**先**跑一个 `migrate` 容器（`alembic upgrade head`），它成功退出之后
-`api` / `worker` / `worker-build` 才启动（`depends_on: service_completed_successfully`）。
+`docker compose up -d` 会**先**跑两个一次性初始化容器：
+- `migrate`（`alembic upgrade head`）：将业务库 `rag_db` 升到最新迁移；
+- `hatchet-setup`：在 `hatchet-lite` 健康就绪后自动检查共享卷 `/hatchet-token/token`，若不存在则调用 `/hatchet-admin token create` 签发客户端 API Token 并写入共享卷（`api` 与 `worker` 通过 `HATCHET_CLIENT_TOKEN_FILE=/hatchet-token/token` 只读挂载）。
+
+两者均成功后 `api` / `worker` 才启动（`depends_on: service_completed_successfully`）。
 
 从前这一步是人工的：换完代码要记得 `docker exec rag-api alembic upgrade head`。忘掉的症状不是
 报错，而是**新代码跑在老表结构上**——第 17 步现场五就是这么撞上的（路由已上线、那四列还没加）。
@@ -127,15 +132,14 @@ RUN pnpm install --frozen-lockfile --allow-build=vue-demi
 
 > **观测栈的队列与业务 Redis 共用实例**（原本单起 `langfuse-redis` 容器）。
 >
-> 隔离方式是 **key 前缀** `langfuse:`，**不是库号**——实测 v4 没有「选库」的配置项
->（镜像里 `REDIS_DATABASE_INDEX` 只作为 OpenTelemetry 的遥测属性名出现），所有键都落在 db0，
-> 与 Celery 的 `_kombu.*` 靠前缀分开。
+> 隔离方式是 **key 前缀** `langfuse:` 与库号分离——实测 v4 没有「选库」的配置项
+>（镜像里 `REDIS_DATABASE_INDEX` 只作为 OpenTelemetry 的遥测属性名出现），所有观测键都落在 db0，
+> 与业务侧（db2 的限流、缓存与 SSE Pub/Sub）彻底分开。
 >
 > 共用之后有一条必须保持：业务 Redis 的 `--maxmemory-policy noeviction`——队列条目被淘汰
 > 等于静默丢 trace；业务缓存被淘汰顶多变慢。
 >
-> 自查两侧各说各话：`docker exec -it rag-center-redis redis-cli --scan --pattern "langfuse*" | head`
-> 与 `docker exec -it rag-center-redis redis-cli -n 0 KEYS "_kombu*" | head`。
+> 自查观测键：`docker exec -it rag-center-redis redis-cli --scan --pattern "langfuse*" | head`。
 
 ClickHouse 的 8123 与 MinIO 控制台的 9091 只绑在 `127.0.0.1`，方便用 `clickhouse-client` 查一眼，不对外。
 观测栈不再有独立的 Redis 端口：它与业务共用 6379，靠前缀区分。
@@ -146,6 +150,7 @@ ClickHouse 的 8123 与 MinIO 控制台的 9091 只绑在 `127.0.0.1`，方便�
 | --- | --- | --- |
 | **`http://localhost:8080`** | 控制台（知识库 / Key / 检索调试台 / **检索记录**） | `frontend` + `api` |
 | `http://localhost:8000/docs` | API 的 OpenAPI 文档（调试用，控制台不经过它） | `api` |
+| **`http://localhost:8888`** | Hatchet 任务调度 Dashboard（任务排队、租户公平轮询、重试与定时清扫观测） | `hatchet-lite` |
 | `http://localhost:3000` | 观测栈 UI（Langfuse） | `--profile obs` 的五个容器 |
 
 控制台里「检索记录」页每行有一个**「在观测栈里打开」**外链，跳到那条 trace。它能不能显示
@@ -300,15 +305,14 @@ TRACE_JSONL_RETENTION_DAYS=7     # 写入时清理超期文件，读取也只扫
 - 已经在跑 `langfuse` 去向、栈中途挂了：检索不会失败，每次都是一条 warning；恢复后
   新的检索自动又有 trace（`up -d` 重起即可，数据卷保留着历史）。
 
-## worker：异步索引执行者 + OCR 运行时
+## worker：单 Hatchet 原生异步执行者 + OCR 运行时
 
-`worker` 与 API 共享代码镜像但跑不同命令，**必须用容器**（Celery 官方不支持 Windows，
-且 OCR 原生运行时只备了 Linux x64 资产）。
+全系统仅部署唯一一个 `worker` 容器（`python -m app.hatchet_app`），统一承载文档索引（按租户 `GROUP_ROUND_ROBIN` 公平轮询 + `HIGH`/`LOW` 优先级）、阶梯评测、语义旁证与原生定时清扫四类任务。`worker` 与 API 共享代码镜像但跑不同命令，生产与含扫描 PDF 的场景**必须用 Linux 容器**（OCR 原生运行时只备了 Linux x64 资产）。
 
 ```bash
 docker compose -f deploy/docker-compose.yml build worker     # 首次或代码变更后
-docker compose -f deploy/docker-compose.yml up -d worker
-docker compose -f deploy/docker-compose.yml logs -f worker   # 看到 celery@<id> ready 即就绪
+docker compose -f deploy/docker-compose.yml up -d hatchet-lite hatchet-setup worker
+docker compose -f deploy/docker-compose.yml logs -f worker   # 看到 Hatchet Worker 注册成功日志即就绪
 ```
 
 镜像内预置、运行期不联网：
@@ -359,12 +363,14 @@ curl --noproxy '*' -X POST "http://127.0.0.1:9200/_analyze" \
 
 - `01-pgvector.sql`：`CREATE EXTENSION IF NOT EXISTS vector;`
 - `02-langfuse-db.sql`：`CREATE DATABASE langfuse;`（观测栈用独立库，别和业务表混）
+- `03-hatchet-db.sql`：`CREATE DATABASE hatchet;`（Hatchet 任务引擎用独立库，幂等创建）
 
-数据卷已存在时，这两步要手动补：
+数据卷已存在时，缺失项要手动补：
 
 ```bash
 docker exec -it pg16-pgvector psql -U postgres -d rag_db -c "CREATE EXTENSION IF NOT EXISTS vector;"
 docker exec -it pg16-pgvector psql -U postgres -c "CREATE DATABASE langfuse;"
+docker exec -it pg16-pgvector psql -U postgres -c "CREATE DATABASE hatchet;"
 ```
 
 容器里的密码是 `123456`，`.env` 的 `DATABASE_URL` 必须与它一致（教程踩过

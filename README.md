@@ -68,15 +68,15 @@ flowchart LR
     Console["控制面: KB/版本 · 用量 · Traces · 评测 · SSE"]
   end
 
-  subgraph Async["Celery 异步处理"]
-    W1["Worker (上传/解析/切块/双写/评测)"]
-    W2["Worker-Build (批量重建隔离队列)"]
+  subgraph Async["Hatchet 原生异步调度"]
+    HT["Hatchet-Lite (按租户公平轮询 · 优先级 · Cron)"]
+    W1["单一 Worker (索引/评测/旁证/定时清扫)"]
   end
 
   subgraph Infra["存储与基础设施"]
     PG["PostgreSQL 16 + pgvector"]
     ES["Elasticsearch 8.17 + IK"]
-    RD["Redis 7 (Broker / 限流 / PubSub)"]
+    RD["Redis 7 (限流 / 缓存 / PubSub)"]
   end
 
   HTTP --> Auth
@@ -88,13 +88,11 @@ flowchart LR
   Retrieve --> ES
   Console --> PG
   Console --> RD
-  Console --> W1
-  Console --> W2
+  Console --> HT
+  HT --> W1
   W1 --> PG
   W1 --> ES
   W1 --> RD
-  W2 --> PG
-  W2 --> ES
 ```
 
 ---
@@ -122,7 +120,7 @@ flowchart LR
 
 ### 方式一：Docker Compose 一键启动（推荐）
 
-包含 PostgreSQL (pgvector)、Redis、Elasticsearch (+IK)、自动迁移（单基线 `0001_initial_schema`）、API、双 Celery Worker（预装离线 PP-OCRv6 与 Qwen 分词表）与前端 Nginx 控制台：
+包含 PostgreSQL (pgvector)、Redis、Elasticsearch (+IK)、Hatchet 调度引擎（`hatchet-lite` + 自动 Token 引导）、自动迁移（单基线 `0001_initial_schema`）、API、单一原生异步 Hatchet Worker（预装离线 PP-OCRv6 与 Qwen 分词表）与前端 Nginx 控制台：
 
 ```bash
 # 1. 复制环境变量并填写模型凭据（MODEL_BASE_URL / MODEL_API_KEY / LLM 等）
@@ -139,6 +137,7 @@ docker exec -it rag-api python scripts/create_admin.py --username admin
 启动完成后访问：
 - **Web 控制台**：http://localhost:8080/
 - **OpenAPI 文档**：http://localhost:8000/docs
+- **Hatchet 任务面板**：http://localhost:8888/
 - **MCP 端点**：http://localhost:8000/mcp/
 
 > 更多容器构建、内存估算与观测栈说明见 [deploy/README.md](deploy/README.md)。
@@ -213,7 +212,7 @@ pnpm build
 ## 仓库目录与文档索引
 
 ```text
-├── app/                   # FastAPI 路由、业务服务、解析器、切块器、检索/Research 引擎、Celery 任务与评测子系统
+├── app/                   # FastAPI 路由、业务服务、解析器、切块器、检索/Research 引擎、Hatchet 异步任务与评测子系统
 ├── frontend/              # Vue 3 + TypeScript + Element Plus + ECharts + TanStack Query 控制台（18 页）
 ├── migrations/            # Alembic 数据库迁移（已压缩为单基线 0001_initial_schema.py）
 ├── deploy/                # Docker Compose、前后端 Dockerfile、ES+IK 镜像与 Nginx SSE 反代配置

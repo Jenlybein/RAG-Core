@@ -36,7 +36,7 @@ dependencies = [
     # 文本解码回退（#289）显式声明：app/providers/parsers/encoding.py 直接 import charset_normalizer，
     # 遵循「直接 import 的包必须显式钉入 dependencies」规则（与 uv.lock 当前锁定版本一致）。
     "charset-normalizer==3.5.2",
-    # Hatchet 原生异步任务调度 SDK（替代 Celery，提供按租户公平轮询与原生定时任务）。
+    # Hatchet 原生异步任务调度 SDK（提供按租户公平轮询、优先级调度与原生定时任务）。
     "hatchet-sdk==2.0.1",
     "redis==5.2.0",
     # 阶段 4

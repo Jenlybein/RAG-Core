@@ -23,7 +23,6 @@ logs
 data
 eval/runs
 *.pid
-celerybeat-schedule*
 
 # Python / 工具链缓存
 **/__pycache__

@@ -1,8 +1,7 @@
 """原生异步任务分发契约与文档索引投递缝（#293 / #294）。
 
 本模块统一定义三条后台任务投递缝共享的异步分发协议、优先级枚举、发布器槽（``PublisherSlot``）
-与 Hatchet 生产适配器，并彻底移除旧 Celery 时代的 ``apply_async``、``queue`` 队列路由与
-``asyncio.to_thread`` 同步桥接包装：
+与 Hatchet 生产适配器，原生支持优先级调度与非阻塞 ``await`` 投递：
 
 * **优先级取代双队列**：日常上传、文档更新与单篇重建以 :attr:`DispatchPriority.HIGH` 派发，
   全库批量重建与清扫器重投以 :attr:`DispatchPriority.LOW` 派发；底层由单一 Hatchet Worker

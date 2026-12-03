@@ -96,8 +96,16 @@ os.environ["AUTH_ENABLED"] = "false"
 # 需要限流那一路的用例会**显式**把开关拨过去（`monkeypatch.setattr(settings, ...)`，
 # 见 tests/test_quota_wiring.py / test_console_api.py），所以这里写死 false 不掩盖任何东西。
 os.environ["RATE_LIMIT_ENABLED"] = "false"
-# 强制清空 Hatchet Token：离线套件绝不连接本机或远端 Hatchet 引擎（即使开发机 .env 配了真 Token）。
+# 强制清空 Hatchet 凭据：离线套件绝不连接本机或远端 Hatchet 引擎（即使开发机 .env 配了真 Token）。
 os.environ["HATCHET_CLIENT_TOKEN"] = ""
+os.environ["HATCHET_CLIENT_TOKEN_FILE"] = ""
+# 强制固定切块窗口与模型端点默认值：离线套件不依赖开发机 .env，避免本地 CHUNK_OVERLAP=100
+# 或真实 MODEL_BASE_URL 污染测试（且避免每次 TestClient 启动触发真实计费 Embedding 预热请求）。
+os.environ["CHUNK_SIZE"] = "512"
+os.environ["CHUNK_OVERLAP"] = "50"
+if not os.environ.get("RUN_LIVE_EMBEDDING_TEST"):
+    os.environ["MODEL_BASE_URL"] = ""
+    os.environ["MODEL_API_KEY"] = ""
 # 强制清空：**代理环境变量不进套件**。httpx 0.28 在构造 AsyncClient 时把 NO_PROXY 逐条
 # 解析成 mounts，IPv6 条目（`[::1]` / `::1`）会被解析成非法 URL（Invalid port），于是
 # 机器上只要装着代理工具写下的 NO_PROXY，一批 Provider / 客户端用例就整片红——而代码
@@ -206,7 +214,6 @@ def _offline_process_state():
 
     from app import hatchet_app
     from app.core.http_clients import reset_http_clients
-    from app.db.worker_loop import reset_worker_loop
     from app.core.runtime_settings_cache import reset_settings_cache, set_settings_cache
     from app.db import session_factory as factory_mod
     from app.observability import reset_trace_sink
@@ -241,10 +248,6 @@ def _offline_process_state():
     reset_embedding_provider_cache()
     reset_http_clients()
     hatchet_app.reset_hatchet()
-    # Worker 常驻循环（#131 / ADR-0023）同样是**进程级**状态：它在自己的线程里持有一个
-    # 事件循环与一个引擎的连接池。用例忘了清场，下一个用例就会看到一个属于**上一个**
-    # 用例的循环——症状与「上一个用例留下的连接池」那条一字不差。没用过时是安静的 no-op。
-    reset_worker_loop()
     try:
         yield
     finally:
@@ -262,4 +265,3 @@ def _offline_process_state():
         reset_embedding_provider_cache()
         reset_http_clients()
         hatchet_app.reset_hatchet()
-        reset_worker_loop()

@@ -1,7 +1,7 @@
 """配置收口：所有环境变量只在这里读一次。
 
-骨架期之后，第 3 步（文档处理链路）在这里一次补齐 11 项：Celery/Redis、
-文档入库、embedding 批次与 OCR 运行环境。.env 模板里还有更多阶段变量，
+骨架期之后，第 3 步（文档处理链路）在这里一次补齐文档入库、异步调度、Redis、
+embedding 批次与 OCR 运行环境。.env 模板里还有更多阶段变量，
 pydantic-settings 默认忽略未声明的键（extra="ignore"），不会因多配置报错。
 
 第 4 步票 1 再补一组「模型接入」：供应商 + 模型 + per-provider key + 思考强度
@@ -71,7 +71,9 @@ class Settings(BaseSettings):
 
     # 异步任务调度（Hatchet，#293/#294）：单 Worker + 按租户公平轮询。
     # 留空 token 表示离线/测试环境，模块导入与离线单测不连引擎；真实启动 Worker 时强校验非空。
+    # Docker Compose 可通过 HATCHET_CLIENT_TOKEN_FILE 指向 hatchet-setup 自动生成的共享 Token 文件。
     HATCHET_CLIENT_TOKEN: str = ""
+    HATCHET_CLIENT_TOKEN_FILE: str = ""
     HATCHET_CLIENT_TLS_STRATEGY: str = "none"
     HATCHET_CLIENT_HOST_PORT: str = "localhost:7077"
     WORKER_SLOTS: int = 4
@@ -112,8 +114,8 @@ class Settings(BaseSettings):
     # 需要全程离线的场合（默认测试套件、纯本地 CPU 调试）由调用方显式关掉：
     # `tests/conftest.py` 写 false，`.env.example` / compose 写 true。
     RATE_LIMIT_ENABLED: bool = True
-    # 套餐缓存（第 7 步）：与 Celery 的 0/1 号库分开，避免哪天有人在那两个库上 FLUSHDB
-    # 顺手把套餐缓存清空（或反过来）。读走缓存、改完删缓存，TTL 只是兜底。
+    # 套餐缓存、Key 校验缓存、限流与 SSE Pub/Sub 统一使用 Redis db2。
+    # 读走缓存、改完删缓存，TTL 只是兜底。
     REDIS_URL: str = "redis://localhost:6379/2"
     PLAN_CACHE_TTL_SECONDS: int = 60
     # Key 校验缓存（同第 7 步）：命中的意思是「这个 token 刚刚被 scrypt 验过、属于哪一行」，

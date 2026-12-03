@@ -183,15 +183,15 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         TARGET_SETTINGS,
         "库地址在进程启动时就被引擎绑死；换库等于换整个数据落点，不是一次配置写入",
     ),
-    "CELERY_BROKER_URL": _spec(
+    "HATCHET_CLIENT_HOST_PORT": _spec(
         TIER_LOCKED,
         TARGET_SETTINGS,
-        "投递端与消费端各自在启动时构造连接，运行期改只会让两边同时看不到对方",
+        "Hatchet gRPC 引擎地址在进程启动时绑定；运行期改只会让投递端与 Worker 失联",
     ),
-    "CELERY_RESULT_BACKEND": _spec(
+    "HATCHET_CLIENT_TLS_STRATEGY": _spec(
         TIER_LOCKED,
         TARGET_SETTINGS,
-        "任务结果后端与 broker 同一类：连接在启动时建立，改完必须重起两端",
+        "Hatchet 客户端 TLS 策略在启动装配连接时生效，改完必须重起 API 与 Worker",
     ),
     "REDIS_URL": _spec(
         TIER_LOCKED,
@@ -760,7 +760,7 @@ def _read_db_rows(db: Session | None) -> dict[str, Any]:
 async def _read_db_rows_async(db: AsyncSession) -> dict[str, Any]:
     """:func:`_read_db_rows` 的异步版：只给配置中台面板那条只读路径（票 #129）。
 
-    刷新中间件与 Celery 仍在同步版上（它们本来就不在事件循环里），所以这里不做
+    刷新中间件与同步配置装载路径仍在同步版上，所以这里不做
     「自己开一个异步会话」的分支——异步会话由请求级依赖给，生命周期归依赖管。
     """
 
@@ -889,7 +889,7 @@ def apply_runtime_overrides(
 def ensure_runtime_overrides(
     db: Session | None = None, *, cache: RuntimeSettingsCache | None = None
 ) -> None:
-    """热更新入口：**每个请求**（app 中间件）与**每个任务**（Celery 入口）都调它。
+    """热更新入口：**每个请求**（app 中间件）与**每个任务**（Hatchet 任务入口）都调它。
 
     缓存命中的情况下这里只做一次时间比较（几十纳秒），不读缓存、不读库：把「每请求
     一次刷新」做成「每请求一次数据库往返」，会把检索的 P95 直接拖垮。
@@ -919,7 +919,7 @@ def invalidate_runtime_settings(cache: RuntimeSettingsCache | None = None) -> No
     """写完之后调它：删 Redis 缓存 + 清本进程的「刚检查过」标记。
 
     **同步版**：只服务仍在同步上下文里的调用点（中间件的 ``run_in_threadpool``、
-    Celery 任务）。请求路径上的写走 :func:`invalidate_runtime_settings_async`——
+    同步脚本）。请求路径上的写走 :func:`invalidate_runtime_settings_async`——
     同步 Redis 在事件循环上会卡住整条链（票 #133 的验收就是这条）。
 
     **删缓存，不写缓存**（ADR-0017）：写要每处修改都记得同步，漏一处就留下一个

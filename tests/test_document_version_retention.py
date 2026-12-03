@@ -993,21 +993,16 @@ def test_a_negative_retain_is_rejected_with_exit_code_two(purge_script: ModuleTy
 
 
 def test_the_cleanup_stays_a_run_once_script(purge_script: ModuleType) -> None:
-    """不引入 Celery beat 或任何调度进程：入口是 ``main(argv)``，Celery 没有 beat 计划。
+    """不注册进调度基础设施：入口是 ``main(argv)``，不在 Hatchet Worker 定时/任务清单中。
 
     这一票刻意不碰调度基础设施——怎么定时是运维的事（``cron`` / 任务计划调这个脚本）。
     """
 
-    from app.celery_app import celery_app
+    from app.hatchet_app import collect_workflows
 
     assert callable(purge_script.main)
-    # 判据从「没有 beat 计划」收紧成「**这个脚本**不在计划里」：第 17 步 #225 给清扫器加了
-    # 一条周期任务（``beat_schedule``），而那与「清理脚本保持一次性」并不冲突——用「计划为空」
-    # 当证据会把两件事绑在一起，于是一次正当的调度新增就会把这条护栏撞红，而它想守的东西
-    # （**脚本本身**不许被排进调度）反而没被验到。
-    schedule = getattr(celery_app.conf, "beat_schedule", None) or {}
-    scheduled_tasks = {entry.get("task") for entry in schedule.values()} if schedule else set()
-    assert purge_script.__name__ not in scheduled_tasks
-    assert not any("retention" in str(name) or "purge" in str(name) for name in scheduled_tasks), (
+    workflow_names = {wf.name for wf in collect_workflows()}
+    assert purge_script.__name__ not in workflow_names
+    assert not any("retention" in str(name) or "purge" in str(name) for name in workflow_names), (
         "保留策略不进调度基础设施"
     )

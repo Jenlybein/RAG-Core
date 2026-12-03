@@ -80,7 +80,7 @@ _Avoid_：「索引代」「库级版本」。
 **重解析（reparse）、重建（reindex）与清扫器（index sweeper）**
 - **重解析**：从源文件重新解析 Markdown 再切块建索引（`?reparse=true`）。
 - **重建**：基于当前稿已解析正文按最新切块配置重切建索引；全库重建为按篇投递（单次上限 300 篇）。
-- **清扫器**：后台异步清理过期历史索引版本切片与超保留窗口的历史稿（`app/services/generation_sweep.py`、`scripts/purge_document_versions.py`）。
+- **清扫器**：基于 Hatchet 原生定时任务（`index-sweeper`）与 Redis 节流锁驱动的后台周期任务，自动清理过期历史索引版本切片、恢复卡死租约、汇总用量并按保留窗口清理历史稿（`app/tasks/index_sweeper.py`、`app/services/generation_sweep.py`、`scripts/purge_document_versions.py`）。
 
 **实时事件同步（SSE）**
 Worker 在文档索引状态变化时向 Redis Pub/Sub 发布事件，API 侧通过 `GET /console/events` 纯 ASGI SSE 实时推送至控制台。
@@ -120,8 +120,8 @@ _Avoid_：随意新增未登记的自由文本降级串；历史退役的 `query
 - **数据面**：`/api/v1/rag/*` 与 `/mcp/`，由 API Key 鉴权，面向业务系统与 AI Agent。
 - **控制面**：`/console/*`，由会话 Cookie + RBAC 鉴权，面向 Web 控制台。
 
-**端到端异步与 Worker 常驻循环**
-API 与 Celery Worker 全链路使用异步会话与纯 ASGI（不用 `BaseHTTPMiddleware`）；每个 Worker 进程维护唯一常驻事件循环，异步连接池绑定其生命周期（[ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）。
+**端到端异步与单 Hatchet Worker 运行时**
+API 与唯一 `rag-worker` 进程全链路使用异步会话与原生 `asyncio`（不用 `BaseHTTPMiddleware`）；后台任务由 Hatchet 调度，按 `tenant_id` 执行 `GROUP_ROUND_ROBIN` 公平轮询，以 `HIGH`/`LOW` 优先级区分日常上传与批量重建，并以原生定时任务驱动清扫器（[ADR-0007](docs/adr/0007-end-to-end-async-and-worker-runtime.md)）。
 
 **Provider（六类）**
 `app/providers/` 按外部依赖划分的六类抽象：Embedding、VectorStore、KeywordSearch、LLM、Rerank、DocumentParser（[ADR-0004](docs/adr/0004-provider-abstraction-and-langchain-boundary.md)）。

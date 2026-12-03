@@ -95,10 +95,10 @@
   <text x="90" y="314" font-size="12" font-weight="700" fill="#1d4ed8">索引链路 · 异步（写）</text>
   <text x="90" y="338" font-size="11" font-weight="600" fill="#1e293b">POST /documents/upload</text>
   <text x="90" y="358" font-size="10.5" fill="#334155">↓ 建文档记录 status=处理中</text>
-  <text x="90" y="377" font-size="10.5" fill="#334155">↓ Celery 投递任务（Redis 是 broker）</text>
+  <text x="90" y="377" font-size="10.5" fill="#334155">↓ Hatchet 投递任务（公平轮询 + 优先级）</text>
   <text x="90" y="396" font-size="10.5" fill="#334155">↓ 立即返回，1 秒内不等结果</text>
   <line x1="90" y1="410" x2="323" y2="410" stroke="#93c5fd" stroke-width="1" stroke-dasharray="3 3"/>
-  <text x="90" y="428" font-size="11" font-weight="600" fill="#1d4ed8">Celery Worker 接手，依次四件事：</text>
+  <text x="90" y="428" font-size="11" font-weight="600" fill="#1d4ed8">Hatchet 单 Worker 接手，依次四件事：</text>
   <text x="90" y="447" font-size="10.5" fill="#334155">1 解析　docx / pdf / md → Markdown</text>
   <text x="90" y="466" font-size="10.5" fill="#334155">2 切块　→ 切片（带 heading_path）</text>
   <text x="90" y="485" font-size="10.5" fill="#334155">3 向量化　切片文本 → embedding</text>
@@ -172,7 +172,7 @@
   <text x="470" y="685" font-size="10.5" fill="#334155">原始上传文件</text>
 
   <text x="790" y="628" font-size="11" font-weight="600" fill="#1e293b">Redis</text>
-  <text x="790" y="647" font-size="10.5" fill="#334155">Celery broker（任务队列）</text>
+  <text x="790" y="647" font-size="10.5" fill="#334155">控制台 SSE Pub/Sub + 清扫器锁</text>
   <text x="790" y="666" font-size="10.5" fill="#334155">QPS 计数 + 日配额计数</text>
   <text x="790" y="685" font-size="10.5" fill="#334155">套餐缓存（TTL 300s，改完即删）</text>
 

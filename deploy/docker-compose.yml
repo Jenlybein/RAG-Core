@@ -44,7 +44,7 @@ x-langfuse-env: &langfuse-env
   # 隔离靠 **key 前缀**，不是库号：实测 v4 没有「选库」这一类配置项（镜像里
   # `REDIS_DATABASE_INDEX` 只以 `SEMATTRS_DB_REDIS_DATABASE_INDEX` 的形式出现在
   # OpenTelemetry 的遥测属性表里，读环境变量的那条路不存在）。所以栈里所有键都落在 db0，
-  # 由 `REDIS_KEY_PREFIX` 与 Celery 的 `_kombu.*` 分开——实测键名形如
+  # 由 `REDIS_KEY_PREFIX` 与业务侧（db2 的限流、缓存与 SSE Pub/Sub）彻底分开——实测键名形如
   # `langfuse::trace-upsert:...`，与业务零重叠。
   #
   # 为什么前缀在这里是**承重**的、不能当装饰：db0 一旦被 FLUSHDB 清掉，业务缓存与观测队列
@@ -80,7 +80,7 @@ services:
       - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
-      - ./init:/docker-entrypoint-initdb.d:ro   # 首次初始化时自动建扩展、建 langfuse 库
+      - ./init:/docker-entrypoint-initdb.d:ro   # 首次初始化时自动建扩展、建 langfuse 与 hatchet 库
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d rag_db"]
       interval: 5s
@@ -124,18 +124,63 @@ services:
       timeout: 5s
       retries: 12
 
-  # Celery Worker：只跑 Linux 容器（OCR 运行时只在 Linux x64 端到端被验证）。
-  # 镜像内已预灌 PDFium / ONNX Runtime / PP-OCRv6，所以 OCR_OFFLINE=true 也能命中缓存。
-  # 关键：这里必须与 API 共用同一个 DOCUMENT_STORAGE_PATH（reparse=true 时 Worker 要能找到原文件）。
-  # ── 迁移（一次性）：起栈就把库升到链尾（第 17 步现场八）──────────────────────
-  # 改造前这一步是**人工**的：每次换代码都要记得 `docker exec rag-api alembic upgrade head`。
-  # 忘掉的症状不是「报错」，而是「新代码跑在老表结构上」——比报错難查得多（第 17 步现场五
-  # 就是这么撞上的：路由已经上线、那四列还没加）。
-  #
-  # 做成**一次性服务**而不是塞进 api 的 entrypoint：多容器同时启动时，只有迁移服务在跑 DDL，
-  # api / worker / worker-build 全等它 `completed_successfully` 才起。塞进每个容器就等于三次
-  # 并发迁移。
-  #
+  # ── Hatchet 调度引擎（单机一体化镜像 hatchet-lite）────────────────────────────
+  # 负责按租户公平轮询（GROUP_ROUND_ROBIN）、高/低优先级调度、重试退避、原生定时清扫与 Web Dashboard。
+  # 使用独立 PostgreSQL 数据库 `hatchet`（由 deploy/init/03-hatchet-db.sql 自动建库）。
+  hatchet-lite:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    container_name: rag-hatchet
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://postgres:123456@postgres:5432/hatchet?sslmode=disable
+      SERVER_URL: http://localhost:8888
+      SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
+      SERVER_GRPC_PORT: "7077"
+      SERVER_GRPC_INSECURE: "t"
+      SERVER_GRPC_BROADCAST_ADDRESS: hatchet-lite:7077
+      SERVER_AUTH_SET_EMAIL_VERIFIED: "t"
+    ports:
+      - "8888:8888"
+      - "7077:7077"
+    volumes:
+      - hatchet_config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8888/api/ready || curl -fsS http://localhost:8888/api/ready || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # ── Hatchet 一次性 Token 引导：自动签发并写入共享卷，免手工复制粘贴 ───────────
+  hatchet-setup:
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
+    container_name: rag-hatchet-setup
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -s /hatchet-token/token ]; then
+          echo "Hatchet token already exists, skipping creation."
+          exit 0
+        fi
+        mkdir -p /hatchet-token
+        TOKEN=$$(/hatchet-admin token create --config /config --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)
+        printf '%s' "$$TOKEN" > /hatchet-token/token
+        chmod 0644 /hatchet-token/token
+        echo "Hatchet token created and saved to /hatchet-token/token."
+    volumes:
+      - hatchet_config:/config:ro
+      - hatchet_token:/hatchet-token
+    depends_on:
+      hatchet-lite:
+        condition: service_healthy
+
+  # ── 迁移（一次性）：起栈就把库升到链尾 ─────────────────────────────────────────
+  # 做成一次性服务而不是塞进 api 的 entrypoint：多容器同时启动时，只有迁移服务在跑 DDL，
+  # api 与 worker 全等它 `completed_successfully` 才起。
   # 幂等：链尾之后没有新迁移时 `alembic upgrade head` 是一个空操作（几毫秒）。
   migrate:
     build:
@@ -154,6 +199,11 @@ services:
         condition: service_healthy
     restart: "no"
 
+  # ── 单一 Hatchet 原生异步 Worker（Linux 容器 + 离线 OCR 运行时）────────────────
+  # 全系统只运行唯一一个 Worker 容器，统一承载文档索引、阶梯评测、语义旁证与原生定时清扫四类任务：
+  # - 日常上传/更新/单篇重建以 HIGH 优先级派发，全库重建与清扫器重投以 LOW 优先级派发；
+  # - 按 input.tenant_id 执行 GROUP_ROUND_ROBIN 公平轮询，无需拆分第二个构建 Worker 容器；
+  # - 镜像内已预灌 PDFium / ONNX Runtime / PP-OCRv6 与 Qwen 词表，OCR_OFFLINE=true 可离线运行。
   worker:
     build:
       context: ..
@@ -161,24 +211,15 @@ services:
     # 与 api 共用同一个镜像标签：Docker 只构建一次，两边跑同一份代码。
     image: rag-core-app:local
     container_name: rag-worker
-    # **不消费 `build` 队列**：加了它构建任务会被常规 worker 抢走，`worker-build` 那条
-    # 隔离就名存实亡（见下面 worker-build 的注释）。
-    #
-    # 清扫器（#225）**不是队列上的任务**，而是本进程内的守护线程（Redis 单实例锁保证全站
-    # 只跑一份）。所以这里不需要多消费一条队列，也不需要额外部署 beat 进程——它跟并发槽位
-    # 完全无关，构建把两个槽位占满时它照样跑。
-    command:
-      ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    command: ["python", "-m", "app.hatchet_app"]
     env_file: ../.env
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:123456@postgres:5432/rag_db
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+      HATCHET_CLIENT_TLS_STRATEGY: none
+      HATCHET_CLIENT_TOKEN_FILE: /hatchet-token/token
       DOCUMENT_STORAGE_PATH: /app/data/uploads
-      # 这一行曾经漏了，代价是「旁证跑批里关键词那一路永远是死的」：`.env` 写的是
-      # `localhost:9200`，而在**容器里** localhost 指向 worker 自己。api 覆盖了它，
-      # worker 没有，于是同一个仓库在两个容器里连的不是同一个 ES。
-      # 凡是 `.env` 里指向 localhost 的服务地址，api 与 worker 都必须同样覆盖。
+      # 凡是 `.env` 里指向 localhost 的服务地址，api 与 worker 都必须同样覆盖成容器服务名。
       REDIS_URL: redis://redis:6379/2
       ELASTICSEARCH_URL: http://elasticsearch:9200
       OCR_MODE: auto
@@ -188,68 +229,16 @@ services:
       # 旁证跑批的产物目录：**必须与 api 共享**。状态由 Worker 写、由 API 读；不共享时
       # API 永远读不到 status.json，前端看到的就是「一直 queued」。
       - eval_runs:/app/eval/runs
+      - hatchet_token:/hatchet-token:ro
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-      # 库结构先升到链尾，再起这个容器（那个一次性服务见上面的 `migrate`）。
+      # 库结构先升到链尾、Hatchet Token 就绪后，再起 Worker 容器。
       migrate:
         condition: service_completed_successfully
-
-  # ── 构建专用 Worker（第 17 步 · #215）──────────────────────────────────────────
-  # 为什么单独一个进程，而不是让常规 worker 多消费一条队列：
-  #
-  #   同一进程用 ``-Q celery,build`` 消费两条队列**无法限制构建并发**——prefork 子进程看到
-  #   两条队列就都抢，构建任务照样能占满所有槽位。「隔离」在这里的含义是**独立进程**，
-  #   不是「同一批进程多看一条队列」。
-  #
-  # 它买到的是：批量重建（全库重建 / 改设置触发的按篇投递，一次最多 300 篇、逐篇任务）
-  # 再长，也只占它自己这一槽；常规 worker 的 2 个槽位始终留给用户的上传与单篇重建。
-  #
-  # 代价要说在前面：多一个进程 = 多一套数据库连接预算（异步池 5 + 溢出 10 = 15 条）。
-  # ``docs/架构.md``「链路与连接 → 数据库连接预算」那一节按进程数重算，改这里的数字
-  # 必须同时改那一节，否则运维会按一个已经不对的算式去调 ``max_connections``。
-  worker-build:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    image: rag-core-app:local
-    container_name: rag-worker-build
-    env_file: ../.env
-    # 与常规 worker 逐条相同（同一批环境变量，理由见上面 worker 的注释）：`.env` 里所有
-    # 指向 localhost 的服务地址，在容器里都必须覆盖成服务名。
-    environment:
-      DATABASE_URL: postgresql+psycopg://postgres:123456@postgres:5432/rag_db
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-      DOCUMENT_STORAGE_PATH: /app/data/uploads
-      REDIS_URL: redis://redis:6379/2
-      ELASTICSEARCH_URL: http://elasticsearch:9200
-      OCR_MODE: auto
-      OCR_OFFLINE: "true"
-    # 只消费 `build` 队列；并发 1：构建本来就是长任务，多开只会和常规 worker 抢数据库连接。
-    command:
-      [
-        "celery",
-        "-A",
-        "app.celery_app:celery_app",
-        "worker",
-        "--loglevel=info",
-        "--concurrency=1",
-        "-Q",
-        "build",
-      ]
-    volumes:
-      - ../data/uploads:/app/data/uploads
-      - eval_runs:/app/eval/runs
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      # 库结构先升到链尾，再起这个容器（那个一次性服务见上面的 `migrate`）。
-      migrate:
+      hatchet-setup:
         condition: service_completed_successfully
 
   # ── API：与 Worker 同一个镜像，只换启动命令 ────────────────────────────────────
@@ -282,8 +271,9 @@ services:
       # 所以下面这些**必须**覆盖成服务名——否则 API 会连自己的 5432 然后失败。
       DATABASE_URL: postgresql+psycopg://postgres:123456@postgres:5432/rag_db
       REDIS_URL: redis://redis:6379/2
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
+      HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+      HATCHET_CLIENT_TLS_STRATEGY: none
+      HATCHET_CLIENT_TOKEN_FILE: /hatchet-token/token
       ELASTICSEARCH_URL: http://elasticsearch:9200
       DOCUMENT_STORAGE_PATH: /app/data/uploads
       # 鉴权开关**在这里钉死**，与 scripts/dev-api.ps1 / dev-api.sh 同一个理由：容器里
@@ -301,6 +291,7 @@ services:
     volumes:
       - ../data/uploads:/app/data/uploads
       - eval_runs:/app/eval/runs
+      - hatchet_token:/hatchet-token:ro
     ports:
       - "8000:8000"
     depends_on:
@@ -308,8 +299,10 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
-      # 库结构先升到链尾，再起这个容器（那个一次性服务见上面的 `migrate`）。
+      # 库结构先升到链尾、Hatchet Token 就绪后，再起 API 容器。
       migrate:
+        condition: service_completed_successfully
+      hatchet-setup:
         condition: service_completed_successfully
 
   # ── 前端：nginx 静态服务 + 把 /api 与 /console 反代给 api ──────────────────────
@@ -428,6 +421,9 @@ services:
 volumes:
   pg_data:
   es_data:
+  # Hatchet 引擎配置与 hatchet-setup 自动生成的客户端 API Token（供 api / worker 只读挂载）。
+  hatchet_config:
+  hatchet_token:
   # 旁证跑批产物（status.json / results.json / report.md）：api 与 worker 必须看到同一份。
   eval_runs:
   langfuse_clickhouse_data:

@@ -1,6 +1,6 @@
 """唯一解析入口：把一份 ``Document``（或它的一行版本）变成 ``ParsedDocument``。
 
-**项目里只有这里有「文档 → 文本」的转换。** 上传路由、Celery 任务、重建 / 删除
+**项目里只有这里有「文档 → 文本」的转换。** 上传路由、Hatchet 索引任务、重建 / 删除
 脚本都必须调用 ``prepare_document_content``，绝不在自己那里按文件类型 if/elif
 分流；下游只看到一条 Markdown 风格的字符串，完全不感知原始格式。
 
@@ -17,7 +17,7 @@ C. 两者都没有 → ``DOCUMENT_PARSE_FAILED``。
 只有一份实现，否则两个入口会在某次改动里解析出不同的正文，而那个差异不会在任何地方报错。
 
 同步实现：解析是纯 CPU 活（读字节、解码 / 转 HTML / 抽文本），异步只在外层——
-T4 的 Celery 任务包住整条流水线。
+Hatchet 索引任务包住整条流水线。
 """
 
 from pathlib import Path

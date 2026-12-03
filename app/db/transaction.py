@@ -6,8 +6,8 @@
 * **请求边界**：写接口在路由签名上声明 ``Depends(get_async_transaction)``
   （``app.db.async_session.get_async_transaction``）。一个请求恰好开一笔，成功出块提交、异常回滚，
   审计行与业务写入因此**要么都有、要么都没有**——不需要谁记得「先写业务再写审计」。
-* **非请求边界**（Celery 任务、运维脚本、旁路短事务）：自己 ``with transaction(session):``
-  圈住那一段。一个动作一笔事务，同样不许裸 ``commit``。
+* **非请求边界**（Hatchet 异步任务、运维脚本、旁路短事务）：分别使用 ``async with async_transaction(session):``
+  或 ``with transaction(session):`` 圈住那一段。一个动作一笔事务，同样不许裸 ``commit``。
 
 **为什么提交点必须集中**：第 11 步把请求路径从同步会话换成了异步会话——``session.commit()``
 在这条路径上变成了 ``await session.commit()``。如果提交点散在三十处，换栈就是三十处
@@ -16,8 +16,7 @@
 路径上**的两类调用者：运维脚本与旁路短事务（ADR-0024 决策四）。
 
 **``after_commit`` 的动作现在分两种**：协程动作由 :class:`AsyncTransaction` ``await``
-（删缓存、投递任务）；同步动作直接调用——但**不许在事件循环上做阻塞 I/O**，所以三处
-Celery 投递统一走 ``index_dispatch.enqueue_document_after_commit``（``to_thread``）。
+（删缓存、Hatchet 异步任务投递）；同步动作直接调用——但**不许在事件循环上做阻塞 I/O**。
 反过来，同步 :func:`Transaction` 收到协程动作会当场抛 ``TypeError``：它没法 ``await``，
 静默丢掉那个协程的后果是「请求成功、副作用没发生」，宁可炸。
 
@@ -56,7 +55,7 @@ from sqlalchemy.orm import Session
 _SESSION_KEY: Final[str] = "transaction"
 
 #: 提交之后才允许执行的动作。返回 ``None`` 或一个协程：**同步与异步动作都收**——同步那
-#: 一侧（Celery 投递、进程内注册表重载）原样调用；异步那一侧（删套餐缓存、重读档位表）
+#: 一侧（进程内注册表重载等）原样调用；异步那一侧（Hatchet 任务投递、删套餐缓存、重读档位表）
 #: 交回一个协程，由 :meth:`AsyncTransaction.commit` ``await`` 掉。写成联合类型而不是两份
 #: 登记表，是因为「提交之后做什么」这件事本身与它会阻塞多久无关。
 AfterCommit = Callable[[], Any]
@@ -229,9 +228,9 @@ class AsyncTransaction:
     async def commit(self) -> None:
         """落库，然后按登记顺序执行提交后动作（提交失败时动作一个都不执行）。
 
-        动作**可以返回协程**（票 #130）：删套餐缓存、重读档位表这些副作用背后是异步
-        Redis / 异步会话，它们必须在同一个事件循环上 ``await``。同步动作（Celery 投递、
-        进程内注册表写入）照旧直接调用——这里按返回值判断，不按动作的来源判断，于是
+        动作**可以返回协程**（票 #130）：Hatchet 任务投递、删套餐缓存、重读档位表这些副作用背后是异步
+        I/O / 异步会话，它们必须在同一个事件循环上 ``await``。同步动作（如进程内注册表写入）
+        照旧直接调用——这里按返回值判断，不按动作的来源判断，于是
         「这个动作是同步还是异步」不需要登记方多写一行。
         """
 

@@ -15,7 +15,7 @@
 **三个方法都是 ``async``（票 #129）。** 它们背后是 ``redis.asyncio`` 的客户端
 （:func:`app.core.redis_client.get_redis_client`）：同步 Redis 会在事件循环上按秒计地
 阻塞，而套餐解析在**每一次调用**的热路径上。改成异步之后，同步 Redis 客户端只剩运行时
-配置覆盖层一个用户（它跑在 Celery 与线程池里，见 ``app/core/redis_client``）。
+配置覆盖层一个用户（它跑在线程池刷新与同步脚本里，见 ``app/core/redis_client``）。
 
 调用方**全部**是 ``await``（票 #130 收尾）：判定内核、控制面（登录 / 我的视图 / 改套餐）
 与检索链路都在事件循环上。迁移期那个「同步上下文里跑协程」的过渡桥随最后一个同步调用点
@@ -31,7 +31,7 @@ from typing import Any, Final, Protocol
 from app.core.config import settings
 from app.models.plan import PlanSpec, plan_spec_from_mapping
 
-#: 缓存键前缀；与 Celery 的键空间不冲突（它们不在这个库里，也各有各的前缀）。
+#: 缓存键前缀（独立命名空间，与配额、观测等键前缀互不冲突）。
 KEY_PREFIX: Final[str] = "plan:"
 
 

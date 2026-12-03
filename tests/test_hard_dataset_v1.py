@@ -637,8 +637,18 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
     dispatched: list[dict[str, Any]] = []
 
     class _FakePublisher:
-        def apply_async(self, *, kwargs: dict[str, Any], task_id: str, **_rest: Any) -> None:
-            dispatched.append({"kwargs": kwargs, "task_id": task_id})
+        async def aio_dispatch(
+            self,
+            payload: dict[str, Any],
+            *,
+            priority: Any = None,
+        ) -> str:
+            run_id = f"hatchet-run-eval-{len(dispatched) + 1}"
+            dispatched.append({"payload": dict(payload), "priority": priority, "run_id": run_id})
+            return run_id
+
+        async def aio_cancel(self, run_id: str) -> None:
+            return None
 
     eval_dispatch.set_eval_publisher(_FakePublisher())
 

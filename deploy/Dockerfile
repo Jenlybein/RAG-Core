@@ -79,8 +79,8 @@ RUN uv sync --frozen --no-group dev --no-install-project
 
 # 4) 项目本体。
 COPY . .
-# 4b) Qwen 分词词表：切块窗口按 token 计长，词表是**必需资产**（ADR-0015）。
-#     缺它 Worker 会在 `worker_process_init` 里直接拒绝启动——这是有意的，
+# 4b) Qwen 分词词表：切块窗口按 token 计长，词表是**必需资产**（ADR-0005）。
+#     缺它 Worker 会在启动前（``app.hatchet_app.run_worker``）直接拒绝启动——这是有意的，
 #     比起「跑起来之后切出不可复现的片」，启动失败更好查。
 #     脚本自带字节数与 SHA256 双重校验，运行期零网络。
 #
@@ -107,5 +107,5 @@ RUN useradd -m -u 10001 app \
  && chown -R app:app /app/data /app/logs /app/eval
 USER app
 
-# Celery app 的变量名是 celery_app（不是 app），所以必须写 app.celery_app:celery_app。
-CMD ["celery", "-A", "app.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+# 默认启动单 Hatchet 原生异步 Worker；API / 迁移容器在 docker-compose.yml 中覆盖 command。
+CMD ["python", "-m", "app.hatchet_app"]
