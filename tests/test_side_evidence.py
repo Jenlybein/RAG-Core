@@ -247,22 +247,20 @@ def _identity() -> Any:
     return SimpleNamespace(tenant_id="tenant_demo")
 
 
-def test_trigger_returns_a_run_id_and_queues_exactly_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_trigger_returns_a_run_id_and_queues_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _offline_dispatch: Any
 ) -> None:
     from app.api.routes import console_eval
 
-    calls: list[dict[str, Any]] = []
     monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
-    monkeypatch.setattr(
-        console_eval, "enqueue_side_evidence", lambda **kwargs: calls.append(kwargs)
-    )
 
-    body = console_eval.trigger_side_evidence(identity=_identity())
+    body = await console_eval.trigger_side_evidence(identity=_identity())
 
     assert body.data["status"] == "queued"
-    assert len(calls) == 1
-    assert calls[0]["out_dir"] == str(tmp_path / body.data["run_id"])
+    assert len(_offline_dispatch.side_evidence.calls) == 1
+    payload = _offline_dispatch.side_evidence.calls[0]["payload"]
+    assert payload["out_dir"] == str(tmp_path / body.data["run_id"])
     assert re.match(r"^\d{8}T\d{6}Z$", body.data["run_id"])
 
 
@@ -557,55 +555,110 @@ def test_progress_is_visible_while_the_run_is_still_going(tmp_path: Path) -> Non
     assert final["progress"] == {"done": 3, "total": 3}
 
 
-def test_the_task_uses_the_resident_loop_and_never_closes_shared_clients(
+@pytest.mark.asyncio
+async def test_side_evidence_task_is_native_async_hatchet_task_and_never_closes_shared_clients(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """票 #137：旁证任务与索引任务**共用** Worker 子进程的常驻循环。
+    """#296：旁证任务为 Hatchet 原生异步任务（无 Celery / 常驻线程循环桥接），且不自关共享客户端。"""
 
-    旧写法是 ``asyncio.run(_run_in_its_own_loop(...))`` + ``finally: await aclose_http_client()``：
-    每任务一个循环，客户端与连接池跟着那次循环一起死；循环常驻后，任务体自己关客户端等于
-    把**下一个任务**要用的共享连接提前掐掉（ADR-0023 / 0024）。
+    from datetime import timedelta
 
-    这里只验**接线形状**，不真的跑 ``run_once``、也不自己起事件循环：那条完整链路归
-    ``tests/test_integration_worker_loop.py`` 与 ``side_evidence_run`` 的用例。收窄职责是为了
-    不和 conftest 的 ``reset_worker_loop`` / Windows 事件循环策略互相污染（全量跑时曾因此红过）。
-    """
-
-    import json
-
+    from app import hatchet_app
     from app.tasks import side_evidence as task_mod
 
+    assert ("app.tasks.side_evidence", "run_side_evidence_task") in hatchet_app.TASK_SPECS
+    assert hatchet_app.collect_workflows([("app.tasks.side_evidence", "run_side_evidence_task")]) == [
+        task_mod.run_side_evidence_task
+    ]
+    assert task_mod.run_side_evidence_task.name == "run-side-evidence"
+    assert task_mod.run_side_evidence_task.input_validator_type is task_mod.SideEvidenceInput
+    assert task_mod.run_side_evidence_task._task._retries == 0
+    assert task_mod.run_side_evidence_task._task._execution_timeout >= timedelta(hours=1)
+
     answers = tmp_path / "answers.json"
-    answers.write_text(json.dumps({"cases": [{"status": "ok"}]}), encoding="utf-8")
+    answers.write_text(json.dumps({"cases": [{"status": "ok", "id": "q1"}]}), encoding="utf-8")
 
-    seen: dict[str, object] = {}
+    observed: list[dict[str, Any]] = []
 
-    class _FakeLoop:
-        def run(self, factory, *, timeout=None):
-            # 只记「投进来的是工厂、不是协程对象」；不执行，避免任何事件循环状态。
-            import asyncio
+    async def _fake_run(**kwargs: Any) -> dict[str, Any]:
+        observed.append(kwargs)
+        return {"status": "ok", "summary": {"scored": 1}}
 
-            seen["is_factory"] = callable(factory) and not asyncio.iscoroutine(factory)
-            return {"status": "ok", "summary": {"scored": 1}}
+    monkeypatch.setattr(task_mod, "_run_side_evidence", _fake_run)
 
-    monkeypatch.setattr(task_mod, "run_in_worker_loop", lambda factory: _FakeLoop().run(factory))
-
-    from app.services import side_evidence as svc
-
-    monkeypatch.setattr(svc, "write_status", lambda **_kw: None)
-    monkeypatch.setattr(svc, "write_run", lambda **_kw: None)
-
-    result = task_mod.run_side_evidence_task.run(
-        run_id="unit-run",
-        out_dir=str(tmp_path / "out"),
-        answers_path=str(answers),
+    out_dir = tmp_path / "out"
+    result = await task_mod.run_side_evidence_task.aio_mock_run(
+        task_mod.SideEvidenceInput(
+            run_id="unit-run",
+            out_dir=str(out_dir),
+            limit=5,
+            answers_path=str(answers),
+            tenant_id="tenant-demo",
+        )
     )
 
     assert result == {"status": "ok", "run_id": "unit-run"}
-    assert seen["is_factory"] is True, "投给常驻循环的必须是工厂，不是协程对象"
+    assert len(observed) == 1
+    assert observed[0]["run_id"] == "unit-run"
+    assert observed[0]["limit"] == 5
+    assert observed[0]["tenant_id"] == "tenant-demo"
+    # 启动前已写入 running 状态文件
+    status_data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+    assert status_data["status"] == "running"
+    assert status_data["tenant_id"] == "tenant-demo"
 
     source = Path(task_mod.__file__).read_text(encoding="utf-8")
-    # 从第一个 ``def `` 往后扫，跳过提到旧写法 ``asyncio.run`` 的模块 docstring。
-    code = source[source.index("\ndef ") :]
-    assert "aclose_http_client" not in code, "任务体不许关共享客户端（归 worker_process_shutdown）"
-    assert "asyncio.run" not in code, "任务体不许自己起事件循环"
+    assert "celery_app" not in source
+    assert "run_in_worker_loop" not in source
+    assert "aclose_http_client" not in source
+    assert "asyncio.run" not in source
+
+
+@pytest.mark.asyncio
+async def test_side_evidence_task_writes_failed_status_on_empty_cases_or_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """答案集为空或跑批抛异常时，Hatchet 任务必须落盘 failed 状态与原因而非裸崩。"""
+
+    from app.tasks import side_evidence as task_mod
+
+    # 1) 空答案集
+    empty_answers = tmp_path / "empty_answers.json"
+    empty_answers.write_text(json.dumps({"cases": []}), encoding="utf-8")
+    out_empty = tmp_path / "out-empty"
+
+    res_empty = await task_mod.run_side_evidence_task.aio_mock_run(
+        task_mod.SideEvidenceInput(
+            run_id="empty-run",
+            out_dir=str(out_empty),
+            answers_path=str(empty_answers),
+            tenant_id="tenant-demo",
+        )
+    )
+    assert res_empty == {"status": "failed", "run_id": "empty-run"}
+    empty_status = json.loads((out_empty / "status.json").read_text(encoding="utf-8"))
+    assert empty_status["status"] == "failed"
+    assert "没有可用的答案集" in empty_status["error"]
+
+    # 2) 运行时异常兜底落终态
+    ok_answers = tmp_path / "ok_answers.json"
+    ok_answers.write_text(json.dumps({"cases": [{"status": "ok", "id": "q1"}]}), encoding="utf-8")
+    out_crash = tmp_path / "out-crash"
+
+    async def _boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("judge gateway down")
+
+    monkeypatch.setattr(task_mod, "_run_side_evidence", _boom)
+
+    res_crash = await task_mod.run_side_evidence_task.aio_mock_run(
+        task_mod.SideEvidenceInput(
+            run_id="crash-run",
+            out_dir=str(out_crash),
+            answers_path=str(ok_answers),
+            tenant_id="tenant-demo",
+        )
+    )
+    assert res_crash == {"status": "failed", "run_id": "crash-run"}
+    crash_status = json.loads((out_crash / "status.json").read_text(encoding="utf-8"))
+    assert crash_status["status"] == "failed"
+    assert "RuntimeError: judge gateway down" in crash_status["error"]

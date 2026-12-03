@@ -1,16 +1,18 @@
-"""Celery 阶梯评测任务与投递缝离线单测（#231）。"""
+"""Hatchet 原生异步阶梯评测任务与投递缝离线单测（#231 / #296）。"""
 
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from app.celery_app import celery_app
+from app import hatchet_app
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
 from app.models.eval_run import EvalRun
-from app.tasks.eval_tasks import execute_eval_run
+from app.tasks import eval_tasks
+from app.tasks.eval_tasks import EvalRunInput, execute_eval_run, run_eval_task
 
 
 class _ScalarResult:
@@ -39,8 +41,51 @@ class _FakeAsyncSession:
         self.commits += 1
 
 
-def test_eval_tasks_registered_in_celery_include() -> None:
-    assert "app.tasks.eval_tasks" in celery_app.conf.include
+def test_eval_task_is_registered_as_hatchet_task_with_no_retries() -> None:
+    assert ("app.tasks.eval_tasks", "run_eval_task") in hatchet_app.TASK_SPECS
+    collected = hatchet_app.collect_workflows([("app.tasks.eval_tasks", "run_eval_task")])
+    assert collected == [run_eval_task]
+    assert run_eval_task.name == "run-eval"
+    assert run_eval_task.input_validator_type is EvalRunInput
+    assert run_eval_task._task._retries == 0
+    assert run_eval_task._task._execution_timeout >= timedelta(hours=1)
+
+    source = Path(eval_tasks.__file__).read_text(encoding="utf-8")
+    assert "celery_app" not in source
+    assert "run_in_worker_loop" not in source
+
+
+@pytest.mark.asyncio
+async def test_run_eval_task_executes_natively_async_via_hatchet_mock_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.providers import llm as llm_provider
+    from app.services import model_config_service, runtime_settings
+
+    events: list[tuple[str, Any]] = []
+
+    def _fake_overrides() -> None:
+        events.append(("overrides", True))
+
+    def _fake_set_resolver(resolver: Any) -> None:
+        events.append(("resolver", resolver is model_config_service.role_endpoint))
+
+    async def _fake_execute(*, run_id: str, resume: bool = False) -> dict[str, Any]:
+        events.append(("execute", (run_id, resume)))
+        return {"status": "ok", "run_id": run_id}
+
+    monkeypatch.setattr(runtime_settings, "ensure_runtime_overrides", _fake_overrides)
+    monkeypatch.setattr(llm_provider, "set_role_resolver", _fake_set_resolver)
+    monkeypatch.setattr(eval_tasks, "execute_eval_run", _fake_execute)
+
+    result = await run_eval_task.aio_mock_run(EvalRunInput(run_id="run-hatchet-1", resume=True))
+
+    assert result == {"status": "ok", "run_id": "run-hatchet-1"}
+    assert events == [
+        ("overrides", True),
+        ("resolver", True),
+        ("execute", ("run-hatchet-1", True)),
+    ]
 
 
 @pytest.mark.asyncio

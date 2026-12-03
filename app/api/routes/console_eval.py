@@ -54,10 +54,8 @@ from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.schemas.common import ApiResponse, ok
 from app.services.eval_dispatch import (
+    cancel_eval_run as cancel_dispatched_eval_run,
     enqueue_eval_run,
-    enqueue_eval_run_after_commit,
-    revoke_eval_run,
-    revoke_eval_run_after_commit,
 )
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence_dispatch import enqueue_side_evidence
@@ -83,7 +81,7 @@ RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "side-evidence"
     response_model=ApiResponse[dict],
     summary="触发一次语义旁证跑批（不进闸门）",
 )
-def trigger_side_evidence(
+async def trigger_side_evidence(
     identity: ConsoleIdentity = Depends(get_console_admin),
     limit: int | None = None,
 ) -> ApiResponse[dict]:
@@ -91,7 +89,7 @@ def trigger_side_evidence(
 
     run_id = new_run_id()
     out_dir = RUNS_ROOT / run_id
-    enqueue_side_evidence(
+    await enqueue_side_evidence(
         run_id=run_id,
         out_dir=str(out_dir),
         limit=limit,
@@ -551,6 +549,7 @@ def _serialize_run(row: EvalRun) -> dict[str, Any]:
         "progress": row.progress,
         "summary_metrics": summary_metrics,
         "artifact_path": row.artifact_path,
+        "hatchet_run_id": row.hatchet_run_id,
         "is_baseline": row.is_baseline,
         "error": row.error,
         "created_by": row.created_by,
@@ -804,6 +803,22 @@ async def estimate_eval_run_budget(
     return ok(estimate.to_dict())
 
 
+async def _dispatch_eval_run_and_persist_id(
+    db: AsyncSession,
+    run_row: EvalRun,
+    *,
+    run_id: str,
+    resume: bool = False,
+) -> None:
+    """在事务提交后原生异步触发 Hatchet 评测任务，并将返回的 ``hatchet_run_id`` 回写落库。"""
+
+    hatchet_run_id = await enqueue_eval_run(run_id=run_id, resume=resume)
+    if not hatchet_run_id:
+        return
+    run_row.hatchet_run_id = hatchet_run_id
+    await async_commit_now(db)
+
+
 @router.post(
     "/eval/runs",
     response_model=ApiResponse[dict],
@@ -909,7 +924,9 @@ async def trigger_eval_run(
         created_at=now(),
     )
     db.add(run_row)
-    tx.after_commit(lambda: enqueue_eval_run_after_commit(publish=enqueue_eval_run, run_id=run_id))
+    tx.after_commit(
+        lambda: _dispatch_eval_run_and_persist_id(db, run_row, run_id=run_id, resume=False)
+    )
     return ok(_serialize_run(run_row))
 
 
@@ -1061,11 +1078,10 @@ async def resume_eval_run(
     row.status = EvalRunStatus.QUEUED
     row.error = None
     row.finished_at = None
+    row.hatchet_run_id = None
     target_run_id = row.id
     tx.after_commit(
-        lambda: enqueue_eval_run_after_commit(
-            publish=enqueue_eval_run, run_id=target_run_id, resume=True
-        )
+        lambda: _dispatch_eval_run_and_persist_id(db, row, run_id=target_run_id, resume=True)
     )
     return ok(_serialize_run(row))
 
@@ -1090,10 +1106,11 @@ async def cancel_eval_run(
     row.status = EvalRunStatus.FAILED
     row.error = "cancelled by admin"
     row.finished_at = now()
-    target_run_id = row.id
-    tx.after_commit(
-        lambda: revoke_eval_run_after_commit(revoke=revoke_eval_run, run_id=target_run_id)
-    )
+    target_hatchet_run_id = row.hatchet_run_id
+    if target_hatchet_run_id:
+        tx.after_commit(
+            lambda: cancel_dispatched_eval_run(hatchet_run_id=target_hatchet_run_id)
+        )
     return ok(_serialize_run(row))
 
 
