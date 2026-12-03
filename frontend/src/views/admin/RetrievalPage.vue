@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * 系统参数 6 能力子页统一视图（`/admin/settings/:section`，旧 `/admin/retrieval` 重定向至 `retrieval`）。
+ * 系统参数 7 能力子页统一视图（`/admin/settings/:section`，旧 `/admin/retrieval` 重定向至 `retrieval`）。
  *
  * 核心业务契约保持不变：
  * 1. 按当前路由子页与语义分组卡片呈现全部白名单配置项（含后端新增键的「其他参数」兜底卡）；
@@ -345,6 +345,63 @@ function notifySaved(hot: readonly string[], restart: readonly string[], note: s
 async function refresh(): Promise<void> {
   await settingsQuery.refetch()
 }
+
+interface ResearchPolicyBoundRef {
+  readonly key: string
+  readonly label: string
+  readonly range: string
+  readonly defaultText: string
+  readonly note: string
+}
+
+/**
+ * 与后端 `app/services/research_limits.py` 的 `RESEARCH_LIMIT_BOUNDS` 保持一致的只读安全护栏参考。
+ * 各租户可在自己的 KeyPolicy 中于下列硬上下界内独立调节受控研究预算。
+ */
+const RESEARCH_POLICY_BOUNDS: readonly ResearchPolicyBoundRef[] = [
+  {
+    key: 'research_max_points',
+    label: '最大要点数',
+    range: '1 ~ 6',
+    defaultText: '默认 5',
+    note: '一次受控研究最多拆出的要点个数',
+  },
+  {
+    key: 'research_max_first_round_queries',
+    label: '首轮子查询数',
+    range: '1 ~ 5',
+    defaultText: '默认 4',
+    note: '首轮并行子检索的条数上限',
+  },
+  {
+    key: 'research_max_followup_rounds',
+    label: '最大补证轮数',
+    range: '0 ~ 3',
+    defaultText: '默认 2',
+    note: '最多定向补证轮数（0 表示关闭补证）',
+  },
+  {
+    key: 'research_max_followup_queries',
+    label: '每轮补证查询数',
+    range: '1 ~ 4',
+    defaultText: '默认 2',
+    note: '每轮定向补证允许发起的子检索条数上限',
+  },
+  {
+    key: 'research_max_model_calls',
+    label: '最大模型调用次数',
+    range: '2 ~ 7',
+    defaultText: '默认 5',
+    note: '整次调用的模型调用次数上限（0 轮补证 ≥ 2；R ≥ 1 轮须 ≥ R + 3）',
+  },
+  {
+    key: 'research_stage_budget_seconds',
+    label: '阶段时间预算',
+    range: '15 ~ 180s',
+    defaultText: '默认 90s',
+    note: '整次调用的阶段间时间预算（仅阶段间检查，不中断已发出的单次请求）',
+  },
+]
 </script>
 
 <template>
@@ -695,6 +752,60 @@ async function refresh(): Promise<void> {
         </div>
       </article>
     </div>
+
+    <!-- 受控研究子页底部：租户预算硬边界只读参考卡片 -->
+    <article
+      v-if="sectionId === 'research' && !loading && loadError === ''"
+      data-card-id="research-policy-bounds"
+      class="overflow-hidden rounded-xl border border-line/80 bg-surface shadow-card"
+    >
+      <header
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-line/70 bg-surface-muted/40 px-5 py-3.5"
+      >
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-[14.5px] font-semibold tracking-tight text-ink">
+              租户预算硬边界参考（KeyPolicy 安全护栏）
+            </h2>
+            <span
+              class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border border-line bg-unknown-bg px-2 py-0.5 text-[11px] font-medium text-unknown"
+            >
+              平台只读护栏
+            </span>
+          </div>
+          <p class="mt-0.5 text-xs text-muted">
+            以下 6 项平台硬上下界由服务端代码强制执行，各租户可在密钥配置（KeyPolicy）中于合法区间内独立微调预算，防止无界循环与失控账单。
+          </p>
+        </div>
+      </header>
+
+      <div class="grid grid-cols-1 divide-y divide-line/70 sm:grid-cols-2 sm:divide-y-0">
+        <div
+          v-for="bound in RESEARCH_POLICY_BOUNDS"
+          :key="bound.key"
+          :data-bound-key="bound.key"
+          class="flex flex-col justify-between gap-2 border-line/70 px-5 py-3.5 sm:border-b sm:odd:border-r"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[13.5px] font-semibold text-ink">{{ bound.label }}</span>
+            <div class="flex items-center gap-1.5 text-xs tabular-nums">
+              <span
+                class="rounded-small border border-line bg-surface-sunken px-2 py-0.5 font-mono font-medium text-ink"
+              >
+                {{ bound.range }}
+              </span>
+              <span
+                class="rounded-small border border-accent/25 bg-accent-soft px-2 py-0.5 font-medium text-accent"
+              >
+                {{ bound.defaultText }}
+              </span>
+            </div>
+          </div>
+          <p class="text-[12.5px] leading-relaxed text-muted">{{ bound.note }}</p>
+          <p class="font-mono text-[11.5px] text-faint">{{ bound.key }}</p>
+        </div>
+      </div>
+    </article>
 
     <!-- 底部毛玻璃悬浮保存条 -->
     <Transition name="panel-reveal">

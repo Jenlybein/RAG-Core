@@ -90,7 +90,7 @@ const routes = [
     redirect: '/admin/settings/retrieval',
   },
   {
-    path: '/admin/settings/:section(retrieval|query|rerank|indexing|runtime|infra)',
+    path: '/admin/settings/:section(retrieval|query|rerank|research|indexing|runtime|infra)',
     name: 'admin-settings-section',
     meta: { requiresAuth: true, role: 'admin', title: '系统参数' },
     component: () => import('../views/admin/RetrievalPage.vue'),
