@@ -17,7 +17,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models.account import Account
 from app.models.audit_log import AuditLog
@@ -222,6 +222,37 @@ class AccountItem(BaseModel):
 
 class AccountListData(BaseModel):
     accounts: list[AccountItem]
+
+
+class CreateAccountRequest(BaseModel):
+    """管理员注册租户与初始账号的入参（Spec #299）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: str = Field(min_length=2, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    tenant_name: str = Field(min_length=1, max_length=128)
+    plan_code: str = Field(min_length=1, max_length=32)
+    username: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("tenant_id", "tenant_name", "plan_code", "username", mode="before")
+    @classmethod
+    def _strip_text(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class CreateAccountData(BaseModel):
+    """管理员注册账号成功后的回执（不含密码）。"""
+
+    account_id: str
+    tenant_id: str
+    tenant_name: str
+    username: str
+    role: str
+    status: str
+    plan_code: str
+    plan_name: str
+    default_policy_id: str
 
 
 class AccountPatchRequest(BaseModel):

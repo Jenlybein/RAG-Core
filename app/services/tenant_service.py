@@ -107,6 +107,12 @@ def _require_plan(db: Session, code: str) -> Plan:
     return plan
 
 
+def default_policy_for(*, tenant_id: str, plan: Plan, kb_ids: Sequence[str] = ()) -> KeyPolicy:
+    """公开构造最小权限默认密钥配置，供同步开租户与异步控制面账号注册共用同一份口径。"""
+
+    return _default_policy(tenant_id=tenant_id, plan=plan, kb_ids=kb_ids)
+
+
 def _default_policy(*, tenant_id: str, plan: Plan, kb_ids: Sequence[str]) -> KeyPolicy:
     """最小权限的默认配置：只开基线 ``retrieve``，额度与上限照抄套餐。
 

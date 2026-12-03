@@ -188,6 +188,11 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         TARGET_SETTINGS,
         "Hatchet gRPC 引擎地址在进程启动时绑定；运行期改只会让投递端与 Worker 失联",
     ),
+    "HATCHET_CLIENT_SERVER_URL": _spec(
+        TIER_LOCKED,
+        TARGET_SETTINGS,
+        "Hatchet REST API 地址在进程启动装配客户端时绑定，改完必须重起 API 与 Worker",
+    ),
     "HATCHET_CLIENT_TLS_STRATEGY": _spec(
         TIER_LOCKED,
         TARGET_SETTINGS,
@@ -353,6 +358,20 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         "表格切片上限进了切片内容，改了之后旧表格切片与新的是两种形状",
         minimum=1,
     ),
+    "WORKER_SLOTS": _spec(
+        TIER_RESTART,
+        TARGET_SETTINGS,
+        "单 Worker 并发执行槽位数在启动装配 Worker 时决定，改完需重启 Worker 生效",
+        minimum=1,
+        maximum=64,
+    ),
+    "TENANT_MAX_CONCURRENT_INDEX": _spec(
+        TIER_RESTART,
+        TARGET_SETTINGS,
+        "单租户最大并发索引数在注册 Hatchet 并发策略时生效（须 ≤ WORKER_SLOTS），改完需重启 Worker",
+        minimum=1,
+        maximum=64,
+    ),
     # ── 第三档：可迁移且热生效 ──
     "LLM_PROVIDER": _spec(
         TIER_HOT,
@@ -446,6 +465,13 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         "改写超时按每次调用生效；它必须小于客户端超时，否则降级也救不回来",
         minimum=1,
     ),
+    "DECOMPOSE_TIMEOUT_MS": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "复杂查询分解规划器单次超时（毫秒），改完下一次检索生效",
+        minimum=500,
+        maximum=60000,
+    ),
     "SECTION_CONTEXT_ENABLED": _spec(
         TIER_HOT,
         TARGET_SETTINGS,
@@ -482,6 +508,20 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         "每路召回深度只影响下一次检索的候选池，不涉及任何已落库数据",
         minimum=1,
     ),
+    "KEYWORD_SEARCH_TIMEOUT_S": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "ES 关键词通道单次超时预算（秒），超时后自动降级，改完下一次检索生效",
+        minimum=0.1,
+        maximum=30.0,
+    ),
+    "SIDE_EVIDENCE_CONCURRENCY": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "语义旁证评测并发题数，改完下一批旁证任务生效",
+        minimum=1,
+        maximum=16,
+    ),
     # 第 11 步票 #127：``RETRIEVAL_POOL_SIZE`` / ``RETRIEVAL_QUEUE_BUDGET_MS`` 随执行池一起
     # 删除（见 ADR-0022「第五次修订」）。面板上不再有「改了也不生效」的两个键。
     "DOCUMENT_MAX_SIZE_MB": _spec(
@@ -496,11 +536,25 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         "缓存 TTL 在构造缓存时读；改完只影响新条目，最坏结果是旧值多活一会儿",
         minimum=1,
     ),
+    "KEY_VERIFY_CACHE_TTL_SECONDS": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "API Key 密码学校验缓存 TTL（秒），改完只影响新写入缓存条目",
+        minimum=1,
+        maximum=3600,
+    ),
     "CONSOLE_SESSION_TTL_SECONDS": _spec(
         TIER_HOT,
         TARGET_SETTINGS,
         "会话有效期在登录时写进会话行与 cookie；改完只影响之后登录的人",
         minimum=60,
+    ),
+    "TRACE_JSONL_RETENTION_DAYS": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "本地 JSONL 检索轨迹保留天数，改完下次写入与清理生效",
+        minimum=1,
+        maximum=365,
     ),
     # ── 角色指向（#94 写、这里只登记档位与理由，不参与 Settings 合并）──
     # 第 13 步起只有 default 一个角色：键名来自 app.core.model_roles 的推导，
@@ -637,8 +691,18 @@ def _check_value(key: str, value: Any) -> tuple[Any, str | None]:
     # 跑的是**同一批 validator**：把当前值换掉这一项再构造一次 Settings。基准用启动期
     # 的 `.env` 快照（见 ENV_BASELINE），这样每个键都是拿缺省判断自己，不会因为上一次
     # 合并留下的值而「自我证明」。
+    # 对存在跨键约束的并发槽对（WORKER_SLOTS / TENANT_MAX_CONCURRENT_INDEX），单键检查时
+    # 只验本键类型/上下界与字段校验，跨键约束由合并层的 _assert_merge_valid / _apply_report
+    # 拿生效值统一判定，避免联合修改或已有 DB 覆盖时被 ENV_BASELINE 误拦。
+    candidate = {**ENV_BASELINE, key: value}
+    if key == "WORKER_SLOTS":
+        candidate["TENANT_MAX_CONCURRENT_INDEX"] = min(
+            int(candidate["TENANT_MAX_CONCURRENT_INDEX"]), int(value)
+        )
+    elif key == "TENANT_MAX_CONCURRENT_INDEX":
+        candidate["WORKER_SLOTS"] = max(int(candidate["WORKER_SLOTS"]), int(value))
     try:
-        validated = Settings.model_validate({**ENV_BASELINE, key: value})
+        validated = Settings.model_validate(candidate)
     except ValidationError as exc:
         return None, _first_error(exc)
     return getattr(validated, key), None

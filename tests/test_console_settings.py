@@ -658,3 +658,105 @@ def test_the_rate_limit_switch_defaults_to_on() -> None:
     from app.core.config import Settings
 
     assert Settings.model_fields["RATE_LIMIT_ENABLED"].default is True
+
+
+# ────────────────────────────────────────────────────── Spec #299：新增 8 项运行时参数
+
+
+def test_eight_new_runtime_settings_are_exposed_with_expected_tiers_and_bounds(
+    console: _Harness,
+) -> None:
+    """Spec #299 新增的 8 项参数全部出现在 GET /console/settings 且档位与上下界一致。"""
+
+    assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
+    rows = console.settings(console.client.get("/console/settings"))
+
+    expected = {
+        "KEYWORD_SEARCH_TIMEOUT_S": ("hot", True, 0.1, 30.0),
+        "DECOMPOSE_TIMEOUT_MS": ("hot", True, 500, 60000),
+        "SIDE_EVIDENCE_CONCURRENCY": ("hot", True, 1, 16),
+        "KEY_VERIFY_CACHE_TTL_SECONDS": ("hot", True, 1, 3600),
+        "TRACE_JSONL_RETENTION_DAYS": ("hot", True, 1, 365),
+        "WORKER_SLOTS": ("restart", True, 1, 64),
+        "TENANT_MAX_CONCURRENT_INDEX": ("restart", True, 1, 64),
+        "HATCHET_CLIENT_SERVER_URL": ("locked", False, None, None),
+    }
+    for key, (tier, editable, minimum, maximum) in expected.items():
+        assert key in rows, f"missing setting {key}"
+        row = rows[key]
+        assert row["tier"] == tier
+        assert row["editable"] is editable
+        assert row["minimum"] == minimum
+        assert row["maximum"] == maximum
+
+
+@pytest.mark.parametrize(
+    ("key", "bad_value"),
+    [
+        ("KEYWORD_SEARCH_TIMEOUT_S", 0.05),
+        ("KEYWORD_SEARCH_TIMEOUT_S", 30.1),
+        ("DECOMPOSE_TIMEOUT_MS", 499),
+        ("DECOMPOSE_TIMEOUT_MS", 60001),
+        ("SIDE_EVIDENCE_CONCURRENCY", 0),
+        ("SIDE_EVIDENCE_CONCURRENCY", 17),
+        ("KEY_VERIFY_CACHE_TTL_SECONDS", 0),
+        ("KEY_VERIFY_CACHE_TTL_SECONDS", 3601),
+        ("TRACE_JSONL_RETENTION_DAYS", 0),
+        ("TRACE_JSONL_RETENTION_DAYS", 366),
+        ("WORKER_SLOTS", 0),
+        ("WORKER_SLOTS", 65),
+        ("TENANT_MAX_CONCURRENT_INDEX", 0),
+        ("TENANT_MAX_CONCURRENT_INDEX", 65),
+        ("HATCHET_CLIENT_SERVER_URL", "http://evil:8888"),
+    ],
+)
+def test_new_runtime_settings_enforce_bounds_and_locked_tier(
+    console: _Harness, key: str, bad_value: Any
+) -> None:
+    assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
+
+    body = console.client.patch(
+        "/console/settings?dry_run=false",
+        json={"values": {key: bad_value}},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert body["code"] == 20015, body
+
+
+def test_worker_concurrency_cross_field_validation(console: _Harness) -> None:
+    """TENANT_MAX_CONCURRENT_INDEX 不得超过生效的 WORKER_SLOTS（支持联合保存与先后保存）。"""
+
+    assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
+
+    # 默认 WORKER_SLOTS=4，直接把 TENANT_MAX_CONCURRENT_INDEX 改成 8 必须被拒
+    rejected = console.client.patch(
+        "/console/settings?dry_run=false",
+        json={"values": {"TENANT_MAX_CONCURRENT_INDEX": 8}},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert rejected["code"] == 20015, rejected
+
+    # 联合调高 WORKER_SLOTS=16 与 TENANT_MAX_CONCURRENT_INDEX=8 必须成功
+    joint = console.data(
+        console.client.patch(
+            "/console/settings?dry_run=false",
+            json={"values": {"WORKER_SLOTS": 16, "TENANT_MAX_CONCURRENT_INDEX": 8}},
+            headers=WRITE_HEADERS,
+        )
+    )
+    assert set(joint["updated"]) == {"WORKER_SLOTS", "TENANT_MAX_CONCURRENT_INDEX"}
+
+    # GET 读回时两者均应合法（source=db, invalid=False）
+    rows = console.settings(console.client.get("/console/settings"))
+    assert rows["WORKER_SLOTS"]["value"] == 16
+    assert rows["WORKER_SLOTS"]["invalid"] is False
+    assert rows["TENANT_MAX_CONCURRENT_INDEX"]["value"] == 8
+    assert rows["TENANT_MAX_CONCURRENT_INDEX"]["invalid"] is False
+
+    # 已有 TENANT_MAX_CONCURRENT_INDEX=8，把 WORKER_SLOTS 压低到 4 必须被拒
+    lower_rejected = console.client.patch(
+        "/console/settings?dry_run=false",
+        json={"values": {"WORKER_SLOTS": 4}},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert lower_rejected["code"] == 20015, lower_rejected

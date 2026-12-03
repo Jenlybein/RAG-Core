@@ -63,10 +63,10 @@ def test_decompose_timeout_ms_default_and_bounds() -> None:
     default_settings = Settings(_env_file=None)
     assert default_settings.DECOMPOSE_TIMEOUT_MS == 8000
 
-    assert Settings(_env_file=None, DECOMPOSE_TIMEOUT_MS=1000).DECOMPOSE_TIMEOUT_MS == 1000
+    assert Settings(_env_file=None, DECOMPOSE_TIMEOUT_MS=500).DECOMPOSE_TIMEOUT_MS == 500
     assert Settings(_env_file=None, DECOMPOSE_TIMEOUT_MS=60000).DECOMPOSE_TIMEOUT_MS == 60000
 
-    for bad in (999, 0, -100, 60001):
+    for bad in (499, 0, -100, 60001):
         with pytest.raises(ValidationError):
             Settings(_env_file=None, DECOMPOSE_TIMEOUT_MS=bad)
 

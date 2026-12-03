@@ -197,7 +197,7 @@ services:
       dockerfile: deploy/Dockerfile
     image: rag-core-app:local
     container_name: rag-migrate
-    command: ["alembic", "upgrade", "head"]
+    command: ["sh", "-c", "alembic upgrade head && python -m app.db.bootstrap"]
     env_file: ../.env
     environment:
       # `.env` 里的 DATABASE_URL 指向 localhost（给宿主机直连用）；容器内必须覆盖成服务名。

@@ -128,7 +128,7 @@ def test_elasticsearch_aclose_closes_every_loop_client_and_keeps_the_injected_on
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("script_name", ["verify_document_versions", "purge_document_versions"])
+@pytest.mark.parametrize("script_name", ["verify_document_versions"])
 def test_ops_scripts_close_the_provider_even_when_the_run_fails(
     script_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

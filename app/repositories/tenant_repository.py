@@ -31,6 +31,14 @@ def create(db: Session, tenant: Tenant) -> Tenant:
     return tenant
 
 
+async def create_async(db: AsyncSession, tenant: Tenant) -> Tenant:
+    """``create`` 的异步孪生（控制面管理员注册账号时原子建租户，Spec #299）。"""
+
+    db.add(tenant)
+    await db.flush()
+    return tenant
+
+
 def get_by_id(db: Session, tenant_id: str) -> Tenant | None:
     """同步面：开租户、签发 Key 与运维脚本用（它们手里是同步会话）。"""
 
