@@ -119,7 +119,9 @@ def _load_baseline_module(dialect_name: str = "postgresql") -> tuple[ModuleType,
     return module, recorder
 
 
-def _load_migration_chain(dialect_name: str = "postgresql") -> tuple[list[ModuleType], _RecordingOp]:
+def _load_migration_chain(
+    dialect_name: str = "postgresql",
+) -> tuple[list[ModuleType], _RecordingOp]:
     """按 base -> head 顺序加载整条 Alembic 迁移链并共享同一个记录器。"""
 
     script = ScriptDirectory.from_config(_alembic_config())

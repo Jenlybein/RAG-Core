@@ -208,28 +208,20 @@ async def dispose_worker_resources(*, engine: AsyncEngine | None = None) -> None
                 checked_out=pool.checkedout(),
             )
         except Exception:  # noqa: BLE001 - 观测失败不阻断关停
-            logger.warning(
-                "hatchet_worker_pool_state_failed", worker=WORKER_NAME, exc_info=True
-            )
+            logger.warning("hatchet_worker_pool_state_failed", worker=WORKER_NAME, exc_info=True)
 
     try:
         await target_engine.dispose()
     except Exception:  # noqa: BLE001 - 关停路径不抛，确保继续关闭 HTTP 客户端
-        logger.warning(
-            "hatchet_worker_engine_dispose_failed", worker=WORKER_NAME, exc_info=True
-        )
+        logger.warning("hatchet_worker_engine_dispose_failed", worker=WORKER_NAME, exc_info=True)
 
     try:
         await aclose_http_client()
     except Exception:  # noqa: BLE001 - 同上
-        logger.warning(
-            "hatchet_worker_http_close_failed", worker=WORKER_NAME, exc_info=True
-        )
+        logger.warning("hatchet_worker_http_close_failed", worker=WORKER_NAME, exc_info=True)
 
 
-async def worker_lifespan(
-    *, engine: AsyncEngine | None = None
-) -> AsyncGenerator[None, None]:
+async def worker_lifespan(*, engine: AsyncEngine | None = None) -> AsyncGenerator[None, None]:
     """Hatchet Worker 生命周期钩子：退出时确定性释放连接池与 HTTP 客户端。"""
 
     try:

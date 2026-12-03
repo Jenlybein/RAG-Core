@@ -854,8 +854,6 @@ async def _resolve_scope(db: Any, *, tenant_id: str, kb_ids: Sequence[str]) -> l
     return [str(kb.id) for kb in rows]
 
 
-
-
 async def _document_stems(db: Any, *, tenant_id: str, kb_ids: Sequence[str]) -> dict[str, str]:
     """``document_id → 文档词干``（材料身份的一半，另一半是节号/heading）。
 

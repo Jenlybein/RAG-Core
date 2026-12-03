@@ -66,9 +66,20 @@ class TestHatchetConfig:
         assert not hasattr(cfg, "CELERY_RESULT_BACKEND")
 
     def test_tls_strategy_is_normalized_and_invalid_value_rejected(self) -> None:
-        assert Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY=" TLS ").HATCHET_CLIENT_TLS_STRATEGY == "tls"
-        assert Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY="MTLS").HATCHET_CLIENT_TLS_STRATEGY == "mtls"
-        assert Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY="none").HATCHET_CLIENT_TLS_STRATEGY == "none"
+        assert (
+            Settings(
+                _env_file=None, HATCHET_CLIENT_TLS_STRATEGY=" TLS "
+            ).HATCHET_CLIENT_TLS_STRATEGY
+            == "tls"
+        )
+        assert (
+            Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY="MTLS").HATCHET_CLIENT_TLS_STRATEGY
+            == "mtls"
+        )
+        assert (
+            Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY="none").HATCHET_CLIENT_TLS_STRATEGY
+            == "none"
+        )
 
         with pytest.raises(ValidationError, match="HATCHET_CLIENT_TLS_STRATEGY"):
             Settings(_env_file=None, HATCHET_CLIENT_TLS_STRATEGY="ssl")
@@ -311,7 +322,9 @@ class TestHatchetAppLifecycle:
         monkeypatch.setattr(tokenizer, "verify_ready", lambda: started.append("tokenizer"))
         monkeypatch.setattr(settings, "HATCHET_CLIENT_TOKEN", _make_fake_jwt())
         monkeypatch.setattr(
-            hatchet_app, "build_worker", lambda **_kwargs: _FakeWorker()  # type: ignore[return-value]
+            hatchet_app,
+            "build_worker",
+            lambda **_kwargs: _FakeWorker(),  # type: ignore[return-value]
         )
 
         hatchet_app.run_worker(workflows=[_collectable])
@@ -508,4 +521,3 @@ class TestAsyncDispatchContracts:
 
         await publisher.aio_cancel("wf-run-999")
         assert cancelled == ["wf-run-999"]
-

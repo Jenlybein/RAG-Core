@@ -567,9 +567,9 @@ async def test_side_evidence_task_is_native_async_hatchet_task_and_never_closes_
     from app.tasks import side_evidence as task_mod
 
     assert ("app.tasks.side_evidence", "run_side_evidence_task") in hatchet_app.TASK_SPECS
-    assert hatchet_app.collect_workflows([("app.tasks.side_evidence", "run_side_evidence_task")]) == [
-        task_mod.run_side_evidence_task
-    ]
+    assert hatchet_app.collect_workflows(
+        [("app.tasks.side_evidence", "run_side_evidence_task")]
+    ) == [task_mod.run_side_evidence_task]
     assert task_mod.run_side_evidence_task.name == "run-side-evidence"
     assert task_mod.run_side_evidence_task.input_validator_type is task_mod.SideEvidenceInput
     assert task_mod.run_side_evidence_task._task._retries == 0

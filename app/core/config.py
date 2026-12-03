@@ -300,9 +300,7 @@ class Settings(BaseSettings):
         allowed = SUPPORTED_HATCHET_TLS_STRATEGIES
         normalized = value.strip().lower()
         if normalized not in allowed:
-            raise ValueError(
-                f"HATCHET_CLIENT_TLS_STRATEGY 只支持 {allowed}，当前是 {value!r}。"
-            )
+            raise ValueError(f"HATCHET_CLIENT_TLS_STRATEGY 只支持 {allowed}，当前是 {value!r}。")
         return normalized
 
     @model_validator(mode="after")

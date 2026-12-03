@@ -89,9 +89,7 @@ class _DbObservingPublisher:
         self.calls: list[dict[str, Any]] = []
         self.seen: list[dict[str, Any]] = []
 
-    async def aio_dispatch(
-        self, payload: dict[str, Any], *, priority: Any = None
-    ) -> str:
+    async def aio_dispatch(self, payload: dict[str, Any], *, priority: Any = None) -> str:
         run_id = f"hatchet-run-docver-{len(self.calls) + 1}"
         self.calls.append({"payload": dict(payload), "priority": priority, "run_id": run_id})
         engine = create_engine(self._url)

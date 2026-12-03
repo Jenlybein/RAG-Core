@@ -1137,9 +1137,7 @@ async def cancel_eval_run(
     target_run_id = row.id
     target_hatchet_run_id = row.hatchet_run_id
     if target_hatchet_run_id:
-        tx.after_commit(
-            lambda: _cancel_eval_run_safely(target_run_id, target_hatchet_run_id)
-        )
+        tx.after_commit(lambda: _cancel_eval_run_safely(target_run_id, target_hatchet_run_id))
     return ok(_serialize_run(row))
 
 

@@ -129,9 +129,7 @@ def _index_task_publisher() -> AsyncTaskPublisher:
 
 
 #: 文档索引任务的发布器槽。离线套件通过 :func:`set_task_publisher` 注入异步记账替身。
-_index_slot: PublisherSlot[AsyncTaskPublisher] = PublisherSlot(
-    _index_task_publisher, name="index"
-)
+_index_slot: PublisherSlot[AsyncTaskPublisher] = PublisherSlot(_index_task_publisher, name="index")
 
 
 def set_task_publisher(publisher: AsyncTaskPublisher | None) -> None:
