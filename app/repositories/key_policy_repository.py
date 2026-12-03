@@ -61,3 +61,10 @@ async def list_by_tenant(db: AsyncSession, tenant_id: str) -> list[KeyPolicy]:
 
     statement = select(KeyPolicy).where(KeyPolicy.tenant_id == tenant_id).order_by(KeyPolicy.id)
     return list((await db.execute(statement)).scalars().all())
+
+
+async def delete_async(db: AsyncSession, policy: KeyPolicy) -> None:
+    """删除一条空闲密钥策略（调用方负责先校验无 Key 引用）。"""
+
+    await db.delete(policy)
+    await db.flush()

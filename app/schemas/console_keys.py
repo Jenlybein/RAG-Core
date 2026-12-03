@@ -24,7 +24,7 @@ from typing import Any
 
 from datetime import UTC, datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.key_policy import KeyPolicy
 from app.models.api_key import ApiKey
@@ -120,6 +120,31 @@ class KeyListData(BaseModel):
     keys: list[KeyData]
 
 
+class KeySummaryItem(BaseModel):
+    """策略分组卡片里的一把 Key 摘要（不重复嵌套整份 ``policy``）。"""
+
+    key_id: str
+    label: str | None
+    key_masked: str
+    status: str
+    created_at: str | None = None
+    prev_key_masked: str | None = None
+    prev_key_expires_at: str | None = None
+    rotated_at: str | None = None
+
+
+class KeyPolicyGroupData(BaseModel):
+    """一套策略及其旗下绑定的全部 Key（含 0 Key 空闲策略）。"""
+
+    policy: KeyPolicyData
+    key_count: int
+    keys: list[KeySummaryItem]
+
+
+class KeyPolicyListData(BaseModel):
+    policies: list[KeyPolicyGroupData]
+
+
 class RevokePreviousData(BaseModel):
     """作废过渡密钥的回执。
 
@@ -185,12 +210,28 @@ class KeyIssueRequest(BaseModel):
 
     #: 给人看的备注名（面板与日志用它分清「这是哪套集成」），鉴权永远不读它。
     label: str | None = Field(default=None, max_length=128)
-    policy: KeyPolicyInput
+    #: 复用已有策略时传入策略 ID（与 ``policy`` 互斥二选一）。
+    policy_id: str | None = Field(default=None, min_length=1)
+    #: 新建策略并签发时传入完整配置（与 ``policy_id`` 互斥二选一）。
+    policy: KeyPolicyInput | None = None
+
+    @model_validator(mode="after")
+    def _validate_policy_choice(self) -> KeyIssueRequest:
+        has_policy_id = self.policy_id is not None
+        has_policy = self.policy is not None
+        if has_policy_id == has_policy:
+            raise ValueError("policy_id 与 policy 必须且只能二选一提供")
+        return self
 
 
 class KeyDeleteData(BaseModel):
     key_id: str
     deleted: bool
+
+
+class DeleteKeyPolicyData(BaseModel):
+    policy_id: str
+    deleted: bool = True
 
 
 class KeyPolicyPatchRequest(BaseModel):
@@ -242,6 +283,8 @@ class KeyPolicyPatchData(BaseModel):
     after: dict[str, Any]
     #: 这次**真的**变了的字段，按列名排序；空列表表示给出的字段都与原值相同。
     changed: list[str]
+    #: 当前绑定到该策略的 API Key 数量（改完下一次调用即对这些 Key 全部生效）。
+    affected_key_count: int = 0
 
 
 # ─────────────────────────────────────────────────────────── 行 → 响应体
@@ -325,3 +368,26 @@ def issued_key_data_of(api_key: ApiKey, policy: KeyPolicy | None, plaintext: str
 
     row = key_data_of(api_key, policy)
     return IssuedKeyData(**row.model_dump(), key_plaintext=plaintext)
+
+
+def key_summary_item_of(api_key: ApiKey) -> KeySummaryItem:
+    return KeySummaryItem(
+        key_id=api_key.id,
+        label=api_key.label,
+        key_masked=key_masked_of(api_key.key_tail),
+        status=api_key.status,
+        created_at=_isoformat(api_key.created_at),
+        prev_key_masked=(
+            key_masked_of(api_key.prev_key_tail) if api_key.prev_key_tail is not None else None
+        ),
+        prev_key_expires_at=_isoformat(api_key.prev_key_expires_at),
+        rotated_at=_isoformat(api_key.rotated_at),
+    )
+
+
+def policy_group_data_of(policy: KeyPolicy, keys: list[ApiKey]) -> KeyPolicyGroupData:
+    return KeyPolicyGroupData(
+        policy=policy_data_of(policy),
+        key_count=len(keys),
+        keys=[key_summary_item_of(item) for item in keys],
+    )

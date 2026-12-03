@@ -20,9 +20,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.config import settings
 from app.utils.retrieval_fields import with_score_columns
 
-# 融合常数：服务端写死，绝不进请求体（父 spec「融合契约」）。
+# 融合常数默认值（运行时未显式传 rrf_k 时动态读取 ``settings.RRF_K``）。
 DEFAULT_RRF_K = 60
 
 
@@ -30,7 +31,7 @@ def fuse_by_rrf(
     vector_chunks: list[dict],
     bm25_chunks: list[dict],
     *,
-    rrf_k: int = DEFAULT_RRF_K,
+    rrf_k: int | None = None,
     top_n: int,
 ) -> list[dict]:
     """把两路召回揉成一个有序列表；纯函数，同样输入必得同样输出。
@@ -46,9 +47,10 @@ def fuse_by_rrf(
     是 ``None`` 而不是 0。
     """
 
-    if rrf_k <= 0:
+    effective_k = settings.RRF_K if rrf_k is None else rrf_k
+    if effective_k <= 0:
         # 分母必须为正：k 是「让靠后名次衰减得慢一点」的平滑量，不是业务参数。
-        raise ValueError(f"rrf_k 必须为正数，当前是 {rrf_k!r}")
+        raise ValueError(f"rrf_k 必须为正数，当前是 {effective_k!r}")
 
     merged: dict[tuple[str | None, str], dict] = {}
 
@@ -71,7 +73,7 @@ def fuse_by_rrf(
                 merged[key] = entry
             entry[f"{prefix}_rank"] = rank
             entry[f"{prefix}_score"] = chunk.get("score")
-            entry["rrf_score"] += 1.0 / (rrf_k + rank)
+            entry["rrf_score"] += 1.0 / (effective_k + rank)
 
     ordered = sorted(merged.values(), key=_fusion_sort_key)
     return [{**entry, "score": entry["rrf_score"]} for entry in ordered[:top_n]]

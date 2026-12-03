@@ -760,3 +760,218 @@ def test_worker_concurrency_cross_field_validation(console: _Harness) -> None:
         headers=WRITE_HEADERS,
     ).json()
     assert lower_rejected["code"] == 20015, lower_rejected
+
+
+# ────────────────────────────────────────────── Spec #305 T1：7 项新增热参数与动态读取
+
+
+def test_seven_new_hot_settings_appear_in_console_settings_with_defaults(
+    console: _Harness,
+) -> None:
+    assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
+
+    rows = console.settings(console.client.get("/console/settings"))
+    expected = {
+        "RESEARCH_FINALIZER_TIMEOUT_SECONDS": 45.0,
+        "RESEARCH_DECIDER_MAX_MATERIAL_CHARS": 22000,
+        "RESEARCH_DECIDER_MAX_ITEM_CHARS": 2000,
+        "RRF_K": 60,
+        "RETENTION_DOCUMENT_VERSIONS": 3,
+        "RETENTION_INDEX_GENERATIONS": 2,
+        "RETENTION_USAGE_EVENTS_DAYS": 90,
+    }
+    for key, default_value in expected.items():
+        assert key in rows, f"{key} 缺失"
+        assert rows[key]["tier"] == "hot"
+        assert rows[key]["editable"] is True
+        assert rows[key]["value"] == default_value
+
+
+@pytest.mark.parametrize(
+    ("key", "bad_value"),
+    [
+        ("RESEARCH_FINALIZER_TIMEOUT_SECONDS", 9.0),
+        ("RESEARCH_FINALIZER_TIMEOUT_SECONDS", 181.0),
+        ("RESEARCH_DECIDER_MAX_MATERIAL_CHARS", 3999),
+        ("RESEARCH_DECIDER_MAX_MATERIAL_CHARS", 100001),
+        ("RESEARCH_DECIDER_MAX_ITEM_CHARS", 299),
+        ("RESEARCH_DECIDER_MAX_ITEM_CHARS", 10001),
+        ("RRF_K", 0),
+        ("RRF_K", 501),
+        ("RETENTION_DOCUMENT_VERSIONS", 0),
+        ("RETENTION_DOCUMENT_VERSIONS", 21),
+        ("RETENTION_INDEX_GENERATIONS", 0),
+        ("RETENTION_INDEX_GENERATIONS", 11),
+        ("RETENTION_USAGE_EVENTS_DAYS", 6),
+        ("RETENTION_USAGE_EVENTS_DAYS", 366),
+    ],
+)
+def test_seven_new_hot_settings_enforce_bounds(console: _Harness, key: str, bad_value: Any) -> None:
+    assert console.login("admin", ADMIN_PASSWORD).json()["code"] == 0
+
+    body = console.client.patch(
+        "/console/settings?dry_run=false",
+        json={"values": {key: bad_value}},
+        headers=WRITE_HEADERS,
+    ).json()
+    assert body["code"] == 20015, body
+
+
+def test_dynamic_runtime_readers_respect_overridden_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """7 项参数改写 ``settings`` 后，业务消费点实时按新值计算，而非读死模块常量。"""
+
+    from app.services import document_version_service
+    from app.services.research.prompts import build_judge_prompt
+    from app.services.research.state import PlanPoint
+    from app.services.retrieval.fusion import fuse_by_rrf
+    from app.services.retrieval.merge import merge_rows
+
+    # 1. RRF_K 动态读取
+    monkeypatch.setattr(settings, "RRF_K", 10)
+    fused = fuse_by_rrf(
+        [{"kb_id": "kb-1", "chunk_id": "c1", "document_id": "d1", "score": 0.9}],
+        [],
+        top_n=1,
+    )
+    assert fused[0]["rrf_score"] == pytest.approx(1.0 / 11.0)
+    merged = merge_rows(
+        [
+            [{"kb_id": "kb-1", "chunk_id": "c1", "score": 0.5}],
+            [{"kb_id": "kb-1", "chunk_id": "c1", "score": 0.6}],
+        ]
+    )
+    assert merged[0]["chunk_id"] == "c1"
+
+    # 2. RESEARCH_DECIDER_MAX_MATERIAL_CHARS & RESEARCH_DECIDER_MAX_ITEM_CHARS 动态读取
+    monkeypatch.setattr(settings, "RESEARCH_DECIDER_MAX_MATERIAL_CHARS", 5000)
+    monkeypatch.setattr(settings, "RESEARCH_DECIDER_MAX_ITEM_CHARS", 350)
+    materials = [{"title": f"Doc{i}", "content": "x" * 1500} for i in range(6)]
+    formatted = build_judge_prompt(
+        query="测试问题",
+        points=[PlanPoint(point_id="p1", text="要点1")],
+        materials=materials,
+    )
+    assert "x" * 351 not in formatted
+    assert "x" * 350 in formatted
+
+    # 3. RETENTION_DOCUMENT_VERSIONS 动态读取
+    monkeypatch.setattr(settings, "RETENTION_DOCUMENT_VERSIONS", 5)
+    plan = document_version_service.retention_plan(
+        document_id="doc-1",
+        current_version=6,
+        archived_versions=[1, 2, 3, 4, 5],
+    )
+    assert plan.retain == 5
+    assert plan.expired_versions == (1,)
+
+
+@pytest.mark.asyncio
+async def test_research_finalizer_timeout_reads_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from app.services.research import nodes
+    from app.services.research.state import PlanPoint, ResearchRuntime
+    from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
+
+    captured_timeout: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+
+    async def spy_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        captured_timeout.append(timeout)
+        return await real_wait_for(coro, timeout=timeout)
+
+    class _FakeProvider:
+        async def chat_structured(self, schema: Any, *, system: str, user: str) -> Any:
+            return schema(answer="结论 [1]", citations=[1], uncovered_points=[])
+
+    async def _llm_factory() -> Any:
+        return _FakeProvider()
+
+    async def _noop_search(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("not called")
+
+    monkeypatch.setattr(settings, "RESEARCH_FINALIZER_TIMEOUT_SECONDS", 123.5)
+    monkeypatch.setattr(nodes.asyncio, "wait_for", spy_wait_for)
+
+    runtime = ResearchRuntime(
+        search=_noop_search,
+        llm_factory=_llm_factory,
+        clock=lambda: 0.0,
+        limits=DEFAULT_RESEARCH_LIMITS,
+    )
+    await nodes.call_finalize_once(
+        runtime=runtime,
+        query="测试问题",
+        tenant_id="t1",
+        points=[PlanPoint(point_id="p1", text="要点1")],
+        materials=[
+            {"chunk_id": "c1", "document_id": "d1", "kb_id": "k1", "title": "T", "content": "正文"}
+        ],
+        coverage=[],
+    )
+    assert captured_timeout == [123.5]
+
+
+@pytest.mark.asyncio
+async def test_retention_functions_read_settings_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import date
+
+    from app.services import retention
+
+    monkeypatch.setattr(settings, "RETENTION_DOCUMENT_VERSIONS", 7)
+    monkeypatch.setattr(settings, "RETENTION_INDEX_GENERATIONS", 4)
+    monkeypatch.setattr(settings, "RETENTION_USAGE_EVENTS_DAYS", 30)
+
+    captured_retain: list[int] = []
+
+    async def fake_list_with_expired(
+        db: Any, *, retain: int, limit: int | None = None
+    ) -> list[Any]:
+        captured_retain.append(retain)
+        return []
+
+    monkeypatch.setattr(
+        retention.document_repository, "list_with_expired_versions", fake_list_with_expired
+    )
+
+    class _EmptyAsyncDB:
+        def __init__(self) -> None:
+            self.statements: list[Any] = []
+
+        async def execute(self, statement: Any) -> Any:
+            self.statements.append(statement)
+
+            class _Res:
+                rowcount = 0
+
+                def all(self) -> list[Any]:
+                    return []
+
+                def scalars(self) -> "_Res":
+                    return self
+
+                def scalar_one(self) -> int:
+                    return 0
+
+            return _Res()
+
+    db = _EmptyAsyncDB()
+    await retention.purge_versions(db)  # type: ignore[arg-type]
+    assert captured_retain == [7]
+
+    db_gen = _EmptyAsyncDB()
+    await retention.purge_generations(db_gen)  # type: ignore[arg-type]
+    compiled_gen = str(db_gen.statements[0].compile(compile_kwargs={"literal_binds": True}))
+    assert "> 4" in compiled_gen
+
+    db_usage = _EmptyAsyncDB()
+    await retention.purge_usage(db_usage, now=date(2026, 6, 30))  # type: ignore[arg-type]
+    compiled_usage = str(db_usage.statements[0].compile(compile_kwargs={"literal_binds": True}))
+    # 2026-06-30 - 30 days = 2026-05-31
+    assert "2026-05-31" in compiled_usage

@@ -75,9 +75,9 @@ from app.services.research.state import (
     _default_llm_factory,
     _gap_point_ids,
 )
+from app.core.config import settings
 from app.services.research_limits import (
     DEFAULT_RESEARCH_LIMITS,
-    FINALIZER_TIMEOUT_SECONDS,
     ResearchLimits,
     StopReason,
 )
@@ -205,7 +205,7 @@ async def call_finalize_once(
         next_calls += 1
         raw = await asyncio.wait_for(
             provider.chat_structured(AnswerOut, system=FINALIZER_SYSTEM, user=prompt),
-            timeout=FINALIZER_TIMEOUT_SECONDS,
+            timeout=settings.RESEARCH_FINALIZER_TIMEOUT_SECONDS,
         )
         result = finalize_answer(raw, materials=materials, uncovered=uncovered)
     except AnswerRejected as exc:

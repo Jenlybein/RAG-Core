@@ -139,7 +139,7 @@ class RetentionPlan:
         return len(self.expired_versions)
 
 
-def retention_floor(current_version: int, retain: int = RETAIN_VERSIONS) -> int:
+def retention_floor(current_version: int, retain: int | None = None) -> int:
     """窗口下界（含）：稿号 ``<=`` 它的归档稿在窗口外。
 
     按**稿数**算（``当前稿号 - 保留稿数``），与时间无关：窗口是稿号轴上的一段，不是日历上
@@ -147,7 +147,8 @@ def retention_floor(current_version: int, retain: int = RETAIN_VERSIONS) -> int:
     查询那一侧因此也不必发出去。
     """
 
-    return current_version - retain
+    effective_retain = settings.RETENTION_DOCUMENT_VERSIONS if retain is None else retain
+    return current_version - effective_retain
 
 
 def retention_plan(
@@ -155,7 +156,7 @@ def retention_plan(
     document_id: str,
     current_version: int,
     archived_versions: Iterable[int],
-    retain: int = RETAIN_VERSIONS,
+    retain: int | None = None,
     pending_version: int | None = None,
     all_versions: Iterable[int] | None = None,
 ) -> RetentionPlan:
@@ -167,6 +168,7 @@ def retention_plan(
     - 只淘汰 ``archived_versions`` 中不在保留集合内的版本，结果按版本号倒序返回。
     """
 
+    effective_retain = settings.RETENTION_DOCUMENT_VERSIONS if retain is None else retain
     archived_list = list(archived_versions)
     if all_versions is not None:
         universe = set(all_versions)
@@ -176,30 +178,31 @@ def retention_plan(
             universe.add(pending_version)
 
     sorted_all = sorted(universe, reverse=True)
-    kept_window = set(sorted_all[: max(retain, 0)])
+    kept_window = set(sorted_all[: max(effective_retain, 0)])
     protected = {current_version}
     if pending_version is not None:
         protected.add(pending_version)
     keep = kept_window | protected
 
     expired = tuple(sorted((v for v in archived_list if v not in keep), reverse=True))
-    floor = retention_floor(current_version, retain)
+    floor = retention_floor(current_version, effective_retain)
     return RetentionPlan(
         document_id=document_id,
         current_version=current_version,
-        retain=retain,
+        retain=effective_retain,
         floor=floor,
         expired_versions=expired,
     )
 
 
 async def plan_retention(
-    db: AsyncSession, *, document: Document, retain: int = RETAIN_VERSIONS
+    db: AsyncSession, *, document: Document, retain: int | None = None
 ) -> RetentionPlan:
     """读出这篇文档的版本记录，算出这次要清哪几版（**只读**，dry-run 用它）。"""
 
+    effective_retain = settings.RETENTION_DOCUMENT_VERSIONS if retain is None else retain
     rows = await document_version_repository.list_by_document(db, str(document.id))
-    return _plan_from_rows(document=document, rows=rows, retain=retain)
+    return _plan_from_rows(document=document, rows=rows, retain=effective_retain)
 
 
 def _plan_from_rows(
@@ -226,7 +229,7 @@ async def purge_expired_versions(
     db: AsyncSession,
     *,
     document: Document,
-    retain: int = RETAIN_VERSIONS,
+    retain: int | None = None,
     stores: Sequence[ChunkStore] | None = None,
 ) -> RetentionPlan:
     """把窗口外的归档版本**连切片、版本记录与磁盘 ``.v<N>`` 源文件**清掉（不提交）。
@@ -238,8 +241,9 @@ async def purge_expired_versions(
     4. 在 ``after_commit`` 删除过期版本对应的磁盘 ``.v<N>`` 源文件（回滚时不删盘上文件）。
     """
 
+    effective_retain = settings.RETENTION_DOCUMENT_VERSIONS if retain is None else retain
     rows = await document_version_repository.list_by_document(db, str(document.id))
-    plan = _plan_from_rows(document=document, rows=rows, retain=retain)
+    plan = _plan_from_rows(document=document, rows=rows, retain=effective_retain)
     if plan.is_empty:
         return plan
 
