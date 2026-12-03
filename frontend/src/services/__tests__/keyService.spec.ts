@@ -10,11 +10,20 @@ const mocks = vi.hoisted(() => ({
 // 只替换「网络那一层」：被测的是服务模块对控制面契约的承诺（路径、请求体、次数）。
 vi.mock('../../lib/consoleHttp', () => ({ consoleHttp: mocks }))
 
-import type { IssuedKeyData, KeyData, KeyPolicyInput } from '../../types/key'
+import type {
+  IssuedKeyData,
+  KeyData,
+  KeyPolicyGroupData,
+  KeyPolicyInput,
+} from '../../types/key'
 import {
+  KEY_POLICIES_QUERY_KEY,
   createKey,
   deleteKey,
+  deleteKeyPolicy,
+  fetchKeyPolicies,
   fetchKeys,
+  issueKey,
   patchPolicy,
   regenerateKey,
   revokePreviousKey,
@@ -135,6 +144,69 @@ describe('createKey', () => {
 
     const body = mocks.post.mock.calls[0][1]
     expect(Object.keys(body)).toEqual(['policy'])
+  })
+
+  it('复用已有策略时 POST /console/keys 仅发 {label, policy_id}（不带 policy）', async () => {
+    mocks.post.mockResolvedValue(ISSUED_KEY)
+
+    const created = await issueKey({ label: '  节点 B  ', policy_id: 'policy_1' })
+
+    expect(created.key_plaintext).toBe(ISSUED_KEY.key_plaintext)
+    expect(mocks.post).toHaveBeenCalledWith('/console/keys', {
+      label: '节点 B',
+      policy_id: 'policy_1',
+    })
+  })
+
+  it('复用已有策略且未填 label 时只发 {policy_id}', async () => {
+    mocks.post.mockResolvedValue(ISSUED_KEY)
+
+    await issueKey({ label: '   ', policy_id: 'policy_1' })
+
+    expect(mocks.post).toHaveBeenCalledWith('/console/keys', { policy_id: 'policy_1' })
+  })
+})
+
+describe('fetchKeyPolicies', () => {
+  it('GET /console/key-policies 一次，把 policies 分组数组摊平返回（含 0 Key 空闲策略）', async () => {
+    const groups: KeyPolicyGroupData[] = [
+      {
+        policy: KEY_ROW.policy!,
+        key_count: 1,
+        keys: [
+          {
+            key_id: 'key_1',
+            label: '集成 A',
+            key_masked: 'rc_live_…4f3a2',
+            status: 'active',
+            created_at: '2026-12-01T10:00:00Z',
+            prev_key_masked: null,
+            prev_key_expires_at: null,
+            rotated_at: null,
+          },
+        ],
+      },
+      {
+        policy: { ...KEY_ROW.policy!, policy_id: 'policy_idle', name: '空闲策略' },
+        key_count: 0,
+        keys: [],
+      },
+    ]
+    mocks.get.mockResolvedValue({ policies: groups })
+
+    expect(KEY_POLICIES_QUERY_KEY).toEqual(['key-policies'])
+    await expect(fetchKeyPolicies()).resolves.toEqual(groups)
+    expect(mocks.get).toHaveBeenCalledWith('/console/key-policies')
+  })
+})
+
+describe('deleteKeyPolicy', () => {
+  it('DELETE /console/key-policies/{policy_id}，回执原样返回', async () => {
+    const receipt = { policy_id: 'policy_idle', deleted: true }
+    mocks.delete.mockResolvedValue(receipt)
+
+    await expect(deleteKeyPolicy('policy_idle')).resolves.toEqual(receipt)
+    expect(mocks.delete).toHaveBeenCalledWith('/console/key-policies/policy_idle')
   })
 })
 
