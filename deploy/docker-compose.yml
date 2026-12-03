@@ -135,6 +135,8 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:123456@postgres:5432/hatchet?sslmode=disable
       SERVER_URL: http://localhost:8888
+      SERVER_AUTH_COOKIE_DOMAIN: localhost
+      SERVER_AUTH_COOKIE_INSECURE: "t"
       SERVER_GRPC_BIND_ADDRESS: 0.0.0.0
       SERVER_GRPC_PORT: "7077"
       SERVER_GRPC_INSECURE: "t"
