@@ -1,6 +1,9 @@
 [project]
 name = "rag-center"
 version = "0.1.0"
+description = "Production-grade multi-tenant RAG retrieval & MCP platform"
+readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
     # 阶段 1
