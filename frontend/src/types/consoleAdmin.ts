@@ -62,6 +62,28 @@ export interface AccountListData {
   accounts: AccountItem[]
 }
 
+/** `POST /console/accounts` 的请求体（Spec #299）。 */
+export interface CreateAccountRequest {
+  tenant_id: string
+  tenant_name: string
+  plan_code: string
+  username: string
+  password: string
+}
+
+/** `POST /console/accounts` 的 data（不含密码）。 */
+export interface CreateAccountData {
+  account_id: string
+  tenant_id: string
+  tenant_name: string
+  username: string
+  role: string
+  status: string
+  plan_code: string
+  plan_name: string
+  default_policy_id: string
+}
+
 /**
  * `PATCH /console/accounts/{id}` 的请求体。
  *

@@ -25,6 +25,14 @@ def create(db: Session, account: Account) -> Account:
     return account
 
 
+async def create_async(db: AsyncSession, account: Account) -> Account:
+    """``create`` 的异步孪生（控制面管理员注册账号，Spec #299）。"""
+
+    db.add(account)
+    await db.flush()
+    return account
+
+
 async def get_by_id(db: AsyncSession, account_id: str) -> Account | None:
     """按主键取一行（控制面的身份判定与「我的视图」都走它）。"""
 

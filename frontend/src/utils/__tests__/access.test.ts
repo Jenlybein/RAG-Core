@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest'
 
 import { ApiError } from '../../lib/envelope'
 import type { ConsoleMe } from '../../types/console'
-import { decideRedirect, navFor, probeFromError } from '../access'
+import {
+  decideRedirect,
+  isNavParentActive,
+  isNavPathActive,
+  navFor,
+  navGroupsFor,
+  probeFromError,
+} from '../access'
 
 /**
  * 这些用例钉的是「谁能看见哪几个入口」与「拦到哪一页」这两条产品规则，
@@ -69,21 +76,66 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
     },
   )
 
-  it('管理员入口恰好是已落地的九条真实路由', () => {
-    // 第 13 步：语义评测搬来 /admin/evaluation；档位预设页随档位概念删除。
-    // 第 14 步：/admin/usage（站点用量）紧跟观测——同一块数据的两个视角。
-    // #283：管理员侧补齐 /admin/traces（全站检索记录搜索），归入观测与评测分组。
-    expect(navFor('admin').map((item) => item.to)).toEqual([
+  it('管理员入口包含「租户与账号」与「系统参数」两个可折叠二级父级菜单', () => {
+    const adminNav = navFor('admin')
+    expect(adminNav.map((item) => item.to)).toEqual([
       '/admin/accounts',
       '/admin/plans',
       '/admin/audit',
       '/admin/models',
-      '/admin/retrieval',
+      '/admin/settings',
       '/admin/observability',
       '/admin/traces',
       '/admin/usage',
       '/admin/evaluation',
     ])
+
+    const accountsParent = adminNav.find((item) => item.to === '/admin/accounts')
+    expect(accountsParent?.label).toBe('租户与账号')
+    expect(accountsParent?.children).toEqual([
+      { to: '/admin/accounts/register', label: '账号注册' },
+      { to: '/admin/accounts', label: '账号管理' },
+    ])
+
+    const settingsParent = adminNav.find((item) => item.to === '/admin/settings')
+    expect(settingsParent?.label).toBe('系统参数')
+    expect(settingsParent?.children).toEqual([
+      { to: '/admin/settings/retrieval', label: '基础召回' },
+      { to: '/admin/settings/query', label: '改写与分解' },
+      { to: '/admin/settings/rerank', label: '重排 Rerank' },
+      { to: '/admin/settings/indexing', label: '解析与切块' },
+      { to: '/admin/settings/runtime', label: '调度与安全' },
+      { to: '/admin/settings/infra', label: '基础环境' },
+    ])
+
+    // 所有子路由都落在 /admin/ 下，且分组结构完整
+    const groups = navGroupsFor('admin')
+    expect(groups.map((g) => g.title)).toEqual(['运营管理', '模型与检索', '观测与评测'])
+    for (const item of adminNav) {
+      for (const child of item.children ?? []) {
+        expect(child.to.startsWith('/admin/')).toBe(true)
+      }
+    }
+  })
+
+  it('isNavPathActive 严格区分 /admin/accounts 与 /admin/accounts/register，避免同时高亮', () => {
+    expect(isNavPathActive('/admin/accounts', '/admin/accounts')).toBe(true)
+    expect(isNavPathActive('/admin/accounts', '/admin/accounts/register')).toBe(false)
+    expect(isNavPathActive('/admin/accounts/register', '/admin/accounts/register')).toBe(true)
+    expect(isNavPathActive('/admin/accounts/register', '/admin/accounts')).toBe(false)
+
+    expect(isNavPathActive('/admin/settings/retrieval', '/admin/settings/retrieval')).toBe(true)
+    expect(isNavPathActive('/admin/settings/query', '/admin/settings/retrieval')).toBe(false)
+    expect(isNavPathActive('/admin/usage', '/admin/usage/tenant_1')).toBe(true)
+
+    const accountsParent = navFor('admin').find((item) => item.to === '/admin/accounts')!
+    expect(isNavParentActive(accountsParent, '/admin/accounts/register')).toBe(true)
+    expect(isNavParentActive(accountsParent, '/admin/accounts')).toBe(true)
+    expect(isNavParentActive(accountsParent, '/admin/plans')).toBe(false)
+
+    const settingsParent = navFor('admin').find((item) => item.to === '/admin/settings')!
+    expect(isNavParentActive(settingsParent, '/admin/settings/rerank')).toBe(true)
+    expect(isNavParentActive(settingsParent, '/admin/models')).toBe(false)
   })
 })
 

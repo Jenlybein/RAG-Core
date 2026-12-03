@@ -203,7 +203,7 @@ class Settings(BaseSettings):
     # 去留判定与单句改写并放宽至 6000ms，为线上真实网络抖动与 P95 延迟留足安全余量，
     # 避免正常请求偶发超时返回 50003。
     QUERY_REWRITE_TIMEOUT_MS: int = 6000
-    # 问题分解规划器的独立超时（毫秒，#246）。默认 8000ms，校验范围 1000~60000；
+    # 问题分解规划器的独立超时（毫秒，#246/#299）。默认 8000ms，校验范围 500~60000；
     # 超时统一按模型调用失败（50003）处理，绝不静默降级。
     DECOMPOSE_TIMEOUT_MS: int = 8000
 
@@ -326,8 +326,8 @@ class Settings(BaseSettings):
     def _validate_decompose_timeout_ms(cls, value: int) -> int:
         """查询分解超时必须在合理区间内，避免配成 0/负数或过长阻塞请求。"""
 
-        if value < 1000 or value > 60000:
-            raise ValueError(f"DECOMPOSE_TIMEOUT_MS 必须在 1000~60000 之间，当前是 {value!r}。")
+        if value < 500 or value > 60000:
+            raise ValueError(f"DECOMPOSE_TIMEOUT_MS 必须在 500~60000 之间，当前是 {value!r}。")
         return value
 
     @field_validator("RETRIEVAL_MODE")

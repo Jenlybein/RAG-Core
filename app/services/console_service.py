@@ -48,16 +48,19 @@ from app.db.transaction import after_commit
 from app.models.account import Account
 from app.models.audit_log import AuditLog
 from app.models.console_session import ConsoleSession
-from app.models.plan import Plan, PlanSpec
+from app.models.key_policy import policy_snapshot_of
+from app.models.plan import Plan, PlanSpec, plan_spec_of
 from app.models.tenant import Tenant
 from app.repositories import (
     account_repository,
     audit_log_repository,
     console_session_repository,
+    key_policy_repository,
     plan_repository,
     tenant_repository,
 )
-from app.services import plan_admin, plan_service
+from app.services import plan_admin, plan_service, tenant_service
+from app.services.profile_policy import ensure_policy_consistent
 from app.services.quota_gate import (
     CHUNK_NAMESPACE,
     KEY_NAMESPACE,
@@ -74,6 +77,7 @@ SESSION_ID_BYTES: Final[int] = 32
 #: 审计里的动作名。列表与筛选都按它读，所以写在一处。
 ACTION_PLAN_UPDATE: Final[str] = "plan.update"
 ACTION_PLAN_DELETE: Final[str] = "plan.delete"
+ACTION_ACCOUNT_REGISTER: Final[str] = "account.register"
 ACTION_ACCOUNT_UPDATE: Final[str] = "account.update"
 
 
@@ -185,6 +189,16 @@ class AccountPatchResult:
     account_id: str
     before: dict[str, Any]
     after: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class AccountRegisterResult:
+    """一次管理员注册租户与账号的产物。"""
+
+    account: Account
+    tenant: Tenant
+    plan: Plan
+    default_policy_id: str
 
 
 @dataclass(frozen=True)
@@ -467,6 +481,75 @@ def _cache_or_default(cache: PlanCache | None) -> PlanCache:
 
 
 # ─────────────────────────────────────────────────────────────────────── 账号
+
+
+async def register_account(
+    db: AsyncSession,
+    *,
+    tenant_id: str,
+    tenant_name: str,
+    plan_code: str,
+    username: str,
+    password: str,
+    actor: ConsoleIdentity,
+) -> AccountRegisterResult:
+    """管理员单事务原子注册：租户 + 默认最小权限密钥配置 + 初始登录账号 + 审计日志。
+
+    **全量校验在任何写入之前**，且审计日志绝不记录明文密码。
+    """
+
+    plan = await plan_repository.get_by_code_async(db, plan_code)
+    if plan is None:
+        raise AppError(ErrorCode.PLAN_NOT_FOUND, f"套餐不存在：{plan_code}")
+
+    if await tenant_repository.get_by_id_async(db, tenant_id) is not None:
+        raise AppError(ErrorCode.PARAM_ERROR, f"租户标识已存在：{tenant_id}")
+
+    if await account_repository.get_by_username_async(db, username) is not None:
+        raise AppError(ErrorCode.PARAM_ERROR, f"用户名已存在：{username}")
+
+    policy = tenant_service.default_policy_for(tenant_id=tenant_id, plan=plan, kb_ids=())
+    ensure_policy_consistent(policy=policy_snapshot_of(policy), plan=plan_spec_of(plan))
+
+    tenant = await tenant_repository.create_async(
+        db,
+        Tenant(id=tenant_id, name=tenant_name, plan_id=plan.id, status=STATUS_ACTIVE),
+    )
+    created_policy = await key_policy_repository.create_async(db, policy)
+    account = await account_repository.create_async(
+        db,
+        Account(
+            id=new_id(),
+            tenant_id=tenant.id,
+            username=username,
+            password_hash=passwords.hash_password(password),
+            role="user",
+            status=STATUS_ACTIVE,
+        ),
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_ACCOUNT_REGISTER,
+        target=f"account:{account.id}",
+        before=None,
+        after={
+            "tenant_id": tenant.id,
+            "tenant_name": tenant.name,
+            "username": account.username,
+            "role": account.role,
+            "status": account.status,
+            "plan_code": plan.code,
+            "plan_name": plan.name,
+            "default_policy_id": created_policy.id,
+        },
+    )
+    return AccountRegisterResult(
+        account=account,
+        tenant=tenant,
+        plan=plan,
+        default_policy_id=created_policy.id,
+    )
 
 
 async def list_accounts(db: AsyncSession) -> list[AccountRowView]:

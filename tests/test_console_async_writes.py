@@ -32,6 +32,7 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/console/login"),
     ("POST", "/console/logout"),
     ("PATCH", "/console/plans/{plan_id}"),
+    ("POST", "/console/accounts"),
     ("PATCH", "/console/accounts/{account_id}"),
     ("POST", "/console/knowledge-bases"),
     ("DELETE", "/console/knowledge-bases/{kb_id}"),

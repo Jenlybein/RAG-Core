@@ -44,6 +44,8 @@ from app.schemas.console import (
     AccountPatchData,
     AccountPatchRequest,
     AuditLogListData,
+    CreateAccountData,
+    CreateAccountRequest,
     ImpactGroupData,
     LoginRequest,
     MeData,
@@ -283,6 +285,43 @@ async def patch_plan(
 
 
 # ─────────────────────────────────────────────────────────────────────── 账号
+
+
+@router.post(
+    "/accounts",
+    response_model=ApiResponse[CreateAccountData],
+    summary="注册租户与初始账号（管理员）",
+)
+async def register_account(
+    payload: CreateAccountRequest,
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[CreateAccountData]:
+    """原子创建租户、默认最小权限密钥配置、初始登录账号与审计日志。"""
+
+    result = await console_service.register_account(
+        db,
+        tenant_id=payload.tenant_id,
+        tenant_name=payload.tenant_name,
+        plan_code=payload.plan_code,
+        username=payload.username,
+        password=payload.password,
+        actor=identity,
+    )
+    return ok(
+        CreateAccountData(
+            account_id=result.account.id,
+            tenant_id=result.tenant.id,
+            tenant_name=result.tenant.name,
+            username=result.account.username,
+            role=result.account.role,
+            status=result.account.status,
+            plan_code=result.plan.code,
+            plan_name=result.plan.name,
+            default_policy_id=result.default_policy_id,
+        )
+    )
 
 
 @router.get("/accounts", response_model=ApiResponse[AccountListData], summary="账号列表（管理员）")
