@@ -11,7 +11,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -66,6 +66,13 @@ async def delete(db: AsyncSession, api_key: ApiKey) -> None:
 
     await db.delete(api_key)
     await db.flush()
+
+
+async def count_by_policy_id(db: AsyncSession, policy_id: str) -> int:
+    """统计绑定到指定策略的 API Key 数量（用于删策略守卫与改策略影响面统计）。"""
+
+    statement = select(func.count()).select_from(ApiKey).where(ApiKey.policy_id == policy_id)
+    return int((await db.execute(statement)).scalar_one() or 0)
 
 
 async def touch_last_used(db: AsyncSession, key_id: str, used_at: datetime) -> None:

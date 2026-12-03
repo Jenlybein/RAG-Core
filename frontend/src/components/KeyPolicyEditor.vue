@@ -490,6 +490,9 @@ const onlyKbId = computed(() => (props.kbOptions.length === 1 ? props.kbOptions[
           <div class="space-y-5 pt-1">
             <div>
               <h4 class="mb-1.5 text-[12.5px] font-semibold text-ink">限额（三本账）</h4>
+              <p data-testid="per-key-quota-note" class="mb-2 text-xs leading-relaxed text-ink/80">
+                此处限额按单把密钥独立计量（共用同一策略的每把 Key 各自享有该上限，总消耗仍受租户套餐封顶）。
+              </p>
               <p class="mb-3 text-xs leading-relaxed text-muted">
                 检索与重排的 0 表示「这本账不启用」；<strong>重排</strong>额度用尽时链路会跳过重排并如实标注，
                 而<strong>模型</strong>额度跑到 0 会让改写 / 分解 / Research 直接失败。

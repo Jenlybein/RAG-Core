@@ -46,13 +46,12 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.db.transaction import async_transaction
 from app.models.chunk import Chunk
-from app.services.index_generation import RETAIN_GENERATIONS
 from app.models.usage_daily import UsageDaily
 from app.models.usage_event import UsageEvent
 from app.repositories import document_repository
-from app.services.document_version_service import RETAIN_VERSIONS
 from app.services.document_version_service import purge_expired_versions
 from app.services.usage_rollup import day_bounds
 
@@ -89,7 +88,7 @@ async def purge_usage(
     db: AsyncSession,
     *,
     now: date | None = None,
-    keep_event_days: int = DEFAULT_KEEP_EVENT_DAYS,
+    keep_event_days: int | None = None,
     keep_daily_days: int = DEFAULT_KEEP_DAILY_DAYS,
 ) -> UsageRetentionOutcome:
     """删掉过期的用量明细与汇总。
@@ -108,8 +107,11 @@ async def purge_usage(
     于是「第一次上线时库里已经堆了三年明细」也不会变成一次三小时的删除——分几晚扫完即可。
     """
 
+    effective_keep_event_days = (
+        settings.RETENTION_USAGE_EVENTS_DAYS if keep_event_days is None else keep_event_days
+    )
     moment = now or datetime.now(timezone.utc).date()
-    cutoff_event_day = moment - timedelta(days=keep_event_days)
+    cutoff_event_day = moment - timedelta(days=effective_keep_event_days)
     outcome = UsageRetentionOutcome()
 
     # ── 1) 明细：从截止日往回逐天判（有汇总格才删）──────────────────────
@@ -161,7 +163,7 @@ async def purge_usage(
 
 
 async def purge_versions(
-    db: AsyncSession, *, retain: int = RETAIN_VERSIONS, limit: int | None = None
+    db: AsyncSession, *, retain: int | None = None, limit: int | None = None
 ) -> VersionRetentionOutcome:
     """把每篇文档保留窗口之外的归档稿清掉（连切片带版本行）。
 
@@ -170,13 +172,16 @@ async def purge_versions(
     本函数只负责「遍历、记账、不让一篇坏掉的文档拖垮整晚」。
     """
 
+    effective_retain = settings.RETENTION_DOCUMENT_VERSIONS if retain is None else retain
     outcome = VersionRetentionOutcome()
-    documents = await document_repository.list_with_expired_versions(db, retain=retain, limit=limit)
+    documents = await document_repository.list_with_expired_versions(
+        db, retain=effective_retain, limit=limit
+    )
     for document in documents:
         outcome.documents += 1
         try:
             async with async_transaction(db):
-                plan = await purge_expired_versions(db, document=document, retain=retain)
+                plan = await purge_expired_versions(db, document=document, retain=effective_retain)
             outcome.purged_versions += len(plan.expired_versions)
         except Exception as exc:  # noqa: BLE001 - 一篇失败不许拖累整晚
             outcome.failed_documents += 1
@@ -207,7 +212,7 @@ class GenerationRetentionOutcome:
 async def purge_generations(
     db: AsyncSession,
     *,
-    keep: int = RETAIN_GENERATIONS,
+    keep: int | None = None,
     limit: int | None = None,
 ) -> GenerationRetentionOutcome:
     """把每篇文档保留窗口之外的**旧代**切片清掉（现场九·第六步）。
@@ -257,13 +262,14 @@ async def purge_generations(
     ES 永远只镜像**当前代**（重建时按文档清空再写），库里没有多代可回收。
     """
 
-    if keep < 1:
+    effective_keep = settings.RETENTION_INDEX_GENERATIONS if keep is None else keep
+    if effective_keep < 1:
         raise ValueError("keep 至少是 1：0 会把当前代也删掉")
 
     over_window_pairs = (
         select(Chunk.document_id)
         .group_by(Chunk.document_id, Chunk.doc_version)
-        .having(func.count(func.distinct(Chunk.generation)) > keep)
+        .having(func.count(func.distinct(Chunk.generation)) > effective_keep)
         .subquery()
     )
     over_window = (
@@ -292,7 +298,7 @@ async def purge_generations(
         .subquery()
     )
     result = await db.execute(
-        delete(Chunk).where(Chunk.id.in_(select(ranked.c.id).where(ranked.c.rank > keep)))
+        delete(Chunk).where(Chunk.id.in_(select(ranked.c.id).where(ranked.c.rank > effective_keep)))
     )
     return GenerationRetentionOutcome(
         documents=len(document_ids),

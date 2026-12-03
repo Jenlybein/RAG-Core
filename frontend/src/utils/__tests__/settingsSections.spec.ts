@@ -15,8 +15,8 @@ import {
 } from '../settingsSections'
 
 /**
- * 后端 `app/services/runtime_settings.py` `SETTING_SPECS` 全部 66 个白名单键的镜像清单。
- * 用于钉死前端 6 子页目录覆盖全部后端白名单项且零遗漏、零重复。
+ * 后端 `app/services/runtime_settings.py` `SETTING_SPECS` 全部 73 个白名单键的镜像清单。
+ * 用于钉死前端 7 子页目录覆盖全部后端白名单项且零遗漏、零重复。
  */
 const BACKEND_SETTING_SPEC_KEYS: readonly string[] = [
   'APP_ENV',
@@ -71,7 +71,14 @@ const BACKEND_SETTING_SPEC_KEYS: readonly string[] = [
   'RERANK_MAX_CANDIDATES',
   'RERANK_MODEL',
   'RERANK_TIMEOUT_SECONDS',
+  'RESEARCH_DECIDER_MAX_ITEM_CHARS',
+  'RESEARCH_DECIDER_MAX_MATERIAL_CHARS',
+  'RESEARCH_FINALIZER_TIMEOUT_SECONDS',
+  'RETENTION_DOCUMENT_VERSIONS',
+  'RETENTION_INDEX_GENERATIONS',
+  'RETENTION_USAGE_EVENTS_DAYS',
   'RETRIEVAL_MODE',
+  'RRF_K',
   'SECTION_CONTEXT_ENABLED',
   'SECTION_CONTEXT_MAX_INPUT_CHARS',
   'SECTION_CONTEXT_TIMEOUT_MS',
@@ -103,19 +110,21 @@ function rowOf(key: string, overrides: Partial<SettingRow> = {}): SettingRow {
   }
 }
 
-describe('settingsSections：6 个能力子页与白名单完整映射', () => {
-  it('定义了 6 个子页，且顺序与侧边栏导航一致', () => {
+describe('settingsSections：7 个能力子页与白名单完整映射', () => {
+  it('定义了 7 个子页，且顺序与侧边栏导航一致', () => {
     expect(SETTINGS_SECTIONS.map((s) => s.id)).toEqual([
       'retrieval',
       'query',
       'rerank',
+      'research',
       'indexing',
       'runtime',
       'infra',
     ])
   })
 
-  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 66 项参数', () => {
+  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 73 项参数', () => {
+    expect(BACKEND_SETTING_SPEC_KEYS.length).toBe(73)
     const uniqueMapped = new Set(ALL_MAPPED_SETTING_KEYS)
     expect(uniqueMapped.size).toBe(ALL_MAPPED_SETTING_KEYS.length)
 
@@ -136,14 +145,21 @@ describe('settingsSections：6 个能力子页与白名单完整映射', () => {
     }
   })
 
-  it('新增 8 项参数全部归属预期子页', () => {
+  it('受控研究、RRF 与数据保留期等新增参数全部归属预期子页', () => {
     expect(sectionIdOfKey('KEYWORD_SEARCH_TIMEOUT_S')).toBe('retrieval')
+    expect(sectionIdOfKey('RRF_K')).toBe('retrieval')
     expect(sectionIdOfKey('DECOMPOSE_TIMEOUT_MS')).toBe('query')
+    expect(sectionIdOfKey('RESEARCH_FINALIZER_TIMEOUT_SECONDS')).toBe('research')
+    expect(sectionIdOfKey('RESEARCH_DECIDER_MAX_MATERIAL_CHARS')).toBe('research')
+    expect(sectionIdOfKey('RESEARCH_DECIDER_MAX_ITEM_CHARS')).toBe('research')
     expect(sectionIdOfKey('WORKER_SLOTS')).toBe('runtime')
     expect(sectionIdOfKey('TENANT_MAX_CONCURRENT_INDEX')).toBe('runtime')
     expect(sectionIdOfKey('SIDE_EVIDENCE_CONCURRENCY')).toBe('runtime')
     expect(sectionIdOfKey('KEY_VERIFY_CACHE_TTL_SECONDS')).toBe('runtime')
     expect(sectionIdOfKey('TRACE_JSONL_RETENTION_DAYS')).toBe('runtime')
+    expect(sectionIdOfKey('RETENTION_DOCUMENT_VERSIONS')).toBe('runtime')
+    expect(sectionIdOfKey('RETENTION_INDEX_GENERATIONS')).toBe('runtime')
+    expect(sectionIdOfKey('RETENTION_USAGE_EVENTS_DAYS')).toBe('runtime')
     expect(sectionIdOfKey('HATCHET_CLIENT_SERVER_URL')).toBe('infra')
   })
 
@@ -152,6 +168,7 @@ describe('settingsSections：6 个能力子页与白名单完整映射', () => {
     expect(resolveSectionId('')).toBe(DEFAULT_SETTINGS_SECTION)
     expect(resolveSectionId('unknown-tab')).toBe(DEFAULT_SETTINGS_SECTION)
     expect(resolveSectionId('rerank')).toBe('rerank')
+    expect(resolveSectionId('research')).toBe('research')
     expect(resolveSectionId(['query', 'extra'])).toBe('query')
   })
 

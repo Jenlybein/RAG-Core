@@ -49,6 +49,7 @@ ACTION_KEY_REGENERATE = "key.regenerate"
 #: 把过渡密钥提前作废（不必等 24 小时窗口自己到期）。
 ACTION_KEY_PREV_REVOKE = "key.prev_revoke"
 ACTION_KEY_POLICY_UPDATE = "key_policy.update"
+ACTION_KEY_POLICY_DELETE = "key_policy.delete"
 
 #: 配置的名字。请求体里只有 ``label``（给 Key 的备注名），配置名从它派生；没有 label 时
 #: 用这个默认值。名字只给人看，不参与任何判定。
@@ -61,6 +62,14 @@ class KeyRowView:
 
     api_key: ApiKey
     policy: KeyPolicy | None
+
+
+@dataclass(frozen=True)
+class KeyPolicyGroupView:
+    """策略列表的一行：策略行 + 引用它的全部 Key（可能为空元组，即空闲策略）。"""
+
+    policy: KeyPolicy
+    keys: tuple[ApiKey, ...]
 
 
 @dataclass(frozen=True)
@@ -98,13 +107,21 @@ class DeletedKey:
 
 
 @dataclass(frozen=True)
+class DeletedKeyPolicy:
+    """一次删空闲策略的产物：被删掉的那套策略的 id。"""
+
+    policy_id: str
+
+
+@dataclass(frozen=True)
 class PolicyPatchResult:
-    """一次改配置的产物：改前 / 改后同一形状的快照，以及真变了的字段。"""
+    """一次改配置的产物：改前 / 改后同一形状的快照，以及真变了的字段与受影响的 Key 数。"""
 
     policy_id: str
     before: dict[str, Any]
     after: dict[str, Any]
     changed: tuple[str, ...]
+    affected_key_count: int
 
 
 def _window_closed(api_key: ApiKey, now: datetime) -> bool:
@@ -149,14 +166,32 @@ async def list_keys(db: AsyncSession, *, actor: ConsoleIdentity) -> list[KeyRowV
     ]
 
 
+async def list_key_policies(
+    db: AsyncSession, *, actor: ConsoleIdentity
+) -> list[KeyPolicyGroupView]:
+    """本租户的全部策略及其旗下 Key（含 0 Key 空闲策略）。"""
+
+    tenant_id = _verified_tenant_id(actor)
+    policies = await key_policy_repository.list_by_tenant(db, tenant_id)
+    keys_by_policy: dict[str, list[ApiKey]] = {policy.id: [] for policy in policies}
+    for api_key in await api_key_repository.list_by_tenant(db, tenant_id):
+        if api_key.policy_id in keys_by_policy:
+            keys_by_policy[api_key.policy_id].append(api_key)
+    return [
+        KeyPolicyGroupView(policy=policy, keys=tuple(keys_by_policy[policy.id]))
+        for policy in policies
+    ]
+
+
 async def issue_key(
     db: AsyncSession,
     *,
     actor: ConsoleIdentity,
     label: str | None,
-    policy_values: dict[str, Any],
+    policy_values: dict[str, Any] | None = None,
+    policy_id: str | None = None,
 ) -> IssuedKey:
-    """签发：连带建一套配置，两行与一条审计同一个事务落定。
+    """签发：支持新建一套配置或复用已有 ``policy_id``，写入与审计同一个事务落定。
 
     配置的自洽校验（档位 ⊆ 配置 ⊆ 套餐、数值上限）在
     :func:`app.services.key_policy_service.create_key_policy` 里，**这里不重写**；本函数只把
@@ -165,31 +200,43 @@ async def issue_key(
     """
 
     tenant_id = _verified_tenant_id(actor)
-    try:
-        created = await key_policy_service.create_key_policy(
-            db,
-            tenant_id=tenant_id,
-            name=_policy_name_of(label),
-            values=policy_values,
-        )
-    except ValueError as exc:
-        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
-    except LookupError as exc:
-        raise AppError(ErrorCode.NOT_FOUND, str(exc)) from exc
+    reused_policy = policy_id is not None
+    if policy_id is not None:
+        policy = await key_policy_repository.get_by_id_async(db, policy_id)
+        if policy is None or policy.tenant_id != tenant_id:
+            raise AppError(ErrorCode.NOT_FOUND, f"key policy not found: {policy_id}")
+    elif policy_values is not None:
+        try:
+            created = await key_policy_service.create_key_policy(
+                db,
+                tenant_id=tenant_id,
+                name=_policy_name_of(label),
+                values=policy_values,
+            )
+        except ValueError as exc:
+            raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+        except LookupError as exc:
+            raise AppError(ErrorCode.NOT_FOUND, str(exc)) from exc
+        policy = created.policy
+    else:
+        raise AppError(ErrorCode.PARAM_ERROR, "policy_id 与 policy 必须且只能二选一提供")
 
     minted = await api_key_service.create_api_key_row_async(
-        db, tenant_id=tenant_id, policy_id=created.policy.id, label=label
+        db, tenant_id=tenant_id, policy_id=policy.id, label=label
     )
     api_key = minted.api_key
+    audit_after = _key_audit_snapshot(api_key, policy)
+    if reused_policy:
+        audit_after["reused_policy"] = True
     await console_service.append_audit(
         db,
         actor=actor,
         action=ACTION_KEY_ISSUE,
         target=f"key:{api_key.id}",
         before=None,
-        after=_key_audit_snapshot(api_key, created.policy),
+        after=audit_after,
     )
-    return IssuedKey(api_key=api_key, policy=created.policy, plaintext=minted.plaintext)
+    return IssuedKey(api_key=api_key, policy=policy, plaintext=minted.plaintext)
 
 
 async def regenerate_key(
@@ -377,20 +424,55 @@ async def patch_key_policy(
         # 上面刚读到了这一行；走到这里说明租户 / 套餐行缺失，属于坏数据，按不存在处理。
         raise AppError(ErrorCode.NOT_FOUND, str(exc)) from exc
 
+    affected_key_count = await api_key_repository.count_by_policy_id(db, policy_id)
     await console_service.append_audit(
         db,
         actor=actor,
         action=ACTION_KEY_POLICY_UPDATE,
         target=f"policy:{policy_id}",
         before=update.before,
-        after=update.after,
+        after={**update.after, "affected_key_count": affected_key_count},
     )
     return PolicyPatchResult(
         policy_id=update.policy_id,
         before=update.before,
         after=update.after,
         changed=update.changed,
+        affected_key_count=affected_key_count,
     )
+
+
+async def delete_key_policy(
+    db: AsyncSession,
+    *,
+    actor: ConsoleIdentity,
+    policy_id: str,
+) -> DeletedKeyPolicy:
+    """删除一套空闲密钥策略（仅当 0 把 Key 引用时允许），与审计同一事务落定。"""
+
+    tenant_id = _verified_tenant_id(actor)
+    policy = await key_policy_repository.get_by_id_async(db, policy_id)
+    if policy is None or policy.tenant_id != tenant_id:
+        raise AppError(ErrorCode.NOT_FOUND, f"key policy not found: {policy_id}")
+
+    bound_count = await api_key_repository.count_by_policy_id(db, policy_id)
+    if bound_count > 0:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"该策略仍被 {bound_count} 把密钥引用，请先删除对应密钥",
+        )
+
+    before = key_policy_service.policy_values_of(policy)
+    await key_policy_repository.delete_async(db, policy)
+    await console_service.append_audit(
+        db,
+        actor=actor,
+        action=ACTION_KEY_POLICY_DELETE,
+        target=f"policy:{policy_id}",
+        before=before,
+        after=None,
+    )
+    return DeletedKeyPolicy(policy_id=policy_id)
 
 
 def _policy_name_of(label: str | None) -> str:

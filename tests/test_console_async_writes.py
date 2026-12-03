@@ -58,6 +58,7 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/console/keys/{key_id}/regenerate"),
     ("POST", "/console/keys/{key_id}/revoke-previous"),
     ("PATCH", "/console/key-policies/{policy_id}"),
+    ("DELETE", "/console/key-policies/{policy_id}"),
     ("PATCH", "/console/settings"),
     ("POST", "/console/model-configs"),
     ("PATCH", "/console/model-configs/{config_id}"),

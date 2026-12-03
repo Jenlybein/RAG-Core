@@ -233,14 +233,48 @@ export interface KeyListData {
   keys: KeyData[]
 }
 
-/** 签发请求：`label` 只是备注名，鉴权永远不读它。 */
-export interface KeyIssueRequest {
-  label?: string | null
-  policy: KeyPolicyInput
+/** 策略分组卡片里的一把 Key 摘要（不重复嵌套整份 policy）。 */
+export interface KeySummaryItem {
+  key_id: string
+  label: string | null
+  key_masked: string
+  status: string
+  created_at: string | null
+  prev_key_masked: string | null
+  prev_key_expires_at: string | null
+  rotated_at: string | null
 }
 
+/** 一套策略及其旗下绑定的全部 Key（含 0 Key 空闲策略）。 */
+export interface KeyPolicyGroupData {
+  policy: KeyPolicyData
+  key_count: number
+  keys: KeySummaryItem[]
+}
+
+export interface KeyPolicyListData {
+  policies: KeyPolicyGroupData[]
+}
+
+/**
+ * 签发请求：`label` 只是备注名，鉴权永远不读它。
+ *
+ * `policy_id`（复用已有策略）与 `policy`（新建独立策略）互斥二选一。
+ */
+export type KeyIssueRequest =
+  | {
+      label?: string | null
+      policy: KeyPolicyInput
+      policy_id?: undefined
+    }
+  | {
+      label?: string | null
+      policy_id: string
+      policy?: undefined
+    }
+
 /** 改配置的请求：**部分更新**，没发的字段（以及发 `null` 的）都表示「这次不动它」。 */
-export type KeyPolicyPatch = Partial<KeyPolicyInput>
+export type KeyPolicyPatch = Partial<KeyPolicyInput> & { name?: string }
 
 /** 改配置的回执：真变了的字段在 `changed` 里，空列表表示给出的字段都与原值相同。 */
 export interface KeyPolicyPatchResult {
@@ -248,11 +282,19 @@ export interface KeyPolicyPatchResult {
   before: Record<string, unknown>
   after: Record<string, unknown>
   changed: string[]
+  /** 当前绑定到该策略的 API Key 数量（改完下一次调用即对这些 Key 全部生效）。 */
+  affected_key_count?: number
 }
 
 /** 删 Key 的回执（配置不跟着删）。 */
 export interface KeyDeleteReceipt {
   key_id: string
+  deleted: boolean
+}
+
+/** 删除空闲策略的回执（仅 0 Key 引用时允许）。 */
+export interface DeleteKeyPolicyReceipt {
+  policy_id: string
   deleted: boolean
 }
 

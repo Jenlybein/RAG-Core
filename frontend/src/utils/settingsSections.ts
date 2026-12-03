@@ -2,7 +2,7 @@ import type { SettingRow } from '../types/runtimeSettings'
 import { MODEL_VENDORS, vendorLabel } from './modelsPage'
 
 /**
- * 系统参数 6 个能力子页与页内语义分组卡片的唯一前端元数据目录。
+ * 系统参数 7 个能力子页与页内语义分组卡片的唯一前端元数据目录。
  *
  * 契约原则：
  * 1. 后端 `app/services/runtime_settings.py` 的 `SETTING_SPECS` 是白名单、档位、上下界与 `why` 的唯一真相；
@@ -14,6 +14,7 @@ export type SettingsSectionId =
   | 'retrieval'
   | 'query'
   | 'rerank'
+  | 'research'
   | 'indexing'
   | 'runtime'
   | 'infra'
@@ -65,8 +66,14 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       {
         id: 'retrieval-hybrid',
         title: '混合召回与默认参数',
-        subtitle: '控制默认检索模式、返回条数、双路候选池深度与关键词超时降级',
-        keys: ['RETRIEVAL_MODE', 'TOP_K', 'HYBRID_RECALL_TOP_K', 'KEYWORD_SEARCH_TIMEOUT_S'],
+        subtitle: '控制默认检索模式、返回条数、双路候选池深度、RRF 融合常数与关键词超时降级',
+        keys: [
+          'RETRIEVAL_MODE',
+          'TOP_K',
+          'HYBRID_RECALL_TOP_K',
+          'RRF_K',
+          'KEYWORD_SEARCH_TIMEOUT_S',
+        ],
       },
       {
         id: 'retrieval-keyword',
@@ -128,6 +135,25 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     ],
   },
   {
+    id: 'research',
+    title: '受控研究 Research',
+    subtitle: '配置受控多跳补证（/rag/research）的引用块生成超时与覆盖判定上下文上限',
+    cards: [
+      {
+        id: 'research-finalizer',
+        title: '生成阶段硬超时',
+        subtitle: '控制最终引用块生成（Finalizer）的单次硬超时，超时后降级返回已收集证据',
+        keys: ['RESEARCH_FINALIZER_TIMEOUT_SECONDS'],
+      },
+      {
+        id: 'research-decider',
+        title: '覆盖判定证据上下文上限',
+        subtitle: '限制覆盖判定（Decider）喂给模型的证据总字符与单条截断长度',
+        keys: ['RESEARCH_DECIDER_MAX_MATERIAL_CHARS', 'RESEARCH_DECIDER_MAX_ITEM_CHARS'],
+      },
+    ],
+  },
+  {
     id: 'indexing',
     title: '解析与切块',
     subtitle: '调整切块窗口、表格分片、章节上下文增强、Embedding 与 OCR 资产',
@@ -170,7 +196,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   {
     id: 'runtime',
     title: '调度与安全',
-    subtitle: '管理 Hatchet 单 Worker 并发槽位、缓存有效期、用量告警与日志保留期',
+    subtitle: '管理 Hatchet 单 Worker 并发槽位、缓存有效期、用量告警与数据保留期',
     cards: [
       {
         id: 'runtime-concurrency',
@@ -190,12 +216,15 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       },
       {
         id: 'runtime-alerts-traces',
-        title: '用量告警与轨迹保留',
-        subtitle: '配置用量看板告警阈值与本地 JSONL 检索轨迹保留天数',
+        title: '用量告警与数据保留',
+        subtitle: '配置用量看板告警阈值、本地检索轨迹与历史文档/索引/用量明细的自动保留期',
         keys: [
           'USAGE_ALERT_QUOTA_PCT',
           'USAGE_ALERT_SUCCESS_DROP_PP',
           'TRACE_JSONL_RETENTION_DAYS',
+          'RETENTION_DOCUMENT_VERSIONS',
+          'RETENTION_INDEX_GENERATIONS',
+          'RETENTION_USAGE_EVENTS_DAYS',
         ],
       },
     ],
@@ -270,6 +299,13 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     label: '双路召回深度',
     description: '混合检索时向量与关键词各路召回的候选条数',
     unit: '条',
+  },
+  RRF_K: {
+    key: 'RRF_K',
+    label: 'RRF 融合常数 k',
+    description: '混合检索与多句池内合并共用的 RRF 平滑常数，值越小越偏重头部名次',
+    unit: '排名常数',
+    step: 5,
   },
   KEYWORD_SEARCH_TIMEOUT_S: {
     key: 'KEYWORD_SEARCH_TIMEOUT_S',
@@ -403,7 +439,30 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     step: 1,
   },
 
-  // ── 4. 解析与切块 ──
+  // ── 4. 受控研究 Research ──
+  RESEARCH_FINALIZER_TIMEOUT_SECONDS: {
+    key: 'RESEARCH_FINALIZER_TIMEOUT_SECONDS',
+    label: '生成阶段单次硬超时',
+    description: '受控研究最终引用块生成（Finalizer）的单次超时预算',
+    unit: 's',
+    step: 1,
+  },
+  RESEARCH_DECIDER_MAX_MATERIAL_CHARS: {
+    key: 'RESEARCH_DECIDER_MAX_MATERIAL_CHARS',
+    label: '覆盖判定证据总字符上限',
+    description: '覆盖判定（Decider）喂给模型的全部证据文本最大字符数',
+    unit: '字符',
+    step: 1000,
+  },
+  RESEARCH_DECIDER_MAX_ITEM_CHARS: {
+    key: 'RESEARCH_DECIDER_MAX_ITEM_CHARS',
+    label: '覆盖判定单条证据上限',
+    description: '覆盖判定（Decider）单条证据片段的最大截断字符数',
+    unit: '字符',
+    step: 100,
+  },
+
+  // ── 5. 解析与切块 ──
   CHUNK_SIZE: {
     key: 'CHUNK_SIZE',
     label: '切块目标长度',
@@ -494,7 +553,7 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     description: '切块 token 计数所依赖的本地词表文件路径',
   },
 
-  // ── 5. 调度与安全 ──
+  // ── 6. 调度与安全 ──
   WORKER_SLOTS: {
     key: 'WORKER_SLOTS',
     label: '单 Worker 并发槽位',
@@ -552,8 +611,26 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     description: '本地 JSONL 检索轨迹文件的自动保留天数',
     unit: '天',
   },
+  RETENTION_DOCUMENT_VERSIONS: {
+    key: 'RETENTION_DOCUMENT_VERSIONS',
+    label: '文档历史归档保留稿数',
+    description: '每篇文档自动保留的历史归档稿数上限，超出由清扫器回收',
+    unit: '稿',
+  },
+  RETENTION_INDEX_GENERATIONS: {
+    key: 'RETENTION_INDEX_GENERATIONS',
+    label: '索引产物保留代数',
+    description: '每篇文档自动保留的索引产物代数上限，超出由清扫器回收',
+    unit: '版',
+  },
+  RETENTION_USAGE_EVENTS_DAYS: {
+    key: 'RETENTION_USAGE_EVENTS_DAYS',
+    label: '用量明细保留天数',
+    description: '用量明细（usage_events）自动保留天数，过期由清扫器清理',
+    unit: '天',
+  },
 
-  // ── 6. 基础环境 ──
+  // ── 7. 基础环境 ──
   APP_ENV: {
     key: 'APP_ENV',
     label: '运行环境',

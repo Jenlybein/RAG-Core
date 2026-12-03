@@ -14,9 +14,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.core.config import settings
 from app.services.retrieval.fusion import DEFAULT_RRF_K
 
-# 池内 RRF 平滑常数：复用跨通道融合的单一真相（``fusion.DEFAULT_RRF_K = 60``）。
+# 池内 RRF 平滑常数默认值（运行时动态读取 ``settings.RRF_K``）。
 INTRA_CHANNEL_RRF_K = DEFAULT_RRF_K
 
 
@@ -47,6 +48,7 @@ def merge_rows(ranked_batches: list[list[dict]]) -> list[dict]:
     rrf_scores: dict[tuple[Any, str], float] = {}
     max_raw_scores: dict[tuple[Any, str], float] = {}
 
+    rrf_k = settings.RRF_K
     for rows in ranked_batches:
         seen_in_batch: set[tuple[Any, str]] = set()
         for rank, row in enumerate(rows, start=1):
@@ -56,7 +58,7 @@ def merge_rows(ranked_batches: list[list[dict]]) -> list[dict]:
             seen_in_batch.add(key)
 
             raw_score = _score(row)
-            rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (INTRA_CHANNEL_RRF_K + rank)
+            rrf_scores[key] = rrf_scores.get(key, 0.0) + 1.0 / (rrf_k + rank)
 
             entry = merged.get(key)
             if entry is None:

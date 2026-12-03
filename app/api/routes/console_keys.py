@@ -26,15 +26,18 @@ from app.db.base import now as now_of
 from app.db.transaction import AsyncTransaction
 from app.schemas.common import ApiResponse, ok
 from app.schemas.console_keys import (
+    DeleteKeyPolicyData,
     IssuedKeyData,
     KeyDeleteData,
     KeyIssueRequest,
     KeyListData,
+    KeyPolicyListData,
     KeyPolicyPatchData,
     KeyPolicyPatchRequest,
     RevokePreviousData,
     issued_key_data_of,
     key_data_of,
+    policy_group_data_of,
 )
 from app.services import key_admin_service
 
@@ -60,6 +63,25 @@ async def list_keys(
     return ok(KeyListData(keys=[key_data_of(row.api_key, row.policy) for row in rows]))
 
 
+@router.get(
+    "/key-policies",
+    response_model=ApiResponse[KeyPolicyListData],
+    summary="本租户的全部密钥策略及旗下 Key（含空闲策略）",
+)
+async def list_key_policies(
+    identity: ConsoleIdentity = Depends(require_console_tenant),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[KeyPolicyListData]:
+    """列出本租户的全部策略及各自绑定的 Key，包含 0 把 Key 引用的空闲策略。"""
+
+    groups = await key_admin_service.list_key_policies(db, actor=identity)
+    return ok(
+        KeyPolicyListData(
+            policies=[policy_group_data_of(group.policy, list(group.keys)) for group in groups]
+        )
+    )
+
+
 @router.post(
     "/keys",
     response_model=ApiResponse[IssuedKeyData],
@@ -83,7 +105,8 @@ async def issue_key(
         db,
         actor=identity,
         label=payload.label,
-        policy_values=payload.policy.provided(),
+        policy_id=payload.policy_id,
+        policy_values=payload.policy.provided() if payload.policy is not None else None,
     )
     return ok(issued_key_data_of(issued.api_key, issued.policy, issued.plaintext))
 
@@ -176,5 +199,23 @@ async def patch_key_policy(
             before=result.before,
             after=result.after,
             changed=list(result.changed),
+            affected_key_count=result.affected_key_count,
         )
     )
+
+
+@router.delete(
+    "/key-policies/{policy_id}",
+    response_model=ApiResponse[DeleteKeyPolicyData],
+    summary="删除空闲密钥策略（仅 0 把 Key 引用时允许）",
+)
+async def delete_key_policy(
+    policy_id: str,
+    identity: ConsoleIdentity = Depends(require_console_tenant_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[DeleteKeyPolicyData]:
+    """删除 0 Key 引用的空闲策略；仍有 Key 引用时返回 ``20015``，跨租户返回 ``20016``。"""
+
+    deleted = await key_admin_service.delete_key_policy(db, actor=identity, policy_id=policy_id)
+    return ok(DeleteKeyPolicyData(policy_id=deleted.policy_id))

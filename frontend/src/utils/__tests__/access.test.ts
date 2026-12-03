@@ -103,6 +103,7 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
       { to: '/admin/settings/retrieval', label: '基础召回' },
       { to: '/admin/settings/query', label: '改写与分解' },
       { to: '/admin/settings/rerank', label: '重排 Rerank' },
+      { to: '/admin/settings/research', label: '受控研究 Research' },
       { to: '/admin/settings/indexing', label: '解析与切块' },
       { to: '/admin/settings/runtime', label: '调度与安全' },
       { to: '/admin/settings/infra', label: '基础环境' },
@@ -135,6 +136,7 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
 
     const settingsParent = navFor('admin').find((item) => item.to === '/admin/settings')!
     expect(isNavParentActive(settingsParent, '/admin/settings/rerank')).toBe(true)
+    expect(isNavParentActive(settingsParent, '/admin/settings/research')).toBe(true)
     expect(isNavParentActive(settingsParent, '/admin/models')).toBe(false)
   })
 })

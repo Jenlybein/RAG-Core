@@ -11,9 +11,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from app.core.config import settings
 from app.services.research.state import (
-    MAX_DECIDER_ITEM_CHARS,
-    MAX_DECIDER_MATERIAL_CHARS,
     SUPPORT_NONE,
     SUPPORT_SUPPORTED,
     PlanPoint,
@@ -176,7 +175,9 @@ def _render_materials(
     )
     total_chars = sum(len(str(row.get("content") or "")) for row in materials)
     p1_chars = sum(len(str(materials[idx - 1].get("content") or "")) for idx in p1)
-    budget = MAX_DECIDER_MATERIAL_CHARS
+    max_material_chars = settings.RESEARCH_DECIDER_MAX_MATERIAL_CHARS
+    max_item_chars = settings.RESEARCH_DECIDER_MAX_ITEM_CHARS
+    budget = max_material_chars
 
     lines: list[str] = []
     for index, priority in ordered:
@@ -184,15 +185,15 @@ def _render_materials(
             break
         row = materials[index - 1]
         content = str(row.get("content") or "")
-        if total_chars <= MAX_DECIDER_MATERIAL_CHARS:
+        if total_chars <= max_material_chars:
             item_limit = budget
         elif priority == 1:
-            if p1_chars <= MAX_DECIDER_MATERIAL_CHARS:
+            if p1_chars <= max_material_chars:
                 item_limit = budget
             else:
-                item_limit = min(budget, max(1000, MAX_DECIDER_MATERIAL_CHARS // max(1, len(p1))))
+                item_limit = min(budget, max(1000, max_material_chars // max(1, len(p1))))
         else:
-            item_limit = min(budget, MAX_DECIDER_ITEM_CHARS)
+            item_limit = min(budget, max_item_chars)
         excerpt = content[:item_limit]
         budget -= len(excerpt)
         heading = str(row.get("heading_path") or "")

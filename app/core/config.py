@@ -13,7 +13,7 @@ pydantic-settings 默认忽略未声明的键（extra="ignore"），不会因多
 它只在 Dockerfile / CI 里作为环境变量设置。
 """
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.llm_vendors import LLM_VENDORS
@@ -207,6 +207,12 @@ class Settings(BaseSettings):
     # 超时统一按模型调用失败（50003）处理，绝不静默降级。
     DECOMPOSE_TIMEOUT_MS: int = 8000
 
+    # ── 受控 Research 平台级热参数（#305/#306）──
+    # 引用块生成（Finalizer）单次超时（秒）；覆盖判定（Decider）证据总字符与单条截断上限。
+    RESEARCH_FINALIZER_TIMEOUT_SECONDS: float = Field(default=45.0, ge=10.0, le=180.0)
+    RESEARCH_DECIDER_MAX_MATERIAL_CHARS: int = Field(default=22000, ge=4000, le=100000)
+    RESEARCH_DECIDER_MAX_ITEM_CHARS: int = Field(default=2000, ge=300, le=10000)
+
     # ── 节说明（检索文本补一句上下文）──
     # 索引期为**每个节**生成一句「本节在讲什么」，拼进检索文本。按节生成而不是按片：
     # 456 片就是 456 次调用，成本与延迟都不可接受；节级说明已经能表达「这片属于什么场景」。
@@ -288,6 +294,12 @@ class Settings(BaseSettings):
     # 在 5+5 里挑 5 条，融合几乎无事可做，混合检索的收益会被候选池的宽度吃掉。
     # 服务端配置，不进请求体（质量参数一旦可调，同一档位就是不同链路）。
     HYBRID_RECALL_TOP_K: int = 20
+    # 混合检索与池内多句合并共用的 RRF 平滑常数 k（1~500，默认 60）。
+    RRF_K: int = Field(default=60, ge=1, le=500)
+    # ── 清扫器数据保留期热参数（#305/#306）──
+    RETENTION_DOCUMENT_VERSIONS: int = Field(default=3, ge=1, le=20)
+    RETENTION_INDEX_GENERATIONS: int = Field(default=2, ge=1, le=10)
+    RETENTION_USAGE_EVENTS_DAYS: int = Field(default=90, ge=7, le=365)
     # 第 11 步票 #127 删掉了两个键：``RETRIEVAL_POOL_SIZE`` / ``RETRIEVAL_QUEUE_BUDGET_MS``。
     # 它们是固定规模检索执行池的旋钮，而池本身已经删除（向量分支回到普通 ``await``，
     # 见 ADR-0022「第五次修订」）。留着两个「改了也不生效」的键，比删掉更容易误导运维。
