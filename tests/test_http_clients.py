@@ -238,14 +238,6 @@ def test_the_app_lifespan_closes_the_client_on_shutdown(
     assert created[0].aclose_calls == 1, "关一次就够（幂等的收尾）"
 
 
-def _fake_task() -> Any:
-    """任务体的轻量 ``self``：只需要 ``request.retries`` / ``max_retries``。"""
-
-    from types import SimpleNamespace
-
-    return SimpleNamespace(request=SimpleNamespace(retries=0), max_retries=0, retry=None)
-
-
 class _TaskSession:
     """任务体用到的最小**异步**会话替身（不碰数据库）。"""
 
@@ -278,18 +270,13 @@ def _patch_task_runtime(monkeypatch: pytest.MonkeyPatch, service: Any) -> None:
     monkeypatch.setattr(tasks, "_mark_failed", _mark_failed)
 
 
-def test_the_worker_task_keeps_the_client_it_built_across_tasks(
+@pytest.mark.asyncio
+async def test_the_worker_task_keeps_the_client_it_built_across_tasks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Worker 一个进程一个常驻循环：任务建的客户端**不归任务关**，跨任务复用。
+    """Hatchet 原生异步 Worker：任务建的共享客户端**不归任务关**，跨任务复用，停机时释放。"""
 
-    改造前每个任务 ``asyncio.run`` 一次，收尾必须写在协程的 ``finally`` 里（否则那个循环
-    一关，客户端就再也没人关得掉）。ADR-0023 选了常驻循环之后，那句 ``finally`` 的含义
-    反过来了：它等于**每个任务都把共享客户端关掉**，复用立刻归零。收尾上移到
-    ``WorkerLoop.shutdown``（``worker_process_shutdown`` 触发）。
-    """
-
-    from app.db.worker_loop import get_worker_loop, shutdown_worker_loop
+    from app import hatchet_app
     from app.tasks import indexing as tasks
 
     created: list[_FakeClient] = []
@@ -310,34 +297,44 @@ def test_the_worker_task_keeps_the_client_it_built_across_tasks(
             reparse: bool,
             doc_version=None,
             allow_success: bool = False,
-        ):
+        ) -> int:
             http_clients.get_http_client()  # 任务里真的会建客户端（嵌入要发请求）
-            return None
+            return 1
 
     _patch_task_runtime(monkeypatch, _Service())
 
-    tasks._run_indexing(_fake_task(), "doc-1", tenant_id="t", kb_id="kb-1")
+    await tasks.index_document_task.aio_mock_run(
+        tasks.IndexDocumentInput(document_id="doc-1", tenant_id="t", kb_id="kb-1")
+    )
     assert len(created) == 1
     assert created[0].is_closed is False, "任务结束时不许关共享客户端：下一个任务还要用它"
-    assert http_clients._CLIENT is created[0], "那一槽属于仍然活着的常驻循环"
+    assert http_clients._CLIENT is created[0], "那一槽属于仍然活着的 Worker 事件循环"
 
     # 第二个任务：同一个客户端，仍然没被关——这就是「连接复用」在客户端侧的样子。
-    tasks._run_indexing(_fake_task(), "doc-2", tenant_id="t", kb_id="kb-1")
+    await tasks.index_document_task.aio_mock_run(
+        tasks.IndexDocumentInput(document_id="doc-2", tenant_id="t", kb_id="kb-1")
+    )
     assert len(created) == 1, "第二个任务不该再建一个客户端"
     assert created[0].is_closed is False
 
-    shutdown_worker_loop()
+    class _DummyEngine:
+        async def dispose(self) -> None:
+            return None
+
+    await hatchet_app.dispose_worker_resources(engine=_DummyEngine())  # type: ignore[arg-type]
     assert created[0].is_closed is True, "确定性释放发生在 Worker 退出，而不是任务结束"
     assert http_clients._CLIENT is None
-    assert get_worker_loop().alive is False
 
 
-def test_the_worker_task_leaves_the_client_open_even_when_indexing_fails(
+@pytest.mark.asyncio
+async def test_the_worker_task_leaves_the_client_open_even_when_indexing_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """失败路径同理：客户端属于循环，不属于「这一条跑挂了的任务」。"""
+    """失败路径同理：客户端属于 Worker 进程，不属于「这一条跑挂了的任务」。"""
 
-    from app.db.worker_loop import shutdown_worker_loop
+    from hatchet_sdk import NonRetryableError
+
+    from app import hatchet_app
     from app.tasks import indexing as tasks
 
     created: list[_FakeClient] = []
@@ -358,14 +355,22 @@ def test_the_worker_task_leaves_the_client_open_even_when_indexing_fails(
             reparse: bool,
             doc_version=None,
             allow_success: bool = False,
-        ):
+        ) -> int:
             http_clients.get_http_client()
             raise RuntimeError("upstream exploded")
 
     _patch_task_runtime(monkeypatch, _FailingService())
 
-    tasks._run_indexing(_fake_task(), "doc-1", tenant_id="t", kb_id="kb-1")
+    with pytest.raises(NonRetryableError):
+        await tasks.index_document_task.aio_mock_run(
+            tasks.IndexDocumentInput(document_id="doc-1", tenant_id="t", kb_id="kb-1")
+        )
 
     assert created[0].is_closed is False
-    shutdown_worker_loop()
+
+    class _DummyEngine:
+        async def dispose(self) -> None:
+            return None
+
+    await hatchet_app.dispose_worker_resources(engine=_DummyEngine())  # type: ignore[arg-type]
     assert created[0].is_closed is True

@@ -89,27 +89,31 @@ class _DbObservingPublisher:
         self.calls: list[dict[str, Any]] = []
         self.seen: list[dict[str, Any]] = []
 
-    def apply_async(self, *, kwargs: dict[str, Any], task_id: str) -> None:
-        self.calls.append({"kwargs": dict(kwargs), "task_id": task_id})
+    async def aio_dispatch(
+        self, payload: dict[str, Any], *, priority: Any = None
+    ) -> str:
+        run_id = f"hatchet-run-docver-{len(self.calls) + 1}"
+        self.calls.append({"payload": dict(payload), "priority": priority, "run_id": run_id})
         engine = create_engine(self._url)
         try:
             with engine.connect() as connection:
                 pointer, pending = connection.execute(
                     select(Document.current_version, Document.pending_version).where(
-                        Document.id == kwargs["document_id"]
+                        Document.id == payload["document_id"]
                     )
                 ).one()
                 versions = [
                     row[0]
                     for row in connection.execute(
                         select(DocumentVersion.version)
-                        .where(DocumentVersion.document_id == kwargs["document_id"])
+                        .where(DocumentVersion.document_id == payload["document_id"])
                         .order_by(DocumentVersion.version)
                     ).all()
                 ]
         finally:
             engine.dispose()
         self.seen.append({"pointer": pointer, "pending": pending, "versions": versions})
+        return run_id
 
 
 @pytest.fixture
@@ -298,10 +302,13 @@ def test_the_rebuild_is_dispatched_only_after_the_commit(api: SimpleNamespace) -
 
     _submit(api)
 
+    from app.services.index_dispatch import DispatchPriority
+
     assert len(api.publisher.calls) == 1
     call = api.publisher.calls[0]
-    assert call["task_id"] == f"doc:{DOC_ID}"
-    assert call["kwargs"]["doc_version"] == 2, "投递载荷里带着这次要重建的版本号"
+    assert call["priority"] is DispatchPriority.HIGH
+    assert call["payload"]["document_id"] == DOC_ID
+    assert call["payload"]["doc_version"] == 2, "投递载荷里带着这次要重建的版本号"
     assert api.publisher.seen == [{"pointer": 1, "pending": 2, "versions": [1, 2]}], (
         "投递发生在提交之后：旧指针仍在 1、pending_version=2 与 v2 版本记录均已落库"
     )

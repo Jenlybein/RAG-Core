@@ -276,16 +276,23 @@ async def test_apply_clears_the_index_before_it_dispatches(
     ) -> bool:
         return True
 
+    from app.services.index_dispatch import DispatchPriority
+
+    priorities: list[Any] = []
+
+    async def _enqueue(**kwargs: Any) -> None:
+        dispatched.append(kwargs["document_id"])
+        priorities.append(kwargs.get("priority"))
+
     monkeypatch.setattr(script.document_repository, "prepare_for_indexing_async", _prepare)
-    monkeypatch.setattr(
-        script, "enqueue_document", lambda **kwargs: dispatched.append(kwargs["document_id"])
-    )
+    monkeypatch.setattr(script, "enqueue_document", _enqueue)
 
     count = await script._apply([("doc-1", "tenant-a", "kb-1"), ("doc-2", "tenant-a", "kb-1")])
 
     assert order == ["clear"], "先清索引，再投递"
     assert count == 2
     assert dispatched == ["doc-1", "doc-2"]
+    assert priorities == [DispatchPriority.LOW, DispatchPriority.LOW]
 
 
 @pytest.fixture(autouse=True)

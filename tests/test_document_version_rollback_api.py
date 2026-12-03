@@ -56,19 +56,23 @@ class _DbObservingPublisher:
         self.calls: list[dict[str, Any]] = []
         self.seen: list[dict[str, Any]] = []
 
-    def apply_async(self, *, kwargs: dict[str, Any], task_id: str) -> None:
-        self.calls.append({"kwargs": dict(kwargs), "task_id": task_id})
+    async def aio_dispatch(
+        self, payload: dict[str, Any], *, priority: Any = None
+    ) -> str:
+        run_id = f"hatchet-run-rollback-{len(self.calls) + 1}"
+        self.calls.append({"payload": dict(payload), "priority": priority, "run_id": run_id})
         engine = create_engine(self._url)
         try:
             with engine.connect() as connection:
                 pointer, pending = connection.execute(
                     select(Document.current_version, Document.pending_version).where(
-                        Document.id == kwargs["document_id"]
+                        Document.id == payload["document_id"]
                     )
                 ).one()
         finally:
             engine.dispose()
         self.seen.append({"pointer": pointer, "pending": pending})
+        return run_id
 
 
 @pytest.fixture
@@ -221,8 +225,11 @@ def test_rollback_answers_with_the_envelope_and_leaves_an_enqueued_rebuild(
     assert doc.content == CONTENTS[3]
     assert doc.status == DocumentStatus.QUEUED
 
-    assert [call["kwargs"]["doc_version"] for call in api.publisher.calls] == [1]
-    assert api.publisher.calls[0]["task_id"] == f"doc:{DOC_ID}"
+    from app.services.index_dispatch import DispatchPriority
+
+    assert [call["payload"]["doc_version"] for call in api.publisher.calls] == [1]
+    assert api.publisher.calls[0]["payload"]["document_id"] == DOC_ID
+    assert api.publisher.calls[0]["priority"] is DispatchPriority.HIGH
     assert api.publisher.seen == [{"pointer": 3, "pending": 1}], (
         "投递发生在提交之后：旧在线指针仍在 3，pending_version=1 已落库"
     )

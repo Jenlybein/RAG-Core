@@ -844,6 +844,8 @@ def test_json_upload_returns_queued_and_audits_without_the_body_text(
     assert document.content == CONTENT_SENTINEL, "JSON 分支直接落正文，不读请求线程之外的解析"
     assert document.status == DocumentStatus.QUEUED
 
+    from app.services.index_dispatch import DispatchPriority
+
     assert kbs.enqueued == [
         {
             "document_id": data["document_id"],
@@ -853,6 +855,7 @@ def test_json_upload_returns_queued_and_audits_without_the_body_text(
             "reparse": False,
             # 新登记的文档从第 1 稿开始，稿号随任务走（#173）。
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
     ]
 
@@ -939,6 +942,8 @@ def test_reindex_failed_document_returns_queued_and_audits_before_after(
             "allow_success": False,
         }
     ], "准备入队只置状态、不盖租约；Worker 才是唯一抢占者"
+    from app.services.index_dispatch import DispatchPriority
+
     assert kbs.enqueued == [
         {
             "document_id": DOC_ALPHA_FAILED,
@@ -948,6 +953,7 @@ def test_reindex_failed_document_returns_queued_and_audits_before_after(
             "reparse": True,
             # 控制面与数据面同一条约定（#173）：稿号在投递那一刻从指针取下来。
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
     ]
 

@@ -37,7 +37,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -52,13 +51,10 @@ from app.utils.status import DocumentStatus
 #: 夜间一次最多重投多少篇（理由见模块文档的「代价」）。
 MAX_STALE_REDISPATCH_PER_NIGHT = 50
 
-#: 批量落后重投路由至 build 队列，与常规上传/单篇重建队列隔离。
-REBUILD_QUEUE: Final[str] = "build"
-
 
 @dataclass(frozen=True)
 class StaleDocumentDispatch:
-    """单篇落后文档的待投递载荷（由调用方在事务提交后投递至 ``build`` 队列）。"""
+    """单篇落后文档的待投递载荷（由调用方在事务提交后以 ``DispatchPriority.LOW`` 投递）。"""
 
     document_id: str
     tenant_id: str
@@ -72,8 +68,9 @@ async def redispatch_stale_documents(
     """把索引版本落后的篇置为排队中，返回待投递清单（**不提交、不投递**）。
 
     服务层严守事务边界：不调用 ``commit``，由调用方（:mod:`app.tasks.index_sweeper`）统一
-    ``await async_commit_now(db)`` 落库后，再逐篇 ``enqueue_document(..., queue="build")`` 并
-    广播 SSE 租户事件，杜绝 Worker 抢先消费撞 CAS 丢单或服务层越权提交。
+    ``await async_commit_now(db)`` 落库后，再逐篇
+    ``await enqueue_document(..., priority=DispatchPriority.LOW)`` 并广播 SSE 租户事件，
+    杜绝 Worker 抢先消费撞 CAS 丢单或服务层越权提交。
     """
 
     if limit <= 0:

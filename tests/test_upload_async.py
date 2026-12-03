@@ -199,6 +199,8 @@ def test_json_upload_returns_queued_and_only_enqueues(offline: SimpleNamespace) 
     assert doc.source_type == FORMAT_MARKDOWN, "JSON 入口收的就是 markdown 风格文本"
     assert doc.source_file_path is None
     assert offline.session.commit_count == 1, "请求线程只提交登记，不写索引结果"
+    from app.services.index_dispatch import DispatchPriority
+
     assert offline.enqueued == [
         {
             "document_id": "doc-1",
@@ -208,8 +210,9 @@ def test_json_upload_returns_queued_and_only_enqueues(offline: SimpleNamespace) 
             "reparse": False,
             # 新登记的文档从第 1 稿开始；稿号随任务走，Worker 不必回读指针（#173）。
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
-    ], "登记完成后必须把索引任务投递出去，且带上请求关联标识"
+    ], "登记完成后必须把索引任务以 HIGH 优先级投递出去，且带上请求关联标识"
 
 
 # ── 上传：文件模式 ──

@@ -576,6 +576,8 @@ def test_reindex_failed_document_is_enqueued_with_reparse_forwarded(
         {"document_id": DOC_ID, "tenant_id": TENANT_ID, "allow_success": False}
     ]
     assert offline_api.session.commits == 1, "准备入队后立刻提交，只持锁一瞬间"
+    from app.services.index_dispatch import DispatchPriority
+
     assert offline_api.enqueued == [
         {
             "document_id": DOC_ID,
@@ -585,6 +587,7 @@ def test_reindex_failed_document_is_enqueued_with_reparse_forwarded(
             "reparse": True,
             # 稿号随载荷走（#173）：投递那一刻从指针取下来，Worker 不再读指针。
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
     ]
 
@@ -632,6 +635,8 @@ def test_reindex_success_document_with_force_is_prepared_and_enqueued(
         {"document_id": DOC_ID, "tenant_id": TENANT_ID, "allow_success": True}
     ]
     assert offline_api.session.commits == 1
+    from app.services.index_dispatch import DispatchPriority
+
     assert offline_api.enqueued == [
         {
             "document_id": DOC_ID,
@@ -640,6 +645,7 @@ def test_reindex_success_document_with_force_is_prepared_and_enqueued(
             "request_id": "t5-force-req",
             "reparse": False,
             "doc_version": 1,
+            "priority": DispatchPriority.HIGH,
         }
     ]
 
@@ -938,7 +944,8 @@ def _patch_requeue_listing(
     return calls
 
 
-def test_requeue_script_dry_run_counts_candidates_without_claim_or_dispatch(
+@pytest.mark.asyncio
+async def test_requeue_script_dry_run_counts_candidates_without_claim_or_dispatch(
     requeue_script: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``--dry-run`` 只统计：不抢占、不投递、不提交。"""
@@ -952,12 +959,14 @@ def test_requeue_script_dry_run_counts_candidates_without_claim_or_dispatch(
         "prepare_for_indexing",
         lambda _db, document_id, **_kwargs: claims.append(document_id) or True,
     )
-    monkeypatch.setattr(
-        requeue_script, "enqueue_document", lambda **kwargs: dispatched.append(kwargs)
-    )
+
+    async def _enqueue(**kwargs: Any) -> None:
+        dispatched.append(kwargs)
+
+    monkeypatch.setattr(requeue_script, "enqueue_document", _enqueue)
 
     session = _FakeSession()
-    stats = requeue_script.requeue_documents(session, dry_run=True)
+    stats = await requeue_script.requeue_documents(session, dry_run=True)
 
     assert stats == requeue_script.RequeueStats(considered=2, requeued=0, skipped=0, failed=0)
     assert claims == []
@@ -972,10 +981,13 @@ def test_requeue_script_dry_run_counts_candidates_without_claim_or_dispatch(
     ], "缺省扫全库；租约默认与 DOCUMENT_LEASE_SECONDS 一致"
 
 
-def test_requeue_script_counts_requeued_skipped_and_failed(
+@pytest.mark.asyncio
+async def test_requeue_script_counts_requeued_skipped_and_failed(
     requeue_script: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """逐篇重新准备：成功即提交并投递，准备不到记 skipped，投递失败记 failed。"""
+    """逐篇重新准备：成功即提交并以 LOW 优先级投递，准备不到记 skipped，投递失败记 failed。"""
+
+    from app.services.index_dispatch import DispatchPriority
 
     documents = _script_documents("doc-ok", "doc-lost-race", "doc-enqueue-boom")
     _patch_requeue_listing(monkeypatch, requeue_script, documents)
@@ -984,7 +996,7 @@ def test_requeue_script_counts_requeued_skipped_and_failed(
     def _claim(_db: Any, document_id: str, **_kwargs: Any) -> bool:
         return document_id != "doc-lost-race"
 
-    def _enqueue(**kwargs: Any) -> None:
+    async def _enqueue(**kwargs: Any) -> None:
         if kwargs["document_id"] == "doc-enqueue-boom":
             raise RuntimeError("broker down")
         dispatched.append(kwargs)
@@ -993,7 +1005,7 @@ def test_requeue_script_counts_requeued_skipped_and_failed(
     monkeypatch.setattr(requeue_script, "enqueue_document", _enqueue)
 
     session = _FakeSession()
-    stats = requeue_script.requeue_documents(session, kb_id=KB_ID, lease_seconds=1234)
+    stats = await requeue_script.requeue_documents(session, kb_id=KB_ID, lease_seconds=1234)
 
     assert stats == requeue_script.RequeueStats(considered=3, requeued=1, skipped=1, failed=1)
     assert dispatched == [
@@ -1005,8 +1017,9 @@ def test_requeue_script_counts_requeued_skipped_and_failed(
             "reparse": False,
             # 稿号同样按行口径（#173）：救援不该把被卡住的任务改写成「现在这一稿」。
             "doc_version": 1,
+            "priority": DispatchPriority.LOW,
         }
-    ], "卡死扫描默认跨租户，投递时用行自带的 tenant_id / kb_id"
+    ], "卡死扫描默认跨租户，投递时用行自带的 tenant_id / kb_id 并走 LOW 优先级"
     assert session.commits == 2
 
 
@@ -1037,13 +1050,11 @@ def test_requeue_script_main_prints_stats_and_requeued_not_completed_note(
     session = _FakeSession()
     monkeypatch.setattr(requeue_script, "SessionLocal", lambda: session)
     monkeypatch.setattr(requeue_script, "setup_logging", lambda: None)
-    monkeypatch.setattr(
-        requeue_script,
-        "requeue_documents",
-        lambda _db, **_kwargs: requeue_script.RequeueStats(
-            considered=2, requeued=1, skipped=1, failed=0
-        ),
-    )
+
+    async def _fake_requeue(_db: Any, **_kwargs: Any) -> Any:
+        return requeue_script.RequeueStats(considered=2, requeued=1, skipped=1, failed=0)
+
+    monkeypatch.setattr(requeue_script, "requeue_documents", _fake_requeue)
 
     exit_code = requeue_script.main(["--kb-id", KB_ID, "--lease-seconds", "600"])
 
