@@ -37,7 +37,8 @@ from app.core.console_auth import ConsoleIdentity
 from app.core.exceptions import AppError, ErrorCode
 from app.db.async_session import get_async_db, get_async_transaction
 from app.db.base import now
-from app.db.transaction import AsyncTransaction, async_commit_now
+from app.db.session_factory import async_session_factory
+from app.db.transaction import AsyncTransaction, async_commit_now, async_transaction
 from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
 from app.eval.compare import compare_runs, load_stage_details_from_disk, render_run_report
 from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
@@ -804,19 +805,48 @@ async def estimate_eval_run_budget(
 
 
 async def _dispatch_eval_run_and_persist_id(
-    db: AsyncSession,
     run_row: EvalRun,
     *,
     run_id: str,
     resume: bool = False,
 ) -> None:
-    """在事务提交后原生异步触发 Hatchet 评测任务，并将返回的 ``hatchet_run_id`` 回写落库。"""
+    """在评测记录提交后原生异步触发 Hatchet 任务，并经独立短事务回写 ``hatchet_run_id``。"""
 
     hatchet_run_id = await enqueue_eval_run(run_id=run_id, resume=resume)
     if not hatchet_run_id:
         return
     run_row.hatchet_run_id = hatchet_run_id
-    await async_commit_now(db)
+    persist_db: AsyncSession | None = None
+    try:
+        persist_db = async_session_factory()()
+        async with async_transaction(persist_db):
+            persisted = await persist_db.get(EvalRun, run_id)
+            if persisted is not None:
+                persisted.hatchet_run_id = hatchet_run_id
+    except Exception:  # noqa: BLE001 - 任务已派发，回写 run_id 失败仅告警而不破坏主响应
+        logger.warning(
+            "failed to persist hatchet_run_id for eval run",
+            run_id=run_id,
+            hatchet_run_id=hatchet_run_id,
+            exc_info=True,
+        )
+    finally:
+        if persist_db is not None:
+            await persist_db.close()
+
+
+async def _cancel_eval_run_safely(run_id: str, hatchet_run_id: str) -> None:
+    """在 DB 终态提交后尽力取消远端 Hatchet 运行；远端异常只记告警而不返回 HTTP 500。"""
+
+    try:
+        await cancel_dispatched_eval_run(hatchet_run_id=hatchet_run_id)
+    except Exception:  # noqa: BLE001 - DB 取消态已落库，远端取消失败不应覆写为 500
+        logger.warning(
+            "failed to cancel dispatched Hatchet eval run",
+            run_id=run_id,
+            hatchet_run_id=hatchet_run_id,
+            exc_info=True,
+        )
 
 
 @router.post(
@@ -924,9 +954,8 @@ async def trigger_eval_run(
         created_at=now(),
     )
     db.add(run_row)
-    tx.after_commit(
-        lambda: _dispatch_eval_run_and_persist_id(db, run_row, run_id=run_id, resume=False)
-    )
+    await async_commit_now(db)
+    await _dispatch_eval_run_and_persist_id(run_row, run_id=run_id, resume=False)
     return ok(_serialize_run(run_row))
 
 
@@ -1080,9 +1109,8 @@ async def resume_eval_run(
     row.finished_at = None
     row.hatchet_run_id = None
     target_run_id = row.id
-    tx.after_commit(
-        lambda: _dispatch_eval_run_and_persist_id(db, row, run_id=target_run_id, resume=True)
-    )
+    await async_commit_now(db)
+    await _dispatch_eval_run_and_persist_id(row, run_id=target_run_id, resume=True)
     return ok(_serialize_run(row))
 
 
@@ -1106,10 +1134,11 @@ async def cancel_eval_run(
     row.status = EvalRunStatus.FAILED
     row.error = "cancelled by admin"
     row.finished_at = now()
+    target_run_id = row.id
     target_hatchet_run_id = row.hatchet_run_id
     if target_hatchet_run_id:
         tx.after_commit(
-            lambda: cancel_dispatched_eval_run(hatchet_run_id=target_hatchet_run_id)
+            lambda: _cancel_eval_run_safely(target_run_id, target_hatchet_run_id)
         )
     return ok(_serialize_run(row))
 

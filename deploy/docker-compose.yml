@@ -127,6 +127,7 @@ services:
   # ── Hatchet 调度引擎（单机一体化镜像 hatchet-lite）────────────────────────────
   # 负责按租户公平轮询（GROUP_ROUND_ROBIN）、高/低优先级调度、重试退避、原生定时清扫与 Web Dashboard。
   # 使用独立 PostgreSQL 数据库 `hatchet`（由 deploy/init/03-hatchet-db.sql 自动建库）。
+  # 注：保留官方推荐的 `:latest` 标签，避免在未验证镜像仓库清单时硬编码不存在的小版本导致拉取失败。
   hatchet-lite:
     image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
     container_name: rag-hatchet
@@ -158,6 +159,8 @@ services:
     image: ghcr.io/hatchet-dev/hatchet/hatchet-lite:latest
     container_name: rag-hatchet-setup
     restart: "no"
+    environment:
+      DATABASE_URL: postgresql://postgres:123456@postgres:5432/hatchet?sslmode=disable
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
@@ -168,6 +171,10 @@ services:
         fi
         mkdir -p /hatchet-token
         TOKEN=$$(/hatchet-admin token create --config /config --tenant-id 707d0855-80ab-4e1f-a156-f1c4546cbf52)
+        if ! test -n "$$TOKEN"; then
+          echo "ERROR: hatchet-admin returned an empty token." >&2
+          exit 1
+        fi
         printf '%s' "$$TOKEN" > /hatchet-token/token
         chmod 0644 /hatchet-token/token
         echo "Hatchet token created and saved to /hatchet-token/token."
@@ -216,6 +223,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:123456@postgres:5432/rag_db
       HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+      HATCHET_CLIENT_SERVER_URL: http://hatchet-lite:8888
       HATCHET_CLIENT_TLS_STRATEGY: none
       HATCHET_CLIENT_TOKEN_FILE: /hatchet-token/token
       DOCUMENT_STORAGE_PATH: /app/data/uploads
@@ -272,6 +280,7 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:123456@postgres:5432/rag_db
       REDIS_URL: redis://redis:6379/2
       HATCHET_CLIENT_HOST_PORT: hatchet-lite:7077
+      HATCHET_CLIENT_SERVER_URL: http://hatchet-lite:8888
       HATCHET_CLIENT_TLS_STRATEGY: none
       HATCHET_CLIENT_TOKEN_FILE: /hatchet-token/token
       ELASTICSEARCH_URL: http://elasticsearch:9200

@@ -241,6 +241,7 @@ def test_admin_budget_estimate_and_run_dispatch(
     assert eval_recorder.calls[0]["payload"] == {"run_id": run_id, "resume": False}
     expected_hatchet_run_id = eval_recorder.calls[0]["run_id"]
     assert expected_hatchet_run_id
+    assert ok_resp["data"]["hatchet_run_id"] == expected_hatchet_run_id
 
     # 列表与详情可读，且已持久化 hatchet_run_id
     runs_list = client.get("/console/eval/runs").json()
@@ -491,6 +492,7 @@ def test_admin_trigger_cancel_and_resume_persist_hatchet_run_id_and_cancel_nativ
     run_id = trig["data"]["id"]
     assert eval_recorder.calls[-1]["payload"] == {"run_id": run_id, "resume": False}
     first_hatchet_id = eval_recorder.calls[-1]["run_id"]
+    assert trig["data"]["hatchet_run_id"] == first_hatchet_id
 
     row = next(r for r in db._rows[EvalRun] if r.id == run_id)
     assert row.hatchet_run_id == first_hatchet_id
@@ -501,13 +503,14 @@ def test_admin_trigger_cancel_and_resume_persist_hatchet_run_id_and_cancel_nativ
     assert cancel["data"]["status"] == "failed"
     assert eval_recorder.cancelled == [first_hatchet_id]
 
-    # 3) resume_eval_run -> 续跑派发新 run，并覆写持久化为新的 hatchet_run_id
+    # 3) resume_eval_run -> 续跑派发新 run，并覆写持久化为新的 hatchet_run_id，POST 响应直接返回新 ID
     resume = client.post(f"/console/eval/runs/{run_id}/resume").json()
     assert resume["code"] == 0
     assert resume["data"]["status"] == "queued"
     assert eval_recorder.calls[-1]["payload"] == {"run_id": run_id, "resume": True}
     second_hatchet_id = eval_recorder.calls[-1]["run_id"]
     assert second_hatchet_id != first_hatchet_id
+    assert resume["data"]["hatchet_run_id"] == second_hatchet_id
     assert row.hatchet_run_id == second_hatchet_id
 
     # 4) 再次取消 -> 取消的是续跑后的新 hatchet_run_id
@@ -533,6 +536,46 @@ def test_admin_trigger_cancel_and_resume_persist_hatchet_run_id_and_cancel_nativ
     assert eval_recorder.cancelled == [first_hatchet_id, second_hatchet_id]
 
     assert to_thread_calls == []
+
+
+def test_admin_cancel_eval_run_returns_200_when_hatchet_cancel_fails(
+    console_env: tuple[TestClient, RecordingSession, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """远端 Hatchet 取消接口异常时，DB 终态已提交，cancel 接口仍返回 HTTP 200 且状态为 failed。"""
+    from app.api.routes import console_eval
+
+    client, db, _eval_recorder = console_env
+    _login(client, "admin", "AdminPass123!")
+
+    run_row = EvalRun(
+        id="run-cancel-remote-err",
+        dataset_id="ds-small",
+        run_type="stage",
+        stages=["stage1"],
+        status="running",
+        config_snapshot={"top_k": 5},
+        comparability_key={"dataset_id": "ds-small"},
+        hatchet_run_id="hatchet-run-unreachable-1",
+    )
+    db._rows[EvalRun].append(run_row)
+
+    cancel_attempts: list[str] = []
+
+    async def _failing_cancel(*, hatchet_run_id: str) -> None:
+        cancel_attempts.append(hatchet_run_id)
+        raise RuntimeError("hatchet REST endpoint unreachable")
+
+    monkeypatch.setattr(console_eval, "cancel_dispatched_eval_run", _failing_cancel)
+
+    resp = client.post("/console/eval/runs/run-cancel-remote-err/cancel")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["error"] == "cancelled by admin"
+    assert run_row.status == "failed"
+    assert cancel_attempts == ["hatchet-run-unreachable-1"]
 
 
 def test_admin_get_datasets_and_estimate_do_not_mutate_existing_golden_v1(

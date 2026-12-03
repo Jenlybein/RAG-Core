@@ -222,10 +222,10 @@ docker compose -f deploy/docker-compose.yml up -d
   `enqueue_document` 本身——那会把 `kwargs` 组装与 `task_id` 形状一起盖掉，让接线永远
   没被断言过。两害相权，选一个显式注入点 + 一条守卫用例。
 
-  **发布器这一条为什么要 autouse**：漏桩的用例在开发机上会静默连上本机 Redis、一路绿，
-  到了没有 Redis 的 CI 才变成 500 + `Connection refused`。桩打在**最底层** `apply_async`
-  处，于是 `enqueue_document` 里 kwargs 组装与 `task_id` 形状仍由真实代码执行——
-  「投递接线」不会被离线夹具盖掉（守卫见 `tests/test_write_atomicity.py` 的两条用例）。
+  **发布器这一条为什么要 autouse**：漏桩的用例在开发机上会静默连上本机 Hatchet 引擎、一路绿，
+  到了没有引擎的 CI 才变成 500 + 连接失败。桩打在**最底层**异步发布器槽（`AsyncTaskPublisher`）
+  处，于是 `enqueue_document` 里 `payload` 组装与优先级映射仍由真实代码执行——
+  「投递接线」不会被离线夹具盖掉（守卫见 `tests/support/__init__.py` 与 `tests/test_hatchet_foundation.py`）。
 - **读写登录只用同一个 `AsyncSession`**（第 11 步收口之后）：控制面的读、写、登录全在异步栈
   上，`tests/fake_db.override_all_db(app, session)` 一次把 `get_async_db` /
   `get_async_transaction` 两个异步入口收口到同一个假库——登录刚写下的会话行，下一个只读

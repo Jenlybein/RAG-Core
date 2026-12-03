@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import timedelta
 from pathlib import Path
@@ -76,8 +77,9 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
     from app.services.side_evidence import write_run, write_status
 
     target = Path(input.out_dir)
-    target.mkdir(parents=True, exist_ok=True)
-    write_status(
+    await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(
+        write_status,
         out_dir=target,
         run_id=input.run_id,
         status="running",
@@ -87,10 +89,13 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
     )
 
     try:
-        payload = json.loads(Path(input.answers_path or ANSWERS_PATH).read_text(encoding="utf-8"))
+        answers_file = Path(input.answers_path or ANSWERS_PATH)
+        raw_answers = await asyncio.to_thread(answers_file.read_text, encoding="utf-8")
+        payload = json.loads(raw_answers)
         cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
         if not cases:
-            write_run(
+            await asyncio.to_thread(
+                write_run,
                 out_dir=target,
                 run_id=input.run_id,
                 judge_model="unknown",
@@ -118,7 +123,8 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
         return {"status": result["status"], "run_id": input.run_id}
     except Exception as exc:  # noqa: BLE001 - 任务失败要落成状态，而不是只在 Worker 日志里
         logger.exception("side evidence crashed", run_id=input.run_id)
-        write_run(
+        await asyncio.to_thread(
+            write_run,
             out_dir=target,
             run_id=input.run_id,
             judge_model="unknown",

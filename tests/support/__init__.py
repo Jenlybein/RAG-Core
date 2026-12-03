@@ -280,8 +280,8 @@ def test_the_suite_never_reaches_a_real_broker() -> None:
     断言走**公开入口**（`index_publisher_is_injected`），不摸私有字段；它抓的是
     「将来有人把夹具删掉」。
 
-    桩打在 ``apply_async`` 那一层，所以 ``enqueue_document`` 里 kwargs 组装与
-    ``task_id`` 形状**仍然被真实代码执行**（下一条用例证明这一点）。
+    桩打在最底层异步发布器槽（``AsyncTaskPublisher``）上，所以 ``enqueue_document`` 里
+    ``payload`` 组装与 ``priority`` 映射**仍然被真实代码执行**（下一条用例证明这一点）。
     """
 
     from app.services import index_dispatch, side_evidence_dispatch

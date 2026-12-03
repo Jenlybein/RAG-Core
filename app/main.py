@@ -177,6 +177,7 @@ async def app_lifespan(app: FastAPI):
     # `keyword search failed` 的假降级。放到启动期付一次，请求路径就没有这段停顿。
     # 失败只记 warning：预热是优化不是启动前提（真有问题会在请求时暴露，那时的报错
     # 带着请求上下文，比启动日志更好查）。
+    # 未配置 MODEL_BASE_URL（离线测试或无 .env 启动）时跳过预热：空 base_url 会落到 OpenAI 默认域名并触发真实网络超时重试。
     if settings.MODEL_BASE_URL.strip():
         try:
             embedding_warmer = get_embedding_provider()

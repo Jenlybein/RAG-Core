@@ -86,19 +86,56 @@ MAX_LEASE_REDISPATCH: Final[int] = 3
 LEASE_GRACE_SECONDS: Final[int] = 600
 
 
-async def _try_lock(ttl: int = SWEEP_LOCK_TTL_SECONDS) -> bool:
-    """抢单实例锁；抢到返回真。
-
-    ``SET NX EX`` 是 Redis 里唯一的原子「抢锁」写法；失败一律按「没抢到」处理（含 Redis
-    不可达），确保故障时不阻塞 Worker。
-    """
+async def _try_acquire_lock(
+    key: str,
+    ttl_seconds: int,
+    *,
+    warning_message: str,
+) -> bool:
+    """尝试获取 Redis ``SET NX EX`` 分布式锁；Redis 不可达时记告警并返回 ``False``。"""
 
     try:
         client = redis_client.get_redis_client()
-        return bool(await client.set(SWEEP_LOCK_KEY, uuid.uuid4().hex, nx=True, ex=ttl))
-    except Exception:  # noqa: BLE001 - 抢锁失败不该让清扫器抛错停摆
-        logger.warning("index sweeper could not acquire the lock; skipping this round")
+        return bool(await client.set(key, uuid.uuid4().hex, nx=True, ex=ttl_seconds))
+    except Exception:  # noqa: BLE001 - 抢锁失败不该让清扫或节流任务抛错停摆
+        logger.warning(warning_message)
         return False
+
+
+async def _try_lock(ttl: int = SWEEP_LOCK_TTL_SECONDS) -> bool:
+    """抢单实例锁；抢到返回真。"""
+
+    return await _try_acquire_lock(
+        SWEEP_LOCK_KEY,
+        ttl,
+        warning_message="index sweeper could not acquire the lock; skipping this round",
+    )
+
+
+async def _requeue_document_low_priority(
+    *,
+    document_id: str,
+    tenant_id: str,
+    kb_id: str,
+    doc_version: int | None,
+) -> None:
+    """按 LOW 优先级重投文档索引任务，并广播控制面排队中事件。"""
+
+    await enqueue_document(
+        document_id=document_id,
+        tenant_id=tenant_id,
+        kb_id=kb_id,
+        request_id=None,
+        doc_version=doc_version,
+        priority=DispatchPriority.LOW,
+    )
+    await console_events.publish_console_event(
+        tenant_id=tenant_id,
+        event_type=console_events.EVENT_DOCUMENT_QUEUED,
+        kb_id=kb_id,
+        document_id=document_id,
+        status=int(DocumentStatus.QUEUED),
+    )
 
 
 async def rollup_usage_once(
@@ -106,16 +143,12 @@ async def rollup_usage_once(
 ) -> dict[str, int]:
     """把**今天与昨天**的明细压成 ``usage_daily`` 的格（幂等，外加最近 30 天缺口补射）。"""
 
-    try:
-        client = redis_client.get_redis_client()
-        # 同一把**固定**键 + 5 分钟 TTL：跨进程也只有一个人在这 5 分钟里做汇总。
-        got = bool(
-            await client.set(ROLLUP_LOCK_KEY, uuid.uuid4().hex, nx=True, ex=ROLLUP_INTERVAL_SECONDS)
-        )
-    except Exception:  # noqa: BLE001 - Redis 抽风不该让用量汇总停摆
-        logger.warning("usage rollup could not acquire the throttle; skipping")
-        got = False
-    if not got:
+    # 同一把**固定**键 + 5 分钟 TTL：跨进程也只有一个人在这 5 分钟里做汇总。
+    if not await _try_acquire_lock(
+        ROLLUP_LOCK_KEY,
+        ROLLUP_INTERVAL_SECONDS,
+        warning_message="usage rollup could not acquire the throttle; skipping",
+    ):
         return {"rolled": 0}
 
     # 「今天」按 UTC 日历天算：与 ``usage_rollup.day_bounds`` 同一口径（列的标签是 UTC 天）。
@@ -154,17 +187,11 @@ async def retention_once(
     三块各自独立短事务与异常隔离，任一方失败另两方照走；24 小时节流且失败不立即重试。
     """
 
-    try:
-        client = redis_client.get_redis_client()
-        got = bool(
-            await client.set(
-                RETENTION_LOCK_KEY, uuid.uuid4().hex, nx=True, ex=RETENTION_INTERVAL_SECONDS
-            )
-        )
-    except Exception:  # noqa: BLE001 - Redis 抽风不该让清理停摆到永久
-        logger.warning("retention could not acquire the throttle; skipping")
-        got = False
-    if not got:
+    if not await _try_acquire_lock(
+        RETENTION_LOCK_KEY,
+        RETENTION_INTERVAL_SECONDS,
+        warning_message="retention could not acquire the throttle; skipping",
+    ):
         return {
             "events_deleted": 0,
             "daily_deleted": 0,
@@ -301,20 +328,11 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
 
         stale_redispatched = 0
         for dispatch in stale_dispatches:
-            await enqueue_document(
+            await _requeue_document_low_priority(
                 document_id=dispatch.document_id,
                 tenant_id=dispatch.tenant_id,
                 kb_id=dispatch.kb_id,
-                request_id=None,
                 doc_version=dispatch.doc_version,
-                priority=DispatchPriority.LOW,
-            )
-            await console_events.publish_console_event(
-                tenant_id=dispatch.tenant_id,
-                event_type=console_events.EVENT_DOCUMENT_QUEUED,
-                kb_id=dispatch.kb_id,
-                document_id=dispatch.document_id,
-                status=int(DocumentStatus.QUEUED),
             )
             stale_redispatched += 1
             logger.info(
@@ -340,20 +358,11 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
             )
 
         for document_id, tenant_id, kb_id, doc_version, attempts in revived_dispatches:
-            await enqueue_document(
+            await _requeue_document_low_priority(
                 document_id=document_id,
                 tenant_id=tenant_id,
                 kb_id=kb_id,
-                request_id=None,
                 doc_version=doc_version,
-                priority=DispatchPriority.LOW,
-            )
-            await console_events.publish_console_event(
-                tenant_id=tenant_id,
-                event_type=console_events.EVENT_DOCUMENT_QUEUED,
-                kb_id=kb_id,
-                document_id=document_id,
-                status=int(DocumentStatus.QUEUED),
             )
             revived += 1
             logger.info(

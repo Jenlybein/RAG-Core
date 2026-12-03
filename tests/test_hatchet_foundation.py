@@ -59,6 +59,7 @@ class TestHatchetConfig:
         assert cfg.HATCHET_CLIENT_TOKEN_FILE == ""
         assert cfg.HATCHET_CLIENT_TLS_STRATEGY == "none"
         assert cfg.HATCHET_CLIENT_HOST_PORT == "localhost:7077"
+        assert cfg.HATCHET_CLIENT_SERVER_URL == ""
         assert cfg.WORKER_SLOTS == 4
         assert cfg.TENANT_MAX_CONCURRENT_INDEX == 2
         assert not hasattr(cfg, "CELERY_BROKER_URL")
@@ -117,6 +118,31 @@ class TestHatchetAppLifecycle:
         assert live_client.config.host_port == "hatchet-lite:7077"
 
         hatchet_app.reset_hatchet()
+
+    def test_build_client_config_forwards_server_url_override_when_non_empty(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app import hatchet_app
+
+        live_jwt = _make_fake_jwt(server_url="http://localhost:8888")
+
+        default_cfg = Settings(
+            _env_file=None,
+            HATCHET_CLIENT_TOKEN=live_jwt,
+            HATCHET_CLIENT_SERVER_URL="",
+        )
+        default_client_cfg = hatchet_app.build_client_config(default_cfg)
+        assert default_client_cfg.server_url == "http://localhost:8888"
+
+        override_cfg = Settings(
+            _env_file=None,
+            HATCHET_CLIENT_TOKEN=live_jwt,
+            HATCHET_CLIENT_HOST_PORT="hatchet-lite:7077",
+            HATCHET_CLIENT_SERVER_URL="  http://hatchet-lite:8888  ",
+        )
+        override_client_cfg = hatchet_app.build_client_config(override_cfg)
+        assert override_client_cfg.server_url == "http://hatchet-lite:8888"
+        assert override_client_cfg.host_port == "hatchet-lite:7077"
 
     def test_token_file_fallback_and_env_precedence(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any

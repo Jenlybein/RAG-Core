@@ -109,11 +109,15 @@ def test_docker_compose_defines_hatchet_lite_setup_and_single_worker() -> None:
 
     hatchet_setup = services["hatchet-setup"]
     assert hatchet_setup["restart"] == "no"
+    assert "hatchet" in hatchet_setup["environment"]["DATABASE_URL"]
+    setup_cmd = "\n".join(hatchet_setup["command"])
+    assert "test -n" in setup_cmd
     assert hatchet_setup["depends_on"]["hatchet-lite"]["condition"] == "service_healthy"
 
     worker = services["worker"]
     assert worker["command"] == ["python", "-m", "app.hatchet_app"]
     assert worker["environment"]["HATCHET_CLIENT_HOST_PORT"] == "hatchet-lite:7077"
+    assert worker["environment"]["HATCHET_CLIENT_SERVER_URL"] == "http://hatchet-lite:8888"
     assert worker["environment"]["HATCHET_CLIENT_TLS_STRATEGY"] == "none"
     assert worker["environment"]["HATCHET_CLIENT_TOKEN_FILE"] == "/hatchet-token/token"
     assert worker["depends_on"]["hatchet-setup"]["condition"] == "service_completed_successfully"
@@ -121,6 +125,7 @@ def test_docker_compose_defines_hatchet_lite_setup_and_single_worker() -> None:
 
     api = services["api"]
     assert api["environment"]["HATCHET_CLIENT_HOST_PORT"] == "hatchet-lite:7077"
+    assert api["environment"]["HATCHET_CLIENT_SERVER_URL"] == "http://hatchet-lite:8888"
     assert api["environment"]["HATCHET_CLIENT_TLS_STRATEGY"] == "none"
     assert api["environment"]["HATCHET_CLIENT_TOKEN_FILE"] == "/hatchet-token/token"
     assert api["depends_on"]["hatchet-setup"]["condition"] == "service_completed_successfully"

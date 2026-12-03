@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     HATCHET_CLIENT_TOKEN_FILE: str = ""
     HATCHET_CLIENT_TLS_STRATEGY: str = "none"
     HATCHET_CLIENT_HOST_PORT: str = "localhost:7077"
+    HATCHET_CLIENT_SERVER_URL: str = ""
     WORKER_SLOTS: int = 4
     TENANT_MAX_CONCURRENT_INDEX: int = 2
 

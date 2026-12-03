@@ -132,6 +132,7 @@ def build_client_config(cfg: Settings | None = None) -> ClientConfig:
     token = resolve_client_token(active) or _OFFLINE_PLACEHOLDER_TOKEN
     tls_strategy = cast(_TLSStrategy, active.HATCHET_CLIENT_TLS_STRATEGY)
     host_port = active.HATCHET_CLIENT_HOST_PORT.strip()
+    server_url = active.HATCHET_CLIENT_SERVER_URL.strip()
 
     kwargs: dict[str, Any] = {
         "token": token,
@@ -139,6 +140,8 @@ def build_client_config(cfg: Settings | None = None) -> ClientConfig:
     }
     if host_port:
         kwargs["host_port"] = host_port
+    if server_url:
+        kwargs["server_url"] = server_url
     return ClientConfig(**kwargs)
 
 

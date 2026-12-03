@@ -19,8 +19,10 @@
 
 **全链路原生异步执行**：会话是 ``AsyncSession``（运行在 Hatchet Worker 原生 ``asyncio``
 事件循环中，见 ``app/hatchet_app.py``），两次提交走 ``async_commit_now``——提交点
-仍然只来自 ``app.db.transaction``。**解析为同步纯 CPU 操作**（``prepare_document_content``
-与解析库不改），在流水线中按步骤串行完成解析后进入异步向量化与双写。
+仍然只来自 ``app.db.transaction``。**磁盘文件读取与解析/OCR**（``_reparse_source`` 与
+``prepare_document_content``）在 :meth:`IndexingService._content_of` 中通过
+``asyncio.to_thread`` 卸载至工作线程池，避免重型 PDF/OCR 解析阻塞共享 Worker 事件循环内
+的其他并发槽位或 ``index-sweeper`` 定时任务。
 
 **索引权只由 Worker 抢占。** 入队侧（上传 / 重建 / 建版本 / 回滚 / 运维脚本）已经用
 ``prepare_for_indexing`` 把文档置成「排队中」（``status=4``，不盖租约），Worker 进来后
@@ -82,6 +84,7 @@ SUCCESS 之后重新抢占并重写切片。
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any, NamedTuple
@@ -399,10 +402,11 @@ class IndexingService:
 
         version_row = await document_version_repository.get_by_version(db, str(doc.id), draft)
 
-        # 分支 1：显式要求重解析。
+        # 分支 1：显式要求重解析（同步读盘 + PDF/OCR 解析卸载至线程池，避免阻塞 Worker 事件循环）。
         if reparse:
+            parsed = await asyncio.to_thread(_reparse_source, doc, version_row)
             return _ContentSource(
-                parsed=_reparse_source(doc, version_row),
+                parsed=parsed,
                 version_row=version_row,
                 reparsed=True,
             )
@@ -417,14 +421,15 @@ class IndexingService:
                 version_row=version_row,
             )
 
-        # 分支 3：没有版本行。
+        # 分支 3：没有版本行（首次上传文件需读盘与 PDF/OCR 解析，同样卸载至线程池）。
         if requested_draft is not None and requested_draft != doc.current_version:
             raise AppError(
                 ErrorCode.DOCUMENT_VERSION_NOT_FOUND,
                 "要重建的稿次不存在",
                 data={"version": requested_draft},
             )
-        return _ContentSource(parsed=prepare_document_content(doc, reparse=False))
+        parsed = await asyncio.to_thread(prepare_document_content, doc, reparse=False)
+        return _ContentSource(parsed=parsed)
 
     async def index_existing_document(
         self,

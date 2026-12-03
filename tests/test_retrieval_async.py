@@ -13,8 +13,8 @@ Provider 一律是离线替身：不连 PostgreSQL、不连 Redis、不发网络
    后续的召回一次都不再发生。第 10 步的执行池把活丢进别的线程，取消只能取消「等结果」，
    活照样跑完——那正是本票要消掉的东西。
 3. **检索路径上没有线程包装**：``to_thread`` / ``run_in_executor`` / 执行池在检索路径的
-   源码里一个都不剩，``app/core/loop_pool.py`` 与它的用例也不在了。按线程注册的 HTTP
-   客户端（``app/core/http_clients.py``）**保留**——Celery 每个任务自带循环，仍需要它。
+   源码里一个都不剩，``app/core/loop_pool.py`` 与它的用例也不在了。进程级共享 HTTP
+   客户端（``app/core/http_clients.py``）**保留**——API 主循环与 Hatchet Worker 原生循环各自复用连接池。
 4. **归属索引写入仍完整**：旁路短事务、失败只 warning。它逐列的契约由
    ``tests/test_trace_identity.py`` 守着；这里补一条「它现在也走异步会话」，
    并且同步会话工厂一次都不许被碰。
@@ -425,8 +425,8 @@ def test_the_fixed_size_retrieval_pool_is_gone() -> None:
     assert offenders == [], "还有代码引用执行池：\n" + "\n".join(offenders)
 
 
-def test_the_per_loop_client_registry_stays_for_celery() -> None:
-    """按事件循环注册的 HTTP 客户端**保留**：Celery 每个任务自带循环，仍要靠它复用连接。"""
+def test_the_per_loop_client_registry_stays_for_worker_and_api() -> None:
+    """进程级共享 HTTP 客户端**保留**：API 主循环与 Hatchet Worker 原生循环各自复用连接池，关停由 lifespan 释放。"""
 
     from app.core.http_clients import aclose_http_client, get_http_client
 
