@@ -45,11 +45,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
+import structlog
+
+from app.models.document import Document
 from app.models.document_version import DOCUMENT_VERSION_CURRENT
+from app.repositories import chunk_repository, document_repository, document_version_repository
+
+logger = structlog.get_logger(__name__)
+
+#: 每次批量取数的文档数上限。
+RECONCILE_BATCH_SIZE = 200
 
 #: 检查 1 的名字：每个切片的稿号都能找到版本行。
 CHECK_CHUNK_VERSION_ROWS = "chunk-version-row"
@@ -397,6 +406,118 @@ def _first_difference(left: str, right: str) -> int:
     return min(len(left), len(right))
 
 
+# ────────────────────────────────────────────────────────────── 只读取数与巡检
+
+
+async def reconcile_document_versions(
+    db: Any,
+    *,
+    kb_id: str | None = None,
+    limit: int | None = None,
+    provider: Any = None,
+) -> ReconcileReport:
+    """扫一遍、判一遍，返回只读对账报表；``provider`` 缺省取当前配置的关键词实现。"""
+
+    documents = await document_repository.list_for_version_reconcile(db, kb_id=kb_id, limit=limit)
+    keyword_versions, keyword_state, keyword_reason = await _keyword_current_versions(
+        documents, provider if provider is not None else _keyword_provider()
+    )
+    answered: dict[str, tuple[int, ...]] | None = (
+        keyword_versions if keyword_state == KEYWORD_STATE_CHECKED else None
+    )
+
+    facts: list[DocumentFacts] = []
+    for batch in _batches(documents, RECONCILE_BATCH_SIZE):
+        document_ids = [document.id for document in batch]
+        version_rows = await document_version_repository.list_for_documents(db, document_ids)
+        counts = await chunk_repository.draft_counts(db, document_ids=document_ids)
+        facts.extend(_facts_of(batch, version_rows=version_rows, counts=counts, keyword=answered))
+
+    return reconcile(facts, keyword_state=keyword_state, keyword_reason=keyword_reason)
+
+
+def _facts_of(
+    documents: Sequence[Document],
+    *,
+    version_rows: Sequence[Any],
+    counts: Sequence[tuple[str, int, int]],
+    keyword: dict[str, tuple[int, ...]] | None,
+) -> list[DocumentFacts]:
+    versions_by_document: dict[str, list[VersionRow]] = {}
+    for row in version_rows:
+        versions_by_document.setdefault(row.document_id, []).append(
+            VersionRow(
+                version=int(row.version), status=str(row.status), content=str(row.content or "")
+            )
+        )
+
+    counts_by_document: dict[str, list[tuple[int, int]]] = {}
+    for document_id, doc_version, count in counts:
+        counts_by_document.setdefault(document_id, []).append((int(doc_version), int(count)))
+
+    return [
+        DocumentFacts(
+            document_id=document.id,
+            pointer=int(document.current_version),
+            content=str(document.content or ""),
+            version_rows=tuple(versions_by_document.get(document.id, ())),
+            chunk_versions=tuple(counts_by_document.get(document.id, ())),
+            keyword_current_versions=(
+                None if keyword is None else tuple(keyword.get(document.id, ()))
+            ),
+        )
+        for document in documents
+    ]
+
+
+async def _keyword_current_versions(
+    documents: Sequence[Document], provider: Any
+) -> tuple[dict[str, tuple[int, ...]], str, str | None]:
+    state, reason = keyword_state_of(available=_keyword_available(provider))
+    if state != KEYWORD_STATE_CHECKED:
+        return {}, state, reason
+
+    versions: dict[str, tuple[int, ...]] = {}
+    for tenant_id, document_ids in _by_tenant(documents):
+        try:
+            answer = await provider.current_draft_versions(
+                tenant_id=tenant_id, document_ids=document_ids
+            )
+        except Exception as exc:  # noqa: BLE001 - 能力在、这次读不到 → 不可判定（不是分歧）
+            logger.warning(
+                "document version reconcile: keyword read failed",
+                error=type(exc).__name__,
+                documents=len(document_ids),
+            )
+            return {}, *keyword_state_of(available=True, error="failed")
+        for document_id, drafts in (answer or {}).items():
+            versions[str(document_id)] = tuple(sorted(int(draft) for draft in drafts))
+
+    return versions, *keyword_state_of(available=True)
+
+
+def _keyword_available(provider: Any) -> bool:
+    return bool(getattr(provider, "available", False))
+
+
+def _keyword_provider() -> Any:
+    from app.providers.keyword_search import get_keyword_search_provider
+
+    return get_keyword_search_provider()
+
+
+def _by_tenant(documents: Sequence[Document]) -> list[tuple[str, list[str]]]:
+    grouped: dict[str, list[str]] = {}
+    for document in documents:
+        grouped.setdefault(str(document.tenant_id), []).append(str(document.id))
+    return [(tenant_id, ids) for tenant_id, ids in grouped.items()]
+
+
+def _batches(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 __all__ = [
     "CHECK_CHUNK_VERSION_ROWS",
     "CHECK_CONTENT_SNAPSHOT",
@@ -406,6 +527,7 @@ __all__ = [
     "KEYWORD_REASON_FAILED",
     "KEYWORD_STATE_CHECKED",
     "KEYWORD_STATE_UNDECIDABLE",
+    "RECONCILE_BATCH_SIZE",
     "Discrepancy",
     "DocumentFacts",
     "ReconcileReport",
@@ -418,4 +540,5 @@ __all__ = [
     "keyword_state_of",
     "pointer_drafts_without_chunks",
     "reconcile",
+    "reconcile_document_versions",
 ]

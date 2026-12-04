@@ -48,7 +48,7 @@ from app.db.session_factory import async_session_factory
 from app.db.transaction import async_commit_now, async_transaction
 from app.hatchet_app import hatchet
 from app.repositories import document_repository
-from app.services import console_events, generation_sweep, retention
+from app.services import console_events, document_version_reconcile, generation_sweep, retention
 from app.services.index_dispatch import DispatchPriority, enqueue_document
 from app.services.usage_rollup import days_missing_rollup, rollup_day
 from app.utils.status import DocumentStatus
@@ -78,6 +78,10 @@ MISSED_DAY_LOOKBACK: Final[int] = 30
 #: **保留期清理**的日节流（第 17 步现场八）：每天一次。
 RETENTION_LOCK_KEY: Final[str] = "lock:retention:daily"
 RETENTION_INTERVAL_SECONDS: Final[int] = 86_400
+
+#: **只读版本对账**的日节流：每天一次，发现分歧打告警、绝不自动修改数据。
+VERIFY_LOCK_KEY: Final[str] = "lock:verify:daily"
+VERIFY_INTERVAL_SECONDS: Final[int] = 86_400
 
 #: 单篇文档的租约过期后最多重投几次。超过就把它标成失败，避免永动机。
 MAX_LEASE_REDISPATCH: Final[int] = 3
@@ -258,6 +262,46 @@ async def retention_once(
     return stats
 
 
+async def reconcile_versions_once(
+    *, session_factory: Callable[[], Any] | None = None
+) -> dict[str, int]:
+    """每天一次的只读版本对账：核对四条不变量，有分歧打 ERROR 告警但绝不写库。"""
+
+    if not await _try_acquire_lock(
+        VERIFY_LOCK_KEY,
+        VERIFY_INTERVAL_SECONDS,
+        warning_message="version reconcile could not acquire the throttle; skipping",
+    ):
+        return {"reconcile_disagreements": 0}
+
+    factory = session_factory or async_session_factory
+    try:
+        async with factory()() as db:
+            report = await document_version_reconcile.reconcile_document_versions(db)
+        if report.has_disagreements:
+            logger.error(
+                "document version reconcile found disagreements",
+                documents=report.documents,
+                chunks=report.chunks,
+                disagreements=report.disagreements,
+                chunk_version_rows=len(report.chunk_version_rows),
+                current_drafts=len(report.current_drafts),
+                content_snapshots=len(report.content_snapshots),
+                keyword_current_drafts=len(report.keyword_current_drafts),
+            )
+        else:
+            logger.info(
+                "document version reconcile ok",
+                documents=report.documents,
+                chunks=report.chunks,
+                keyword_state=report.keyword_state,
+            )
+        return {"reconcile_disagreements": report.disagreements}
+    except Exception as exc:  # noqa: BLE001 - 对账异常只留告警，不许拖垮清扫主流程
+        logger.warning("document version reconcile failed", error=type(exc).__name__)
+        return {"reconcile_disagreements": 0}
+
+
 async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dict[str, int]:
     """跑一遍清扫，返回这一轮各项处置的计数（给日志与测试断言用）。
 
@@ -386,11 +430,15 @@ async def sweep_once(*, session_factory: Callable[[], Any] | None = None) -> dic
 
         # ── 4) 保留期清理（24 小时节流）──────────────────────────────────────────
         retention_stats = await retention_once(session_factory=factory)
+
+        # ── 5) 只读版本对账（24 小时节流，只告警不改库）─────────────────────────
+        verify_stats = await reconcile_versions_once(session_factory=factory)
         return {
             "stale_redispatched": stale_redispatched,
             "revived": revived,
             "rolled": rolled["rolled"],
             **retention_stats,
+            **verify_stats,
         }
 
 
@@ -418,7 +466,10 @@ __all__ = [
     "SWEEP_CRON",
     "SWEEP_INTERVAL_SECONDS",
     "SWEEP_LOCK_KEY",
+    "VERIFY_INTERVAL_SECONDS",
+    "VERIFY_LOCK_KEY",
     "index_sweeper_task",
+    "reconcile_versions_once",
     "retention_once",
     "rollup_usage_once",
     "sweep_once",
