@@ -9,8 +9,6 @@
 import asyncio
 from typing import Any
 
-import pytest
-
 from app.providers.keyword_search import (
     aclose_keyword_search_provider,
     reset_keyword_search_provider_cache,
@@ -126,48 +124,3 @@ def test_elasticsearch_aclose_closes_every_loop_client_and_keeps_the_injected_on
         assert injected.closed == 0
 
     asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("script_name", ["verify_document_versions"])
-def test_ops_scripts_close_the_provider_even_when_the_run_fails(
-    script_name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """脚本中途抛错也必须走到关闭那一步（`finally` 不是装饰）。"""
-
-    module = __import__(f"scripts.{script_name}", fromlist=["_run"])
-    closed: list[int] = []
-
-    async def fake_close() -> None:
-        closed.append(1)
-
-    async def boom(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("boom")
-
-    async def fake_session() -> Any:
-        class _Session:
-            async def close(self) -> None:
-                return None
-
-        return _Session()
-
-    monkeypatch.setattr(module, "_close_keyword_provider", fake_close)
-    monkeypatch.setattr(module, "_open_session", fake_session)
-    target = (
-        "reconcile_document_versions"
-        if script_name == "verify_document_versions"
-        else "_scan_and_purge"
-    )
-    if hasattr(module, target):
-        monkeypatch.setattr(module, target, boom)
-
-    args = type("Args", (), {"kb_id": None, "limit": None, "apply": False, "retain": 3})()
-
-    async def scenario() -> None:
-        try:
-            await module._run(args)
-        except RuntimeError:
-            pass
-
-    if hasattr(module, target):
-        asyncio.run(scenario())
-        assert closed == [1]

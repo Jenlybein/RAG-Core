@@ -25,12 +25,9 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
-import sys
 from collections.abc import AsyncIterator, Sequence
 from datetime import datetime
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -630,28 +627,7 @@ def test_the_noop_provider_declares_the_capability_absent() -> None:
     )
 
 
-# ───────────────────────────────────────── ④ 运维脚本：取数、打印、退出码
-
-
-def _load_script() -> ModuleType:
-    """从文件加载脚本（``scripts*`` 不在安装包里）：加载本身也要成功——导入即安全。"""
-
-    path = _SCRIPTS_DIR / "verify_document_versions.py"
-    spec = importlib.util.spec_from_file_location("t179_verify_document_versions", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        sys.modules.pop(spec.name, None)
-        raise
-    return module
-
-
-@pytest.fixture
-def verify_script() -> ModuleType:
-    return _load_script()
+# ───────────────────────────────────────── ④ 只读对账取数与定时巡检
 
 
 class _StubKeywordProvider:
@@ -810,209 +786,74 @@ async def test_the_reconcile_is_read_only_and_idempotent(reconcile_db: AsyncSess
     ]
 
 
-def test_the_script_contains_no_write_path_at_all() -> None:
-    """**只读**是一条结构性质：一条写语句、一次提交、一个事务入口都不许出现在这份脚本里。
+def test_the_reconcile_module_contains_no_write_path_at_all() -> None:
+    """**只读**是一条结构性质：一条写语句、一次提交、一个事务入口都不许出现在对账模块里。"""
 
-    比对行为断言更可靠——今天的脚本恰好没写，不代表下一次改动不会顺手加一句
-    「顺手修一下」。这条用例让「顺手修」必须先去改测试。
-    """
-
-    source = (_SCRIPTS_DIR / "verify_document_versions.py").read_text(encoding="utf-8")
+    source = Path(reconcile_module.__file__).read_text(encoding="utf-8")
 
     for banned in (".commit(", ".rollback(", "async_transaction(", "INSERT ", "UPDATE ", "DELETE "):
-        assert banned not in source, f"对账脚本不该出现 {banned}"
-
-
-def test_the_script_has_no_apply_flag(verify_script: ModuleType) -> None:
-    """对账没有 ``--apply``（与清理脚本刻意不同）：一条会对账出分歧的命令，永远不该顺手改点什么。"""
-
-    with pytest.raises(SystemExit) as excinfo:
-        verify_script.main(["--apply"])
-
-    assert excinfo.value.code == 2
+        assert banned not in source, f"对账模块不该出现 {banned}"
 
 
 async def _reconcile(db: AsyncSession, **kwargs: Any) -> Any:
-    """跑一遍脚本的对账核心（脚本模块由 `_load_script` 装载，导入即安全）。"""
+    """跑一遍对账核心（只读服务函数）。"""
 
-    script = _load_script()
-    return await script.reconcile_document_versions(db, **kwargs)
-
-
-# ────────────────────────────────────────────── 脚本：打印与退出码（取数打桩）
+    return await reconcile_module.reconcile_document_versions(db, **kwargs)
 
 
-class _ClosingSession:
-    """``_open_session`` 的返回值替身：只关心它被关掉了。"""
+@pytest.mark.asyncio
+async def test_reconcile_versions_once_throttles_daily_and_logs_disagreements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``index-sweeper`` 每日定时只读对账：抢日锁、有分歧记 ERROR 告警但不改库、次轮节流跳过。"""
 
-    def __init__(self) -> None:
-        self.closed = False
+    from app.tasks import index_sweeper
 
-    async def close(self) -> None:
-        self.closed = True
+    held: set[str] = set()
 
+    async def _fake_lock(key: str, _ttl: int, *, warning_message: str) -> bool:
+        if key in held:
+            return False
+        held.add(key)
+        return True
 
-def _patch_main(
-    monkeypatch: pytest.MonkeyPatch, module: ModuleType, report: Any
-) -> tuple[_ClosingSession, dict[str, Any]]:
-    """把取数换成打桩：这些用例只验**打印与退出码**（取数由上面的真 SQL 用例守）。"""
+    class _FakeSessionCtx:
+        async def __aenter__(self) -> object:
+            return object()
 
-    session = _ClosingSession()
-    captured: dict[str, Any] = {}
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
 
-    async def _open() -> _ClosingSession:
-        return session
+    report = reconcile_module.reconcile(
+        [_facts(document_id="doc-bad", pointer=2, version_rows=((1, "current", "旧"),))],
+        keyword_state=KEYWORD_STATE_CHECKED,
+    )
 
-    async def _core(_db: Any, **kwargs: Any) -> Any:
-        captured.update(kwargs)
+    async def _fake_reconcile(_db: Any) -> Any:
         return report
 
-    monkeypatch.setattr(module, "_open_session", _open)
-    monkeypatch.setattr(module, "reconcile_document_versions", _core)
-    monkeypatch.setattr(module, "setup_logging", lambda: None)
-    return session, captured
-
-
-def test_main_prints_every_check_with_its_count_and_exits_zero(
-    verify_script: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """零分歧：四条逐条打印计数（含 0），退出 0。"""
-
-    report = reconcile_module.reconcile([_facts()], keyword_state=KEYWORD_STATE_CHECKED)
-    session, _captured = _patch_main(monkeypatch, verify_script, report)
-
-    exit_code = verify_script.main([])
-
-    out = capsys.readouterr().out
-    assert exit_code == 0
-    assert "read-only" in out and "all knowledge bases" in out
-    assert "documents: 1" in out and "chunks: 3" in out
-    for index, label in enumerate(verify_script.CHECK_LABELS.values(), start=1):
-        assert f"check {index}/4 {label}" in out
-    assert "0 disagreement(s)" in out
-    assert "RESULT: OK" in out
-    assert session.closed
-
-
-def test_main_lists_every_disagreement_and_exits_non_zero(
-    verify_script: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """**验收：有分歧退出非 0 并逐条列出。**"""
-
-    report = reconcile_module.reconcile(
-        [
-            _facts(document_id="doc-bad", pointer=2, version_rows=((1, "current", "旧"),)),
-            _facts(document_id="doc-ok"),
-        ],
-        keyword_state=KEYWORD_STATE_CHECKED,
+    errors: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(index_sweeper, "_try_acquire_lock", _fake_lock)
+    monkeypatch.setattr(
+        index_sweeper.document_version_reconcile,
+        "reconcile_document_versions",
+        _fake_reconcile,
     )
-    _patch_main(monkeypatch, verify_script, report)
-
-    exit_code = verify_script.main(["--kb-id", KB])
-
-    out = capsys.readouterr().out
-    assert exit_code == 1
-    assert "1 disagreement(s)" in out
-    assert "doc-bad" in out, "分歧要逐条列出（不是只给一个数字）"
-    assert "doc-ok" not in out, "没分歧的文档不该出现在明细里"
-    assert "kb_id=kb-1" in out
-    assert "RESULT: FAILED" in out
-
-
-def test_main_prints_the_undecidable_keyword_dimension_and_still_exits_zero(
-    verify_script: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """**验收：关键词能力不可用时记「不可判定」并明确打印，不判失败。**
-
-    这一条是整套对账里唯一「不能判」的地方；它必须与「数据缺失」分得开，否则运维要么
-    去修一个不存在的错，要么把真的分歧当成「没部署 ES」忽略掉。
-    """
-
-    report = reconcile_module.reconcile(
-        [_facts(keyword_current_versions=None)],
-        keyword_state=KEYWORD_STATE_UNDECIDABLE,
-        keyword_reason=KEYWORD_REASON_ABSENT,
+    monkeypatch.setattr(
+        index_sweeper.logger,
+        "error",
+        lambda msg, **kw: errors.append((msg, kw)),
     )
-    _patch_main(monkeypatch, verify_script, report)
 
-    exit_code = verify_script.main([])
-
-    out = capsys.readouterr().out
-    assert exit_code == 0, "不可判定不是失败"
-    assert "undecidable" in out
-    assert KEYWORD_REASON_ABSENT in out, "原因要打印出来（能力不存在 ≠ 数据缺失）"
-    assert "RESULT: OK" in out
-    assert "不可判定" in out
-
-
-def test_main_reports_the_counters_of_the_two_information_items(
-    verify_script: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """两个信息项**不判失败**，但计数要打印（0 与非 0 正好回答「重建跑完了没有」）。"""
-
-    report = reconcile_module.reconcile(
-        [
-            _facts(
-                pointer=3,
-                content="第 3 稿正文。",
-                version_rows=((3, "current", "第 3 稿正文。"),),
-                chunk_versions=((3, 0),),
-                keyword_current_versions=(),
-            )
-        ],
-        keyword_state=KEYWORD_STATE_CHECKED,
+    first = await index_sweeper.reconcile_versions_once(
+        session_factory=lambda: lambda: _FakeSessionCtx()
     )
-    _patch_main(monkeypatch, verify_script, report)
+    second = await index_sweeper.reconcile_versions_once(
+        session_factory=lambda: lambda: _FakeSessionCtx()
+    )
 
-    exit_code = verify_script.main([])
-
-    out = capsys.readouterr().out
-    assert exit_code == 0
-    assert "pointer drafts without chunks: 1" in out
-    assert "keyword drafts without a current-draft slice: 1" in out
-    assert "not a failure" in out
-
-
-def test_main_passes_the_narrowing_flags_down(
-    verify_script: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``--kb-id`` / ``--limit`` 原样透传给取数那一层。"""
-
-    report = reconcile_module.reconcile([], keyword_state=KEYWORD_STATE_CHECKED)
-    _session, captured = _patch_main(monkeypatch, verify_script, report)
-
-    assert verify_script.main(["--kb-id", KB, "--limit", "5"]) == 0
-    assert captured == {"kb_id": KB, "limit": 5}
-
-
-def test_a_negative_limit_is_rejected_with_exit_code_two(
-    verify_script: ModuleType,
-) -> None:
-    """``--limit -1`` 是非法入参：静默当成 0 会扫零篇却报 OK——最坏的一种假绿。"""
-
-    with pytest.raises(SystemExit) as excinfo:
-        verify_script.main(["--limit", "-1"])
-
-    assert excinfo.value.code == 2
-
-
-def test_the_reconcile_stays_a_run_once_script(verify_script: ModuleType) -> None:
-    """不新增调度任务：入口是 ``main(argv)``，该脚本不注册进 Hatchet Worker 定时/任务清单。"""
-
-    from app.hatchet_app import collect_workflows
-
-    assert callable(verify_script.main)
-    workflow_names = {wf.name for wf in collect_workflows()}
-    assert verify_script.__name__ not in workflow_names
-    assert not any(
-        "reconcile" in str(name) or "retention" in str(name) for name in workflow_names
-    ), "对账 / 清理脚本不进调度基础设施"
+    assert first == {"reconcile_disagreements": report.disagreements}
+    assert second == {"reconcile_disagreements": 0}
+    assert index_sweeper.VERIFY_LOCK_KEY in held
+    assert len(errors) == 1
+    assert errors[0][1]["disagreements"] == report.disagreements

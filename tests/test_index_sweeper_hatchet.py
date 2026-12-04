@@ -219,6 +219,21 @@ async def test_sweep_once_executes_all_four_actions_idempotently_with_low_priori
     monkeypatch.setattr(index_sweeper.retention, "purge_generations", _purge_generations)
     monkeypatch.setattr(index_sweeper.retention, "purge_usage", _purge_usage)
 
+    async def _reconcile_ok(_db: Any) -> Any:
+        return SimpleNamespace(
+            documents=2,
+            chunks=5,
+            disagreements=0,
+            has_disagreements=False,
+            keyword_state="checked",
+        )
+
+    monkeypatch.setattr(
+        index_sweeper.document_version_reconcile,
+        "reconcile_document_versions",
+        _reconcile_ok,
+    )
+
     stats1 = await index_sweeper.sweep_once(session_factory=lambda: _fake_session)
 
     assert stats1 == {
@@ -229,11 +244,13 @@ async def test_sweep_once_executes_all_four_actions_idempotently_with_low_priori
         "daily_deleted": 3,
         "versions_purged": 2,
         "generation_chunks_purged": 8,
+        "reconcile_disagreements": 0,
     }
     assert cleared == ["doc-expired"]
     assert marked_failed == ["doc-give-up"]
     assert index_sweeper.ROLLUP_LOCK_KEY in lock.held
     assert index_sweeper.RETENTION_LOCK_KEY in lock.held
+    assert index_sweeper.VERIFY_LOCK_KEY in lock.held
 
     # 验证通过真实 enqueue_document 缝到达 _offline_dispatch.index 的载荷与 LOW 优先级
     assert len(_offline_dispatch.index.calls) == 2
@@ -273,5 +290,6 @@ async def test_sweep_once_executes_all_four_actions_idempotently_with_low_priori
         "daily_deleted": 0,
         "versions_purged": 0,
         "generation_chunks_purged": 0,
+        "reconcile_disagreements": 0,
     }
     assert len(_offline_dispatch.index.calls) == 2
