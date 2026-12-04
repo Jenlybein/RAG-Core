@@ -216,7 +216,7 @@ pnpm build
 ├── migrations/            # Alembic 数据库迁移（已压缩为单基线 0001_initial_schema.py）
 ├── deploy/                # Docker Compose、前后端 Dockerfile、ES+IK 镜像与 Nginx SSE 反代配置
 ├── eval/                  # 离线评测语料（golden-v1 / hard-distractor-v1）与资产 SHA-256 守卫
-├── scripts/               # 底层与灾备 CLI（create_admin / fetch_qwen_vocab / rebuild_keyword_index / requeue_stuck_documents / verify_document_versions）及评测脚本
+├── scripts/               # 底层与灾备 CLI（create_admin / fetch_qwen_vocab / rebuild_keyword_index）及评测脚本
 ├── docs/                  # 架构文档、技术栈矩阵与核心设计决策（ADR）
 └── tests/                 # 后端单元与集成回归测试套件
 ```
