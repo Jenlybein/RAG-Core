@@ -69,9 +69,7 @@ class RagasJudge:
             return None
         return float(value)
 
-    async def generate_reference_answer(
-        self, question: str, contexts: Sequence[str]
-    ) -> str:
+    async def generate_reference_answer(self, question: str, contexts: Sequence[str]) -> str:
         """离线专用固定参考回答生成（仅评测轨调用）。"""
 
         if self._client is None or not contexts:
@@ -220,7 +218,9 @@ def build_retriever():
         rows = (
             (
                 await db.execute(
-                    select(KnowledgeBase.id).where(KnowledgeBase.tenant_id == settings.DEV_TENANT_ID)
+                    select(KnowledgeBase.id).where(
+                        KnowledgeBase.tenant_id == settings.DEV_TENANT_ID
+                    )
                 )
             )
             .scalars()

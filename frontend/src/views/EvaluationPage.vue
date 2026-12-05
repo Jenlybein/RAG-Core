@@ -273,15 +273,18 @@ function stopEvalRunPolling(): void {
   }
 }
 
+const standardDatasets = computed(() => datasets.value.filter((d) => d.track !== 'ragas'))
+
 async function loadDatasets(): Promise<void> {
   datasetsLoading.value = true
   try {
     const res = await fetchEvalDatasets()
     datasets.value = res.items
     datasetsError.value = null
-    if (!selectedDatasetId.value && res.items.length > 0) {
-      const golden = res.items.find((d) => d.id === 'golden-v1')
-      selectedDatasetId.value = golden ? golden.id : res.items[0].id
+    const stdList = res.items.filter((d) => d.track !== 'ragas')
+    if (!selectedDatasetId.value && stdList.length > 0) {
+      const golden = stdList.find((d) => d.id === 'golden-v1')
+      selectedDatasetId.value = golden ? golden.id : stdList[0].id
     }
   } catch (error) {
     datasetsError.value = errorText(error)
@@ -300,6 +303,7 @@ async function loadEvalRuns(): Promise<void> {
     const items = (await fetchEvalRuns(20)).items
     evalRuns.value = items
     evalRunsError.value = null
+    runError.value = null
     // 同步抽屉中正在查看的 Run 最新数据
     if (drawerSource.value === 'eval' && detailRun.value) {
       const updated = items.find((r) => r.id === detailRun.value?.id)
@@ -325,6 +329,7 @@ async function loadEvalRuns(): Promise<void> {
 async function pollEvalRun(runId: string): Promise<void> {
   try {
     const state = await fetchEvalRun(runId)
+    runError.value = null
     if (activeRun.value && activeRun.value.id !== runId) return
     activeRun.value = state
     if (drawerSource.value === 'eval' && detailRun.value?.id === runId) {
@@ -1266,7 +1271,7 @@ onUnmounted(() => {
                 class="w-full sm:w-56"
               >
                 <el-option
-                  v-for="ds in datasets"
+                  v-for="ds in standardDatasets"
                   :key="ds.id"
                   :label="`${ds.name} (${ds.question_count}题)`"
                   :value="ds.id"

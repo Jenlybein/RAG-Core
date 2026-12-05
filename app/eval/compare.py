@@ -281,10 +281,24 @@ def compute_case_diffs(
         t_full = _to_float(tc.get("full_hit_at_k"))
         b_mrr = _to_float(bc.get("reciprocal_rank"))
         t_mrr = _to_float(tc.get("reciprocal_rank"))
-        delta_hit = round((t_hit or 0.0) - (b_hit or 0.0), 4) if (b_hit is not None and t_hit is not None) else 0.0
-        delta_full = round((t_full or 0.0) - (b_full or 0.0), 4) if (b_full is not None and t_full is not None) else 0.0
-        delta_mrr = round((t_mrr or 0.0) - (b_mrr or 0.0), 4) if (b_mrr is not None and t_mrr is not None) else 0.0
-        primary_delta = delta_full if delta_full != 0.0 else (delta_hit if delta_hit != 0.0 else delta_mrr)
+        delta_hit = (
+            round((t_hit or 0.0) - (b_hit or 0.0), 4)
+            if (b_hit is not None and t_hit is not None)
+            else 0.0
+        )
+        delta_full = (
+            round((t_full or 0.0) - (b_full or 0.0), 4)
+            if (b_full is not None and t_full is not None)
+            else 0.0
+        )
+        delta_mrr = (
+            round((t_mrr or 0.0) - (b_mrr or 0.0), 4)
+            if (b_mrr is not None and t_mrr is not None)
+            else 0.0
+        )
+        primary_delta = (
+            delta_full if delta_full != 0.0 else (delta_hit if delta_hit != 0.0 else delta_mrr)
+        )
         if abs(primary_delta) < 1e-6:
             continue
         item = {
@@ -306,7 +320,9 @@ def compute_case_diffs(
         else:
             improvements.append(item)
     regressions.sort(key=lambda r: (r["delta_full_hit"], r["delta_hit"], r["delta_mrr"], r["id"]))
-    improvements.sort(key=lambda r: (-r["delta_full_hit"], -r["delta_hit"], -r["delta_mrr"], r["id"]))
+    improvements.sort(
+        key=lambda r: (-r["delta_full_hit"], -r["delta_hit"], -r["delta_mrr"], r["id"])
+    )
     return regressions, improvements
 
 

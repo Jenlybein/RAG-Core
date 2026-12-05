@@ -438,9 +438,9 @@ def compute_dataset_fingerprint(payload: Mapping[str, Any]) -> str:
         "k": int(payload.get("k") or 5) if isinstance(payload, Mapping) else 5,
         "questions": normalized_questions,
     }
-    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    encoded = json.dumps(
+        canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 

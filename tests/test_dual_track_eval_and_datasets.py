@@ -106,7 +106,9 @@ def _seed_eval_world() -> dict[type, list[Any]]:
             "min_overlap": 0.3,
             "scoring_criterion": "span_overlap",
         },
-        summary_metrics={"stages_detail": [{"stage": "stage0", "summary": {"k": 5, "ranking": {}}}]},
+        summary_metrics={
+            "stages_detail": [{"stage": "stage0", "summary": {"k": 5, "ranking": {}}}]
+        },
         created_by="admin",
         created_at=SEEDED_AT,
     )
@@ -217,10 +219,27 @@ def test_compare_blocks_fingerprint_mismatch_and_splits_regressions_first() -> N
             "stages_detail": [
                 {
                     "stage": "stage0",
-                    "summary": {"k": 5, "ranking": {"hit_at_5": 0.8, "full_hit_at_5": 0.6, "mrr": 0.7}},
+                    "summary": {
+                        "k": 5,
+                        "ranking": {"hit_at_5": 0.8, "full_hit_at_5": 0.6, "mrr": 0.7},
+                    },
                     "cases": [
-                        {"id": "q1", "query": "A", "type": "factual", "hit_at_k": 1.0, "full_hit_at_k": 1.0, "reciprocal_rank": 1.0},
-                        {"id": "q2", "query": "B", "type": "factual", "hit_at_k": 0.0, "full_hit_at_k": 0.0, "reciprocal_rank": 0.0},
+                        {
+                            "id": "q1",
+                            "query": "A",
+                            "type": "factual",
+                            "hit_at_k": 1.0,
+                            "full_hit_at_k": 1.0,
+                            "reciprocal_rank": 1.0,
+                        },
+                        {
+                            "id": "q2",
+                            "query": "B",
+                            "type": "factual",
+                            "hit_at_k": 0.0,
+                            "full_hit_at_k": 0.0,
+                            "reciprocal_rank": 0.0,
+                        },
                     ],
                 }
             ]
@@ -245,10 +264,27 @@ def test_compare_blocks_fingerprint_mismatch_and_splits_regressions_first() -> N
             "stages_detail": [
                 {
                     "stage": "stage0",
-                    "summary": {"k": 5, "ranking": {"hit_at_5": 0.8, "full_hit_at_5": 0.6, "mrr": 0.7}},
+                    "summary": {
+                        "k": 5,
+                        "ranking": {"hit_at_5": 0.8, "full_hit_at_5": 0.6, "mrr": 0.7},
+                    },
                     "cases": [
-                        {"id": "q1", "query": "A", "type": "factual", "hit_at_k": 0.0, "full_hit_at_k": 0.0, "reciprocal_rank": 0.0},
-                        {"id": "q2", "query": "B", "type": "factual", "hit_at_k": 1.0, "full_hit_at_k": 1.0, "reciprocal_rank": 0.5},
+                        {
+                            "id": "q1",
+                            "query": "A",
+                            "type": "factual",
+                            "hit_at_k": 0.0,
+                            "full_hit_at_k": 0.0,
+                            "reciprocal_rank": 0.0,
+                        },
+                        {
+                            "id": "q2",
+                            "query": "B",
+                            "type": "factual",
+                            "hit_at_k": 1.0,
+                            "full_hit_at_k": 1.0,
+                            "reciprocal_rank": 0.5,
+                        },
                     ],
                 }
             ]
@@ -266,15 +302,21 @@ class _FakeFourMetricJudge:
     async def generate_reference_answer(self, question: str, contexts: Sequence[str]) -> str:
         return f"基于上下文回答：{contexts[0]}" if contexts else ""
 
-    async def context_precision(self, *, question: str, contexts: Sequence[str], reference: str) -> float | None:
+    async def context_precision(
+        self, *, question: str, contexts: Sequence[str], reference: str
+    ) -> float | None:
         if "FAIL" in question:
             raise RuntimeError("429 TooManyRequests")
         return 0.9
 
-    async def context_recall(self, *, question: str, contexts: Sequence[str], reference: str) -> float | None:
+    async def context_recall(
+        self, *, question: str, contexts: Sequence[str], reference: str
+    ) -> float | None:
         return 0.8
 
-    async def faithfulness(self, *, question: str, contexts: Sequence[str], response: str) -> float | None:
+    async def faithfulness(
+        self, *, question: str, contexts: Sequence[str], response: str
+    ) -> float | None:
         return 0.95
 
     async def answer_relevancy(self, *, question: str, response: str) -> float | None:

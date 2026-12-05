@@ -127,8 +127,8 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
                         if isinstance(q, dict)
                     ]
                     dataset_version = ds_row.version
-                    dataset_fingerprint = (
-                        ds_row.dataset_fingerprint or compute_dataset_fingerprint(ds_row.payload_json)
+                    dataset_fingerprint = ds_row.dataset_fingerprint or compute_dataset_fingerprint(
+                        ds_row.payload_json
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("ragas_dataset_db_read_failed", error=type(exc).__name__)

@@ -561,7 +561,9 @@ def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> di
     }
     if include_payload:
         data["payload"] = row.payload_json
-        questions = (row.payload_json or {}).get("questions") if isinstance(row.payload_json, dict) else []
+        questions = (
+            (row.payload_json or {}).get("questions") if isinstance(row.payload_json, dict) else []
+        )
         data["questions"] = list(questions) if isinstance(questions, list) else []
     return data
 
@@ -733,9 +735,7 @@ class DatasetQuestionPatchRequest(BaseModel):
 
 async def _count_runs_for_dataset(db: AsyncSession, dataset_id: str) -> int:
     rows = (
-        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id)))
-        .scalars()
-        .all()
+        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id))).scalars().all()
     )
     return len(rows)
 
@@ -765,9 +765,7 @@ async def get_eval_dataset_detail(
 ) -> ApiResponse[dict]:
     row = await _resolve_dataset(db, dataset_id, persist=False)
     runs = (
-        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id)))
-        .scalars()
-        .all()
+        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id))).scalars().all()
     )
     latest_fp = _effective_dataset_fingerprint(row)
     outdated_count = 0
@@ -797,9 +795,7 @@ async def add_eval_dataset_question(
 ) -> ApiResponse[dict]:
     row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
     questions = [
-        dict(q)
-        for q in ((row.payload_json or {}).get("questions") or [])
-        if isinstance(q, dict)
+        dict(q) for q in ((row.payload_json or {}).get("questions") or []) if isinstance(q, dict)
     ]
     existing_ids = {str(q.get("id") or "") for q in questions}
     qid = (body.id or "").strip() or f"q-{uuid4().hex[:8]}"
@@ -845,9 +841,7 @@ async def patch_eval_dataset_question(
 ) -> ApiResponse[dict]:
     row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
     questions = [
-        dict(q)
-        for q in ((row.payload_json or {}).get("questions") or [])
-        if isinstance(q, dict)
+        dict(q) for q in ((row.payload_json or {}).get("questions") or []) if isinstance(q, dict)
     ]
     target = next((q for q in questions if str(q.get("id") or "") == question_id), None)
     if target is None:
@@ -894,9 +888,7 @@ async def delete_eval_dataset_question(
 ) -> ApiResponse[dict]:
     row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
     questions = [
-        dict(q)
-        for q in ((row.payload_json or {}).get("questions") or [])
-        if isinstance(q, dict)
+        dict(q) for q in ((row.payload_json or {}).get("questions") or []) if isinstance(q, dict)
     ]
     remaining = [q for q in questions if str(q.get("id") or "") != question_id]
     if len(remaining) == len(questions):
@@ -1075,6 +1067,11 @@ async def estimate_eval_run_budget(
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
     dataset_row = await _resolve_dataset(db, body.dataset_id, persist=False)
+    if _effective_dataset_track(dataset_row) == "ragas":
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "该评测集为 RAGAS 语义评测专用题库，请在「RAGAS 语义评测」页运行",
+        )
     q_count = max(0, int(dataset_row.question_count))
     try:
         if body.run_type == EvalRunType.SUITE_R:
@@ -1156,6 +1153,11 @@ async def trigger_eval_run(
     tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
     dataset_row = await _resolve_dataset(db, body.dataset_id, persist=True, commit=False)
+    if _effective_dataset_track(dataset_row) == "ragas":
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "该评测集为 RAGAS 语义评测专用题库，请在「RAGAS 语义评测」页运行",
+        )
     q_count = max(0, int(dataset_row.question_count))
     is_suite_r = body.run_type == EvalRunType.SUITE_R
     sr_q_count = q_count

@@ -70,8 +70,7 @@ class CaseResult:
     @property
     def scored(self) -> bool:
         return any(
-            val is not None
-            for val in (self.cp, self.cr, self.faithfulness, self.answer_relevancy)
+            val is not None for val in (self.cp, self.cr, self.faithfulness, self.answer_relevancy)
         )
 
 
@@ -376,9 +375,7 @@ async def run_side_evidence(
                         question=question, contexts=contexts, response=response_text
                     )
                 if response_text and callable(rel_fn):
-                    rel_score = await rel_fn(
-                        question=question, response=response_text
-                    )
+                    rel_score = await rel_fn(question=question, response=response_text)
             return CaseResult(
                 id=str(case.get("id") or ""),
                 type=str(case.get("type") or "unknown"),
