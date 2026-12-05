@@ -23,6 +23,7 @@ import {
   cancelEvalRun,
   compareEvalRuns,
   deleteEvalDatasetQuestion,
+  deleteEvalRun,
   estimateEvalRun,
   exportFeedbackDraft,
   fetchEvalDatasetDetail,
@@ -33,6 +34,7 @@ import {
   fetchEvalRuns,
   formatStageSelectionSummary,
   importEvalDataset,
+  rerunEvalRunStages,
   resumeEvalRun,
   setEvalRunBaseline,
   sortLadderStages,
@@ -52,6 +54,7 @@ import {
   type StageSummaryDetail,
 } from '../services/evalService'
 import {
+  deleteSideEvidenceRun,
   fetchSideEvidence,
   fetchSideEvidenceChunkExcerpts,
   fetchSideEvidenceReport,
@@ -808,7 +811,137 @@ async function handleDownloadEvalReport(runId: string): Promise<void> {
   }
 }
 
-type RunMenuCommand = 'baseline' | 'report' | 'download' | 'resume' | 'cancel'
+const rerunningRunId = ref<string | null>(null)
+const deletingRunId = ref<string | null>(null)
+const deletingSideEvidenceId = ref<string | null>(null)
+const rerunDialogOpen = ref(false)
+const rerunTargetRun = ref<EvalRunItem | null>(null)
+const rerunSelectedStages = ref<string[]>([])
+
+function openRerunStagesDialog(run: EvalRunItem): void {
+  if (isRunActive(run.status) || run.run_type === 'suite_r') return
+  rerunTargetRun.value = run
+  const stages = run.stages ?? []
+  const abortedStage = run.progress?.current_stage
+  if (abortedStage && stages.includes(abortedStage)) {
+    rerunSelectedStages.value = [abortedStage]
+  } else if (stages.length > 0) {
+    rerunSelectedStages.value = [stages[stages.length - 1]]
+  } else {
+    rerunSelectedStages.value = []
+  }
+  rerunDialogOpen.value = true
+}
+
+function toggleRerunStage(stage: string): void {
+  if (rerunSelectedStages.value.includes(stage)) {
+    rerunSelectedStages.value = rerunSelectedStages.value.filter((s) => s !== stage)
+  } else {
+    rerunSelectedStages.value = sortLadderStages([...rerunSelectedStages.value, stage])
+  }
+}
+
+async function handleRerunStages(
+  run: EvalRunItem,
+  stages: string[],
+  skipConfirm = false,
+): Promise<void> {
+  if (rerunningRunId.value || stages.length === 0 || isRunActive(run.status)) return
+  const ordered = sortLadderStages(stages)
+  if (!skipConfirm) {
+    const labels = ordered.map((s) => EVAL_STAGE_SHORT_LABELS[s] ?? s).join('、')
+    try {
+      await ElMessageBox.confirm(
+        `将仅清空并重新评测「${labels}」，其余已完成阶段自动复用磁盘缓存，不重复消耗模型额度。是否继续？`,
+        `重跑指定阶段 · ${run.id}`,
+        {
+          confirmButtonText: '确认重跑',
+          cancelButtonText: '取消',
+          type: 'info',
+        },
+      )
+    } catch {
+      return
+    }
+  }
+  rerunningRunId.value = run.id
+  evalRunsError.value = null
+  try {
+    const updated = await rerunEvalRunStages(run.id, ordered)
+    if (evalRunCasesRunId.value === run.id) {
+      evalRunCasesRunId.value = null
+      evalRunCasesByStage.value = {}
+      evalRunCrossStageScores.value = {}
+    }
+    if (reportRunId.value === run.id) {
+      reportRunId.value = null
+      reportText.value = null
+    }
+    rerunDialogOpen.value = false
+    if (drawerOpen.value && drawerSource.value === 'eval' && detailRun.value?.id === run.id) {
+      drawerOpen.value = false
+    }
+    activeRun.value = updated
+    void pollEvalRun(updated.id)
+    await loadEvalRuns()
+    ElMessage.success(`已提交重跑：${ordered.join(', ')}`)
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+    ElMessage.error(errorText(error))
+  } finally {
+    rerunningRunId.value = null
+  }
+}
+
+async function submitRerunStagesDialog(): Promise<void> {
+  if (!rerunTargetRun.value || rerunSelectedStages.value.length === 0) return
+  await handleRerunStages(rerunTargetRun.value, rerunSelectedStages.value, true)
+}
+
+async function handleDeleteEvalRun(run: EvalRunItem): Promise<void> {
+  if (deletingRunId.value || isRunActive(run.status)) return
+  try {
+    await ElMessageBox.confirm(
+      `确定永久删除标准评测记录 ${run.id}（${run.dataset_id}）及其全部落盘产物？此操作不可撤销。`,
+      '删除评测记录',
+      {
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  deletingRunId.value = run.id
+  evalRunsError.value = null
+  try {
+    await deleteEvalRun(run.id)
+    evalRuns.value = evalRuns.value.filter((item) => item.id !== run.id)
+    selectedCompareIds.value = selectedCompareIds.value.filter((id) => id !== run.id)
+    if (activeRun.value?.id === run.id) {
+      stopEvalRunPolling()
+      activeRun.value = null
+    }
+    if (drawerOpen.value && drawerSource.value === 'eval' && detailRun.value?.id === run.id) {
+      drawerOpen.value = false
+      detailRun.value = null
+    }
+    if (evalRunCasesRunId.value === run.id) {
+      evalRunCasesRunId.value = null
+      evalRunCasesByStage.value = {}
+      evalRunCrossStageScores.value = {}
+    }
+    ElMessage.success('已删除评测记录')
+  } catch (error) {
+    evalRunsError.value = errorText(error)
+    ElMessage.error(errorText(error))
+  } finally {
+    deletingRunId.value = null
+  }
+}
+
+type RunMenuCommand = 'baseline' | 'report' | 'download' | 'resume' | 'rerun-stages' | 'cancel' | 'delete'
 
 function handleRunCommand(run: EvalRunItem, cmd: RunMenuCommand): void {
   switch (cmd) {
@@ -824,8 +957,14 @@ function handleRunCommand(run: EvalRunItem, cmd: RunMenuCommand): void {
     case 'resume':
       void handleResumeRun(run.id)
       break
+    case 'rerun-stages':
+      openRerunStagesDialog(run)
+      break
     case 'cancel':
       void handleCancelRun(run.id)
+      break
+    case 'delete':
+      void handleDeleteEvalRun(run)
       break
   }
 }
@@ -1730,13 +1869,58 @@ async function handleDownloadSideEvidenceReport(runId: string): Promise<void> {
   }
 }
 
-type SideEvidenceMenuCommand = 'report' | 'download'
+async function handleDeleteSideEvidenceRun(run: SideEvidenceRun): Promise<void> {
+  if (deletingSideEvidenceId.value || !SIDE_EVIDENCE_TERMINAL.has(run.status)) return
+  try {
+    await ElMessageBox.confirm(
+      `确定永久删除 RAGAS 语义评测记录 ${run.run_id} 及其报告与逐题明细？此操作不可撤销。`,
+      '删除 RAGAS 评测记录',
+      {
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+  } catch {
+    return
+  }
+  deletingSideEvidenceId.value = run.run_id
+  sideEvidenceRunsError.value = null
+  try {
+    await deleteSideEvidenceRun(run.run_id)
+    sideEvidenceRuns.value = sideEvidenceRuns.value.filter((item) => item.run_id !== run.run_id)
+    ragasSelectedRunIds.value = ragasSelectedRunIds.value.filter((id) => id !== run.run_id)
+    if (sideEvidenceRunId.value === run.run_id) {
+      stopSideEvidencePolling()
+      sideEvidenceRunId.value = null
+      sideEvidenceSummary.value = null
+    }
+    if (
+      drawerOpen.value &&
+      drawerSource.value === 'side-evidence' &&
+      detailSideEvidenceRun.value?.run_id === run.run_id
+    ) {
+      drawerOpen.value = false
+      detailSideEvidenceRun.value = null
+    }
+    ElMessage.success('已删除 RAGAS 评测记录')
+  } catch (error) {
+    sideEvidenceRunsError.value = errorText(error)
+    ElMessage.error(errorText(error))
+  } finally {
+    deletingSideEvidenceId.value = null
+  }
+}
+
+type SideEvidenceMenuCommand = 'report' | 'download' | 'delete'
 
 function handleSideEvidenceCommand(run: SideEvidenceRun, cmd: SideEvidenceMenuCommand): void {
   if (cmd === 'report') {
     void openSideEvidenceDrawer(run, 'report')
   } else if (cmd === 'download') {
     void handleDownloadSideEvidenceReport(run.run_id)
+  } else if (cmd === 'delete') {
+    void handleDeleteSideEvidenceRun(run)
   }
 }
 
@@ -2368,7 +2552,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Run ID" min-width="196">
+              <el-table-column label="Run ID" min-width="172">
                 <template #default="{ row }">
                   <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
                     <button
@@ -2388,7 +2572,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column prop="dataset_id" label="评测集" min-width="224">
+              <el-table-column prop="dataset_id" label="评测集" min-width="168">
                 <template #default="{ row }">
                   <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
                     <span class="truncate font-mono text-xs text-ink" :title="row.dataset_id">{{ row.dataset_id }}</span>
@@ -2413,7 +2597,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="阶段" min-width="136">
+              <el-table-column label="阶段" min-width="108">
                 <template #default="{ row }">
                   <el-tooltip
                     :content="row.stages?.length ? row.stages.join(', ') : row.run_type"
@@ -2427,7 +2611,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="状态" width="156">
+              <el-table-column label="状态" width="148">
                 <template #default="{ row }">
                   <div class="flex flex-nowrap items-center gap-1.5">
                     <span
@@ -2502,9 +2686,16 @@ onUnmounted(() => {
                             下载 .md
                           </el-dropdown-item>
                           <el-dropdown-item
+                            v-if="row.run_type !== 'suite_r' && !isRunActive(row.status)"
+                            command="rerun-stages"
+                            divided
+                            :disabled="rerunningRunId === row.id"
+                          >
+                            重跑指定阶段…
+                          </el-dropdown-item>
+                          <el-dropdown-item
                             v-if="isRunResumable(row.status)"
                             command="resume"
-                            divided
                             :disabled="resumingRunId === row.id"
                           >
                             续跑
@@ -2516,6 +2707,15 @@ onUnmounted(() => {
                             :disabled="cancellingRunId === row.id"
                           >
                             <span class="text-fail">中断</span>
+                          </el-dropdown-item>
+                          <el-dropdown-item
+                            command="delete"
+                            divided
+                            :disabled="isRunActive(row.status) || deletingRunId === row.id"
+                          >
+                            <span :class="isRunActive(row.status) ? '' : 'text-fail'">
+                              {{ isRunActive(row.status) ? '删除（运行中不可删）' : '删除记录' }}
+                            </span>
                           </el-dropdown-item>
                         </el-dropdown-menu>
                       </template>
@@ -3373,6 +3573,15 @@ onUnmounted(() => {
                             :disabled="!row.has_report || reportDownloadingId === row.run_id"
                           >
                             下载 .md
+                          </el-dropdown-item>
+                          <el-dropdown-item
+                            command="delete"
+                            divided
+                            :disabled="!SIDE_EVIDENCE_TERMINAL.has(row.status) || deletingSideEvidenceId === row.run_id"
+                          >
+                            <span :class="SIDE_EVIDENCE_TERMINAL.has(row.status) ? 'text-fail' : ''">
+                              {{ !SIDE_EVIDENCE_TERMINAL.has(row.status) ? '删除（运行中不可删）' : '删除记录' }}
+                            </span>
                           </el-dropdown-item>
                         </el-dropdown-menu>
                       </template>
@@ -4825,6 +5034,26 @@ onUnmounted(() => {
                 </div>
               </template>
             </el-table-column>
+
+            <el-table-column
+              v-if="detailRun && detailRun.run_type !== 'suite_r' && !isRunActive(detailRun.status)"
+              label="操作"
+              width="74"
+              fixed="right"
+              align="right"
+            >
+              <template #default="{ row }">
+                <el-button
+                  size="small"
+                  link
+                  type="primary"
+                  :loading="rerunningRunId === detailRun.id"
+                  @click="handleRerunStages(detailRun, [row.stage])"
+                >
+                  重跑
+                </el-button>
+              </template>
+            </el-table-column>
           </el-table>
         </div>
 
@@ -5242,11 +5471,11 @@ onUnmounted(() => {
                         :class="stRow.stage === evalCaseStageOf(c.id) ? 'bg-accent-soft/45' : ''"
                         @click="setEvalCaseStage(c.id, stRow.stage)"
                       >
-                        <td class="px-3 py-2 font-sans text-ink">
+                        <td class="px-3 py-2 font-sans text-ink whitespace-nowrap">
                           <span class="font-medium">{{ EVAL_STAGE_SHORT_LABELS[stRow.stage] ?? stRow.stage }}</span>
                           <span
                             v-if="stRow.stage === evalCaseStageOf(c.id)"
-                            class="ml-1.5 rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
+                            class="ml-1.5 inline-flex items-center whitespace-nowrap rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
                           >
                             当前查看
                           </span>
@@ -5632,6 +5861,51 @@ onUnmounted(() => {
         </el-table>
       </div>
     </el-drawer>
+
+    <!-- ════════════════════════════════ 按阶段单独重跑弹窗 ════════════════════════════════ -->
+    <el-dialog
+      append-to-body
+      v-model="rerunDialogOpen"
+      :title="`重跑指定阶段 · ${rerunTargetRun?.id ?? ''}`"
+      width="460px"
+    >
+      <div v-if="rerunTargetRun" class="space-y-3">
+        <p class="text-xs leading-relaxed text-muted">
+          勾选需要重新评测的阶段（可单选或多选）。未勾选的已完成阶段会自动复用落盘缓存，绝不重复烧额度。
+        </p>
+        <div class="grid grid-cols-2 gap-2">
+          <label
+            v-for="st in rerunTargetRun.stages"
+            :key="st"
+            class="flex cursor-pointer items-center gap-2 rounded-small border px-3 py-2 text-xs transition-colors"
+            :class="
+              rerunSelectedStages.includes(st)
+                ? 'border-accent/45 bg-accent-soft/45 text-ink'
+                : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink'
+            "
+          >
+            <input
+              type="checkbox"
+              class="h-3.5 w-3.5 shrink-0 accent-[var(--color-accent)]"
+              :checked="rerunSelectedStages.includes(st)"
+              @change="toggleRerunStage(st)"
+            />
+            <span class="font-mono text-[11px] font-medium">{{ EVAL_STAGE_SHORT_LABELS[st] ?? st }}</span>
+          </label>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="rerunDialogOpen = false">取消</el-button>
+        <el-button
+          type="primary"
+          :disabled="rerunSelectedStages.length === 0"
+          :loading="rerunningRunId === rerunTargetRun?.id"
+          @click="submitRerunStagesDialog"
+        >
+          重跑所选 {{ rerunSelectedStages.length }} 个阶段
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- ════════════════════════════════ 导入评测集弹窗 ════════════════════════════════ -->
     <el-dialog append-to-body v-model="importDialogOpen" title="导入评测集 JSON" width="640px">

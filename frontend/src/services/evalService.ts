@@ -644,3 +644,16 @@ export function fetchEvalRunCases(runId: string, stage?: string): Promise<EvalRu
     stage ? { params: { stage } } : undefined,
   )
 }
+
+export function rerunEvalRunStages(runId: string, stages: string[]): Promise<EvalRunItem> {
+  return consoleHttp.post<EvalRunItem>(
+    `/console/eval/runs/${encodeURIComponent(runId)}/rerun-stages`,
+    { stages },
+  )
+}
+
+export function deleteEvalRun(runId: string): Promise<{ run_id: string; deleted: boolean }> {
+  return consoleHttp.delete<{ run_id: string; deleted: boolean }>(
+    `/console/eval/runs/${encodeURIComponent(runId)}`,
+  )
+}
