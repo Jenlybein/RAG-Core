@@ -170,9 +170,15 @@ async def build_judge() -> RagasJudge:
     except Exception:  # noqa: BLE001
         faith_metric = None
     try:
+        from ragas.embeddings import embedding_factory
         from ragas.metrics.collections import AnswerRelevancy
 
-        rel_metric = AnswerRelevancy(llm=llm)
+        emb_api_key = str(getattr(settings, "DASHSCOPE_API_KEY", "") or api_key or "")
+        emb_base_url = str(getattr(settings, "DASHSCOPE_BASE_URL", "") or base_url or "")
+        emb_model = settings.EMBEDDING_MODEL or "text-embedding-v3"
+        emb_client = AsyncOpenAI(base_url=emb_base_url, api_key=emb_api_key, timeout=120)
+        ragas_embeddings = embedding_factory("openai", model=emb_model, client=emb_client)
+        rel_metric = AnswerRelevancy(llm=llm, embeddings=ragas_embeddings)
     except Exception:  # noqa: BLE001
         rel_metric = None
     return RagasJudge(
