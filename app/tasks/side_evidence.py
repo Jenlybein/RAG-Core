@@ -92,12 +92,13 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
     """Hatchet 原生异步任务入口：执行语义旁证跑批并原子落盘状态与结果（不自动重试）。"""
 
     from app.providers.llm import set_role_resolver
-    from app.services import model_config_service
+    from app.services import model_config_service, runtime_settings
     from app.services.side_evidence import write_run, write_status
 
-    # 确保 RAGAS 多接口（rewrite / decompose / research）在 Worker 进程内同样走数据库三层模型治理，
-    # 绝不因未注册 role_resolver 而静默回落到 .env 旧凭证。
+    # 确保 RAGAS 多接口（rewrite / decompose / research）在 Worker 进程内同样走数据库三层模型治理
+    # 与运行期热配置（RERANK_ENABLED / QUERY_REWRITE_TIMEOUT_MS 等），绝不静默回落 .env 旧值。
     set_role_resolver(model_config_service.role_endpoint)
+    await asyncio.to_thread(runtime_settings.ensure_runtime_overrides)
 
     target = Path(input.out_dir)
     await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)

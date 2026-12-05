@@ -304,11 +304,24 @@ async def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, A
 
 
 async def direct_search_node(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
-    """②-fast 单事实快路径检索节点：1 次检索后直通 ``synthesize``（全链路仅 2 次 LLM 调用）。"""
+    """②-fast 单事实快路径检索节点：1 次检索后直通 ``synthesize``（全链路仅 2 次 LLM 调用）。
+
+    当组合根注入了 ``runtime.direct_search`` 时，以 ``(原句, 规划改写句)`` 对称双路召回 +
+    双路重排 ``max`` 取优（与 ``/rag/decompose`` direct 快路径同构），避免改写丢失原句关键实体。
+    """
 
     runtime = _runtime_from_config(config)
     queries = state.get("queries", [])
-    batches = await _search_batch(runtime, queries)
+    batches: Sequence[Sequence[Mapping[str, Any]]]
+    if runtime.direct_search is not None and queries:
+        raw_query = state["query"]
+        planned_q = queries[0].query.strip()
+        rewritten = planned_q if planned_q and planned_q != raw_query.strip() else None
+        batches = [await runtime.direct_search(raw_query, rewritten)]
+        search_inc = 1
+    else:
+        batches = await _search_batch(runtime, queries)
+        search_inc = len(queries)
     materials, delivered_keys, material_rounds, _added = merge_batches(
         materials=state.get("materials", []),
         delivered_keys=state.get("delivered_keys", []),
@@ -316,7 +329,7 @@ async def direct_search_node(state: ResearchState, config: RunnableConfig) -> di
         batches=batches,
         round_no=1,
     )
-    searches = state.get("searches", 0) + len(queries)
+    searches = state.get("searches", 0) + search_inc
     update: dict[str, Any] = {
         "materials": materials,
         "delivered_keys": delivered_keys,

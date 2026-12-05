@@ -47,6 +47,7 @@ from app.services.research.state import (
     Clock,
     ControlledFinalizeResult,
     ControlledJudgeResult,
+    DirectSearchCallable,
     LLMFactory,
     PlanPoint,
     PointVerdict,
@@ -183,6 +184,7 @@ async def run_research(
     clock: Clock | None = None,
     limits: ResearchLimits | None = None,
     kb_context: str | None = None,
+    direct_search: DirectSearchCallable | None = None,
 ) -> ResearchOutcome:
     """跑一次「规划 → 并行检索 → 覆盖判定 → 定向补证 → 复查 → 生成引用块」（LangGraph 编排）。
 
@@ -198,6 +200,7 @@ async def run_research(
         clock=clock or time.monotonic,
         limits=effective_limits,
         sub_search_degraded=sub_search_degraded,
+        direct_search=direct_search,
     )
     cleaned_kb_context = kb_context.strip() or None if isinstance(kb_context, str) else None
     initial_state: ResearchState = {

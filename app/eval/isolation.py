@@ -356,13 +356,30 @@ class PostgresElasticsearchIsolationBackend:
         if not self._es_url:
             return False
         async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.head(f"{self._es_url}/{index_name}")
-            return resp.status_code == 200
+            resp = await client.get(f"{self._es_url}/{index_name}/_mapping")
+            if resp.status_code != 200:
+                return False
+            try:
+                body = resp.json()
+                props = next(iter(body.values())).get("mappings", {}).get("properties", {})
+                # 防止 ES 无 mapping 动态自动建表把 kb_id / tenant_id 映射成 text（导致 term 过滤恒为 0 命中）
+                return (
+                    isinstance(props, dict)
+                    and (props.get("kb_id") or {}).get("type") == "keyword"
+                    and (props.get("tenant_id") or {}).get("type") == "keyword"
+                )
+            except Exception:  # noqa: BLE001
+                return False
 
     async def delete_index(self, index_name: str) -> str:
         import httpx
 
+        from app.providers.keyword_search import aclose_keyword_search_provider
+
         assert_eval_index(index_name)
+        # 删索引前先关闭并清空进程内缓存的 ES Provider（清掉 _index_ready=True），
+        # 确保重建时强制执行 ensure_index 写入显式 mapping（kb_id=keyword, ik_max_word）。
+        await aclose_keyword_search_provider()
         if not self._es_url:
             return "absent"
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -435,6 +452,9 @@ async def prepare_eval_scope(
         ):
             await backend.delete_index(scope.index_name)
             deleted_counts = await backend.delete_scope_data(scope.tenant_id, scope.kb_id)
+        elif existing_kb is not None and not await backend.index_exists(scope.index_name):
+            # 知识库已存在但 ES 索引缺失或 mapping 损坏（如动态建表把 kb_id 映成 text）：强制先删再重建显式 mapping
+            await backend.delete_index(scope.index_name)
 
     await backend.ensure_kb(
         tenant_id=scope.tenant_id,

@@ -22,6 +22,7 @@ from app.services.research_limits import ResearchLimits, StopReason
 #: 注入的检索内核：**一次子查询一次调用**，返回交付单元（折叠之后的一条 = 一节）。
 #: 它自己不写归属索引、不记账、不发观测——那是外层每次调用各一次的活（ADR-0028）。
 SearchCallable = Callable[[str], Awaitable[Sequence[Mapping[str, Any]]]]
+DirectSearchCallable = Callable[[str, str | None], Awaitable[Sequence[Mapping[str, Any]]]]
 
 #: 模型工厂（协程）：与已撤销的编排块那套 ``llm_factory`` 同形（ADR-0029 / ADR-0032）。
 LLMFactory = Callable[[], Awaitable[Any]]
@@ -306,6 +307,7 @@ class ResearchRuntime:
     clock: Clock
     limits: ResearchLimits
     sub_search_degraded: Sequence[str] = ()
+    direct_search: DirectSearchCallable | None = None
     started: float = field(init=False)
     _provider: Any = field(default=None, init=False, repr=False)
 

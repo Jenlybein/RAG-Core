@@ -342,6 +342,30 @@ async def research_retrieve(
             on_rerank()
 
     locked_db = wrap_locked_session(db)
+
+    async def _direct_dual_search(
+        raw_q: str, rewritten_q: str | None
+    ) -> Sequence[Mapping[str, Any]]:
+        direct_queries: tuple[str, ...] | None = (
+            (raw_q, rewritten_q)
+            if rewritten_q is not None
+            and rewritten_q.strip()
+            and rewritten_q.strip() != raw_q.strip()
+            else None
+        )
+        kernel = build_kernel_search(
+            locked_db,
+            tenant_id=tenant_id,
+            kb_ids=list(kb_ids),
+            options=options,
+            on_degraded=sub_search_degraded.append,
+            on_rerank=_count_rerank,
+            on_fatal_upstream=on_fatal_upstream,
+            recall_queries=direct_queries,
+            rerank_queries=direct_queries,
+        )
+        return await kernel(raw_q)
+
     outcome = await run_research(
         query=query,
         tenant_id=tenant_id,
@@ -355,6 +379,7 @@ async def research_retrieve(
             on_rerank=_count_rerank,
             on_fatal_upstream=on_fatal_upstream,
         ),
+        direct_search=None if search is not None else _direct_dual_search,
         llm_factory=llm_factory,
         sub_search_degraded=sub_search_degraded,
         clock=clock,
