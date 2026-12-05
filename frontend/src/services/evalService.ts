@@ -484,8 +484,59 @@ export function cancelEvalRun(runId: string): Promise<EvalRunItem> {
   return consoleHttp.post<EvalRunItem>(`/console/eval/runs/${encodeURIComponent(runId)}/cancel`)
 }
 
+export interface EvalCaseReturnedChunk {
+  chunk_id?: string
+  document?: string
+  chunk_type?: string
+  heading_path?: string
+  start?: number
+  end?: number
+}
+
+export interface EvalCaseItem {
+  id: string
+  query?: string
+  type?: string
+  slice?: string
+  k?: number
+  hit_at_1?: number | null
+  hit_at_k?: number | null
+  full_hit_at_k?: number | null
+  reciprocal_rank?: number | null
+  recall_at_k?: number | null
+  ndcg_at_k?: number | null
+  cp_at_k?: number | null
+  cr_at_k?: number | null
+  delivered_tokens?: number | null
+  delivered_chars?: number | null
+  latency_ms?: number | null
+  trap_at_1?: boolean
+  trap_in_top_k?: boolean
+  degraded?: boolean
+  intent_gate_blocked?: boolean
+  error?: string | null
+  error_code?: string | number | null
+  matched_unit_indices?: number[]
+  returned?: EvalCaseReturnedChunk[]
+}
+
+export interface EvalRunCasesPayload {
+  run_id: string
+  dataset_id?: string | null
+  stages: string[]
+  active_stage?: string | null
+  stages_cases: Record<string, EvalCaseItem[]>
+}
+
 export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
   return consoleHttp.get<EvalRunReportPayload>(
     `/console/eval/runs/${encodeURIComponent(runId)}/report`,
+  )
+}
+
+export function fetchEvalRunCases(runId: string, stage?: string): Promise<EvalRunCasesPayload> {
+  return consoleHttp.get<EvalRunCasesPayload>(
+    `/console/eval/runs/${encodeURIComponent(runId)}/cases`,
+    stage ? { params: { stage } } : undefined,
   )
 }

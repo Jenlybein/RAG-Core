@@ -351,6 +351,7 @@ def side_evidence_status(
 
 DEFAULT_CORPUS_DIR = REPO_ROOT / "eval" / "corpus"
 DEFAULT_QUESTIONS_PATH = REPO_ROOT / "eval" / "questions.json"
+EVAL_SUBSYSTEM_RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "subsystem"
 BUILTIN_DATASET_ID = DEFAULT_BUILTIN_DATASET_ID
 
 _LoadedBuiltinSpec = tuple[
@@ -1541,3 +1542,117 @@ async def get_eval_run_report(
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
     return ok({"run_id": run_id, "filename": filename, "report": markdown, "content": markdown})
+
+
+def _load_stage_cases_from_disk(
+    run_dir: Path, stage_names: list[str]
+) -> dict[str, list[dict[str, Any]]]:
+    """从落盘产物 ``<run_dir>/<stage>/results.json`` 读取各阶段逐题明细（不含检索原文）。"""
+
+    stages_cases: dict[str, list[dict[str, Any]]] = {}
+    if not run_dir.is_dir():
+        return stages_cases
+
+    candidates = list(stage_names)
+    if not candidates:
+        candidates = sorted(
+            p.name for p in run_dir.iterdir() if p.is_dir() and (p / "results.json").is_file()
+        )
+    else:
+        for p in sorted(run_dir.iterdir()):
+            if p.is_dir() and (p / "results.json").is_file() and p.name not in candidates:
+                candidates.append(p.name)
+
+    for stage in candidates:
+        results_path = run_dir / stage / "results.json"
+        if not results_path.is_file():
+            continue
+        try:
+            payload = json.loads(results_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue
+        raw_cases = payload.get("cases")
+        if isinstance(raw_cases, list):
+            stages_cases[stage] = [dict(c) for c in raw_cases if isinstance(c, dict)]
+    return stages_cases
+
+
+@router.get(
+    "/eval/runs/{run_id}/cases",
+    response_model=ApiResponse[dict],
+    summary="读一次标准指标评测 Run 各阶段的逐题明细（含题干补全与跨阶段对比数据）",
+)
+async def get_eval_run_cases(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    stage: str | None = Query(None, description="可选：只返回指定阶段（如 stage7）"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+
+    # 1. 构建 question_id → {query, type, expected_count} 映射以补全题干文本
+    query_map: dict[str, dict[str, Any]] = {}
+    ds_row = await db.get(EvalDataset, row.dataset_id) if row.dataset_id else None
+    if ds_row is not None and isinstance(ds_row.payload_json, dict):
+        for q in ds_row.payload_json.get("questions") or []:
+            if isinstance(q, dict) and q.get("id"):
+                query_map[str(q["id"])] = {
+                    "query": str(q.get("query") or q.get("question") or ""),
+                    "type": str(q.get("type") or ""),
+                }
+    if not query_map and row.dataset_id:
+        spec = get_builtin_dataset(row.dataset_id)
+        if spec is not None and spec.questions_path.is_file():
+            try:
+                raw = json.loads(spec.questions_path.read_text(encoding="utf-8"))
+                for q in raw.get("questions") or []:
+                    if isinstance(q, dict) and q.get("id"):
+                        query_map[str(q["id"])] = {
+                            "query": str(q.get("query") or q.get("question") or ""),
+                            "type": str(q.get("type") or ""),
+                        }
+            except (ValueError, OSError):
+                pass
+
+    # 2. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
+    planned_stages = [str(s) for s in (row.stages or [])]
+    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
+    stages_cases = await asyncio.to_thread(_load_stage_cases_from_disk, run_dir, planned_stages)
+
+    if not stages_cases:
+        sm = row.summary_metrics if isinstance(row.summary_metrics, dict) else {}
+        for item in sm.get("stages_detail") or []:
+            if not isinstance(item, dict):
+                continue
+            st_name = str(item.get("stage") or "")
+            raw_cases = item.get("cases")
+            if st_name and isinstance(raw_cases, list) and raw_cases:
+                stages_cases[st_name] = [dict(c) for c in raw_cases if isinstance(c, dict)]
+
+    # 3. 补全每道题的 query 字段
+    for st_cases in stages_cases.values():
+        for case in st_cases:
+            qid = str(case.get("id") or "")
+            if not case.get("query") and qid in query_map:
+                case["query"] = query_map[qid]["query"]
+
+    available_stages = list(stages_cases.keys())
+    active_stage: str | None
+    if stage and stage in stages_cases:
+        filtered_cases = {stage: stages_cases[stage]}
+        active_stage = stage
+    else:
+        filtered_cases = stages_cases
+        active_stage = available_stages[-1] if available_stages else None
+
+    return ok(
+        {
+            "run_id": run_id,
+            "dataset_id": row.dataset_id,
+            "stages": available_stages,
+            "active_stage": active_stage,
+            "stages_cases": filtered_cases,
+        }
+    )

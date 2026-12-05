@@ -170,6 +170,8 @@ describe('EvaluationPage dual-track studio UI', () => {
 
     expect(stdWrapper.text()).toContain('标准指标评测')
     expect(stdWrapper.text()).toContain('旧版题库')
+    expect(stdWrapper.text()).toContain('总览')
+    expect(stdWrapper.text()).toContain('明细')
 
     const ragasWrapper = mount(EvaluationPage, {
       props: { section: 'side-evidence' },

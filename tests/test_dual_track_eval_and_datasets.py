@@ -422,3 +422,50 @@ def test_multi_endpoint_ragas_pipeline_writes_comparison_and_preserves_back_comp
     assert "## 多接口横向对比" in report_md
     assert "普通检索 (/rag/retrieve)" in report_md
     assert "深度研究 (/rag/research)" in report_md
+
+
+def test_ragas_retrieval_error_preserves_upstream_diagnostics_and_stage_cases_loader(
+    tmp_path: Path,
+) -> None:
+    from app.api.routes.console_eval import _load_stage_cases_from_disk
+    from app.core.exceptions import AppError, ErrorCode
+
+    async def _failing_retrieve(_q: str) -> Sequence[str]:
+        raise AppError(
+            ErrorCode.MODEL_CALL_FAILED,
+            "model call failed",
+            data={
+                "upstream": {
+                    "provider": "ark",
+                    "status_code": 403,
+                    "upstream_code": "AccountOverdueError",
+                }
+            },
+        )
+
+    result = asyncio.run(
+        run_multi_endpoint_side_evidence(
+            cases=[{"id": "r1", "type": "multi_hop", "query": "测试题", "reference": "标准答案"}],
+            judge=_FakeFourMetricJudge(),
+            retrievers={"decompose": _failing_retrieve},
+            endpoints=["decompose"],
+            out_dir=tmp_path / "ragas",
+            run_id="20261205T111000Z",
+        )
+    )
+    assert result["status"] == "failed"
+    err = result["endpoints_detail"][0]["cases"][0]["error"]
+    assert err.startswith("[retrieval] ")
+    assert "AccountOverdueError" in err
+    assert "status_code=403" in err
+
+    # 标准指标评测磁盘逐题读取
+    run_dir = tmp_path / "std_run"
+    (run_dir / "stage0").mkdir(parents=True)
+    (run_dir / "stage0" / "results.json").write_text(
+        json.dumps({"cases": [{"id": "q01", "hit_at_k": 1.0, "reciprocal_rank": 1.0}]}),
+        encoding="utf-8",
+    )
+    loaded = _load_stage_cases_from_disk(run_dir, ["stage0"])
+    assert list(loaded.keys()) == ["stage0"]
+    assert loaded["stage0"][0]["id"] == "q01"
