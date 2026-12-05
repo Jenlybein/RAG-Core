@@ -27,7 +27,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.console_deps import get_console_admin, require_console_admin_write
 from app.core.console_auth import ConsoleIdentity
-from app.core.model_roles import MODEL_ROLES
 from app.db.async_session import get_async_db, get_async_transaction
 from app.db.transaction import AsyncTransaction
 from app.schemas.common import ApiResponse, ok
@@ -39,9 +38,21 @@ from app.schemas.console_models import (
     ModelConfigPatchData,
     ModelConfigPatchRequest,
     ModelConfigSecretData,
+    ModelRoleBindingData,
+    ModelRoleCreateRequest,
+    ModelRoleDeleteData,
+    ModelRolePatchRequest,
+    ModelSceneRouteData,
+    ModelSceneRoutingData,
+    ModelSceneRoutingUpdateRequest,
 )
 from app.services import model_config_service
-from app.services.model_config_service import ConfigPatchResult, ConfigRowView
+from app.services.model_config_service import (
+    ConfigPatchResult,
+    ConfigRowView,
+    RoleBindingView,
+    SceneRouteView,
+)
 from app.utils.id_generator import mask_secret
 
 router = APIRouter(prefix="/console", tags=["console"])
@@ -72,10 +83,36 @@ def _patch_data(result: ConfigPatchResult) -> ModelConfigPatchData:
     )
 
 
+def _role_binding_data(view: RoleBindingView) -> ModelRoleBindingData:
+    return ModelRoleBindingData(
+        name=view.name,
+        builtin=view.builtin,
+        config_id=view.config_id,
+        config_label=view.config_label,
+        provider=view.provider,
+        model=view.model,
+        scenes=list(view.scenes),
+    )
+
+
+def _scene_route_data(view: SceneRouteView) -> ModelSceneRouteData:
+    return ModelSceneRouteData(
+        scene=view.scene,
+        label=view.label,
+        description=view.description,
+        role=view.role,
+        effective_role=view.effective_role,
+        config_id=view.config_id,
+        config_label=view.config_label,
+        provider=view.provider,
+        model=view.model,
+    )
+
+
 @router.get(
     "/model-configs",
     response_model=ApiResponse[ModelConfigListData],
-    summary="全部模型接入（Key 永远 masked，附各角色指向）",
+    summary="全部模型接入、模型角色与业务场景路由（Key 永远 masked）",
 )
 async def list_model_configs(
     identity: ConsoleIdentity = Depends(get_console_admin),
@@ -83,13 +120,13 @@ async def list_model_configs(
 ) -> ApiResponse[ModelConfigListData]:
     """列表。``api_key`` 在响应里永远是 ``sk-…abcd``；明文只从 ``/{id}/secret`` 出一次。"""
 
-    rows = await model_config_service.list_configs(db)
+    state = await model_config_service.list_governance_state(db)
     return ok(
         ModelConfigListData(
-            items=[_row_data(row) for row in rows],
-            # 角色词表与运行时同源（`MODEL_ROLES`）：面板照它渲染下拉，就不会再出现
-            # 「界面上能选、后端不认识」的角色名。
-            roles=list(MODEL_ROLES),
+            items=[_row_data(row) for row in state.configs],
+            roles=list(state.roles),
+            role_bindings=[_role_binding_data(item) for item in state.role_bindings],
+            scenes=[_scene_route_data(item) for item in state.scenes],
         )
     )
 
@@ -175,3 +212,75 @@ async def reveal_model_config_secret(
 
     plaintext = await model_config_service.reveal_secret(db, actor=identity, config_id=config_id)
     return ok(ModelConfigSecretData(id=config_id, api_key=plaintext))
+
+
+@router.post(
+    "/model-roles",
+    response_model=ApiResponse[ModelRoleBindingData],
+    summary="新增自定义模型角色（可指向已有模型配置或留空回落 .env）",
+)
+async def create_model_role(
+    payload: ModelRoleCreateRequest,
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[ModelRoleBindingData]:
+    binding = await model_config_service.create_role(
+        db, actor=identity, name=payload.name, config_id=payload.config_id
+    )
+    return ok(_role_binding_data(binding))
+
+
+@router.patch(
+    "/model-roles/{role_name}",
+    response_model=ApiResponse[ModelRoleBindingData],
+    summary="修改模型角色指向的模型配置（立即热生效）",
+)
+async def patch_model_role(
+    role_name: str,
+    payload: ModelRolePatchRequest,
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[ModelRoleBindingData]:
+    binding = await model_config_service.update_role(
+        db, actor=identity, name=role_name, config_id=payload.config_id
+    )
+    return ok(_role_binding_data(binding))
+
+
+@router.delete(
+    "/model-roles/{role_name}",
+    response_model=ApiResponse[ModelRoleDeleteData],
+    summary="删除自定义模型角色（内置 default 与被场景引用的角色不可删）",
+)
+async def delete_model_role(
+    role_name: str,
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[ModelRoleDeleteData]:
+    deleted = await model_config_service.delete_role(db, actor=identity, name=role_name)
+    return ok(ModelRoleDeleteData(name=deleted, deleted=True))
+
+
+@router.put(
+    "/model-routing",
+    response_model=ApiResponse[ModelSceneRoutingData],
+    summary="批量更新业务场景路由（未配置的场景自动回落 default，热生效）",
+)
+async def update_model_routing(
+    payload: ModelSceneRoutingUpdateRequest,
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[ModelSceneRoutingData]:
+    scenes, changed = await model_config_service.update_scene_routes(
+        db, actor=identity, routes=payload.routes
+    )
+    return ok(
+        ModelSceneRoutingData(
+            scenes=[_scene_route_data(item) for item in scenes],
+            changed=changed,
+        )
+    )

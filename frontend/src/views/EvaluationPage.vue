@@ -6,7 +6,8 @@
  * - Tab 3「语义旁证 (LLM)」：LLM 裁判旁证跑批与历史记录（仅提示、不阻断发布门禁）
  * - 单层全高右侧抽屉（Visualizer | Markdown Report 分段切换），消灭弹窗套弹窗与 11 列截断。
  */
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 import EvalCharts from '../components/EvalCharts.vue'
 import PageHeader from '../components/PageHeader.vue'
@@ -14,10 +15,13 @@ import {
   ALL_LADDER_STAGE_VALUES,
   EVAL_LADDER_PRESETS,
   EVAL_LADDER_STAGE_OPTIONS,
+  addEvalDatasetQuestion,
   cancelEvalRun,
   compareEvalRuns,
+  deleteEvalDatasetQuestion,
   estimateEvalRun,
   exportFeedbackDraft,
+  fetchEvalDatasetDetail,
   fetchEvalDatasets,
   fetchEvalRun,
   fetchEvalRunReport,
@@ -28,9 +32,12 @@ import {
   setEvalRunBaseline,
   sortLadderStages,
   triggerEvalRun,
+  updateEvalDatasetQuestion,
   type BudgetEstimate,
   type EvalCompareResult,
+  type EvalDatasetDetail,
   type EvalDatasetItem,
+  type EvalDatasetQuestion,
   type EvalRunItem,
   type StageIntentGateReport,
   type StageResearchMetrics,
@@ -966,6 +973,140 @@ function handleDrawerClosed(): void {
   reportLoading.value = false
 }
 
+// ──────────────────────────────────────────────── 评测集详情与题目 CRUD 抽屉
+
+const datasetDrawerOpen = ref(false)
+const datasetDetailLoading = ref(false)
+const datasetDetail = ref<EvalDatasetDetail | null>(null)
+const datasetQuestionSearch = ref('')
+const questionFormMode = ref<'none' | 'create' | 'edit'>('none')
+const questionSaving = ref(false)
+const editingQuestionId = ref('')
+const questionDraft = reactive({
+  id: '',
+  query: '',
+  type: 'factual',
+  slice: '',
+  note: '',
+  reference: '',
+})
+
+const filteredDatasetQuestions = computed<EvalDatasetQuestion[]>(() => {
+  const list = datasetDetail.value?.questions ?? []
+  const q = datasetQuestionSearch.value.trim().toLowerCase()
+  if (!q) return list
+  return list.filter(
+    (item) =>
+      item.id.toLowerCase().includes(q) ||
+      item.query.toLowerCase().includes(q) ||
+      (item.type || '').toLowerCase().includes(q) ||
+      (item.slice || '').toLowerCase().includes(q) ||
+      (item.reference || '').toLowerCase().includes(q),
+  )
+})
+
+async function openDatasetDrawer(item: EvalDatasetItem): Promise<void> {
+  datasetDrawerOpen.value = true
+  datasetDetailLoading.value = true
+  questionFormMode.value = 'none'
+  datasetQuestionSearch.value = ''
+  try {
+    datasetDetail.value = await fetchEvalDatasetDetail(item.id)
+  } catch (err) {
+    ElMessage.error(errorText(err))
+    datasetDrawerOpen.value = false
+  } finally {
+    datasetDetailLoading.value = false
+  }
+}
+
+function openCreateQuestion(): void {
+  editingQuestionId.value = ''
+  questionDraft.id = ''
+  questionDraft.query = ''
+  questionDraft.type = datasetDetail.value?.track === 'ragas' ? 'multi_hop' : 'factual'
+  questionDraft.slice = ''
+  questionDraft.note = ''
+  questionDraft.reference = ''
+  questionFormMode.value = 'create'
+}
+
+function openEditQuestion(q: EvalDatasetQuestion): void {
+  editingQuestionId.value = q.id
+  questionDraft.id = q.id
+  questionDraft.query = q.query
+  questionDraft.type = q.type || 'factual'
+  questionDraft.slice = q.slice || ''
+  questionDraft.note = q.note || ''
+  questionDraft.reference = q.reference || ''
+  questionFormMode.value = 'edit'
+}
+
+async function submitQuestionForm(): Promise<void> {
+  if (!datasetDetail.value) return
+  if (!questionDraft.query.trim()) {
+    ElMessage.warning('请填写问题内容')
+    return
+  }
+  questionSaving.value = true
+  try {
+    const res =
+      questionFormMode.value === 'create'
+        ? await addEvalDatasetQuestion(datasetDetail.value.id, {
+            id: questionDraft.id.trim() || undefined,
+            query: questionDraft.query.trim(),
+            type: questionDraft.type.trim() || 'factual',
+            slice: questionDraft.slice.trim(),
+            note: questionDraft.note.trim(),
+            reference: questionDraft.reference.trim(),
+          })
+        : await updateEvalDatasetQuestion(datasetDetail.value.id, editingQuestionId.value, {
+            query: questionDraft.query.trim(),
+            type: questionDraft.type.trim() || 'factual',
+            slice: questionDraft.slice.trim(),
+            note: questionDraft.note.trim(),
+            reference: questionDraft.reference.trim(),
+          })
+    datasetDetail.value = res.dataset
+    questionFormMode.value = 'none'
+    const fpShort = (res.dataset.dataset_fingerprint || '').slice(0, 8)
+    ElMessage.success(
+      `题库已更新至 ${res.dataset.version}（指纹 ${fpShort}）` +
+        (res.affected_runs > 0 ? `，${res.affected_runs} 条历史跑批已标为旧版题库` : ''),
+    )
+    await Promise.all([loadDatasets(), loadEvalRuns()])
+  } catch (err) {
+    ElMessage.error(errorText(err))
+  } finally {
+    questionSaving.value = false
+  }
+}
+
+async function removeQuestion(q: EvalDatasetQuestion): Promise<void> {
+  if (!datasetDetail.value) return
+  try {
+    await ElMessageBox.confirm(
+      `确认删除题目「${q.id}」？删除后将递增题库版本并重算版本指纹。`,
+      '删除题目',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    const res = await deleteEvalDatasetQuestion(datasetDetail.value.id, q.id)
+    datasetDetail.value = res.dataset
+    const fpShort = (res.dataset.dataset_fingerprint || '').slice(0, 8)
+    ElMessage.success(
+      `已删除题目，题库升至 ${res.dataset.version}（指纹 ${fpShort}）` +
+        (res.affected_runs > 0 ? `，${res.affected_runs} 条历史跑批已标为旧版题库` : ''),
+    )
+    await Promise.all([loadDatasets(), loadEvalRuns()])
+  } catch (err) {
+    ElMessage.error(errorText(err))
+  }
+}
+
 // ──────────────────────────────────────────────── 语义旁证（LLM #109）
 
 const sideEvidenceRunId = ref<string | null>(null)
@@ -1096,7 +1237,7 @@ onUnmounted(() => {
   <section class="space-y-5">
     <PageHeader
       title="评测中心"
-      subtitle="阶梯检索基准跑批、双轮指标 Δ 对比、评测集管理与 LLM 语义旁证。"
+      subtitle="双轨评测中心：确定性标准指标门禁、完整四维 RAGAS 语义体检与可版本化题库管理。"
     >
       <template #actions>
         <template v-if="activeTab === 'runs'">
@@ -1113,8 +1254,8 @@ onUnmounted(() => {
     </PageHeader>
 
     <el-tabs v-model="activeTab">
-      <!-- ════════════════════════════════ Tab 1: 跑批与分析 ════════════════════════════════ -->
-      <el-tab-pane label="跑批与分析" name="runs">
+      <!-- ════════════════════════════════ Tab 1: 标准指标评测 ════════════════════════════════ -->
+      <el-tab-pane label="标准指标评测" name="runs">
         <div class="space-y-5">
           <!-- 顶部紧凑命令条 + 在跑进度横幅 -->
           <section class="card px-4 py-3.5 sm:px-5">
@@ -1438,9 +1579,28 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column prop="dataset_id" label="评测集" width="130" show-overflow-tooltip>
+              <el-table-column prop="dataset_id" label="评测集" min-width="175" show-overflow-tooltip>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs text-ink">{{ row.dataset_id }}</span>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono text-xs text-ink">{{ row.dataset_id }}</span>
+                    <span
+                      v-if="row.dataset_version"
+                      class="font-mono text-[11px] text-muted"
+                    >
+                      {{ row.dataset_version }}
+                    </span>
+                    <el-tooltip
+                      v-if="row.dataset_outdated"
+                      :content="`当前记录基于旧版题库（${row.dataset_version || '—'} · ${(row.dataset_fingerprint || '').slice(0, 8) || '无指纹'}），最新题库为 ${row.latest_dataset_version || '—'} · ${(row.latest_dataset_fingerprint || '').slice(0, 8)}`"
+                      placement="top"
+                    >
+                      <span
+                        class="inline-flex items-center whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium text-indexing"
+                      >
+                        旧版题库
+                      </span>
+                    </el-tooltip>
+                  </div>
                 </template>
               </el-table-column>
 
@@ -1625,6 +1785,76 @@ onUnmounted(() => {
 
             <!-- 可比总体与分题型 Δ -->
             <div v-if="compareResult && compareResult.comparable" class="space-y-4">
+              <!-- 退步题优先展示（Regressions-first） -->
+              <div
+                v-if="(compareResult.regressions?.length ?? 0) > 0 || (compareResult.improvements?.length ?? 0) > 0"
+                class="grid gap-3 md:grid-cols-2"
+              >
+                <div class="panel p-3.5 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-fail">
+                      退步题 Regressions（{{ compareResult.regressions?.length ?? 0 }}）
+                    </span>
+                    <span class="text-[11px] text-muted">优先排查</span>
+                  </div>
+                  <div
+                    v-if="(compareResult.regressions?.length ?? 0) === 0"
+                    class="text-xs text-muted"
+                  >
+                    无退步题目。
+                  </div>
+                  <ul v-else class="max-h-44 space-y-1.5 overflow-y-auto text-xs">
+                    <li
+                      v-for="item in compareResult.regressions"
+                      :key="item.id"
+                      class="rounded-small border border-fail-border/60 bg-fail-bg/40 px-2.5 py-1.5"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-mono font-medium text-ink">{{ item.id }}</span>
+                        <span class="font-mono text-[11px] tabular-nums text-fail">
+                          FullHit {{ fmtDelta(item.delta_full_hit, 2) }} · MRR {{ fmtDelta(item.delta_mrr, 3) }}
+                        </span>
+                      </div>
+                      <p class="mt-0.5 truncate text-[11px] text-muted" :title="item.query">
+                        {{ item.query }}
+                      </p>
+                    </li>
+                  </ul>
+                </div>
+
+                <div class="panel p-3.5 space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-ok">
+                      进步题 Improvements（{{ compareResult.improvements?.length ?? 0 }}）
+                    </span>
+                    <span class="text-[11px] text-muted">正向增益</span>
+                  </div>
+                  <div
+                    v-if="(compareResult.improvements?.length ?? 0) === 0"
+                    class="text-xs text-muted"
+                  >
+                    无进步题目。
+                  </div>
+                  <ul v-else class="max-h-44 space-y-1.5 overflow-y-auto text-xs">
+                    <li
+                      v-for="item in compareResult.improvements"
+                      :key="item.id"
+                      class="rounded-small border border-ok-border/60 bg-ok-bg/40 px-2.5 py-1.5"
+                    >
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-mono font-medium text-ink">{{ item.id }}</span>
+                        <span class="font-mono text-[11px] tabular-nums text-ok">
+                          FullHit {{ fmtDelta(item.delta_full_hit, 2) }} · MRR {{ fmtDelta(item.delta_mrr, 3) }}
+                        </span>
+                      </div>
+                      <p class="mt-0.5 truncate text-[11px] text-muted" :title="item.query">
+                        {{ item.query }}
+                      </p>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
               <el-table :data="compareOverallRows" size="small">
                 <el-table-column prop="metric" label="指标" min-width="180">
                   <template #default="{ row }">
@@ -1849,40 +2079,71 @@ onUnmounted(() => {
               </template>
             </el-table-column>
             <el-table-column prop="name" label="名称" min-width="160" />
-            <el-table-column prop="version" label="版本" width="84">
+            <el-table-column label="评测轨" width="110">
               <template #default="{ row }">
-                <span class="chip font-mono text-[11px]">{{ row.version }}</span>
+                <span
+                  class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+                  :class="
+                    row.track === 'ragas'
+                      ? 'border-queued-border bg-queued-bg text-queued'
+                      : 'border-accent/25 bg-accent-soft text-accent'
+                  "
+                >
+                  {{ row.track === 'ragas' ? 'RAGAS 语义' : '标准指标' }}
+                </span>
               </template>
             </el-table-column>
-            <el-table-column prop="question_count" label="题数" width="84" align="right">
+            <el-table-column prop="version" label="版本与指纹" width="150">
+              <template #default="{ row }">
+                <div class="flex items-center gap-1.5">
+                  <span class="chip font-mono text-[11px]">{{ row.version }}</span>
+                  <span
+                    v-if="row.dataset_fingerprint"
+                    class="font-mono text-[11px] text-muted"
+                    :title="row.dataset_fingerprint"
+                  >
+                    {{ row.dataset_fingerprint.slice(0, 8) }}
+                  </span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="question_count" label="题数" width="80" align="right">
               <template #default="{ row }">
                 <span class="font-mono text-xs tabular-nums text-ink">{{ row.question_count }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="k" label="Top-K" width="84" align="right">
+            <el-table-column prop="k" label="Top-K" width="76" align="right">
               <template #default="{ row }">
                 <span class="font-mono text-xs tabular-nums text-muted">{{ row.k }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="corpus_hash" label="语料哈希" width="140" show-overflow-tooltip>
+            <el-table-column prop="source" label="来源" width="96" />
+            <el-table-column label="操作" width="116" fixed="right" align="right">
               <template #default="{ row }">
-                <span class="font-mono text-xs text-muted">{{ row.corpus_hash }}</span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  class="pressable"
+                  @click="openDatasetDrawer(row as EvalDatasetItem)"
+                >
+                  管理题目
+                </el-button>
               </template>
             </el-table-column>
-            <el-table-column prop="source" label="来源" width="110" />
           </el-table>
         </section>
       </el-tab-pane>
 
-      <!-- ════════════════════════════════ Tab 3: 语义旁证 (LLM) ════════════════════════════════ -->
-      <el-tab-pane label="语义旁证 (LLM)" name="side-evidence">
+      <!-- ════════════════════════════════ Tab 3: RAGAS 语义评测 ════════════════════════════════ -->
+      <el-tab-pane label="RAGAS 语义评测" name="side-evidence">
         <div class="space-y-5">
           <!-- 与 Tab 1 统一的顶部紧凑命令条 + 实时进度横幅 -->
           <section class="card px-4 py-3.5 sm:px-5">
             <div class="flex flex-wrap items-center gap-3">
-              <span class="chip font-medium text-ink">LLM 裁判抽检</span>
+              <span class="chip font-medium text-ink">RAGAS 四维语义体检</span>
               <span class="text-xs text-muted">
-                仅提示、不阻断发布门禁 · 使用当前默认 LLM 裁判评估上下文精确率 (CP) 与召回率 (CR)
+                非阻断门禁 · 独立复杂题库 + 离线固定参考生成 · 走模型治理 <code class="font-mono text-ink">ragas_eval</code> 场景路由
               </span>
               <span v-if="sideEvidenceJudgeModel" class="mono-tag text-[11px]">
                 {{ sideEvidenceJudgeModel }}
@@ -2034,10 +2295,34 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="CR" width="88" align="right">
+              <el-table-column label="CR" width="82" align="right">
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-ink">
                     {{ row.summary ? formatPercent(row.summary.context_recall) : '—' }}
+                  </span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="Faithfulness" width="100" align="right">
+                <template #default="{ row }">
+                  <span class="font-mono text-xs tabular-nums text-ink">
+                    {{
+                      row.summary?.faithfulness != null
+                        ? formatPercent(row.summary.faithfulness)
+                        : '—'
+                    }}
+                  </span>
+                </template>
+              </el-table-column>
+
+              <el-table-column label="Relevancy" width="96" align="right">
+                <template #default="{ row }">
+                  <span class="font-mono text-xs tabular-nums text-ink">
+                    {{
+                      row.summary?.answer_relevancy != null
+                        ? formatPercent(row.summary.answer_relevancy)
+                        : '—'
+                    }}
                   </span>
                 </template>
               </el-table-column>
@@ -2139,6 +2424,13 @@ onUnmounted(() => {
               class="inline-flex items-center rounded-pill border border-ok-border bg-ok-bg px-2 py-0.5 text-[11px] font-medium text-ok"
             >
               当前基线
+            </span>
+            <span
+              v-if="detailRun.dataset_outdated"
+              class="inline-flex items-center rounded-pill border border-indexing-border bg-indexing-bg px-2 py-0.5 text-[11px] font-medium text-indexing"
+              :title="`历史题库：${detailRun.dataset_version || '—'} (${(detailRun.dataset_fingerprint || '').slice(0, 8)}) · 最新题库：${detailRun.latest_dataset_version || '—'} (${(detailRun.latest_dataset_fingerprint || '').slice(0, 8)})`"
+            >
+              旧版题库 · 与最新不匹配
             </span>
             <span v-if="detailRun.progress && isRunActive(detailRun.status)" class="font-mono text-xs tabular-nums text-muted">
               进度 {{ detailRun.progress.done }} / {{ detailRun.progress.total }}
@@ -2936,6 +3228,159 @@ onUnmounted(() => {
           class="rounded-control border border-line bg-surface px-6 py-5 text-ink"
           v-html="renderedReport"
         />
+      </div>
+    </el-drawer>
+
+    <!-- ════════════════════════════════ 评测集明细与题目 CRUD 单层右侧抽屉 ════════════════════════════════ -->
+    <el-drawer
+      v-model="datasetDrawerOpen"
+      direction="rtl"
+      size="min(960px, 94vw)"
+      append-to-body
+      :show-close="true"
+    >
+      <template #header>
+        <div v-if="datasetDetail" class="flex flex-wrap items-center gap-2.5 pr-2">
+          <span class="text-sm font-semibold text-ink">{{ datasetDetail.name }}</span>
+          <span
+            class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+            :class="
+              datasetDetail.track === 'ragas'
+                ? 'border-queued-border bg-queued-bg text-queued'
+                : 'border-accent/25 bg-accent-soft text-accent'
+            "
+          >
+            {{ datasetDetail.track === 'ragas' ? 'RAGAS 语义题库' : '标准指标题库' }}
+          </span>
+          <span class="chip font-mono text-[11px] tabular-nums">
+            {{ datasetDetail.version }} · {{ (datasetDetail.dataset_fingerprint || '').slice(0, 8) }}
+          </span>
+          <span class="text-xs text-muted tabular-nums">
+            共 {{ datasetDetail.question_count }} 题
+          </span>
+        </div>
+        <span v-else class="text-sm font-semibold text-ink">评测集详情</span>
+      </template>
+
+      <div v-if="datasetDetailLoading" class="space-y-3 p-2">
+        <div v-for="n in 4" :key="n" class="h-12 animate-pulse rounded-control bg-surface-sunken" />
+      </div>
+
+      <div v-else-if="datasetDetail" class="space-y-4">
+        <div
+          v-if="(datasetDetail.outdated_run_count ?? 0) > 0"
+          class="callout callout--warn text-xs"
+        >
+          当前题库已有 {{ datasetDetail.outdated_run_count }} 条历史跑批记录基于旧版指纹（总计 {{ datasetDetail.run_count ?? 0 }} 条）；每次增删改题目会自动递增版本号并重算版本指纹。
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <el-input
+            v-model="datasetQuestionSearch"
+            size="small"
+            class="!w-64"
+            clearable
+            placeholder="搜索题目 ID、问句、题型或参考答案..."
+          />
+          <el-button type="primary" size="small" class="pressable" @click="openCreateQuestion">
+            + 新增题目
+          </el-button>
+        </div>
+
+        <!-- 内联新增 / 编辑题目表单 -->
+        <div
+          v-if="questionFormMode !== 'none'"
+          class="panel p-4 space-y-3"
+        >
+          <div class="flex items-center justify-between">
+            <h3 class="text-xs font-semibold text-ink">
+              {{ questionFormMode === 'create' ? '新增评测题目' : `编辑题目：${editingQuestionId}` }}
+            </h3>
+            <el-button link size="small" @click="questionFormMode = 'none'">取消</el-button>
+          </div>
+          <div class="grid gap-3 sm:grid-cols-3">
+            <label v-if="questionFormMode === 'create'" class="flex flex-col gap-1">
+              <span class="text-[11px] text-muted">题目 ID（留空自动生成）</span>
+              <el-input v-model="questionDraft.id" size="small" placeholder="例如：q-custom-01" />
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[11px] text-muted">题型</span>
+              <el-input v-model="questionDraft.type" size="small" placeholder="factual / multi_hop" />
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[11px] text-muted">分片标签 (slice)</span>
+              <el-input v-model="questionDraft.slice" size="small" placeholder="可选，如 rewrite_target" />
+            </label>
+          </div>
+          <label class="flex flex-col gap-1">
+            <span class="text-[11px] text-muted">问句 (query)</span>
+            <el-input
+              v-model="questionDraft.query"
+              type="textarea"
+              :rows="2"
+              placeholder="输入评测问句"
+            />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-[11px] text-muted">
+              标准参考答案 Reference（{{ datasetDetail.track === 'ragas' ? 'RAGAS 评测核心字段' : '可选' }}）
+            </span>
+            <el-input
+              v-model="questionDraft.reference"
+              type="textarea"
+              :rows="2"
+              placeholder="输入金标参考答案（RAGAS 语义评测用）"
+            />
+          </label>
+          <label class="flex flex-col gap-1">
+            <span class="text-[11px] text-muted">备注</span>
+            <el-input v-model="questionDraft.note" size="small" placeholder="可选备注" />
+          </label>
+          <div class="flex justify-end gap-2">
+            <el-button size="small" @click="questionFormMode = 'none'">取消</el-button>
+            <el-button
+              type="primary"
+              size="small"
+              :loading="questionSaving"
+              @click="submitQuestionForm"
+            >
+              保存并更新指纹
+            </el-button>
+          </div>
+        </div>
+
+        <el-table :data="filteredDatasetQuestions" size="small" max-height="560">
+          <el-table-column prop="id" label="ID" width="110">
+            <template #default="{ row }">
+              <span class="font-mono text-xs text-ink">{{ row.id }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="type" label="题型" width="104">
+            <template #default="{ row }">
+              <span class="chip font-mono text-[11px]">{{ row.type }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="问句与参考答案" min-width="260">
+            <template #default="{ row }">
+              <p class="text-xs text-ink">{{ row.query }}</p>
+              <p v-if="row.reference" class="mt-1 line-clamp-2 text-[11px] text-muted">
+                参考答案：{{ row.reference }}
+              </p>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="128" fixed="right" align="right">
+            <template #default="{ row }">
+              <div class="inline-flex items-center gap-1.5">
+                <el-button link size="small" type="primary" @click="openEditQuestion(row as EvalDatasetQuestion)">
+                  编辑
+                </el-button>
+                <el-button link size="small" type="danger" @click="removeQuestion(row as EvalDatasetQuestion)">
+                  删除
+                </el-button>
+              </div>
+            </template>
+          </el-table-column>
+        </el-table>
       </div>
     </el-drawer>
 

@@ -1,18 +1,54 @@
 import { consoleHttp } from '../lib/consoleHttp'
 
+export interface EvalDatasetQuestion {
+  id: string
+  query: string
+  type: string
+  slice?: string
+  note?: string
+  reference?: string
+  relevant?: Array<Record<string, unknown>>
+  trap?: Array<Record<string, unknown>>
+}
+
 export interface EvalDatasetItem {
   id: string
   name: string
   version: string
+  track?: 'standard' | 'ragas' | string
   description?: string | null
   k: number
   question_count: number
   corpus_hash: string
+  dataset_fingerprint?: string
   validation_stats?: Record<string, unknown> | null
   source: string
+  editable?: boolean
   created_by?: string | null
   created_at?: string | null
   updated_at?: string | null
+}
+
+export interface EvalDatasetDetail extends EvalDatasetItem {
+  questions: EvalDatasetQuestion[]
+  run_count?: number
+  outdated_run_count?: number
+}
+
+export interface DatasetQuestionMutationPayload {
+  id?: string
+  query: string
+  type?: string
+  slice?: string
+  note?: string
+  reference?: string
+}
+
+export interface DatasetQuestionMutationResponse {
+  dataset: EvalDatasetDetail
+  question?: EvalDatasetQuestion
+  deleted_question_id?: string
+  affected_runs: number
 }
 
 export interface DatasetImportRequest {
@@ -249,6 +285,11 @@ export interface StageSummaryDetail {
 export interface EvalRunItem {
   id: string
   dataset_id: string
+  dataset_version?: string
+  dataset_fingerprint?: string
+  latest_dataset_version?: string
+  latest_dataset_fingerprint?: string
+  dataset_outdated?: boolean
   run_type: 'stage' | 'ladder' | 'suite_r' | string
   stages: string[]
   status: 'queued' | 'running' | 'ok' | 'failed' | string
@@ -280,6 +321,42 @@ export interface EvalRunItem {
 
 export function fetchEvalDatasets(): Promise<{ items: EvalDatasetItem[] }> {
   return consoleHttp.get<{ items: EvalDatasetItem[] }>('/console/eval/datasets')
+}
+
+export function fetchEvalDatasetDetail(datasetId: string): Promise<EvalDatasetDetail> {
+  return consoleHttp.get<EvalDatasetDetail>(
+    `/console/eval/datasets/${encodeURIComponent(datasetId)}`,
+  )
+}
+
+export function addEvalDatasetQuestion(
+  datasetId: string,
+  body: DatasetQuestionMutationPayload,
+): Promise<DatasetQuestionMutationResponse> {
+  return consoleHttp.post<DatasetQuestionMutationResponse>(
+    `/console/eval/datasets/${encodeURIComponent(datasetId)}/questions`,
+    body,
+  )
+}
+
+export function updateEvalDatasetQuestion(
+  datasetId: string,
+  questionId: string,
+  body: Partial<DatasetQuestionMutationPayload>,
+): Promise<DatasetQuestionMutationResponse> {
+  return consoleHttp.patch<DatasetQuestionMutationResponse>(
+    `/console/eval/datasets/${encodeURIComponent(datasetId)}/questions/${encodeURIComponent(questionId)}`,
+    body,
+  )
+}
+
+export function deleteEvalDatasetQuestion(
+  datasetId: string,
+  questionId: string,
+): Promise<DatasetQuestionMutationResponse> {
+  return consoleHttp.delete<DatasetQuestionMutationResponse>(
+    `/console/eval/datasets/${encodeURIComponent(datasetId)}/questions/${encodeURIComponent(questionId)}`,
+  )
 }
 
 export function importEvalDataset(body: DatasetImportRequest): Promise<DatasetImportResponse> {
@@ -345,6 +422,21 @@ export interface EvalCompareStageDelta {
   by_slice_delta?: Record<string, Record<string, number | null>>
 }
 
+export interface EvalCaseDiffItem {
+  id: string
+  query: string
+  type: string
+  base_hit: number | null
+  target_hit: number | null
+  base_full_hit: number | null
+  target_full_hit: number | null
+  base_mrr: number | null
+  target_mrr: number | null
+  delta_hit: number
+  delta_full_hit: number
+  delta_mrr: number
+}
+
 export interface EvalCompareResult {
   base_run_id: string
   target_run_id: string
@@ -362,6 +454,9 @@ export interface EvalCompareResult {
   by_type_delta: Record<string, Record<string, number | null>>
   by_slice_delta?: Record<string, Record<string, number | null>>
   stage_deltas: EvalCompareStageDelta[]
+  significance?: Record<string, Record<string, unknown>>
+  regressions?: EvalCaseDiffItem[]
+  improvements?: EvalCaseDiffItem[]
 }
 
 export interface EvalRunReportPayload {

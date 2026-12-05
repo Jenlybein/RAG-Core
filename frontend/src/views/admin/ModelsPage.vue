@@ -16,16 +16,21 @@ import { ApiError } from '../../lib/envelope'
 import {
   MODEL_CONFIGS_QUERY_KEY,
   createModelConfig,
+  createModelRole,
   deleteModelConfig,
+  deleteModelRole,
   fetchModelConfigs,
   revealModelConfigSecret,
   updateModelConfig,
+  updateModelRole,
+  updateModelRouting,
 } from '../../services/consoleModels'
-import { updateSettings } from '../../services/consoleSettings'
 import type {
   ModelConfigCreateRequest,
   ModelConfigData,
   ModelConfigPatchRequest,
+  ModelRoleBindingData,
+  ModelSceneRouteData,
 } from '../../types/modelConfig'
 import { errorText } from '../../utils/errorText'
 import {
@@ -35,7 +40,6 @@ import {
   roleOptions,
   vendorLabel,
 } from '../../utils/modelsPage'
-import { ROLE_POINTER_PREFIX } from '../../utils/settingsTier'
 
 const queryClient = useQueryClient()
 
@@ -52,79 +56,193 @@ const loadError = computed(() =>
 
 const options = computed(() => roleOptions(configs.value))
 
-// ───────────────────────────────────────────────── 当前模型路由（角色指向）
+// ───────────────────────────────────────────────── 三层治理：场景路由 + 模型角色
 
-const roles = computed<readonly string[]>(() => configsQuery.data.value?.roles ?? [])
+const roles = computed<readonly string[]>(() => configsQuery.data.value?.roles ?? ['default'])
+const roleBindings = computed<readonly ModelRoleBindingData[]>(() => {
+  const fromApi = configsQuery.data.value?.role_bindings
+  if (fromApi && fromApi.length > 0) return fromApi
+  return roles.value.map((name) => {
+    const matched = configs.value.find((cfg) => cfg.roles.includes(name))
+    return {
+      name,
+      builtin: name === 'default',
+      config_id: matched?.id ?? '',
+      config_label: matched?.label ?? '',
+      provider: matched?.provider ?? '',
+      model: matched?.model ?? '',
+      scenes: [],
+    }
+  })
+})
+
+const sceneRoutes = computed<readonly ModelSceneRouteData[]>(
+  () => configsQuery.data.value?.scenes ?? [],
+)
+
 const pointers = reactive<Record<string, string>>({})
 const roleDraft = reactive<Record<string, string>>({})
+const sceneInitial = reactive<Record<string, string>>({})
+const sceneDraft = reactive<Record<string, string>>({})
 const rolesLoaded = ref(false)
-const savingRoles = ref(false)
+const savingGovernance = ref(false)
 
-function pointersFrom(
-  items: readonly ModelConfigData[],
-  knownRoles: readonly string[],
-): Record<string, string> {
-  const result: Record<string, string> = {}
-  for (const role of knownRoles) result[role] = ''
-  for (const config of items) {
-    for (const role of referencedRolesOf(config, knownRoles)) {
-      result[role] = config.id
-    }
+function syncDraftsFromData(): void {
+  const bindings = roleBindings.value
+  for (const key of Object.keys(pointers)) delete pointers[key]
+  for (const key of Object.keys(roleDraft)) delete roleDraft[key]
+  for (const b of bindings) {
+    pointers[b.name] = b.config_id || ''
+    roleDraft[b.name] = b.config_id || ''
   }
-  return result
+  for (const key of Object.keys(sceneInitial)) delete sceneInitial[key]
+  for (const key of Object.keys(sceneDraft)) delete sceneDraft[key]
+  for (const s of sceneRoutes.value) {
+    sceneInitial[s.scene] = s.role || ''
+    sceneDraft[s.scene] = s.role || ''
+  }
 }
 
 watch(
   () => configsQuery.data.value,
   (data) => {
     if (data === undefined || rolesLoaded.value) return
-    const current = pointersFrom(data.items, data.roles)
-    Object.assign(pointers, current)
-    Object.assign(roleDraft, current)
+    syncDraftsFromData()
     rolesLoaded.value = true
   },
   { immediate: true },
 )
 
-const roleChanges = computed<Record<string, string>>(() => {
-  const values: Record<string, string> = {}
-  for (const role of roles.value) {
-    if (roleDraft[role] !== pointers[role]) {
-      values[`${ROLE_POINTER_PREFIX}${role}`] = roleDraft[role]
+const dirtyRoles = computed<Array<{ name: string; config_id: string }>>(() => {
+  const list: Array<{ name: string; config_id: string }> = []
+  for (const b of roleBindings.value) {
+    const nextVal = roleDraft[b.name] ?? ''
+    const prevVal = pointers[b.name] ?? ''
+    if (nextVal !== prevVal) {
+      list.push({ name: b.name, config_id: nextVal })
     }
   }
-  return values
+  return list
 })
 
-const roleDirty = computed(() => Object.keys(roleChanges.value).length > 0)
+const dirtyScenes = computed<Record<string, string>>(() => {
+  const changes: Record<string, string> = {}
+  for (const s of sceneRoutes.value) {
+    const nextVal = sceneDraft[s.scene] ?? ''
+    const prevVal = sceneInitial[s.scene] ?? ''
+    if (nextVal !== prevVal) {
+      changes[s.scene] = nextVal
+    }
+  }
+  return changes
+})
 
-function resetRoleDraft(): void {
-  for (const role of roles.value) {
-    roleDraft[role] = pointers[role] ?? ''
+const pendingChangeCount = computed(
+  () => dirtyRoles.value.length + Object.keys(dirtyScenes.value).length,
+)
+const hasUnsavedGovernance = computed(() => pendingChangeCount.value > 0)
+
+function previewModelForScene(sceneKey: string): {
+  effectiveRole: string
+  configLabel: string
+  provider: string
+  model: string
+} {
+  const chosenRole = sceneDraft[sceneKey] || ''
+  const effectiveRole = chosenRole || 'default'
+  const targetConfigId = roleDraft[effectiveRole] ?? pointers[effectiveRole] ?? ''
+  const matched = configs.value.find((c) => c.id === targetConfigId)
+  return {
+    effectiveRole,
+    configLabel: matched?.label ?? '',
+    provider: matched?.provider ?? '',
+    model: matched?.model ?? '',
   }
 }
 
-async function saveRoles(): Promise<void> {
-  if (!roleDirty.value) {
-    ElMessage.info('角色指向没有改动，未发送请求')
+function resetGovernanceDraft(): void {
+  syncDraftsFromData()
+}
+
+async function saveGovernance(): Promise<void> {
+  if (!hasUnsavedGovernance.value) {
+    ElMessage.info('模型角色与场景路由没有改动')
     return
   }
 
-  savingRoles.value = true
+  savingGovernance.value = true
   try {
-    await updateSettings(roleChanges.value, false)
-    ElMessage.success('已保存：下一次模型装配即按新指向（读指针不走缓存，不需要重启）')
+    for (const item of dirtyRoles.value) {
+      await updateModelRole(item.name, { config_id: item.config_id })
+    }
+    if (Object.keys(dirtyScenes.value).length > 0) {
+      await updateModelRouting({ routes: dirtyScenes.value })
+    }
+    ElMessage.success('已保存并热生效：下一次请求即按新角色与场景路由执行（无需重启）')
     rolesLoaded.value = false
     await queryClient.invalidateQueries({ queryKey: MODEL_CONFIGS_QUERY_KEY })
   } catch (error) {
     ElMessage.error(errorText(error))
   } finally {
-    savingRoles.value = false
+    savingGovernance.value = false
+  }
+}
+
+// ───────────────────────────────────────────────── 新增 / 删除模型角色
+
+const roleDialogVisible = ref(false)
+const savingNewRole = ref(false)
+const newRoleDraft = reactive({ name: '', config_id: '' })
+
+function openCreateRole(): void {
+  newRoleDraft.name = ''
+  newRoleDraft.config_id = ''
+  roleDialogVisible.value = true
+}
+
+async function submitCreateRole(): Promise<void> {
+  const cleaned = newRoleDraft.name.trim().toLowerCase()
+  if (!cleaned) {
+    ElMessage.warning('请填写角色名（如 fast / strong / judge）')
+    return
+  }
+  savingNewRole.value = true
+  try {
+    await createModelRole({ name: cleaned, config_id: newRoleDraft.config_id })
+    ElMessage.success(`已新增模型角色「${cleaned}」`)
+    roleDialogVisible.value = false
+    rolesLoaded.value = false
+    await queryClient.invalidateQueries({ queryKey: MODEL_CONFIGS_QUERY_KEY })
+  } catch (error) {
+    ElMessage.error(errorText(error))
+  } finally {
+    savingNewRole.value = false
+  }
+}
+
+async function removeRole(binding: ModelRoleBindingData): Promise<void> {
+  if (binding.builtin || binding.scenes.length > 0) return
+  try {
+    await ElMessageBox.confirm(
+      `确认删除自定义模型角色「${binding.name}」？`,
+      '删除模型角色',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  try {
+    await deleteModelRole(binding.name)
+    ElMessage.success(`已删除模型角色「${binding.name}」`)
+    rolesLoaded.value = false
+    await queryClient.invalidateQueries({ queryKey: MODEL_CONFIGS_QUERY_KEY })
+  } catch (error) {
+    ElMessage.error(errorText(error))
   }
 }
 
 function roleBadgeLabel(role: string): string {
-  return role === 'default' ? '当前默认' : role
+  return role === 'default' ? 'default' : role
 }
 
 // ───────────────────────────────────────────────── 新增 / 编辑
@@ -363,74 +481,150 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
-      <!-- 顶部聚光卡片：当前模型路由 -->
+      <!-- 第一层（顶层视角）：业务场景路由 -->
+      <section v-if="sceneRoutes.length > 0" class="card card-body space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-0.5">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="section-title">业务场景路由</h2>
+              <span
+                class="whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2 py-0.5 text-[11px] tabular-nums text-muted"
+              >
+                {{ sceneRoutes.length }} 个端点
+              </span>
+            </div>
+            <p class="text-xs text-muted">
+              为不同业务端点指派模型角色；选择「跟随 default」时自动回落默认角色，保存后立即热生效。
+            </p>
+          </div>
+        </div>
+
+        <div class="divide-y divide-line rounded-control border border-line bg-surface-muted/40">
+          <div
+            v-for="scene in sceneRoutes"
+            :key="scene.scene"
+            class="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-medium text-ink">{{ scene.label }}</span>
+                <code class="rounded bg-surface-sunken px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                  {{ scene.scene }}
+                </code>
+                <span
+                  v-if="(sceneDraft[scene.scene] ?? '') !== (sceneInitial[scene.scene] ?? '')"
+                  class="whitespace-nowrap text-[11px] font-medium text-indexing"
+                >
+                  待保存
+                </span>
+              </div>
+              <p class="text-xs text-muted">{{ scene.description }}</p>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-3 sm:shrink-0">
+              <el-select
+                v-model="sceneDraft[scene.scene]"
+                size="small"
+                class="!w-44"
+                placeholder="选择角色"
+              >
+                <el-option value="" label="跟随 default" />
+                <el-option
+                  v-for="r in roleBindings"
+                  :key="r.name"
+                  :value="r.name"
+                  :label="r.builtin ? `${r.name}（默认）` : r.name"
+                />
+              </el-select>
+
+              <!-- 实时生效模型预览徽章 -->
+              <div
+                class="flex min-w-[190px] items-center gap-1.5 rounded-pill border border-line bg-surface px-2.5 py-1 text-[11px] transition-colors duration-150"
+                :title="`生效角色：${previewModelForScene(scene.scene).effectiveRole}`"
+              >
+                <span class="text-faint">→</span>
+                <template v-if="previewModelForScene(scene.scene).model">
+                  <span class="truncate font-mono font-medium text-ink">
+                    {{ previewModelForScene(scene.scene).model }}
+                  </span>
+                  <span class="shrink-0 text-faint">
+                    · {{ vendorLabel(previewModelForScene(scene.scene).provider) }}
+                  </span>
+                </template>
+                <span v-else class="text-muted">回落 .env 默认配置</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 第二层：模型角色管理 -->
       <section class="card card-body space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="space-y-0.5">
             <div class="flex flex-wrap items-center gap-2">
-              <h2 class="section-title">当前模型路由</h2>
+              <h2 class="section-title">模型角色</h2>
               <span
-                v-if="roleDirty"
-                class="whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-2 py-0.5 text-[11px] font-medium text-indexing"
+                class="whitespace-nowrap rounded-pill border border-line bg-surface-muted px-2 py-0.5 text-[11px] tabular-nums text-muted"
               >
-                有未保存改动
+                {{ roleBindings.length }} 个角色
               </span>
             </div>
             <p class="text-xs text-muted">
-              切换路由指向立即生效（不走缓存，无需重启）；选「不指向」将回落到部署期 .env 配置。
+              内置 <code class="font-mono text-ink">default</code> 角色不可删除；可按需新增自定义角色（如 <code class="font-mono text-ink">fast</code>、<code class="font-mono text-ink">judge</code>），多个角色可指向同一条模型凭证。
             </p>
           </div>
 
-          <div v-if="roleDirty" class="flex items-center gap-2">
-            <el-button size="small" :disabled="savingRoles" @click="resetRoleDraft">
-              重置
-            </el-button>
-            <el-button
-              type="primary"
-              size="small"
-              :loading="savingRoles"
-              @click="saveRoles"
-            >
-              保存指向
-            </el-button>
-          </div>
+          <el-button size="small" class="pressable" @click="openCreateRole">
+            + 新增角色
+          </el-button>
         </div>
 
         <div v-if="loading" class="h-14 animate-pulse rounded-control bg-surface-sunken" />
 
-        <div v-else-if="roles.length === 0" class="text-xs text-muted">
-          暂无可配置的模型角色。
-        </div>
-
-        <div v-else class="space-y-3">
+        <div v-else class="space-y-2.5">
           <div
-            v-for="role in roles"
-            :key="role"
-            class="flex flex-col gap-3 rounded-control border border-line bg-surface-muted/70 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+            v-for="binding in roleBindings"
+            :key="binding.name"
+            class="flex flex-col gap-3 rounded-control border border-line bg-surface-muted/60 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
           >
             <div class="min-w-0 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span
                   class="whitespace-nowrap rounded-pill border border-accent/25 bg-accent-soft px-2.5 py-0.5 font-mono text-xs font-semibold text-accent"
                 >
-                  {{ role }}
+                  {{ binding.name }}
                 </span>
                 <span
-                  v-if="roleDraft[role] !== pointers[role]"
+                  v-if="binding.builtin"
+                  class="whitespace-nowrap rounded-pill border border-line bg-surface px-2 py-0.5 text-[11px] text-muted"
+                >
+                  内置 · 不可删除
+                </span>
+                <span
+                  v-for="sc in binding.scenes"
+                  :key="sc"
+                  class="whitespace-nowrap rounded-pill border border-queued-border bg-queued-bg px-2 py-0.5 font-mono text-[11px] text-queued"
+                >
+                  {{ sc }}
+                </span>
+                <span
+                  v-if="(roleDraft[binding.name] ?? '') !== (pointers[binding.name] ?? '')"
                   class="whitespace-nowrap text-[11px] font-medium text-indexing"
                 >
-                  已修改
+                  待保存
                 </span>
               </div>
-              <p class="text-xs leading-relaxed text-muted">
-                {{ roleHint(role) }}
+              <p class="text-xs text-muted">
+                {{ binding.builtin ? roleHint(binding.name) : `自定义模型角色，可被任意业务场景路由引用。` }}
               </p>
             </div>
 
-            <div class="w-full shrink-0 sm:w-80">
+            <div class="flex w-full shrink-0 items-center gap-2 sm:w-auto">
               <el-select
-                v-model="roleDraft[role]"
-                class="!w-full"
+                v-model="roleDraft[binding.name]"
+                size="small"
+                class="!w-full sm:!w-72"
                 :disabled="options.length === 1"
                 placeholder="选择模型配置"
               >
@@ -441,6 +635,28 @@ onBeforeUnmount(() => {
                   :label="option.label"
                 />
               </el-select>
+
+              <el-tooltip
+                v-if="!binding.builtin"
+                :content="
+                  binding.scenes.length > 0
+                    ? `仍被场景 ${binding.scenes.join('、')} 引用，请先在上方解除引用`
+                    : '删除自定义角色'
+                "
+                placement="top"
+              >
+                <span>
+                  <el-button
+                    size="small"
+                    type="danger"
+                    plain
+                    :disabled="binding.scenes.length > 0"
+                    @click="removeRole(binding)"
+                  >
+                    删除
+                  </el-button>
+                </span>
+              </el-tooltip>
             </div>
           </div>
 
@@ -450,7 +666,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <!-- 模型接入列表：4 列宽敞布局 -->
+      <!-- 第三层：模型凭证池（4 列主表） -->
       <section class="card card-body">
         <div v-if="loading" class="space-y-3 py-2">
           <div
@@ -679,5 +895,93 @@ onBeforeUnmount(() => {
         <el-button type="primary" @click="secretVisible = false">关闭并丢弃</el-button>
       </template>
     </el-dialog>
+
+    <!-- 新增自定义模型角色弹窗 -->
+    <el-dialog
+      v-model="roleDialogVisible"
+      append-to-body
+      title="新增模型角色"
+      width="min(460px, 94vw)"
+      :close-on-click-modal="false"
+    >
+      <div class="space-y-4 text-sm">
+        <label class="flex flex-col gap-1.5">
+          <span class="field-label">角色名称</span>
+          <el-input
+            v-model="newRoleDraft.name"
+            maxlength="32"
+            placeholder="小写字母开头，例如：fast / strong / judge"
+          />
+        </label>
+
+        <label class="flex flex-col gap-1.5">
+          <span class="field-label">绑定模型配置</span>
+          <el-select v-model="newRoleDraft.config_id" class="!w-full" placeholder="选择模型配置">
+            <el-option
+              v-for="option in options"
+              :key="option.value"
+              :value="option.value"
+              :label="option.label"
+            />
+          </el-select>
+        </label>
+      </div>
+      <template #footer>
+        <el-button @click="roleDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="savingNewRole" @click="submitCreateRole">
+          创建角色
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 底部悬浮保存条（.glass-chrome，低频空间过渡） -->
+    <Transition name="float-save-bar">
+      <div
+        v-if="hasUnsavedGovernance"
+        class="glass-chrome fixed bottom-5 left-1/2 z-40 flex w-[min(560px,92vw)] -translate-x-1/2 items-center justify-between gap-3 rounded-pill border px-4 py-2.5"
+        role="status"
+      >
+        <div class="flex items-center gap-2 text-xs">
+          <span class="h-2 w-2 rounded-full bg-indexing" />
+          <span class="font-medium text-ink tabular-nums">
+            有 {{ pendingChangeCount }} 项角色 / 路由改动待保存
+          </span>
+        </div>
+        <div class="flex items-center gap-2">
+          <el-button size="small" :disabled="savingGovernance" @click="resetGovernanceDraft">
+            重置
+          </el-button>
+          <el-button
+            type="primary"
+            size="small"
+            class="pressable"
+            :loading="savingGovernance"
+            @click="saveGovernance"
+          >
+            保存并热生效
+          </el-button>
+        </div>
+      </div>
+    </Transition>
   </section>
 </template>
+
+<style scoped>
+.float-save-bar-enter-active,
+.float-save-bar-leave-active {
+  transition:
+    opacity var(--dur-panel) var(--ease-out),
+    transform var(--dur-panel) var(--ease-out);
+}
+.float-save-bar-enter-from,
+.float-save-bar-leave-to {
+  opacity: 0;
+  transform: translate(-50%, 12px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .float-save-bar-enter-from,
+  .float-save-bar-leave-to {
+    transform: translate(-50%, 0);
+  }
+}
+</style>

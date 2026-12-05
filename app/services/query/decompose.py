@@ -134,7 +134,7 @@ class DecomposeOutcome:
 async def _default_llm_factory() -> Any:
     from app.providers.llm import get_llm_provider
 
-    return await get_llm_provider()
+    return await get_llm_provider(scene="query_decompose")
 
 
 def _build_user_prompt(

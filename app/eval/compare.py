@@ -49,6 +49,8 @@ class RunCompareResult:
     by_slice_delta: dict[str, dict[str, float | None]] = field(default_factory=dict)
     stage_deltas: list[dict[str, Any]] = field(default_factory=list)
     significance: dict[str, Any] = field(default_factory=dict)
+    regressions: list[dict[str, Any]] = field(default_factory=list)
+    improvements: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +66,8 @@ class RunCompareResult:
             "by_slice_delta": self.by_slice_delta,
             "stage_deltas": self.stage_deltas,
             "significance": self.significance,
+            "regressions": self.regressions,
+            "improvements": self.improvements,
         }
 
 
@@ -256,6 +260,56 @@ def compute_paired_significance(
     return result
 
 
+def compute_case_diffs(
+    base_cases: Sequence[Mapping[str, Any]] | None,
+    target_cases: Sequence[Mapping[str, Any]] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """按题目 ID 对齐两次 Run 的单题结果，分别产出退步题（Regressions）与进步题（Improvements）。"""
+
+    if not base_cases or not target_cases:
+        return [], []
+    base_map = {str(c.get("id") or ""): c for c in base_cases if c.get("id")}
+    target_map = {str(c.get("id") or ""): c for c in target_cases if c.get("id")}
+    regressions: list[dict[str, Any]] = []
+    improvements: list[dict[str, Any]] = []
+    for qid in sorted(set(base_map) & set(target_map)):
+        bc = base_map[qid]
+        tc = target_map[qid]
+        b_hit = _to_float(bc.get("hit_at_k"))
+        t_hit = _to_float(tc.get("hit_at_k"))
+        b_full = _to_float(bc.get("full_hit_at_k"))
+        t_full = _to_float(tc.get("full_hit_at_k"))
+        b_mrr = _to_float(bc.get("reciprocal_rank"))
+        t_mrr = _to_float(tc.get("reciprocal_rank"))
+        delta_hit = round((t_hit or 0.0) - (b_hit or 0.0), 4) if (b_hit is not None and t_hit is not None) else 0.0
+        delta_full = round((t_full or 0.0) - (b_full or 0.0), 4) if (b_full is not None and t_full is not None) else 0.0
+        delta_mrr = round((t_mrr or 0.0) - (b_mrr or 0.0), 4) if (b_mrr is not None and t_mrr is not None) else 0.0
+        primary_delta = delta_full if delta_full != 0.0 else (delta_hit if delta_hit != 0.0 else delta_mrr)
+        if abs(primary_delta) < 1e-6:
+            continue
+        item = {
+            "id": qid,
+            "query": str(tc.get("query") or bc.get("query") or ""),
+            "type": str(tc.get("type") or bc.get("type") or ""),
+            "base_hit": b_hit,
+            "target_hit": t_hit,
+            "base_full_hit": b_full,
+            "target_full_hit": t_full,
+            "base_mrr": b_mrr,
+            "target_mrr": t_mrr,
+            "delta_hit": delta_hit,
+            "delta_full_hit": delta_full,
+            "delta_mrr": delta_mrr,
+        }
+        if primary_delta < 0:
+            regressions.append(item)
+        else:
+            improvements.append(item)
+    regressions.sort(key=lambda r: (r["delta_full_hit"], r["delta_hit"], r["delta_mrr"], r["id"]))
+    improvements.sort(key=lambda r: (-r["delta_full_hit"], -r["delta_hit"], -r["delta_mrr"], r["id"]))
+    return regressions, improvements
+
+
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
     if isinstance(obj, Mapping):
         return obj.get(key, default)
@@ -291,6 +345,7 @@ def _extract_comparability_meta(run: Any) -> dict[str, Any]:
     return {
         "dataset_id": dataset_id,
         "dataset_version": dataset_version,
+        "dataset_fingerprint": key.get("dataset_fingerprint") or "",
         "corpus_hash": corpus_hash,
         "split_strategy": split_strategy,
         "scoring_basis": scoring_basis,
@@ -328,6 +383,12 @@ def check_comparability(
     if base_meta["dataset_version"] != target_meta["dataset_version"]:
         reasons.append(
             f"评测集版本（dataset_version）不一致：base={base_meta['dataset_version']!r} vs target={target_meta['dataset_version']!r}"
+        )
+    b_fp = str(base_meta.get("dataset_fingerprint") or "")
+    t_fp = str(target_meta.get("dataset_fingerprint") or "")
+    if b_fp and t_fp and b_fp != t_fp:
+        reasons.append(
+            f"评测集版本指纹（dataset_fingerprint）不一致：base={b_fp!r} vs target={t_fp!r}"
         )
     if base_meta["corpus_hash"] != target_meta["corpus_hash"]:
         reasons.append(
@@ -593,6 +654,7 @@ def compare_runs(
         seed=bootstrap_seed,
         resamples=bootstrap_resamples,
     )
+    regressions, improvements = compute_case_diffs(resolved_base_cases, resolved_target_cases)
 
     # 逐阶段对比：优先按 stage 键对齐；若均为单阶段则直接对比该组
     base_by_stage = {str(d.get("stage")): d for d in base_details}
@@ -677,6 +739,8 @@ def compare_runs(
         by_slice_delta=by_slice_delta,
         stage_deltas=stage_deltas,
         significance=significance,
+        regressions=regressions,
+        improvements=improvements,
     )
 
 

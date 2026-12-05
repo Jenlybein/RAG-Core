@@ -40,6 +40,7 @@ class BuiltinDatasetSpec:
     kb_description: str
     description_template: str = "仓库内置评测集（{question_count} 题，跨粒度区间重叠判据）"
     suite_r_cases_path: Path | None = None
+    track: str = "standard"
 
     def is_available(self) -> bool:
         """检查语料目录与题库文件是否均已就绪。"""
@@ -74,6 +75,19 @@ _BUILTIN_DATASET_SPECS: dict[str, BuiltinDatasetSpec] = {
             "（114 篇多格式与同域干扰语料，{question_count} 题，跨粒度区间重叠、改写反作弊特攻、多跳推理与对抗拦截判据）"
         ),
         suite_r_cases_path=REPO_ROOT / "eval" / "suite_r_hard.json",
+        track="standard",
+    ),
+    "ragas-complex-v1": BuiltinDatasetSpec(
+        dataset_id="ragas-complex-v1",
+        name="RAGAS 复杂语义评测集 (ragas-complex-v1)",
+        version="v1",
+        corpus_dir=REPO_ROOT / "eval" / "corpus",
+        questions_path=REPO_ROOT / "eval" / "ragas_complex.json",
+        kb_name=DEFAULT_EVAL_KB_NAME,
+        kb_description=DEFAULT_EVAL_KB_DESCRIPTION,
+        description_template="RAGAS 四维语义评测专用复杂题库（{question_count} 题，含金标 Reference 参考答案）",
+        suite_r_cases_path=None,
+        track="ragas",
     ),
 }
 

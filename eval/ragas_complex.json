@@ -1,0 +1,71 @@
+{
+  "k": 5,
+  "track": "ragas",
+  "version": "v1",
+  "questions": [
+    {
+      "id": "ragas-01",
+      "type": "multi_hop",
+      "slice": "sequential_multihop",
+      "query": "如果在生产部署后遇到接口限流与计费账单异常，应该先查哪些配置项，再按什么流程提交变更审批？",
+      "reference": "应先核对配置参考中的限流与计费相关参数，再对照计费政策确认账单口径，最后依据运维变更流程准备变更单与回滚预案后提交审批。",
+      "note": "跨部署指南、配置参考与运维变更流程的多跳综合"
+    },
+    {
+      "id": "ragas-02",
+      "type": "comparison",
+      "slice": "decompose_target",
+      "query": "对比不同套餐档位在价格表与计费政策中的计费方式差异，说明超额使用时的处理规则。",
+      "reference": "价格表列出了各套餐的基础费用与配额上限，计费政策定义了按量计费与超额扣费或限流规则，两者需结合判断超额后的计费与拦截行为。",
+      "note": "价格表与计费政策对比"
+    },
+    {
+      "id": "ragas-03",
+      "type": "troubleshooting",
+      "slice": "sequential_multihop",
+      "query": "结合事故复盘报告和运维排障手册，总结服务不可用时的标准应急响应步骤与恢复验证要点。",
+      "reference": "先按运维排障手册定位故障节点与依赖状态，参照历史事故复盘中的止损措施优先恢复核心链路，最后通过健康检查与关键指标回归确认恢复。",
+      "note": "事故复盘与排障手册联动"
+    },
+    {
+      "id": "ragas-04",
+      "type": "integration",
+      "slice": "rewrite_target",
+      "query": "新接入方从入职引导到完成 API 集成与代码示例联调，需要依次准备哪些凭证和环境配置？",
+      "reference": "需先按入职引导完成账号与权限开通，再依据 API 参考与集成文档获取鉴权凭证、配置端点地址，并参考开发代码示例完成联调与错误处理验证。",
+      "note": "跨 onboarding / integration_api / dev_code_examples"
+    },
+    {
+      "id": "ragas-05",
+      "type": "policy",
+      "slice": "table_target",
+      "query": "产品规格中的关键性能指标与 SLA 条款如何对应，未达标时的赔付或补偿条件是什么？",
+      "reference": "产品规格定义了各项核心指标的标称上限与适用条件，计费与 SLA 政策规定了可用性或性能未达标时的认定口径与补偿计算方式。",
+      "note": "产品规格与 SLA 政策交叉核对"
+    },
+    {
+      "id": "ragas-06",
+      "type": "multi_hop",
+      "slice": "sequential_multihop",
+      "query": "会议纪要中提到的架构调整计划会对现有配置参考和部署指南产生哪些影响？",
+      "reference": "会议纪要记录了阶段性改造目标与依赖变化，落地时需同步更新配置参考中的新增或废弃项，并在部署指南中调整启动顺序与环境检查步骤。",
+      "note": "会议纪要与配置/部署文档联动"
+    },
+    {
+      "id": "ragas-07",
+      "type": "troubleshooting",
+      "slice": "rewrite_target",
+      "query": "FAQ 中的常见报错与 API 参考里的错误码说明分别适用于什么排查阶段？",
+      "reference": "FAQ 适合快速识别高频使用误区与基础环境问题，API 参考中的错误码表用于精确定位请求参数、鉴权及服务端异常的根因与重试策略。",
+      "note": "FAQ 与 API 错误码分工"
+    },
+    {
+      "id": "ragas-08",
+      "type": "comparison",
+      "slice": "decompose_target",
+      "query": "日常运维变更与紧急故障恢复在审批链、回滚窗口和事后复盘要求上有哪些区别？",
+      "reference": "日常变更需事前评审、完整测试与预定窗口执行；紧急恢复允许先止损恢复服务，但必须保留操作记录并在事后按事故报告模板补齐复盘与根因改进。",
+      "note": "日常变更 vs 紧急恢复对比"
+    }
+  ]
+}
