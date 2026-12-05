@@ -8,6 +8,12 @@ import type {
   ModelConfigPatchData,
   ModelConfigPatchRequest,
   ModelConfigSecretData,
+  ModelRoleBindingData,
+  ModelRoleCreateRequest,
+  ModelRoleDeleteData,
+  ModelRolePatchRequest,
+  ModelSceneRoutingData,
+  ModelSceneRoutingUpdateRequest,
 } from '../types/modelConfig'
 
 /**
@@ -73,4 +79,34 @@ export function revealModelConfigSecret(configId: string): Promise<ModelConfigSe
     `/console/model-configs/${encodeURIComponent(configId)}/secret`,
     { headers: { [WRITE_HEADER_NAME]: WRITE_HEADER_VALUE } },
   )
+}
+
+/** 新增自定义模型角色。 */
+export function createModelRole(body: ModelRoleCreateRequest): Promise<ModelRoleBindingData> {
+  return consoleHttp.post<ModelRoleBindingData>('/console/model-roles', body)
+}
+
+/** 修改模型角色指向的模型配置（立即热生效）。 */
+export function updateModelRole(
+  roleName: string,
+  body: ModelRolePatchRequest,
+): Promise<ModelRoleBindingData> {
+  return consoleHttp.patch<ModelRoleBindingData>(
+    `/console/model-roles/${encodeURIComponent(roleName)}`,
+    body,
+  )
+}
+
+/** 删除自定义模型角色（内置 default 与被场景引用的角色不可删）。 */
+export function deleteModelRole(roleName: string): Promise<ModelRoleDeleteData> {
+  return consoleHttp.delete<ModelRoleDeleteData>(
+    `/console/model-roles/${encodeURIComponent(roleName)}`,
+  )
+}
+
+/** 批量更新业务场景路由（未配置自动回落 default，热生效）。 */
+export function updateModelRouting(
+  body: ModelSceneRoutingUpdateRequest,
+): Promise<ModelSceneRoutingData> {
+  return consoleHttp.put<ModelSceneRoutingData>('/console/model-routing', body)
 }

@@ -405,3 +405,50 @@ def load_dataset(
         questions=tuple(questions),
         corpus_hash=c_hash,
     )
+
+
+def compute_dataset_fingerprint(payload: Mapping[str, Any]) -> str:
+    """对题库内容生成确定性短指纹（SHA-256 前 16 位）。
+
+    覆盖题库中每道题的核心语义字段（id、query/question、type、slice、relevant、trap、
+    reference/answer、note）以及评测截断 k，按 id 排序后规范化序列化，确保任意删题、加题
+    或修改金标/参考答案都会立即改变指纹。
+    """
+
+    raw_questions = payload.get("questions") if isinstance(payload, Mapping) else None
+    normalized_questions: list[dict[str, Any]] = []
+    if isinstance(raw_questions, list):
+        for item in raw_questions:
+            if not isinstance(item, Mapping):
+                continue
+            normalized_questions.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "query": str(item.get("query") or item.get("question") or ""),
+                    "type": str(item.get("type") or ""),
+                    "slice": str(item.get("slice") or ""),
+                    "relevant": item.get("relevant") or [],
+                    "trap": item.get("trap") or [],
+                    "reference": str(item.get("reference") or item.get("answer") or ""),
+                    "note": str(item.get("note") or ""),
+                }
+            )
+    normalized_questions.sort(key=lambda entry: entry["id"])
+    canonical = {
+        "k": int(payload.get("k") or 5) if isinstance(payload, Mapping) else 5,
+        "questions": normalized_questions,
+    }
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
+def bump_dataset_version(version: str | None) -> str:
+    """递增题库语义版本号（如 ``v1 -> v2``、``v3 -> v4``）。"""
+
+    raw = (version or "v1").strip()
+    match = re.match(r"^v(\d+)$", raw, flags=re.IGNORECASE)
+    if match:
+        return f"v{int(match.group(1)) + 1}"
+    return f"{raw}.1" if raw else "v2"

@@ -60,7 +60,13 @@ from app.core.llm_vendors import LLM_VENDORS
 
 if TYPE_CHECKING:  # pragma: no cover —— 只给类型检查用，运行时不导入
     from langchain_core.language_models import BaseChatModel
-from app.core.model_roles import MODEL_DEFAULT, MODEL_ROLES
+from app.core.model_roles import (
+    MODEL_DEFAULT,
+    MODEL_ROLES,
+    MODEL_SCENE_KEYS,
+    SCENE_LOOKUP_PREFIX,
+    is_valid_role_name,
+)
 from app.providers.langchain_runtime import apply_framework_telemetry_switches
 from app.providers.llm.base import LLMProvider
 from app.providers.llm.langchain_llm import LangChainLLMProvider
@@ -188,24 +194,17 @@ def _cached(key: tuple[Any, ...], build: Callable[[], LLMProvider]) -> LLMProvid
     return provider
 
 
-async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
-    """按「角色指针 → 模型配置行 → 回落 .env」装配（顺序见模块文档）。
+async def get_llm_provider(role: str = MODEL_DEFAULT, *, scene: str | None = None) -> LLMProvider:
+    """按「业务场景路由 → 模型角色指针 → 模型配置行 → 回落 .env」装配。"""
 
-    **协程**（票 #137）：角色指针只能当场读库，而这次读库走 ``AsyncSession``——同步工厂
-    会把每一次装配都变成事件循环上的一次同步库读。调用点因此一律 ``await``（请求路径、
-    Hatchet 异步任务），脚本在自己的进程里用 ``asyncio.run`` 桥接（那里不是请求路径）。
-
-    缺任何一环（供应商未知、key 没配）都退回空实现或立刻报错，不做「半装配」——
-    半装配的症状是发出去了但一直 401，比启动就缺能力难查得多。
-
-    **按配置指纹缓存**（第 10 步票 4）：键里带上角色、供应商、地址、模型、key 与超时
-    （强档再加上思考强度）——它们就是「这次装配会打出什么请求」的全部输入。配置一改，
-    键就变了，于是拿到的是新实例，不会出现「面板上换了端点、连接还指着旧地址」。
-    缓存里**只有 Provider 对象**：模型与客户端按调用现取（见 ``_assemble`` 的注释）。
-    """
-
-    if role not in _MODEL_ROLES:
-        raise ValueError(f"未知模型角色 {role!r}，只支持 {_MODEL_ROLES}")
+    if scene is not None:
+        if scene not in MODEL_SCENE_KEYS:
+            raise ValueError(f"未知业务场景 {scene!r}，只支持 {MODEL_SCENE_KEYS}")
+        lookup_key = f"{SCENE_LOOKUP_PREFIX}{scene}"
+    else:
+        if not is_valid_role_name(role):
+            raise ValueError(f"非法模型角色 {role!r}")
+        lookup_key = role
 
     # 遥测开关必须在**任何**客户端被构造之前落地，包括下面这条「没配 key、走空实现」
     # 的早退路径：审计要看的是「这个进程里的框架永远不外发」，而不是「有 key 时才
@@ -219,22 +218,18 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
         model_name: str,
         base_url: str,
     ) -> LLMProvider:
-        """按指纹取 / 装一次远端接入。
-
-        两个参数分别喂给缓存键与装配动作，**同一个来源**：键与装配分头算一遍的话，
-        「键说 A、装配用 B」这种错会在配置改过之后才现形，表现为随机拿到旧地址。
-        """
+        """按指纹取 / 装一次远端接入。"""
 
         return _cached(
             _assembly_key(
-                role,
+                lookup_key,
                 vendor=vendor,
                 api_key=api_key,
                 model_name=model_name,
                 base_url=base_url,
             ),
             lambda: _assemble(
-                role,
+                lookup_key,
                 vendor=vendor,
                 api_key=api_key,
                 model_name=model_name,
@@ -244,7 +239,7 @@ async def get_llm_provider(role: str = MODEL_DEFAULT) -> LLMProvider:
 
     # 1. 注入的解析器 → 那一条配置行（见模块文档：读库不在这层，靠组合根注入）。
     #    指针为空 / 行已消失 / 解析器没注入时返回 None，落到下面的 `.env`。
-    endpoint = await _resolved_endpoint(role)
+    endpoint = await _resolved_endpoint(lookup_key)
     if endpoint is not None:
         vendor = _VENDORS.get(endpoint.provider.strip().lower())
         if vendor is None:

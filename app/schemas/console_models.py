@@ -40,13 +40,77 @@ class ModelConfigData(BaseModel):
     updated_at: datetime
 
 
+class ModelRoleBindingData(BaseModel):
+    """一个模型角色及其指向的模型配置与被引用场景。"""
+
+    name: str
+    builtin: bool = False
+    config_id: str = ""
+    config_label: str = ""
+    provider: str = ""
+    model: str = ""
+    scenes: list[str] = Field(default_factory=list)
+
+
+class ModelSceneRouteData(BaseModel):
+    """一个业务场景的路由目标与实际生效模型预览。"""
+
+    scene: str
+    label: str
+    description: str
+    #: 管理员显式指定的角色；空串表示跟随 default。
+    role: str = ""
+    #: 实际生效角色（未指定时为 default）。
+    effective_role: str = "default"
+    config_id: str = ""
+    config_label: str = ""
+    provider: str = ""
+    model: str = ""
+
+
 class ModelConfigListData(BaseModel):
     items: list[ModelConfigData]
-    #: 角色词表（与 app.core.model_roles.MODEL_ROLES 同源）。放在列表响应里，
-    #: 而不是让面板自己写死一份：前端那份写死过 fast / strong，而第 13 步已经把
-    #: 角色并成一个 default——两边各写一份的结果是面板让你选两个后端不认识的
-    #: 角色名，保存必然 20015，而真正该改的 default 反而不在界面上。
+    #: 当前全部角色名（default 置顶 + 自定义角色按字母序）。
     roles: list[str] = Field(default_factory=list)
+    #: 第二层：全部模型角色绑定明细。
+    role_bindings: list[ModelRoleBindingData] = Field(default_factory=list)
+    #: 第三层：全部业务场景路由明细（含生效模型预览）。
+    scenes: list[ModelSceneRouteData] = Field(default_factory=list)
+
+
+class ModelRoleCreateRequest(BaseModel):
+    """新增自定义模型角色。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    config_id: str = ""
+
+
+class ModelRolePatchRequest(BaseModel):
+    """修改模型角色指向（空串表示回落 .env）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    config_id: str = ""
+
+
+class ModelRoleDeleteData(BaseModel):
+    name: str
+    deleted: bool
+
+
+class ModelSceneRoutingUpdateRequest(BaseModel):
+    """批量更新业务场景路由（键为场景名，值为角色名；空串表示跟随 default）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    routes: dict[str, str]
+
+
+class ModelSceneRoutingData(BaseModel):
+    scenes: list[ModelSceneRouteData]
+    changed: list[str] = Field(default_factory=list)
 
 
 class ModelConfigCreateRequest(BaseModel):

@@ -33,11 +33,62 @@ export interface ModelConfigData {
   updated_at: string
 }
 
+/** 第二层：模型角色及其绑定配置与引用场景。 */
+export interface ModelRoleBindingData {
+  name: string
+  builtin: boolean
+  config_id: string
+  config_label: string
+  provider: string
+  model: string
+  scenes: string[]
+}
+
+/** 第三层：业务场景路由及其实际生效模型预览。 */
+export interface ModelSceneRouteData {
+  scene: string
+  label: string
+  description: string
+  role: string
+  effective_role: string
+  config_id: string
+  config_label: string
+  provider: string
+  model: string
+}
+
 /** `GET /console/model-configs` 的 data。 */
 export interface ModelConfigListData {
   items: ModelConfigData[]
-  /** 角色词表（服务端 `MODEL_ROLES` 的镜像，顺序即展示顺序）。 */
+  /** 角色词表（default 置顶 + 自定义角色按字母序）。 */
   roles: string[]
+  /** 第二层：全部模型角色绑定明细。 */
+  role_bindings?: ModelRoleBindingData[]
+  /** 第三层：全部业务场景路由明细。 */
+  scenes?: ModelSceneRouteData[]
+}
+
+export interface ModelRoleCreateRequest {
+  name: string
+  config_id: string
+}
+
+export interface ModelRolePatchRequest {
+  config_id: string
+}
+
+export interface ModelRoleDeleteData {
+  name: string
+  deleted: boolean
+}
+
+export interface ModelSceneRoutingUpdateRequest {
+  routes: Record<string, string>
+}
+
+export interface ModelSceneRoutingData {
+  scenes: ModelSceneRouteData[]
+  changed: string[]
 }
 
 /** `POST /console/model-configs` 的请求体。`base_url` / `api_key` 空串合法。 */

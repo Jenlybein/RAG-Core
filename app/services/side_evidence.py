@@ -54,18 +54,25 @@ class Judge(Protocol):
 
 @dataclass(frozen=True)
 class CaseResult:
-    """一道旁证题的结果事实。``cp`` / ``cr`` 为 ``None`` 表示裁判没评上。"""
+    """一道 RAGAS 语义评测题的结果事实。任意维度为 ``None`` 表示裁判未评上（排除出分母）。"""
 
     id: str
     type: str
     question: str
     cp: float | None
     cr: float | None
+    faithfulness: float | None = None
+    answer_relevancy: float | None = None
+    response: str = ""
+    reference: str = ""
     error: str | None = None
 
     @property
     def scored(self) -> bool:
-        return self.cp is not None or self.cr is not None
+        return any(
+            val is not None
+            for val in (self.cp, self.cr, self.faithfulness, self.answer_relevancy)
+        )
 
 
 #: 判分全部失败时的原因分类。顺序即优先级：**额度优先于凭据**——一轮里同时凑齐两件事时，
@@ -121,12 +128,16 @@ def aggregate(results: Sequence[CaseResult]) -> dict[str, Any]:
     def _of(items: Sequence[CaseResult]) -> dict[str, Any]:
         cps = [item.cp for item in items if item.cp is not None]
         crs = [item.cr for item in items if item.cr is not None]
+        faiths = [item.faithfulness for item in items if item.faithfulness is not None]
+        rels = [item.answer_relevancy for item in items if item.answer_relevancy is not None]
         return {
             "count": len(items),
             "scored": sum(1 for item in items if item.scored),
             "unscored": sum(1 for item in items if not item.scored),
             "context_precision": _mean(cps),
             "context_recall": _mean(crs),
+            "faithfulness": _mean(faiths),
+            "answer_relevancy": _mean(rels),
         }
 
     by_type = {
@@ -163,16 +174,21 @@ def build_report(
         f"{summary.get('scored')} | {summary.get('unscored')} |",
         f"| context_recall | {_fmt(summary.get('context_recall'))} | "
         f"{summary.get('scored')} | {summary.get('unscored')} |",
+        f"| faithfulness | {_fmt(summary.get('faithfulness'))} | "
+        f"{summary.get('scored')} | {summary.get('unscored')} |",
+        f"| answer_relevancy | {_fmt(summary.get('answer_relevancy'))} | "
+        f"{summary.get('scored')} | {summary.get('unscored')} |",
         "",
         "## 分题型",
         "",
-        "| 题型 | CP | CR | 已评分 |",
-        "| --- | --- | --- | --- |",
+        "| 题型 | CP | CR | Faithfulness | Answer Relevancy | 已评分 |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for type_name, block in (summary.get("by_type") or {}).items():
         lines.append(
             f"| {type_name} | {_fmt(block.get('context_precision'))} | "
-            f"{_fmt(block.get('context_recall'))} | {block.get('scored')} |"
+            f"{_fmt(block.get('context_recall'))} | {_fmt(block.get('faithfulness'))} | "
+            f"{_fmt(block.get('answer_relevancy'))} | {block.get('scored')} |"
         )
 
     errors = [item for item in results if item.error]
@@ -213,14 +229,11 @@ def write_status(
     judge_model: str,
     tenant_id: str | None,
     progress: Mapping[str, Any] | None = None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
 ) -> None:
-    """写 ``status.json``——**原子替换**，因为它是别人正在读的唯一事实。
-
-    跑批过程中每完成一题就更新一次进度，而控制台每 3 秒读一次同一个文件。直接
-    ``write_text`` 会让读侧有机会读到写了一半的 JSON（`json.loads` 抛错 → 控制台把它当成
-    「还没有结论」，于是进度闪回 ``queued``）。先写临时文件再 ``os.replace``：读侧要么看到
-    旧的完整内容，要么看到新的完整内容。
-    """
+    """写 ``status.json``——**原子替换**，因为它是别人正在读的唯一事实。"""
 
     out_dir.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
@@ -228,12 +241,16 @@ def write_status(
         "status": status,
         "error": error,
         "judge_model": judge_model,
-        # 归属：控制台查状态时必须能证明「这次跑批是发起它那个租户的」。进度写入同样要带，
-        # 否则中途那几秒里租户校验会因为缺字段而放行——那是一段真实的越权窗口。
         "tenant_id": tenant_id,
     }
     if progress is not None:
         payload["progress"] = dict(progress)
+    if dataset_id:
+        payload["dataset_id"] = dataset_id
+    if dataset_version:
+        payload["dataset_version"] = dataset_version
+    if dataset_fingerprint:
+        payload["dataset_fingerprint"] = dataset_fingerprint
 
     target = out_dir / "status.json"
     temporary = out_dir / ".status.json.tmp"
@@ -252,30 +269,31 @@ def write_run(
     error: str | None = None,
     tenant_id: str | None = None,
     progress: Mapping[str, Any] | None = None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
 ) -> None:
-    """把一次旁证落成三个文件：报告、机读结果、状态。
-
-    状态文件是控制台轮询的唯一依据：它由**跑批这一侧**写，而不是由触发它的请求写——
-    于是「请求成功但跑批失败」不会被记成一次成功的旁证。``tenant_id`` 也写在这里，
-    让读状态的人能证明归属（见 `write_status` 的注释）。
-    """
+    """把一次 RAGAS 语义评测落成三个文件：报告、机读结果、状态。"""
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.md").write_text(
         build_report(run_id=run_id, judge_model=judge_model, summary=summary, results=results),
         encoding="utf-8",
     )
+    results_payload: dict[str, Any] = {
+        "run_id": run_id,
+        "judge_model": judge_model,
+        "summary": dict(summary),
+        "cases": [item.__dict__ for item in results],
+    }
+    if dataset_id:
+        results_payload["dataset_id"] = dataset_id
+    if dataset_version:
+        results_payload["dataset_version"] = dataset_version
+    if dataset_fingerprint:
+        results_payload["dataset_fingerprint"] = dataset_fingerprint
     (out_dir / "results.json").write_text(
-        json.dumps(
-            {
-                "run_id": run_id,
-                "judge_model": judge_model,
-                "summary": dict(summary),
-                "cases": [item.__dict__ for item in results],
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
+        json.dumps(results_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     write_status(
@@ -286,6 +304,9 @@ def write_run(
         judge_model=judge_model,
         tenant_id=tenant_id,
         progress=progress,
+        dataset_id=dataset_id,
+        dataset_version=dataset_version,
+        dataset_fingerprint=dataset_fingerprint,
     )
 
 
@@ -299,19 +320,12 @@ async def run_side_evidence(
     limit: int | None = None,
     tenant_id: str | None = None,
     concurrency: int = 1,
+    reference_generator: Callable[[str, Sequence[str]], Awaitable[str]] | None = None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """跑一遍旁证并落盘；返回汇总。**异步 + 有界并发**。
-
-    为什么是异步（一次实测换来的）：ragas 的 ContextPrecision / ContextRecall 不是
-    每题一次调用，而是把每个片段拆成陈述句逐句判相关性——50 题粗算 1000+ 次请求，单次
-    1.5 秒、全程 CPU 不到 1%。串行就是干等半小时。``concurrency`` 把「等」叠起来。
-
-    ``retrieve`` 只回「这次真正召回到的片段正文」——**不要**拿标注切片当召回结果，
-    那样两指标必然接近 1.0，等于自己跟自己比。裁判与检索都从参数进来，于是这层可以离线测。
-
-    每完成一题就原子更新一次 ``status.json`` 的 ``progress``：控制台据此画进度条，而不是
-    让「running」悬在那里让人猜还要多久。
-    """
+    """跑一遍 RAGAS 四维语义评测并落盘；返回汇总。**异步 + 有界并发**。"""
 
     selected = list(cases)[:limit] if limit else list(cases)
     total = len(selected)
@@ -328,15 +342,21 @@ async def run_side_evidence(
             judge_model=judge.model,
             tenant_id=tenant_id,
             progress={"done": done, "total": total},
+            dataset_id=dataset_id,
+            dataset_version=dataset_version,
+            dataset_fingerprint=dataset_fingerprint,
         )
 
-    # 先写一次 0/total：界面在第一批结果回来之前就该知道「一共多少题」。
     _progress()
+
+    gen_fn = reference_generator or getattr(judge, "generate_reference_answer", None)
+    faith_fn = getattr(judge, "faithfulness", None)
+    rel_fn = getattr(judge, "answer_relevancy", None)
 
     async def _one(index: int, case: Mapping[str, Any]) -> CaseResult:
         nonlocal done
-        question = str(case.get("question") or "")
-        reference = str(case.get("answer") or "")
+        question = str(case.get("question") or case.get("query") or "")
+        reference = str(case.get("reference") or case.get("answer") or "")
         try:
             async with semaphore:
                 contexts = list(await retrieve(question))
@@ -346,12 +366,29 @@ async def run_side_evidence(
                 cr = await judge.context_recall(
                     question=question, contexts=contexts, reference=reference
                 )
+                response_text = ""
+                faith_score: float | None = None
+                rel_score: float | None = None
+                if callable(gen_fn):
+                    response_text = str(await gen_fn(question, contexts) or "")
+                if response_text and callable(faith_fn):
+                    faith_score = await faith_fn(
+                        question=question, contexts=contexts, response=response_text
+                    )
+                if response_text and callable(rel_fn):
+                    rel_score = await rel_fn(
+                        question=question, response=response_text
+                    )
             return CaseResult(
                 id=str(case.get("id") or ""),
                 type=str(case.get("type") or "unknown"),
                 question=question,
                 cp=cp,
                 cr=cr,
+                faithfulness=faith_score,
+                answer_relevancy=rel_score,
+                response=response_text,
+                reference=reference,
             )
         except Exception as exc:  # noqa: BLE001 - 单题失败不该炸掉整轮，但必须留痕
             return CaseResult(
@@ -360,24 +397,22 @@ async def run_side_evidence(
                 question=question,
                 cp=None,
                 cr=None,
+                faithfulness=None,
+                answer_relevancy=None,
+                reference=reference,
                 error=f"{type(exc).__name__}: {exc}",
             )
         finally:
             done += 1
             _progress()
 
-    # `gather` 保序：结果与 `selected` 一一对应，报告的顺序因此不随调度漂移。
     results = list(await asyncio.gather(*(_one(i, c) for i, c in enumerate(selected))))
 
     summary = aggregate(results)
     scored = int(summary.get("scored") or 0)
     unscored = int(summary.get("unscored") or 0)
-    # 三档状态，不是「绿 / 红」两档。中间那档是这轮最真实的情况：5 小时配额打到一半，
-    # 前几题评上了、后面全 429。写成 ok 会让读报告的人以为 50 题都算过；写成 failed
-    # 又抹掉了那几题有效分。partial 把两件事都说清楚，退出码也单独一档。
     if scored == 0:
         status = "failed"
-        # 按真实原因说话：50 题全 429 时写「检查裁判凭据」会把人送去翻一个没问题的配置。
         error = diagnose_all_unscored([r.error for r in results if r.error])
     elif unscored > 0:
         status = "partial"
@@ -395,6 +430,9 @@ async def run_side_evidence(
         error=error,
         tenant_id=tenant_id,
         progress={"done": total, "total": total},
+        dataset_id=dataset_id,
+        dataset_version=dataset_version,
+        dataset_fingerprint=dataset_fingerprint,
     )
     return {"summary": summary, "status": status, "error": error}
 

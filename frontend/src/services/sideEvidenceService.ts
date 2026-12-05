@@ -17,10 +17,15 @@ export interface SideEvidenceStatus {
   summary?: {
     context_precision?: number | null
     context_recall?: number | null
+    faithfulness?: number | null
+    answer_relevancy?: number | null
     count?: number
     scored?: number
     unscored?: number
   } | null
+  dataset_id?: string | null
+  dataset_version?: string | null
+  dataset_fingerprint?: string | null
   report_path?: string | null
   /**
    * 跑批进行中的进度（`{"done": 12, "total": 50}`）；还没开始或已结束时可能为 `null`。

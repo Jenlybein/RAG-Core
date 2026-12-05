@@ -178,7 +178,7 @@ async def rewrite_query(
 
     started = time.perf_counter()
     try:
-        provider = await get_llm_provider()
+        provider = await get_llm_provider(scene="query_rewrite")
         raw = await asyncio.wait_for(
             provider.chat_structured(
                 QueryRewrite,

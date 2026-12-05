@@ -51,9 +51,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppError, ErrorCode
 from app.core.llm_vendors import LLM_VENDORS
 from app.core.model_roles import (
-    MODEL_ROLES,
+    MODEL_DEFAULT,
+    MODEL_SCENES,
+    SCENE_LOOKUP_PREFIX,
+    ensure_role_name,
+    ensure_scene,
     role_of_pointer_key,
+    role_pointer_key,
     role_pointer_target,
+    scene_of_route_key,
+    scene_route_key,
 )
 from app.db.base import now
 from app.db.session_factory import async_session_factory
@@ -73,15 +80,27 @@ ACTION_CREATE: Final[str] = "model.create"
 ACTION_PATCH: Final[str] = "model.patch"
 ACTION_DELETE: Final[str] = "model.delete"
 ACTION_REVEAL: Final[str] = "model.reveal"
+ACTION_ROLE_CREATE: Final[str] = "model.role.create"
+ACTION_ROLE_PATCH: Final[str] = "model.role.patch"
+ACTION_ROLE_DELETE: Final[str] = "model.role.delete"
+ACTION_ROUTING_UPDATE: Final[str] = "model.routing.update"
 
 #: 审计目标前缀：``model:<id>``。与套餐/账号的 ``plan:`` / ``account:`` 同一形态。
 AUDIT_TARGET_PREFIX: Final[str] = "model:"
+AUDIT_ROLE_TARGET_PREFIX: Final[str] = "model_role:"
+AUDIT_ROUTING_TARGET: Final[str] = "model_routing:scenes"
 
 #: 删除被引用时的拒绝措辞。**必须给出下一步动作**（先改指向），否则管理员只知道「删不掉」。
 MSG_REFERENCED: Final[str] = (
-    "这条模型配置仍被角色 {roles} 引用，先把 default 的指向改掉"
-    "（PATCH /console/settings 把 model.role.default 写空串即可清空）"
+    "这条模型配置仍被角色 {roles} 引用，请先在「模型角色」中修改这些角色的指向"
+    "（或改为不指向回落 .env）后再删除"
 )
+MSG_ROLE_REFERENCED: Final[str] = (
+    "模型角色 {role} 仍被业务场景 {scenes} 引用，请先在「业务场景路由」中解除引用后再删除"
+)
+MSG_BUILTIN_ROLE_DELETE: Final[str] = "默认角色 default 为内置角色，不可删除"
+MSG_ROLE_EXISTS: Final[str] = "模型角色已存在：{role}"
+MSG_ROLE_NOT_FOUND: Final[str] = "模型角色不存在：{role}"
 
 #: 角色指向写了一个不存在的 id。整句里带上键名与那个 id，管理员才找得到是哪一项。
 MSG_UNKNOWN_TARGET: Final[str] = (
@@ -128,51 +147,46 @@ def _masked_snapshot(spec: ModelConfigSpec) -> dict[str, Any]:
 # ───────────────────────────────────────────────────────── 角色指针与被引用判定
 
 
-async def pointer_map(db: AsyncSession) -> dict[str, str]:
-    """角色 → 它现在指向的配置 id（控制面列表、删除校验与 Provider 装配共用）。
+def _role_state_of(rows: list[Any]) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """一次遍历 ``runtime_settings`` 提取：有序角色列表、角色→配置指针、场景→角色路由。"""
 
-    这是读指针的**唯一**位置：``runtime_settings`` 把指针存在自己的表里，但两张表之间的
-    关系（「谁指着谁」）只能在这里被解释一次，否则删除校验、装配解析、面板展示会各写
-    一遍「空串算不算指向」。票 #137 之后这里只有异步面（装配期的那次读库也走它）。
-    """
-
-    return _pointers_of(await runtime_setting_repository.list_all_async(db))
-
-
-def _pointers_of(rows: list[Any]) -> dict[str, str]:
-    """「哪些键是角色指针、指向谁」的**唯一**解释（面板、装配、删除校验共用这一份）。"""
-
+    custom_roles: list[str] = []
     pointers: dict[str, str] = {}
+    scene_routes: dict[str, str] = {}
     for row in rows:
         role = role_of_pointer_key(row.key)
-        if role is None:
+        if role is not None:
+            if role != MODEL_DEFAULT and role not in custom_roles:
+                custom_roles.append(role)
+            target = role_pointer_target(row.value)
+            if target is not None:
+                pointers[role] = target
             continue
-        target = role_pointer_target(row.value)
-        if target is not None:
-            pointers[role] = target
+        scene = scene_of_route_key(row.key)
+        if scene is not None:
+            target_role = role_pointer_target(row.value)
+            if target_role is not None:
+                scene_routes[scene] = target_role
+    ordered_roles = [MODEL_DEFAULT, *sorted(custom_roles)]
+    return ordered_roles, pointers, scene_routes
+
+
+async def pointer_map(db: AsyncSession) -> dict[str, str]:
+    """角色 → 它现在指向的配置 id（控制面列表、删除校验与 Provider 装配共用）。"""
+
+    _, pointers, _ = _role_state_of(await runtime_setting_repository.list_all_async(db))
     return pointers
 
 
 async def roles_referencing(db: AsyncSession, config_id: str) -> tuple[str, ...]:
-    """指向这条配置的角色名（按 ``MODEL_ROLES`` 的顺序）。**「被引用」的唯一判定。**
+    """指向这条配置的角色名（default 置顶，其余按字母序）。**「被引用」的唯一判定。**"""
 
-    删除一条仍被角色引用的配置会让运行时在下一次装配时静默回落到 ``.env``——那是一次
-    「看起来删掉了、其实整条链路换了模型」的改动，所以必须先拒绝（``20015``）并要求
-    管理员先把指向改掉。写入角色指针时也用它：目标必须是一条**有人可以用**的行。
-    """
-
-    pointers = await pointer_map(db)
-    return tuple(role for role in MODEL_ROLES if pointers.get(role) == config_id)
+    roles, pointers, _ = _role_state_of(await runtime_setting_repository.list_all_async(db))
+    return tuple(role for role in roles if pointers.get(role) == config_id)
 
 
 async def ensure_pointer_target(db: AsyncSession, key: str, value: Any) -> None:
-    """写入角色指针前的目标校验：空值允许（清空 → 回落 .env），非空必须是现存的行。
-
-    校验点放在服务层（由 :mod:`app.services.runtime_settings` 的写入收口调用）而不是
-    路由里：指针还有别的写入口（未来的 CLI / 迁移脚本），而「指向一个不存在的 id」在
-    任何入口上都是同一个错误。失败是 ``20015``（参数非法），不是「不存在」——写的是
-    一个不合法的配置值，被指向的东西存不存在只是原因之一。
-    """
+    """写入角色指针前的目标校验：空值允许（清空 → 回落 .env），非空必须是现存的行。"""
 
     role = role_of_pointer_key(key)
     if role is None:
@@ -187,12 +201,50 @@ async def ensure_pointer_target(db: AsyncSession, key: str, value: Any) -> None:
 
 @dataclass(frozen=True)
 class ConfigRowView:
-    """列表里的一行：配置快照 + 它现在被哪些角色引用（面板据此显示「fast 指这条」）。"""
+    """列表里的一行：配置快照 + 它现在被哪些角色引用。"""
 
     spec: ModelConfigSpec
     roles: tuple[str, ...]
     created_at: datetime
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class RoleBindingView:
+    """一个模型角色的完整绑定视图。"""
+
+    name: str
+    builtin: bool
+    config_id: str
+    config_label: str
+    provider: str
+    model: str
+    scenes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SceneRouteView:
+    """一个业务场景的路由视图（含实际生效模型预览）。"""
+
+    scene: str
+    label: str
+    description: str
+    role: str
+    effective_role: str
+    config_id: str
+    config_label: str
+    provider: str
+    model: str
+
+
+@dataclass(frozen=True)
+class GovernanceStateView:
+    """模型治理页一次加载所需的全部三层视图。"""
+
+    configs: list[ConfigRowView]
+    roles: list[str]
+    role_bindings: list[RoleBindingView]
+    scenes: list[SceneRouteView]
 
 
 @dataclass(frozen=True)
@@ -205,34 +257,241 @@ class ConfigPatchResult:
     changed: tuple[str, ...]
 
 
-async def list_configs(db: AsyncSession) -> list[ConfigRowView]:
-    """全部配置行 + 各自被哪个角色引用。
+async def list_governance_state(db: AsyncSession) -> GovernanceStateView:
+    """一次读取组装三层模型治理视图：凭证池 + 模型角色 + 业务场景路由。"""
 
-    指针**只读一次**（``pointer_map``）而不是每行各读一次：面板要的是「这张表现在
-    长什么样」，N 行各读一次两张指针键纯属多余，而且行与行之间可能读到同一次改动的前后
-    两个状态。
-    """
+    setting_rows = await runtime_setting_repository.list_all_async(db)
+    ordered_roles, pointers, scene_routes = _role_state_of(setting_rows)
+    config_rows = await model_config_repository.list_all(db)
+    specs_by_id = {row.id: spec_of(row) for row in config_rows}
 
-    pointers = await pointer_map(db)
-    # 一个配置可以被**两个**角色同时指向（fast 与 strong 用同一家、同一个模型是常见
-    # 配置）。所以这里按键收集而不是 `{config_id: role}` 覆盖写——后者会让面板只显示
-    # 最后读到的那个角色，而「这条同时被 fast 和 strong 引用」恰好是删除时最该看到的。
     referenced_by: dict[str, list[str]] = {}
-    for role in MODEL_ROLES:
+    for role in ordered_roles:
         target = pointers.get(role)
         if target is not None:
             referenced_by.setdefault(target, []).append(role)
-    views: list[ConfigRowView] = []
-    for row in await model_config_repository.list_all(db):
-        views.append(
-            ConfigRowView(
-                spec=spec_of(row),
-                roles=tuple(referenced_by.get(row.id, ())),
-                created_at=row.created_at,
-                updated_at=row.updated_at,
+
+    configs: list[ConfigRowView] = [
+        ConfigRowView(
+            spec=spec_of(row),
+            roles=tuple(referenced_by.get(row.id, ())),
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in config_rows
+    ]
+
+    scenes_by_role: dict[str, list[str]] = {}
+    scene_views: list[SceneRouteView] = []
+    known_roles = set(ordered_roles)
+    for spec in MODEL_SCENES:
+        explicit_role = scene_routes.get(spec.key, "")
+        if explicit_role and explicit_role not in known_roles:
+            explicit_role = ""
+        effective_role = explicit_role or MODEL_DEFAULT
+        if explicit_role:
+            scenes_by_role.setdefault(explicit_role, []).append(spec.key)
+        target_id = pointers.get(effective_role, "")
+        target_spec = specs_by_id.get(target_id)
+        scene_views.append(
+            SceneRouteView(
+                scene=spec.key,
+                label=spec.label,
+                description=spec.description,
+                role=explicit_role,
+                effective_role=effective_role,
+                config_id=target_spec.id if target_spec else "",
+                config_label=target_spec.label if target_spec else "",
+                provider=target_spec.provider if target_spec else "",
+                model=target_spec.model if target_spec else "",
             )
         )
-    return views
+
+    role_bindings: list[RoleBindingView] = []
+    for role in ordered_roles:
+        target_id = pointers.get(role, "")
+        target_spec = specs_by_id.get(target_id)
+        role_bindings.append(
+            RoleBindingView(
+                name=role,
+                builtin=(role == MODEL_DEFAULT),
+                config_id=target_spec.id if target_spec else "",
+                config_label=target_spec.label if target_spec else "",
+                provider=target_spec.provider if target_spec else "",
+                model=target_spec.model if target_spec else "",
+                scenes=tuple(scenes_by_role.get(role, ())),
+            )
+        )
+
+    return GovernanceStateView(
+        configs=configs,
+        roles=ordered_roles,
+        role_bindings=role_bindings,
+        scenes=scene_views,
+    )
+
+
+async def list_configs(db: AsyncSession) -> list[ConfigRowView]:
+    """全部配置行 + 各自被哪个角色引用。"""
+
+    return (await list_governance_state(db)).configs
+
+
+async def create_role(
+    db: AsyncSession,
+    *,
+    actor: Any,
+    name: str,
+    config_id: str = "",
+) -> RoleBindingView:
+    """新增自定义模型角色；若 config_id 非空则校验目标配置存在。"""
+
+    role = ensure_role_name(name)
+    setting_rows = await runtime_setting_repository.list_all_async(db)
+    ordered_roles, _, _ = _role_state_of(setting_rows)
+    if role in ordered_roles:
+        raise AppError(ErrorCode.PARAM_ERROR, MSG_ROLE_EXISTS.format(role=role))
+
+    key = role_pointer_key(role)
+    cleaned_target = (config_id or "").strip()
+    await ensure_pointer_target(db, key, cleaned_target)
+    await runtime_setting_repository.upsert(
+        db,
+        key=key,
+        value=cleaned_target,
+        updated_by=getattr(actor, "username", "admin"),
+        updated_at=now(),
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_ROLE_CREATE,
+        target=f"{AUDIT_ROLE_TARGET_PREFIX}{role}",
+        before=None,
+        after={"role": role, "config_id": cleaned_target},
+    )
+    state = await list_governance_state(db)
+    return next(item for item in state.role_bindings if item.name == role)
+
+
+async def update_role(
+    db: AsyncSession,
+    *,
+    actor: Any,
+    name: str,
+    config_id: str = "",
+) -> RoleBindingView:
+    """修改已有模型角色（含 default）指向的模型配置；空串表示回落 .env。"""
+
+    role = ensure_role_name(name)
+    setting_rows = await runtime_setting_repository.list_all_async(db)
+    ordered_roles, pointers, _ = _role_state_of(setting_rows)
+    if role not in ordered_roles:
+        raise AppError(ErrorCode.NOT_FOUND, MSG_ROLE_NOT_FOUND.format(role=role))
+
+    key = role_pointer_key(role)
+    cleaned_target = (config_id or "").strip()
+    await ensure_pointer_target(db, key, cleaned_target)
+    before_target = pointers.get(role, "")
+    await runtime_setting_repository.upsert(
+        db,
+        key=key,
+        value=cleaned_target,
+        updated_by=getattr(actor, "username", "admin"),
+        updated_at=now(),
+    )
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_ROLE_PATCH,
+        target=f"{AUDIT_ROLE_TARGET_PREFIX}{role}",
+        before={"role": role, "config_id": before_target},
+        after={"role": role, "config_id": cleaned_target},
+    )
+    state = await list_governance_state(db)
+    return next(item for item in state.role_bindings if item.name == role)
+
+
+async def delete_role(db: AsyncSession, *, actor: Any, name: str) -> str:
+    """删除自定义模型角色；内置 default 与仍被场景引用的角色不可删。"""
+
+    role = ensure_role_name(name)
+    if role == MODEL_DEFAULT:
+        raise AppError(ErrorCode.PARAM_ERROR, MSG_BUILTIN_ROLE_DELETE)
+
+    setting_rows = await runtime_setting_repository.list_all_async(db)
+    ordered_roles, pointers, scene_routes = _role_state_of(setting_rows)
+    if role not in ordered_roles:
+        raise AppError(ErrorCode.NOT_FOUND, MSG_ROLE_NOT_FOUND.format(role=role))
+
+    referencing_scenes = [scene for scene, target in scene_routes.items() if target == role]
+    if referencing_scenes:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            MSG_ROLE_REFERENCED.format(role=role, scenes="、".join(sorted(referencing_scenes))),
+        )
+
+    await runtime_setting_repository.delete_by_key(db, role_pointer_key(role))
+    await append_audit(
+        db,
+        actor=actor,
+        action=ACTION_ROLE_DELETE,
+        target=f"{AUDIT_ROLE_TARGET_PREFIX}{role}",
+        before={"role": role, "config_id": pointers.get(role, "")},
+        after=None,
+    )
+    return role
+
+
+async def update_scene_routes(
+    db: AsyncSession,
+    *,
+    actor: Any,
+    routes: dict[str, str],
+) -> tuple[list[SceneRouteView], list[str]]:
+    """批量更新业务场景路由；空串表示跟随 default。"""
+
+    setting_rows = await runtime_setting_repository.list_all_async(db)
+    ordered_roles, _, current_routes = _role_state_of(setting_rows)
+    known_roles = set(ordered_roles)
+
+    changed: list[str] = []
+    before_snapshot: dict[str, str] = {}
+    after_snapshot: dict[str, str] = {}
+    ts = now()
+    actor_name = getattr(actor, "username", "admin")
+
+    for raw_scene, raw_role in routes.items():
+        scene = ensure_scene(raw_scene)
+        cleaned_role = (raw_role or "").strip()
+        if cleaned_role and cleaned_role not in known_roles:
+            raise AppError(ErrorCode.PARAM_ERROR, MSG_ROLE_NOT_FOUND.format(role=cleaned_role))
+        prev_role = current_routes.get(scene, "")
+        if prev_role == cleaned_role:
+            continue
+        changed.append(scene)
+        before_snapshot[scene] = prev_role
+        after_snapshot[scene] = cleaned_role
+        await runtime_setting_repository.upsert(
+            db,
+            key=scene_route_key(scene),
+            value=cleaned_role,
+            updated_by=actor_name,
+            updated_at=ts,
+        )
+
+    if changed:
+        await append_audit(
+            db,
+            actor=actor,
+            action=ACTION_ROUTING_UPDATE,
+            target=AUDIT_ROUTING_TARGET,
+            before=before_snapshot,
+            after=after_snapshot,
+        )
+
+    state = await list_governance_state(db)
+    return state.scenes, sorted(changed)
 
 
 # ───────────────────────────────────────────────────────────── 字段校验（写入唯一入口）
@@ -449,32 +708,30 @@ async def reveal_secret(db: AsyncSession, *, actor: Any, config_id: str) -> str:
 
 
 async def resolve_role_config(role: str, db: AsyncSession | None = None) -> ModelConfigSpec | None:
-    """角色 → 它现在该用的那一条配置；``None`` 表示「没有指向，回落 ``.env``」。
+    """角色或场景（``scene:<key>``）→ 它现在该用的那一条配置；``None`` 表示回落 ``.env``。
 
-    三步都在这里：读指针（一次查询）、按 id 找行、行不见了就记 warning 并返回
-    ``None``。**指针为空不是错误**，它是本票最重要的一种状态（离线 / CI / 全新部署都
-    落到这里）。
-
-    ``db`` 为空时自己开一个**异步**会话（装配点拿不到 ``Depends``）；读取必然是**当场
-    读库**，不走缓存：指向的语义是「下一次检索用新配置」，而缓存最多会把这句话推迟
-    30 秒。一次查询换一条准确的承诺，是值得的。
-
-    读库失败**吞掉并回落**（与改造前的 ``except Exception`` 一条不差）：检索是一条正在
-    服务的路径，一次查询失败不该把它整段打断。``CancelledError`` / ``SystemExit`` 这类
-    ``BaseException`` 不在 ``Exception`` 里，照旧上抛。
+    支持两种输入：
+    - 角色名（如 ``default`` / ``fast``）：直查 ``model.role.<role>``；
+    - 场景查找键（如 ``scene:query_rewrite``）：先查 ``model.scene.<scene>`` 得到目标角色
+      （未配置或角色不存在时回落 ``default``），再查对应角色指针。
     """
 
     session = _session_of(db)
     try:
         try:
-            pointer = (await pointer_map(session)).get(role)
+            setting_rows = await runtime_setting_repository.list_all_async(session)
+            ordered_roles, pointers, scene_routes = _role_state_of(setting_rows)
+            if role.startswith(SCENE_LOOKUP_PREFIX):
+                scene_key = role[len(SCENE_LOOKUP_PREFIX) :]
+                routed_role = scene_routes.get(scene_key, "")
+                effective_role = routed_role if routed_role in ordered_roles else MODEL_DEFAULT
+            else:
+                effective_role = role
+            pointer = pointers.get(effective_role)
             if pointer is None:
                 return None
             row = await model_config_repository.get_by_id(session, pointer)
         except Exception as exc:  # noqa: BLE001 —— 读不到就回落 .env，绝不在请求路径上炸
-            # 库不可用（离线测试、CI、运维正在搬迁）时，唯一正确的行为是「当作没有指向」：
-            # 检索是一条正在服务的路径，一次主键查询失败不该把它整段打断。告警里带上角色
-            # 与原因，排障仍然有线索（与 runtime_settings 对非法行「丢弃 + 保留好值」同一条）。
             logger.warning(
                 "model role pointer read failed; falling back to .env",
                 role=role,

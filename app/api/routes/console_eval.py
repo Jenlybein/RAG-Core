@@ -31,7 +31,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.console_deps import get_console_admin
+from app.api.console_deps import get_console_admin, require_console_admin_write
 from app.core.config import settings
 from app.core.console_auth import ConsoleIdentity
 from app.core.exceptions import AppError, ErrorCode
@@ -41,7 +41,13 @@ from app.db.session_factory import async_session_factory
 from app.db.transaction import AsyncTransaction, async_commit_now, async_transaction
 from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
 from app.eval.compare import compare_runs, load_stage_details_from_disk, render_run_report
-from app.eval.dataset import compute_corpus_hash, load_corpus, validate_dataset
+from app.eval.dataset import (
+    bump_dataset_version,
+    compute_corpus_hash,
+    compute_dataset_fingerprint,
+    load_corpus,
+    validate_dataset,
+)
 from app.eval.feedback_export import export_low_score_feedback_draft
 from app.eval.ladder import parse_stage_selection
 from app.eval.registry import (
@@ -348,10 +354,12 @@ def _new_builtin_dataset_row(loaded: _LoadedBuiltinSpec) -> EvalDataset:
         id=spec.dataset_id,
         name=spec.name,
         version=spec.version,
+        track=spec.track,
         description=description,
         k=k_val,
         question_count=q_count,
         corpus_hash=c_hash,
+        dataset_fingerprint=compute_dataset_fingerprint(payload),
         payload_json=payload,
         validation_stats=validation_stats,
         source="builtin",
@@ -434,11 +442,14 @@ async def sync_builtin_dataset(
             await async_commit_now(db)
         return persisted
 
+    fp = compute_dataset_fingerprint(payload)
     if existing.source == "builtin" and (
         existing.name != spec.name
         or existing.version != spec.version
+        or getattr(existing, "track", "standard") != spec.track
         or existing.question_count != q_count
         or existing.corpus_hash != c_hash
+        or getattr(existing, "dataset_fingerprint", "") != fp
         or existing.k != k_val
         or existing.description != expected_desc
         or existing.payload_json != payload
@@ -446,10 +457,12 @@ async def sync_builtin_dataset(
     ):
         existing.name = spec.name
         existing.version = spec.version
+        existing.track = spec.track
         existing.description = expected_desc
         existing.k = k_val
         existing.question_count = q_count
         existing.corpus_hash = c_hash
+        existing.dataset_fingerprint = fp
         existing.payload_json = payload
         existing.validation_stats = expected_stats
         existing.updated_at = now()
@@ -510,27 +523,81 @@ async def _resolve_dataset(
     return row
 
 
+def _effective_dataset_fingerprint(row: EvalDataset) -> str:
+    fp = getattr(row, "dataset_fingerprint", "") or ""
+    if fp:
+        return fp
+    return compute_dataset_fingerprint(row.payload_json or {})
+
+
+def _effective_dataset_track(row: EvalDataset) -> str:
+    track = getattr(row, "track", "") or ""
+    if track:
+        return track
+    spec = get_builtin_dataset(row.id)
+    if spec is not None:
+        return spec.track
+    payload = row.payload_json if isinstance(row.payload_json, dict) else {}
+    return str(payload.get("track") or "standard")
+
+
 def _serialize_dataset(row: EvalDataset, *, include_payload: bool = False) -> dict[str, Any]:
     data: dict[str, Any] = {
         "id": row.id,
         "name": row.name,
         "version": row.version,
+        "track": _effective_dataset_track(row),
         "description": row.description,
         "k": row.k,
         "question_count": row.question_count,
         "corpus_hash": row.corpus_hash,
+        "dataset_fingerprint": _effective_dataset_fingerprint(row),
         "validation_stats": row.validation_stats,
         "source": row.source,
+        "editable": True,
         "created_by": row.created_by,
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
     if include_payload:
         data["payload"] = row.payload_json
+        questions = (row.payload_json or {}).get("questions") if isinstance(row.payload_json, dict) else []
+        data["questions"] = list(questions) if isinstance(questions, list) else []
     return data
 
 
-def _serialize_run(row: EvalRun) -> dict[str, Any]:
+async def _latest_dataset_meta_map(
+    db: AsyncSession, dataset_ids: set[str]
+) -> dict[str, tuple[str, str]]:
+    """批量查询每个 dataset_id 当前最新的 ``(version, dataset_fingerprint)``。"""
+
+    meta: dict[str, tuple[str, str]] = {}
+    if not dataset_ids:
+        return meta
+    db_rows = (
+        (await db.execute(select(EvalDataset).where(EvalDataset.id.in_(dataset_ids))))
+        .scalars()
+        .all()
+    )
+    for ds in db_rows:
+        meta[ds.id] = (ds.version, _effective_dataset_fingerprint(ds))
+    missing = [ds_id for ds_id in dataset_ids if ds_id not in meta]
+    for ds_id in missing:
+        spec = get_builtin_dataset(ds_id)
+        if spec is None:
+            continue
+        loaded = await asyncio.to_thread(_load_builtin_dataset_spec, spec)
+        if loaded is not None:
+            ds_row = _new_builtin_dataset_row(loaded)
+            meta[ds_id] = (ds_row.version, _effective_dataset_fingerprint(ds_row))
+    return meta
+
+
+def _serialize_run(
+    row: EvalRun,
+    *,
+    latest_dataset_meta: tuple[str, str] | None = None,
+) -> dict[str, Any]:
     summary_metrics = row.summary_metrics
     if summary_metrics is None and row.stages and row.run_type != EvalRunType.SUITE_R:
         partial_details = load_stage_details_from_disk(
@@ -538,9 +605,25 @@ def _serialize_run(row: EvalRun) -> dict[str, Any]:
         )
         if partial_details:
             summary_metrics = {"stages_detail": partial_details, "partial": True}
+    comp = row.comparability_key if isinstance(row.comparability_key, dict) else {}
+    run_ds_ver = str(comp.get("dataset_version") or "")
+    run_ds_fp = str(comp.get("dataset_fingerprint") or "")
+    latest_ver = latest_dataset_meta[0] if latest_dataset_meta else ""
+    latest_fp = latest_dataset_meta[1] if latest_dataset_meta else ""
+    if latest_fp and run_ds_fp:
+        dataset_outdated = run_ds_fp != latest_fp
+    elif latest_ver and run_ds_ver:
+        dataset_outdated = run_ds_ver != latest_ver
+    else:
+        dataset_outdated = False
     return {
         "id": row.id,
         "dataset_id": row.dataset_id,
+        "dataset_version": run_ds_ver,
+        "dataset_fingerprint": run_ds_fp,
+        "latest_dataset_version": latest_ver,
+        "latest_dataset_fingerprint": latest_fp,
+        "dataset_outdated": dataset_outdated,
         "run_type": row.run_type,
         "stages": list(row.stages or ()),
         "status": row.status,
@@ -627,6 +710,212 @@ async def list_eval_datasets(
     return ok({"items": [_serialize_dataset(r) for r in [*rows, *synthesized]]})
 
 
+class DatasetQuestionCreateRequest(BaseModel):
+    id: str | None = Field(None, max_length=64)
+    query: str = Field(..., min_length=1, max_length=2000)
+    type: str = Field("factual", min_length=1, max_length=64)
+    slice: str = Field("", max_length=64)
+    note: str = Field("", max_length=500)
+    reference: str = Field("", max_length=4000)
+    relevant: list[dict[str, Any]] = Field(default_factory=list)
+    trap: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class DatasetQuestionPatchRequest(BaseModel):
+    query: str | None = Field(None, min_length=1, max_length=2000)
+    type: str | None = Field(None, min_length=1, max_length=64)
+    slice: str | None = Field(None, max_length=64)
+    note: str | None = Field(None, max_length=500)
+    reference: str | None = Field(None, max_length=4000)
+    relevant: list[dict[str, Any]] | None = None
+    trap: list[dict[str, Any]] | None = None
+
+
+async def _count_runs_for_dataset(db: AsyncSession, dataset_id: str) -> int:
+    rows = (
+        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id)))
+        .scalars()
+        .all()
+    )
+    return len(rows)
+
+
+def _apply_dataset_mutation(row: EvalDataset, questions: list[dict[str, Any]]) -> None:
+    payload = dict(row.payload_json or {})
+    payload["questions"] = questions
+    payload.setdefault("k", row.k)
+    payload.setdefault("track", _effective_dataset_track(row))
+    row.payload_json = payload
+    row.question_count = len(questions)
+    row.version = bump_dataset_version(row.version)
+    row.dataset_fingerprint = compute_dataset_fingerprint(payload)
+    row.source = "custom"
+    row.updated_at = now()
+
+
+@router.get(
+    "/eval/datasets/{dataset_id}",
+    response_model=ApiResponse[dict],
+    summary="查看评测集详情与全部题目明细（含版本指纹与历史跑批兼容性统计）",
+)
+async def get_eval_dataset_detail(
+    dataset_id: str = PathParam(..., description="评测集 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    row = await _resolve_dataset(db, dataset_id, persist=False)
+    runs = (
+        (await db.execute(select(EvalRun).where(EvalRun.dataset_id == dataset_id)))
+        .scalars()
+        .all()
+    )
+    latest_fp = _effective_dataset_fingerprint(row)
+    outdated_count = 0
+    for r in runs:
+        comp = r.comparability_key if isinstance(r.comparability_key, dict) else {}
+        r_fp = str(comp.get("dataset_fingerprint") or "")
+        r_ver = str(comp.get("dataset_version") or "")
+        if (r_fp and r_fp != latest_fp) or (not r_fp and r_ver and r_ver != row.version):
+            outdated_count += 1
+    data = _serialize_dataset(row, include_payload=True)
+    data["run_count"] = len(runs)
+    data["outdated_run_count"] = outdated_count
+    return ok(data)
+
+
+@router.post(
+    "/eval/datasets/{dataset_id}/questions",
+    response_model=ApiResponse[dict],
+    summary="向评测集新增一道题目（自动递增版本号并重算版本指纹）",
+)
+async def add_eval_dataset_question(
+    body: DatasetQuestionCreateRequest,
+    dataset_id: str = PathParam(..., description="评测集 ID"),
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
+    questions = [
+        dict(q)
+        for q in ((row.payload_json or {}).get("questions") or [])
+        if isinstance(q, dict)
+    ]
+    existing_ids = {str(q.get("id") or "") for q in questions}
+    qid = (body.id or "").strip() or f"q-{uuid4().hex[:8]}"
+    if qid in existing_ids:
+        raise AppError(ErrorCode.PARAM_ERROR, f"题目 ID 已存在：{qid}")
+
+    new_question: dict[str, Any] = {
+        "id": qid,
+        "query": body.query.strip(),
+        "type": body.type.strip(),
+        "slice": body.slice.strip(),
+        "note": body.note.strip(),
+        "relevant": list(body.relevant),
+        "trap": list(body.trap),
+    }
+    if body.reference.strip():
+        new_question["reference"] = body.reference.strip()
+    questions.append(new_question)
+    _apply_dataset_mutation(row, questions)
+    await db.flush()
+    affected_runs = await _count_runs_for_dataset(db, dataset_id)
+    return ok(
+        {
+            "dataset": _serialize_dataset(row, include_payload=True),
+            "question": new_question,
+            "affected_runs": affected_runs,
+        }
+    )
+
+
+@router.patch(
+    "/eval/datasets/{dataset_id}/questions/{question_id}",
+    response_model=ApiResponse[dict],
+    summary="编辑评测集中的单道题目（自动递增版本号并重算版本指纹）",
+)
+async def patch_eval_dataset_question(
+    body: DatasetQuestionPatchRequest,
+    dataset_id: str = PathParam(..., description="评测集 ID"),
+    question_id: str = PathParam(..., description="题目 ID"),
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
+    questions = [
+        dict(q)
+        for q in ((row.payload_json or {}).get("questions") or [])
+        if isinstance(q, dict)
+    ]
+    target = next((q for q in questions if str(q.get("id") or "") == question_id), None)
+    if target is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"题目不存在：{question_id}")
+
+    if body.query is not None:
+        target["query"] = body.query.strip()
+    if body.type is not None:
+        target["type"] = body.type.strip()
+    if body.slice is not None:
+        target["slice"] = body.slice.strip()
+    if body.note is not None:
+        target["note"] = body.note.strip()
+    if body.reference is not None:
+        target["reference"] = body.reference.strip()
+    if body.relevant is not None:
+        target["relevant"] = list(body.relevant)
+    if body.trap is not None:
+        target["trap"] = list(body.trap)
+
+    _apply_dataset_mutation(row, questions)
+    await db.flush()
+    affected_runs = await _count_runs_for_dataset(db, dataset_id)
+    return ok(
+        {
+            "dataset": _serialize_dataset(row, include_payload=True),
+            "question": target,
+            "affected_runs": affected_runs,
+        }
+    )
+
+
+@router.delete(
+    "/eval/datasets/{dataset_id}/questions/{question_id}",
+    response_model=ApiResponse[dict],
+    summary="删除评测集中的单道题目（自动递增版本号并重算版本指纹）",
+)
+async def delete_eval_dataset_question(
+    dataset_id: str = PathParam(..., description="评测集 ID"),
+    question_id: str = PathParam(..., description="题目 ID"),
+    identity: ConsoleIdentity = Depends(require_console_admin_write),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await _resolve_dataset(db, dataset_id, persist=True, commit=False)
+    questions = [
+        dict(q)
+        for q in ((row.payload_json or {}).get("questions") or [])
+        if isinstance(q, dict)
+    ]
+    remaining = [q for q in questions if str(q.get("id") or "") != question_id]
+    if len(remaining) == len(questions):
+        raise AppError(ErrorCode.NOT_FOUND, f"题目不存在：{question_id}")
+    if not remaining:
+        raise AppError(ErrorCode.PARAM_ERROR, "评测集至少需保留 1 道题目，不能删空")
+
+    _apply_dataset_mutation(row, remaining)
+    await db.flush()
+    affected_runs = await _count_runs_for_dataset(db, dataset_id)
+    return ok(
+        {
+            "dataset": _serialize_dataset(row, include_payload=True),
+            "deleted_question_id": question_id,
+            "affected_runs": affected_runs,
+        }
+    )
+
+
 @router.post(
     "/eval/datasets/sync",
     response_model=ApiResponse[dict],
@@ -710,16 +999,20 @@ async def import_eval_dataset(
     if canonical_corpus_ref is not None:
         validation_payload["corpus_ref"] = canonical_corpus_ref
 
+    ds_fp = compute_dataset_fingerprint(body.payload)
+    ds_track = str(body.payload.get("track") or "standard")
     existing = await db.get(EvalDataset, body.id)
     if existing is None:
         row = EvalDataset(
             id=body.id,
             name=body.name,
             version=body.version,
+            track=ds_track,
             description=body.description,
             k=k_val,
             question_count=q_count,
             corpus_hash=c_hash,
+            dataset_fingerprint=ds_fp,
             payload_json=body.payload,
             validation_stats=validation_payload,
             source=body.source,
@@ -731,10 +1024,12 @@ async def import_eval_dataset(
     else:
         existing.name = body.name
         existing.version = body.version
+        existing.track = ds_track
         existing.description = body.description
         existing.k = k_val
         existing.question_count = q_count
         existing.corpus_hash = c_hash
+        existing.dataset_fingerprint = ds_fp
         existing.payload_json = body.payload
         existing.validation_stats = validation_payload
         existing.source = body.source
@@ -933,6 +1228,7 @@ async def trigger_eval_run(
         comparability_key = {
             "dataset_id": dataset_row.id,
             "dataset_version": dataset_row.version,
+            "dataset_fingerprint": _effective_dataset_fingerprint(dataset_row),
             "corpus_hash": dataset_row.corpus_hash,
             "split_strategy": split_strategy,
             "k": resolved_top_k,
@@ -1000,7 +1296,7 @@ async def _sweep_stale_eval_runs(db: AsyncSession) -> None:
 @router.get(
     "/eval/runs",
     response_model=ApiResponse[dict],
-    summary="列出评测跑批记录",
+    summary="列出评测跑批记录（含题库版本指纹比对与失配标记）",
 )
 async def list_eval_runs(
     limit: int = 20,
@@ -1013,7 +1309,15 @@ async def list_eval_runs(
         .scalars()
         .all()
     )
-    return ok({"items": [_serialize_run(r) for r in rows], "limit": limit})
+    meta_map = await _latest_dataset_meta_map(db, {r.dataset_id for r in rows})
+    return ok(
+        {
+            "items": [
+                _serialize_run(r, latest_dataset_meta=meta_map.get(r.dataset_id)) for r in rows
+            ],
+            "limit": limit,
+        }
+    )
 
 
 @router.get(
@@ -1029,7 +1333,8 @@ async def get_eval_run(
     row = await db.get(EvalRun, run_id)
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
-    return ok(_serialize_run(row))
+    meta_map = await _latest_dataset_meta_map(db, {row.dataset_id})
+    return ok(_serialize_run(row, latest_dataset_meta=meta_map.get(row.dataset_id)))
 
 
 @router.get(

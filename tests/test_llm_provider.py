@@ -514,12 +514,15 @@ async def test_ark_thinking_disabled_state_is_included_in_provider_cache_key(
 
 @pytest.mark.asyncio
 async def test_unknown_tier_is_rejected(isolated_settings: pytest.MonkeyPatch) -> None:
-    """只有一个 ``default`` 角色；写错要立刻炸，不能悄悄按它跑。"""
+    """非法角色名与未登记的业务场景都要立刻炸，不能悄悄按 default 跑。"""
 
     isolated_settings.setattr(settings, "DEEPSEEK_API_KEY", "sk-test")
 
     with pytest.raises(ValueError):
-        await get_llm_provider("medium")
+        await get_llm_provider("INVALID ROLE!")
+
+    with pytest.raises(ValueError):
+        await get_llm_provider(scene="nonexistent_scene")
 
 
 def test_chat_structured_returns_schema_instance() -> None:

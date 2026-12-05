@@ -29,84 +29,130 @@ from app.services.side_evidence import run_side_evidence
 logger = structlog.get_logger(__name__)
 
 
-class RagasJudge:
-    """把 ragas 的集合版指标包成 ``Judge``；``NaN`` 一律回 ``None``（裁判没评上）。"""
+#: 离线固定参考生成器提示词（仅用于 RAGAS 语义评测，绝不侵入生产 /rag/* 只返切片边界）。
+_REFERENCE_GEN_SYSTEM = (
+    "你是离线评测专用的固定参考回答生成器。请严格且仅依据提供的检索上下文回答问题，"
+    "不要编造上下文未提及的事实；若上下文不足以完整回答，请如实说明缺失点。"
+)
 
-    def __init__(self, *, model: str, precision: Any, recall: Any) -> None:
+
+class RagasJudge:
+    """把 ragas 四维指标 + 离线固定参考生成器封装成统一 ``Judge``；``NaN`` 一律回 ``None``。"""
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        precision: Any,
+        recall: Any,
+        faithfulness: Any = None,
+        answer_relevancy: Any = None,
+        client: Any = None,
+    ) -> None:
         self._model = model
         self._precision = precision
         self._recall = recall
+        self._faithfulness = faithfulness
+        self._answer_relevancy = answer_relevancy
+        self._client = client
 
     @property
     def model(self) -> str:
         return self._model
 
-    async def _score(
-        self, metric: Any, *, question: str, contexts: Sequence[str], reference: str
-    ) -> float | None:
-        # **直接 await，不再 asyncio.run**：每次调用新起一个事件循环，等于每次丢掉 HTTP
-        # 连接池（于是每次重做 TLS 握手），而且拆 loop 时会刷出一片
-        # `RuntimeError: Event loop is closed` / `Unclosed client session`——那些噪音不是
-        # 无害的，它们会把真正要看的那行日志淹掉。整轮跑批现在共用一个 loop。
-        result = await metric.ascore(
-            user_input=question, retrieved_contexts=list(contexts), reference=reference
-        )
+    async def _score(self, metric: Any, **kwargs: Any) -> float | None:
+        if metric is None:
+            return None
+        result = await metric.ascore(**kwargs)
         value = getattr(result, "value", None)
         if value is None or value != value:  # NaN 自己不等于自己
             return None
         return float(value)
 
+    async def generate_reference_answer(
+        self, question: str, contexts: Sequence[str]
+    ) -> str:
+        """离线专用固定参考回答生成（仅评测轨调用）。"""
+
+        if self._client is None or not contexts:
+            return ""
+        joined = "\n\n".join(f"[{i + 1}] {ctx}" for i, ctx in enumerate(contexts))
+        completion = await self._client.chat.completions.create(
+            model=self._model,
+            temperature=0.0,
+            messages=[
+                {"role": "system", "content": _REFERENCE_GEN_SYSTEM},
+                {"role": "user", "content": f"问题：{question}\n\n检索上下文：\n{joined}"},
+            ],
+        )
+        choices = getattr(completion, "choices", None) or []
+        if not choices:
+            return ""
+        return str(getattr(choices[0].message, "content", "") or "").strip()
+
     async def context_precision(
         self, *, question: str, contexts: Sequence[str], reference: str
     ) -> float | None:
         return await self._score(
-            self._precision, question=question, contexts=contexts, reference=reference
+            self._precision,
+            user_input=question,
+            retrieved_contexts=list(contexts),
+            reference=reference,
         )
 
     async def context_recall(
         self, *, question: str, contexts: Sequence[str], reference: str
     ) -> float | None:
         return await self._score(
-            self._recall, question=question, contexts=contexts, reference=reference
+            self._recall,
+            user_input=question,
+            retrieved_contexts=list(contexts),
+            reference=reference,
+        )
+
+    async def faithfulness(
+        self, *, question: str, contexts: Sequence[str], response: str
+    ) -> float | None:
+        return await self._score(
+            self._faithfulness,
+            user_input=question,
+            retrieved_contexts=list(contexts),
+            response=response,
+        )
+
+    async def answer_relevancy(self, *, question: str, response: str) -> float | None:
+        return await self._score(
+            self._answer_relevancy,
+            user_input=question,
+            response=response,
         )
 
 
 #: 库里没有模型配置、``.env`` 也没填 ``LLM_BASE_URL`` 时的兜底地址。
-#:
-#: 它**镜像** ``app/providers/llm/__init__.py`` 里 ``_VENDORS["ark"].default_base_url``：
-#: 那张表是「供应商 → 默认地址」的唯一真相，但它对工厂是私有的，而这里只需要一个兜底值。
-#: 与其把私有表 import 出来，不如把这份重复摆明面：改供应商地址时，两处一起改，
-#: 且有 ``tests/test_llm_provider.py`` 那条名单守卫提醒你别忘。
 ARK_DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 
 
 async def build_judge() -> RagasJudge:
-    """按运行时同一套配置装配裁判：库里的模型配置优先，``.env`` 兜底。
-
-    **异步**（第 11 步票 #134）：调用点 ``run_once`` 本来就在事件循环里，读模型配置因此
-    走异步会话——同步会话在这里会让整轮跑批多一次「在读库时卡住唯一循环」的窗口。
-    """
+    """按三层模型治理（``scene:ragas_eval`` → 角色 → 模型凭证）装配 RAGAS 裁判，``.env`` 兜底。"""
 
     from openai import AsyncOpenAI
     from ragas.llms import llm_factory
     from ragas.metrics.collections import ContextPrecisionWithReference, ContextRecall
 
     from app.core.config import settings
+    from app.core.model_roles import SCENE_LOOKUP_PREFIX
     from app.db.async_session import AsyncSessionLocal
-    from app.repositories import model_config_repository
+    from app.services import model_config_service
 
     base_url = api_key = model = None
     try:
         async with AsyncSessionLocal() as db:
-            # 走仓储而不是自己拼 SQL：``model_config_repository`` 自称「唯一能碰
-            # ``model_configs`` 的一层」，绕过去就没人再守那条约定了。
-            rows = await model_config_repository.list_all(db)
-        if rows:
-            first = rows[0]
-            base_url, model, api_key = first.base_url, first.model, first.api_key
+            spec = await model_config_service.resolve_role_config(
+                f"{SCENE_LOOKUP_PREFIX}ragas_eval", db=db
+            )
+        if spec is not None:
+            base_url, model, api_key = spec.base_url, spec.model, spec.api_key
     except Exception as exc:  # noqa: BLE001 - 读配置失败不该让旁证整轮跑不了
-        # 但**必须留痕**：静默 pass 会让「裁判用的是 .env 还是库里那套」变成一个
-        # 查不出来的问题——那正是本轮实跑踩过的坑（.env 过期 key vs 库里有效 key）。
         logger.warning("side_evidence_model_config_unreadable", error=type(exc).__name__)
 
     if not (base_url and model and api_key):
@@ -117,10 +163,27 @@ async def build_judge() -> RagasJudge:
 
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120)
     llm = llm_factory(model, client=client)
+    faith_metric = None
+    rel_metric = None
+    try:
+        from ragas.metrics.collections import Faithfulness
+
+        faith_metric = Faithfulness(llm=llm)
+    except Exception:  # noqa: BLE001
+        faith_metric = None
+    try:
+        from ragas.metrics.collections import AnswerRelevancy
+
+        rel_metric = AnswerRelevancy(llm=llm)
+    except Exception:  # noqa: BLE001
+        rel_metric = None
     return RagasJudge(
         model=model,
         precision=ContextPrecisionWithReference(llm=llm),
         recall=ContextRecall(llm=llm),
+        faithfulness=faith_metric,
+        answer_relevancy=rel_metric,
+        client=client,
     )
 
 

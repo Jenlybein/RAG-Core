@@ -77,3 +77,14 @@ async def upsert(
         row.updated_at = updated_at
     await db.flush()
     return row
+
+
+async def delete_by_key(db: AsyncSession, key: str) -> bool:
+    """按键删除一行运行时配置；存在并删除返回 True，不存在返回 False。"""
+
+    row = await get_by_key(db, key)
+    if row is None:
+        return False
+    await db.delete(row)
+    await db.flush()
+    return True

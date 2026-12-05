@@ -1,0 +1,152 @@
+// @vitest-environment jsdom
+import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { describe, expect, it, vi } from 'vitest'
+
+import * as consoleModels from '../../services/consoleModels'
+import * as evalService from '../../services/evalService'
+import * as sideEvidenceService from '../../services/sideEvidenceService'
+import ModelsPage from '../admin/ModelsPage.vue'
+import EvaluationPage from '../EvaluationPage.vue'
+
+vi.mock('../../components/EvalCharts.vue', () => ({
+  default: { template: '<div class="eval-charts-stub" />' },
+}))
+
+describe('ModelsPage three-layer governance UI', () => {
+  it('renders scene routing preview, model roles, and blocks deleting referenced roles', async () => {
+    vi.spyOn(consoleModels, 'fetchModelConfigs').mockResolvedValue({
+      items: [
+        {
+          id: 'cfg-fast',
+          label: 'DeepSeek Fast',
+          provider: 'deepseek',
+          base_url: 'https://api.deepseek.com/v1',
+          model: 'deepseek-chat',
+          api_key: 'sk-…1234',
+          roles: ['default', 'fast'],
+          created_at: '2026-02-01T00:00:00Z',
+          updated_at: '2026-02-01T00:00:00Z',
+        },
+      ],
+      roles: ['default', 'fast'],
+      role_bindings: [
+        {
+          name: 'default',
+          builtin: true,
+          config_id: 'cfg-fast',
+          config_label: 'DeepSeek Fast',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          scenes: [],
+        },
+        {
+          name: 'fast',
+          builtin: false,
+          config_id: 'cfg-fast',
+          config_label: 'DeepSeek Fast',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          scenes: ['query_rewrite'],
+        },
+      ],
+      scenes: [
+        {
+          scene: 'query_rewrite',
+          label: '查询改写',
+          description: '/rag/rewrite 意图门禁与查询规范化改写',
+          role: 'fast',
+          effective_role: 'fast',
+          config_id: 'cfg-fast',
+          config_label: 'DeepSeek Fast',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+        },
+      ],
+    })
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = mount(ModelsPage, {
+      global: {
+        plugins: [ElementPlus, [VueQueryPlugin, { queryClient }]],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('业务场景路由')
+    expect(wrapper.text()).toContain('模型角色')
+    expect(wrapper.text()).toContain('内置 · 不可删除')
+    expect(wrapper.text()).toContain('deepseek-chat')
+    expect(wrapper.text()).toContain('query_rewrite')
+  })
+})
+
+describe('EvaluationPage dual-track studio UI', () => {
+  it('renders dual-track tabs and highlights outdated dataset runs', async () => {
+    vi.spyOn(evalService, 'fetchEvalDatasets').mockResolvedValue({
+      items: [
+        {
+          id: 'golden-v1',
+          name: '黄金评测集',
+          version: 'v2',
+          track: 'standard',
+          k: 5,
+          question_count: 42,
+          corpus_hash: 'abcd1234',
+          dataset_fingerprint: '9988776655443322',
+          source: 'custom',
+        },
+        {
+          id: 'ragas-complex-v1',
+          name: 'RAGAS 复杂语义评测集',
+          version: 'v1',
+          track: 'ragas',
+          k: 5,
+          question_count: 8,
+          corpus_hash: 'abcd1234',
+          dataset_fingerprint: '1122334455667788',
+          source: 'builtin',
+        },
+      ],
+    })
+    vi.spyOn(evalService, 'fetchEvalRuns').mockResolvedValue({
+      items: [
+        {
+          id: 'run-stale-1',
+          dataset_id: 'golden-v1',
+          dataset_version: 'v1',
+          dataset_fingerprint: '0000111122223333',
+          latest_dataset_version: 'v2',
+          latest_dataset_fingerprint: '9988776655443322',
+          dataset_outdated: true,
+          run_type: 'stage',
+          stages: ['stage0'],
+          status: 'ok',
+          config_snapshot: {},
+          comparability_key: {},
+          is_baseline: false,
+        },
+      ],
+      limit: 20,
+    })
+    vi.spyOn(sideEvidenceService, 'fetchSideEvidenceRuns').mockResolvedValue({
+      items: [],
+      limit: 10,
+    })
+
+    const wrapper = mount(EvaluationPage, {
+      global: {
+        plugins: [ElementPlus],
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('标准指标评测')
+    expect(wrapper.text()).toContain('数据集管理')
+    expect(wrapper.text()).toContain('RAGAS 语义评测')
+    expect(wrapper.text()).toContain('旧版题库')
+  })
+})
