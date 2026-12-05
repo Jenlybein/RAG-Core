@@ -19,12 +19,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+import time
+from typing import Any, Mapping, Sequence
 
 import structlog
 
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
 from app.services.side_evidence import (
+    RetrievalBundle,
     normalize_ragas_endpoints,
     run_multi_endpoint_side_evidence,
 )
@@ -283,7 +285,43 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
         resolved_kb_ids = list(rows[:1]) if rows else manifest_kb_ids
         return resolved_kb_ids
 
-    async def _run(question: str) -> list[str]:
+    def _chunk_meta_from_dict(idx: int, chunk: Mapping[str, Any]) -> dict[str, Any]:
+        content = str(chunk.get("content") or "")
+        score_val = chunk.get("rerank_score")
+        if score_val is None:
+            score_val = chunk.get("score")
+        return {
+            "rank": idx + 1,
+            "chunk_id": str(chunk.get("chunk_id") or chunk.get("id") or ""),
+            "document": str(
+                chunk.get("document_title") or chunk.get("title") or chunk.get("document_id") or ""
+            ),
+            "heading_path": str(chunk.get("heading_path") or ""),
+            "score": round(float(score_val), 4) if isinstance(score_val, (int, float)) else None,
+            "char_len": len(content),
+        }
+
+    def _chunk_meta_from_obj(idx: int, item: Any) -> dict[str, Any]:
+        content = str(getattr(item, "content", "") or "")
+        score_val = getattr(item, "rerank_score", None)
+        if score_val is None:
+            score_val = getattr(item, "score", None)
+        return {
+            "rank": idx + 1,
+            "chunk_id": str(getattr(item, "chunk_id", "") or getattr(item, "id", "") or ""),
+            "document": str(
+                getattr(item, "document_title", "")
+                or getattr(item, "title", "")
+                or getattr(item, "document_id", "")
+                or ""
+            ),
+            "heading_path": str(getattr(item, "heading_path", "") or ""),
+            "score": round(float(score_val), 4) if isinstance(score_val, (int, float)) else None,
+            "char_len": len(content),
+        }
+
+    async def _run(question: str) -> RetrievalBundle:
+        started = time.perf_counter()
         options = RetrievalOptions(
             mode="hybrid",
             top_k=settings.TOP_K,
@@ -303,7 +341,23 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                     options=options,
                     write_trace=False,
                 )
-                return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                raw_chunks = response.get("retrieved_chunks") or []
+                ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
+                decomp = ret_meta.get("decomposition") or {}
+                trace: dict[str, Any] = {
+                    "endpoint": "decompose",
+                    "action": decomp.get("action"),
+                    "rewritten_query": decomp.get("rewritten_query"),
+                    "sub_queries": list(decomp.get("queries") or []),
+                    "rerank": bool(options.rerank),
+                    "latency_ms": latency_ms,
+                }
+                return RetrievalBundle(
+                    contexts=[str(c.get("content") or "") for c in raw_chunks],
+                    trace=trace,
+                    chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
+                )
             if target_endpoint == "research":
                 research_data = await research_retrieve(
                     db,
@@ -313,7 +367,43 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                     options=options,
                     write_trace=False,
                 )
-                return [str(getattr(item, "content", "") or "") for item in research_data.materials]
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+                materials = list(research_data.materials or [])
+                plan = getattr(research_data, "plan", None)
+                plan_points = [
+                    str(getattr(p, "text", "") or "")
+                    for p in (getattr(plan, "points", None) or [])
+                    if getattr(p, "text", "")
+                ]
+                plan_queries = [
+                    str(getattr(q, "query", "") or q)
+                    for q in (getattr(plan, "queries", None) or [])
+                    if q
+                ]
+                cov = getattr(research_data, "coverage", None)
+                gaps = list(getattr(cov, "gaps", None) or [])
+                rounds = getattr(research_data, "rounds", None)
+                rmeta = getattr(research_data, "metadata", None)
+                trace = {
+                    "endpoint": "research",
+                    "stop_reason": getattr(rmeta, "stop_reason", None),
+                    "evidence_state": getattr(rmeta, "evidence_state", None),
+                    "model_calls": getattr(rmeta, "model_calls", None),
+                    "searches": getattr(rounds, "searches", None),
+                    "followup_rounds": getattr(rounds, "followup", None),
+                    "plan_points": plan_points,
+                    "plan_queries": plan_queries,
+                    "gaps": gaps,
+                    "research_answer": getattr(research_data, "answer", None),
+                    "citations": list(getattr(research_data, "citations", None) or []),
+                    "rerank": bool(options.rerank),
+                    "latency_ms": latency_ms,
+                }
+                return RetrievalBundle(
+                    contexts=[str(getattr(item, "content", "") or "") for item in materials],
+                    trace=trace,
+                    chunks=[_chunk_meta_from_obj(i, item) for i, item in enumerate(materials)],
+                )
             response = await retrieve(
                 db,
                 tenant_id=settings.DEV_TENANT_ID,
@@ -325,7 +415,24 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                 if target_endpoint == "retrieve"
                 else ("rewrite" if settings.QUERY_REWRITE_ENABLED else "direct"),
             )
-        return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            raw_chunks = response.get("retrieved_chunks") or []
+            ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
+            q_opt = ret_meta.get("query_optimization") or {}
+            trace = {
+                "endpoint": target_endpoint,
+                "mode": options.mode,
+                "rerank": bool(options.rerank),
+                "action": q_opt.get("action"),
+                "rewritten_query": q_opt.get("rewritten_query"),
+                "recall_queries": list(q_opt.get("recall_queries") or []),
+                "latency_ms": latency_ms,
+            }
+            return RetrievalBundle(
+                contexts=[str(c.get("content") or "") for c in raw_chunks],
+                trace=trace,
+                chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
+            )
 
     return _run
 

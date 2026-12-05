@@ -89,6 +89,15 @@ class Judge(Protocol):
 
 
 @dataclass(frozen=True)
+class RetrievalBundle:
+    """检索器返回的结构化包：原文片段仅在内存中交给裁判，元数据与轨迹可落盘用于明细复盘。"""
+
+    contexts: Sequence[str]
+    trace: dict[str, Any] | None = None
+    chunks: list[dict[str, Any]] | None = None
+
+
+@dataclass(frozen=True)
 class CaseResult:
     """一道 RAGAS 语义评测题的结果事实。任意维度为 ``None`` 表示裁判未评上（排除出分母）。"""
 
@@ -102,6 +111,8 @@ class CaseResult:
     response: str = ""
     reference: str = ""
     error: str | None = None
+    retrieval_trace: dict[str, Any] | None = None
+    retrieved_chunks: list[dict[str, Any]] | None = None
 
     @property
     def scored(self) -> bool:
@@ -566,7 +577,7 @@ async def run_multi_endpoint_side_evidence(
     *,
     cases: Sequence[Mapping[str, Any]],
     judge: Judge,
-    retrievers: Mapping[str, Callable[[str], Awaitable[Sequence[str]]]],
+    retrievers: Mapping[str, Callable[[str], Awaitable[Sequence[str] | RetrievalBundle]]],
     endpoints: Sequence[str],
     out_dir: Path,
     run_id: str,
@@ -631,16 +642,24 @@ async def run_multi_endpoint_side_evidence(
 
         async def _score_one(
             case: Mapping[str, Any],
-            _retrieve: Callable[[str], Awaitable[Sequence[str]]] = retrieve_fn,
+            _retrieve: Callable[[str], Awaitable[Sequence[str] | RetrievalBundle]] = retrieve_fn,
             _sem: asyncio.Semaphore = semaphore,
         ) -> CaseResult:
             nonlocal done
             question = str(case.get("question") or case.get("query") or "")
             reference = str(case.get("reference") or case.get("answer") or "")
+            retrieval_trace: dict[str, Any] | None = None
+            retrieved_chunks: list[dict[str, Any]] | None = None
             try:
                 async with _sem:
                     try:
-                        contexts = list(await _retrieve(question))
+                        raw_ret = await _retrieve(question)
+                        if isinstance(raw_ret, RetrievalBundle):
+                            contexts = list(raw_ret.contexts)
+                            retrieval_trace = raw_ret.trace
+                            retrieved_chunks = raw_ret.chunks
+                        else:
+                            contexts = list(raw_ret)
                     except Exception as ret_exc:  # noqa: BLE001
                         return CaseResult(
                             id=str(case.get("id") or ""),
@@ -695,6 +714,8 @@ async def run_multi_endpoint_side_evidence(
                     response=response_text,
                     reference=reference,
                     error="; ".join(partial_errors) if partial_errors else None,
+                    retrieval_trace=retrieval_trace,
+                    retrieved_chunks=retrieved_chunks,
                 )
             except Exception as exc:  # noqa: BLE001
                 return CaseResult(
@@ -707,6 +728,8 @@ async def run_multi_endpoint_side_evidence(
                     answer_relevancy=None,
                     reference=reference,
                     error=_format_case_error(exc, stage="judge"),
+                    retrieval_trace=retrieval_trace,
+                    retrieved_chunks=retrieved_chunks,
                 )
             finally:
                 done += 1
@@ -732,7 +755,16 @@ async def run_multi_endpoint_side_evidence(
         error = diagnose_all_unscored([r.error for r in all_results if r.error])
     elif total_unscored > 0:
         status = "partial"
-        error = f"{total_unscored} 条评测记录没评上（裁判配额 / 超时 / 限流），已从平均里排除"
+        unscored_items = [item for item in all_results if not item.scored]
+        ret_errs = sum(1 for item in unscored_items if (item.error or "").startswith("[retrieval]"))
+        judge_errs = total_unscored - ret_errs
+        parts: list[str] = []
+        if ret_errs > 0:
+            parts.append(f"{ret_errs} 条检索/改写异常")
+        if judge_errs > 0:
+            parts.append(f"{judge_errs} 条裁判未评上")
+        detail_msg = "、".join(parts) if parts else f"{total_unscored} 条评测记录未评上"
+        error = f"{detail_msg}，已从平均里排除（逐题原因见题目明细）"
     else:
         status = "ok"
         error = None
@@ -768,6 +800,7 @@ __all__ = [
     "Judge",
     "RAGAS_ENDPOINTS",
     "RAGAS_ENDPOINT_LABELS",
+    "RetrievalBundle",
     "SIDE_EVIDENCE_CASE_COUNT",
     "aggregate",
     "build_report",

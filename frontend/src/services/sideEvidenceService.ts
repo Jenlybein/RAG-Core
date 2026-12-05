@@ -8,6 +8,36 @@ import { consoleHttp } from '../lib/consoleHttp'
  * 并立刻返回 `run_id`，结论写在 `status.json` 里（由 Worker 落地）。
  */
 
+export interface SideEvidenceChunkMeta {
+  rank?: number
+  chunk_id?: string
+  document?: string
+  heading_path?: string
+  score?: number | null
+  char_len?: number
+}
+
+export interface SideEvidenceRetrievalTrace {
+  endpoint?: string
+  mode?: string
+  rerank?: boolean
+  action?: string | null
+  rewritten_query?: string | null
+  recall_queries?: string[]
+  sub_queries?: string[]
+  plan_points?: string[]
+  plan_queries?: string[]
+  stop_reason?: string | null
+  evidence_state?: string | null
+  followup_rounds?: number | null
+  searches?: number | null
+  model_calls?: number | null
+  gaps?: string[]
+  research_answer?: string | null
+  citations?: Array<number | string | Record<string, unknown>>
+  latency_ms?: number | null
+}
+
 export interface SideEvidenceCaseResult {
   id: string
   type: string
@@ -19,6 +49,8 @@ export interface SideEvidenceCaseResult {
   response?: string
   reference?: string
   error?: string | null
+  retrieval_trace?: SideEvidenceRetrievalTrace | null
+  retrieved_chunks?: SideEvidenceChunkMeta[] | null
 }
 
 export type RagasEndpoint = 'retrieve' | 'rewrite' | 'decompose' | 'research'
@@ -157,5 +189,19 @@ export interface SideEvidenceReport {
 export function fetchSideEvidenceReport(runId: string): Promise<SideEvidenceReport> {
   return consoleHttp.get<SideEvidenceReport>(
     `/console/eval/side-evidence/${encodeURIComponent(runId)}/report`,
+  )
+}
+
+export interface SideEvidenceChunkExcerptsPayload {
+  run_id: string
+  excerpts: Record<string, string>
+}
+
+/** 按需回表读取 RAGAS 跑批检出 chunk 的正文预览（不落盘 results.json）。 */
+export function fetchSideEvidenceChunkExcerpts(
+  runId: string,
+): Promise<SideEvidenceChunkExcerptsPayload> {
+  return consoleHttp.get<SideEvidenceChunkExcerptsPayload>(
+    `/console/eval/side-evidence/${encodeURIComponent(runId)}/chunk-excerpts`,
   )
 }

@@ -1451,11 +1451,27 @@ async def run_stage(
                         doc_id_to_stem=prepared.doc_id_to_stem,
                     )
                 )
+                raw_plan_val = resp.get("plan")
+                raw_plan: Mapping[str, Any] = (
+                    raw_plan_val if isinstance(raw_plan_val, Mapping) else {}
+                )
+                plan_points = [
+                    str(p.get("text") or p.get("point") or "")
+                    for p in (raw_plan.get("points") or [])
+                    if isinstance(p, Mapping) and (p.get("text") or p.get("point"))
+                ]
+                plan_queries = [
+                    str(q.get("query") or q) for q in (raw_plan.get("queries") or []) if q
+                ]
                 research_case_snapshot = {
                     "stop_reason": res_stop_reason or None,
                     "evidence_state": res_evidence_state,
                     "answered": res_answer is not None,
+                    "answer": str(res_answer) if res_answer is not None else None,
                     "citations_count": len(res_citations),
+                    "citations": list(res_citations),
+                    "plan_points": plan_points,
+                    "plan_queries": plan_queries,
                     "gaps": res_gaps,
                     "searches": res_searches,
                     "followup_rounds": res_followup,

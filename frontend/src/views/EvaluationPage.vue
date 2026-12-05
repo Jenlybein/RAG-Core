@@ -50,6 +50,7 @@ import {
 } from '../services/evalService'
 import {
   fetchSideEvidence,
+  fetchSideEvidenceChunkExcerpts,
   fetchSideEvidenceReport,
   fetchSideEvidenceRuns,
   triggerSideEvidence,
@@ -1210,6 +1211,16 @@ const ragasCaseTypeFilter = ref<string>('all')
 const ragasCaseScoreFilter = ref<'all' | 'low' | 'high' | 'error'>('all')
 const ragasCaseSort = ref<'default' | 'cp_asc' | 'cr_asc' | 'faith_asc' | 'rel_asc'>('default')
 const expandedRagasCaseIds = ref<string[]>([])
+const sideEvidenceChunkExcerpts = ref<Record<string, string>>({})
+const expandedChunkKeys = ref<string[]>([])
+
+function toggleChunkExpand(key: string): void {
+  if (expandedChunkKeys.value.includes(key)) {
+    expandedChunkKeys.value = expandedChunkKeys.value.filter((k) => k !== key)
+  } else {
+    expandedChunkKeys.value = [...expandedChunkKeys.value, key]
+  }
+}
 
 function toggleRagasCaseExpand(caseId: string): void {
   if (expandedRagasCaseIds.value.includes(caseId)) {
@@ -1428,7 +1439,9 @@ async function openSideEvidenceDrawer(
   detailSideEvidenceRun.value = run
   detailSideEvidenceCases.value = []
   detailSideEvidenceEndpoints.value = []
+  sideEvidenceChunkExcerpts.value = {}
   expandedRagasCaseIds.value = []
+  expandedChunkKeys.value = []
   resetRagasCaseFilters()
   drawerMode.value = initialMode
   if (reportRunId.value !== run.run_id) {
@@ -1455,6 +1468,15 @@ async function openSideEvidenceDrawer(
         summary: detail.summary ?? run.summary,
         endpoints: detail.endpoints ?? run.endpoints,
       }
+      void fetchSideEvidenceChunkExcerpts(run.run_id)
+        .then((res) => {
+          if (detailSideEvidenceRun.value?.run_id === run.run_id) {
+            sideEvidenceChunkExcerpts.value = res.excerpts ?? {}
+          }
+        })
+        .catch(() => {
+          // 正文回表失败不阻断明细查看
+        })
     }
   } catch {
     detailSideEvidenceCases.value = []
@@ -3952,15 +3974,145 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- 离线参考回答 vs 金标参考答案 并排对照 -->
+              <!-- ① 模型检索与推理轨迹（改写句 / 拆解子查询 / Research 规划与原生回答） -->
+              <div
+                v-if="c.retrieval_trace"
+                class="rounded-small border border-line/80 bg-surface p-3 space-y-2 text-xs"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="text-[11px] font-semibold text-ink">模型检索与推理轨迹</span>
+                  <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted">
+                    <span class="chip text-[10px]">
+                      {{ RAGAS_ENDPOINT_LABEL_MAP[c.retrieval_trace.endpoint || activeSideEvidenceEndpoint] ?? (c.retrieval_trace.endpoint || activeSideEvidenceEndpoint) }}
+                    </span>
+                    <span v-if="c.retrieval_trace.action" class="chip text-[10px]">
+                      动作: {{ c.retrieval_trace.action }}
+                    </span>
+                    <span v-if="c.retrieval_trace.stop_reason" class="chip text-[10px]">
+                      停止: {{ c.retrieval_trace.stop_reason }}
+                    </span>
+                    <span v-if="c.retrieval_trace.followup_rounds != null" class="chip text-[10px]">
+                      补证 {{ c.retrieval_trace.followup_rounds }} 轮 · 检索 {{ c.retrieval_trace.searches ?? 0 }} 次
+                    </span>
+                    <span v-if="c.retrieval_trace.rerank != null" class="chip text-[10px]">
+                      重排: {{ c.retrieval_trace.rerank ? '开' : '关' }}
+                    </span>
+                    <span v-if="c.retrieval_trace.latency_ms != null">
+                      {{ Math.round(c.retrieval_trace.latency_ms) }}ms
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="c.retrieval_trace.rewritten_query" class="rounded bg-surface-muted/70 px-2.5 py-1.5">
+                  <span class="text-[11px] font-medium text-muted">改写后问句：</span>
+                  <span class="text-ink">{{ c.retrieval_trace.rewritten_query }}</span>
+                </div>
+
+                <div
+                  v-if="c.retrieval_trace.sub_queries && c.retrieval_trace.sub_queries.length > 0"
+                  class="space-y-1"
+                >
+                  <p class="text-[11px] font-medium text-muted">拆解子查询 ({{ c.retrieval_trace.sub_queries.length }} 条)：</p>
+                  <ol class="list-decimal space-y-0.5 pl-4 text-ink">
+                    <li v-for="(sq, si) in c.retrieval_trace.sub_queries" :key="`${c.id}-sq-${si}`">{{ sq }}</li>
+                  </ol>
+                </div>
+
+                <div
+                  v-if="c.retrieval_trace.plan_points && c.retrieval_trace.plan_points.length > 0"
+                  class="space-y-1"
+                >
+                  <p class="text-[11px] font-medium text-muted">Research 规划要点 ({{ c.retrieval_trace.plan_points.length }} 项)：</p>
+                  <ol class="list-decimal space-y-0.5 pl-4 text-ink">
+                    <li v-for="(pt, pi) in c.retrieval_trace.plan_points" :key="`${c.id}-pt-${pi}`">{{ pt }}</li>
+                  </ol>
+                </div>
+
+                <div
+                  v-if="c.retrieval_trace.plan_queries && c.retrieval_trace.plan_queries.length > 0"
+                  class="space-y-1"
+                >
+                  <p class="text-[11px] font-medium text-muted">执行子查询：</p>
+                  <div class="flex flex-wrap gap-1.5">
+                    <span
+                      v-for="(pq, qi) in c.retrieval_trace.plan_queries"
+                      :key="`${c.id}-pq-${qi}`"
+                      class="rounded border border-line bg-surface-muted px-2 py-0.5 text-[11px] text-ink"
+                    >
+                      {{ pq }}
+                    </span>
+                  </div>
+                </div>
+
+                <div
+                  v-if="c.retrieval_trace.gaps && c.retrieval_trace.gaps.length > 0"
+                  class="rounded border border-indexing-border bg-indexing-bg/40 px-2.5 py-1.5 text-[11px] text-indexing"
+                >
+                  未覆盖缺口：{{ c.retrieval_trace.gaps.join('；') }}
+                </div>
+
+                <div
+                  v-if="c.retrieval_trace.research_answer"
+                  class="rounded border border-accent/30 bg-accent/5 p-2.5"
+                >
+                  <p class="text-[11px] font-semibold text-accent">
+                    Research 接口原生合成回答
+                    <span v-if="c.retrieval_trace.citations && c.retrieval_trace.citations.length" class="ml-1 font-mono text-[10px] text-muted">
+                      (引用 {{ c.retrieval_trace.citations.length }} 处)
+                    </span>
+                  </p>
+                  <p class="mt-1 whitespace-pre-wrap leading-relaxed text-ink">
+                    {{ c.retrieval_trace.research_answer }}
+                  </p>
+                </div>
+              </div>
+
+              <!-- ② 离线参考回答 vs 金标参考答案 并排对照 -->
               <div class="grid gap-2.5 sm:grid-cols-2 text-xs">
                 <div class="rounded-small border border-line/80 bg-surface p-3">
-                  <p class="text-[11px] font-semibold text-muted">离线参考回答 (Response)</p>
+                  <p class="text-[11px] font-semibold text-muted">离线参考回答 (RAGAS 打分用 Response)</p>
                   <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.response || '（无生成内容）' }}</p>
                 </div>
                 <div class="rounded-small border border-line/80 bg-surface p-3">
                   <p class="text-[11px] font-semibold text-muted">标准参考答案 (Reference)</p>
                   <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.reference || '（未填写参考答案）' }}</p>
+                </div>
+              </div>
+
+              <!-- ③ 检出 Chunk 证据列表（含出处、分数与点击展开正文） -->
+              <div v-if="c.retrieved_chunks && c.retrieved_chunks.length > 0" class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-muted">
+                  检出 Chunk 证据 ({{ c.retrieved_chunks.length }} 条 · 点击展开正文预览)
+                </p>
+                <div class="space-y-1.5">
+                  <div
+                    v-for="(ch, ci) in c.retrieved_chunks"
+                    :key="`${activeSideEvidenceEndpoint}-${c.id}-ch-${ci}`"
+                    class="overflow-hidden rounded-small border border-line/80 bg-surface"
+                  >
+                    <button
+                      type="button"
+                      class="flex w-full flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-muted/50"
+                      @click="toggleChunkExpand(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`)"
+                    >
+                      <div class="flex min-w-0 items-center gap-2">
+                        <span class="font-mono font-semibold text-accent">#{{ ch.rank ?? ci + 1 }}</span>
+                        <span class="font-mono font-medium text-ink">{{ ch.document || '未知文档' }}</span>
+                        <span v-if="ch.heading_path" class="truncate text-muted">{{ ch.heading_path }}</span>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted">
+                        <span v-if="ch.score != null">score {{ ch.score.toFixed(3) }}</span>
+                        <span v-if="ch.char_len != null">{{ ch.char_len }} 字</span>
+                        <span>{{ expandedChunkKeys.includes(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`) ? '收起 ▲' : '看正文 ▼' }}</span>
+                      </div>
+                    </button>
+                    <div
+                      v-if="expandedChunkKeys.includes(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`)"
+                      class="border-t border-line/70 bg-surface-muted/50 px-3 py-2 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                    >
+                      {{ (ch.chunk_id && sideEvidenceChunkExcerpts[ch.chunk_id]) || '（该 chunk 正文暂不可用或已被重建替换）' }}
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -4733,25 +4885,165 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- 召回片段出处清单（仅结构化元数据，零正文） -->
+              <!-- ① 模型策略与作答过程（改写 / 拆解 / Stage 7 Research 回答与推理） -->
+              <div
+                v-if="c.query_optimization || c.decomposition || c.research"
+                class="rounded-small border border-line/80 bg-surface p-3 space-y-2 text-xs"
+              >
+                <p class="text-[11px] font-semibold text-ink">模型策略与作答过程（{{ activeEvalCasesStage }}）</p>
+
+                <div v-if="c.query_optimization" class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="chip font-mono text-[10px]">改写动作: {{ c.query_optimization.action || '—' }}</span>
+                    <span v-if="c.query_optimization.rewritten_query" class="text-ink">
+                      改写句：<strong>{{ c.query_optimization.rewritten_query }}</strong>
+                    </span>
+                  </div>
+                  <div
+                    v-if="c.query_optimization.recall_queries && c.query_optimization.recall_queries.length > 0"
+                    class="flex flex-wrap items-center gap-1 text-[11px] text-muted"
+                  >
+                    <span>召回查询：</span>
+                    <span
+                      v-for="(rq, rqi) in c.query_optimization.recall_queries"
+                      :key="`${c.id}-rq-${rqi}`"
+                      class="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-ink"
+                    >
+                      {{ rq }}
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="c.decomposition" class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span class="chip font-mono text-[10px]">拆解路由: {{ c.decomposition.action || '—' }}</span>
+                    <span v-if="c.decomposition.rewritten_query" class="text-ink">
+                      去噪句：<strong>{{ c.decomposition.rewritten_query }}</strong>
+                    </span>
+                  </div>
+                  <ol
+                    v-if="c.decomposition.queries && c.decomposition.queries.length > 0"
+                    class="list-decimal space-y-0.5 pl-4 text-[11px] text-ink"
+                  >
+                    <li v-for="(dq, dqi) in c.decomposition.queries" :key="`${c.id}-dq-${dqi}`">{{ dq }}</li>
+                  </ol>
+                </div>
+
+                <div v-if="c.research" class="space-y-2">
+                  <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
+                    <span class="chip">停止: {{ c.research.stop_reason || '—' }}</span>
+                    <span class="chip">证据: {{ c.research.evidence_state || '—' }}</span>
+                    <span class="chip">补证 {{ c.research.followup_rounds ?? 0 }} 轮</span>
+                    <span class="chip">检索 {{ c.research.searches ?? 0 }} 次</span>
+                    <span class="chip">LLM {{ c.research.model_calls ?? 0 }} 次</span>
+                    <span class="chip">引用 {{ c.research.citations_count ?? 0 }} 处</span>
+                  </div>
+                  <div v-if="c.research.plan_points && c.research.plan_points.length > 0" class="space-y-1">
+                    <p class="text-[11px] font-medium text-muted">规划要点：</p>
+                    <ol class="list-decimal space-y-0.5 pl-4 text-[11px] text-ink">
+                      <li v-for="(pt, pi) in c.research.plan_points" :key="`${c.id}-rpt-${pi}`">{{ pt }}</li>
+                    </ol>
+                  </div>
+                  <div
+                    v-if="c.research.gaps && c.research.gaps.length > 0"
+                    class="rounded border border-indexing-border bg-indexing-bg/40 px-2.5 py-1.5 text-[11px] text-indexing"
+                  >
+                    缺口声明：{{ c.research.gaps.join('；') }}
+                  </div>
+                  <div
+                    v-if="c.research.answer"
+                    class="rounded border border-accent/30 bg-accent/5 p-2.5"
+                  >
+                    <p class="text-[11px] font-semibold text-accent">Stage 7 受控 Research 合成回答</p>
+                    <p class="mt-1 whitespace-pre-wrap leading-relaxed text-ink">{{ c.research.answer }}</p>
+                  </div>
+                  <p v-else-if="c.research.answered === false" class="text-[11px] text-muted">
+                    （本轮未通过答案硬校验或证据不足，未产出合成回答）
+                  </p>
+                </div>
+              </div>
+
+              <!-- ② 金标预期位置（Expected Gold Spans） -->
+              <div v-if="c.expected && c.expected.length > 0" class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-muted">
+                  金标预期答案位置 ({{ c.expected.length }} 处)
+                </p>
+                <div class="space-y-1.5">
+                  <div
+                    v-for="(exp, ei) in c.expected"
+                    :key="`${c.id}-exp-${ei}`"
+                    class="rounded-small border border-ok-border/70 bg-ok-bg/30 px-3 py-2 text-[11px]"
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex items-center gap-1.5">
+                        <span class="rounded-pill border border-ok-border bg-ok-bg px-1.5 py-0.2 text-[10px] font-medium text-ok">
+                          金标 #{{ ei + 1 }}
+                        </span>
+                        <span class="font-mono font-medium text-ink">{{ exp.document || '—' }}</span>
+                        <span v-if="exp.heading_path" class="text-muted">{{ exp.heading_path }}</span>
+                      </div>
+                      <span v-if="exp.start != null" class="font-mono text-[10px] text-muted">
+                        [{{ exp.start }}, {{ exp.end }}]
+                      </span>
+                    </div>
+                    <p v-if="exp.preview" class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink/90">
+                      {{ exp.preview }}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- ③ 召回片段出处与正文预览（含命中/陷阱标注，可点击展开正文） -->
               <div v-if="c.returned && c.returned.length > 0" class="space-y-1.5">
                 <p class="text-[11px] font-semibold text-muted">
-                  Top-{{ c.returned.length }} 召回切片出处（结构元数据）
+                  Top-{{ c.returned.length }} 检出 Chunk（点击展开正文预览）
                 </p>
-                <div class="space-y-1">
+                <div class="space-y-1.5">
                   <div
                     v-for="(chunk, idx) in c.returned"
-                    :key="`${c.id}-ret-${idx}`"
-                    class="flex flex-wrap items-center justify-between gap-2 rounded-small border border-line/70 bg-surface px-2.5 py-1.5 text-[11px]"
+                    :key="`${activeEvalCasesStage}-${c.id}-ret-${idx}`"
+                    class="overflow-hidden rounded-small border bg-surface"
+                    :class="
+                      chunk.hit_status === 'hit'
+                        ? 'border-ok-border/80'
+                        : chunk.hit_status === 'trap'
+                          ? 'border-fail-border/80'
+                          : 'border-line/70'
+                    "
                   >
-                    <div class="flex min-w-0 items-center gap-2">
-                      <span class="font-mono text-muted">#{{ idx + 1 }}</span>
-                      <span class="font-mono font-medium text-ink">{{ chunk.document || '—' }}</span>
-                      <span v-if="chunk.heading_path" class="truncate text-muted">{{ chunk.heading_path }}</span>
+                    <button
+                      type="button"
+                      class="flex w-full flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-muted/50"
+                      @click="toggleChunkExpand(`std-${activeEvalCasesStage}-${c.id}-${idx}`)"
+                    >
+                      <div class="flex min-w-0 items-center gap-2">
+                        <span class="font-mono font-semibold text-muted">#{{ idx + 1 }}</span>
+                        <span
+                          class="rounded-pill border px-1.5 py-0.2 text-[10px] font-medium"
+                          :class="
+                            chunk.hit_status === 'hit'
+                              ? 'border-ok-border bg-ok-bg text-ok'
+                              : chunk.hit_status === 'trap'
+                                ? 'border-fail-border bg-fail-bg text-fail'
+                                : 'border-line bg-surface-muted text-muted'
+                          "
+                        >
+                          {{ chunk.hit_status === 'hit' ? '命中金标' : chunk.hit_status === 'trap' ? '干扰陷阱' : '未命中' }}
+                        </span>
+                        <span class="font-mono font-medium text-ink">{{ chunk.document || '—' }}</span>
+                        <span v-if="chunk.heading_path" class="truncate text-muted">{{ chunk.heading_path }}</span>
+                      </div>
+                      <span class="shrink-0 font-mono text-[10px] text-faint">
+                        {{ chunk.chunk_type || 'text' }} · [{{ chunk.start ?? 0 }}, {{ chunk.end ?? 0 }}] ·
+                        {{ expandedChunkKeys.includes(`std-${activeEvalCasesStage}-${c.id}-${idx}`) ? '收起 ▲' : '看正文 ▼' }}
+                      </span>
+                    </button>
+                    <div
+                      v-if="expandedChunkKeys.includes(`std-${activeEvalCasesStage}-${c.id}-${idx}`)"
+                      class="border-t border-line/70 bg-surface-muted/50 px-3 py-2 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                    >
+                      {{ chunk.excerpt || '（无法定位该区间语料正文）' }}
                     </div>
-                    <span class="shrink-0 font-mono text-[10px] text-faint">
-                      {{ chunk.chunk_type || 'text' }} · [{{ chunk.start ?? 0 }}, {{ chunk.end ?? 0 }}]
-                    </span>
                   </div>
                 </div>
               </div>
