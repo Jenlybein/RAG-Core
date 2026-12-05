@@ -79,7 +79,9 @@ const BACKEND_SETTING_SPEC_KEYS: readonly string[] = [
   'RETENTION_INDEX_GENERATIONS',
   'RETENTION_USAGE_EVENTS_DAYS',
   'RETRIEVAL_MODE',
+  'RRF_BM25_WEIGHT',
   'RRF_K',
+  'RRF_VECTOR_WEIGHT',
   'SECTION_CONTEXT_ENABLED',
   'SECTION_CONTEXT_MAX_INPUT_CHARS',
   'SECTION_CONTEXT_TIMEOUT_MS',
@@ -128,8 +130,8 @@ describe('settingsSections：8 个能力子页与白名单完整映射', () => {
     ])
   })
 
-  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 77 项参数', () => {
-    expect(BACKEND_SETTING_SPEC_KEYS.length).toBe(77)
+  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 79 项参数', () => {
+    expect(BACKEND_SETTING_SPEC_KEYS.length).toBe(79)
     const uniqueMapped = new Set(ALL_MAPPED_SETTING_KEYS)
     expect(uniqueMapped.size).toBe(ALL_MAPPED_SETTING_KEYS.length)
 
@@ -153,6 +155,8 @@ describe('settingsSections：8 个能力子页与白名单完整映射', () => {
   it('受控研究、RRF 与数据保留期等新增参数全部归属预期子页', () => {
     expect(sectionIdOfKey('KEYWORD_SEARCH_TIMEOUT_S')).toBe('retrieval')
     expect(sectionIdOfKey('RRF_K')).toBe('retrieval')
+    expect(sectionIdOfKey('RRF_VECTOR_WEIGHT')).toBe('retrieval')
+    expect(sectionIdOfKey('RRF_BM25_WEIGHT')).toBe('retrieval')
     expect(sectionIdOfKey('DECOMPOSE_TIMEOUT_MS')).toBe('query')
     expect(sectionIdOfKey('RESEARCH_FINALIZER_TIMEOUT_SECONDS')).toBe('research')
     expect(sectionIdOfKey('RESEARCH_DECIDER_MAX_MATERIAL_CHARS')).toBe('research')

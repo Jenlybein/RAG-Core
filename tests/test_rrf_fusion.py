@@ -245,5 +245,33 @@ def test_dual_channel_symmetric_tie_prefers_vector_rank() -> None:
     assert _ids(fused) == ["z-gold", "a-other"]
 
 
+def test_weighted_rrf_applies_vector_and_bm25_weights() -> None:
+    """支持配置向量与 BM25 加权比（如 1.0 : 0.5），并拒绝两路权重同时为 0。"""
+
+    vector_chunks = [
+        _chunk(chunk_id="A", score=0.90),  # v#1
+        _chunk(chunk_id="B", score=0.70),  # v#2
+    ]
+    bm25_chunks = [
+        _chunk(chunk_id="B", score=12.0),  # b#1
+        _chunk(chunk_id="A", score=8.0),  # b#2
+    ]
+
+    fused = fuse_by_rrf(
+        vector_chunks,
+        bm25_chunks,
+        vector_weight=1.0,
+        bm25_weight=0.5,
+        top_n=5,
+    )
+    assert _ids(fused) == ["A", "B"]
+    assert [item["rrf_score"] for item in fused] == pytest.approx(
+        [1.0 / 61 + 0.5 / 62, 1.0 / 62 + 0.5 / 61]
+    )
+
+    with pytest.raises(ValueError, match="至少一路大于 0"):
+        fuse_by_rrf(vector_chunks, bm25_chunks, vector_weight=0.0, bm25_weight=0.0, top_n=5)
+
+
 def test_empty_inputs_produce_empty_output() -> None:
     assert fuse_by_rrf([], [], top_n=5) == []

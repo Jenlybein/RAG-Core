@@ -536,6 +536,20 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         minimum=1,
         maximum=500,
     ),
+    "RRF_VECTOR_WEIGHT": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "混合检索 RRF 融合中向量语义通道权重（默认 1.0，与 BM25 权重共同决定两路占比），改完下一次检索生效",
+        minimum=0.0,
+        maximum=5.0,
+    ),
+    "RRF_BM25_WEIGHT": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "混合检索 RRF 融合中 BM25 关键词通道权重（默认 1.0；中文语义主导场景可设为 0.5 形成 1.0:0.5），改完下一次检索生效",
+        minimum=0.0,
+        maximum=5.0,
+    ),
     "KEYWORD_SEARCH_TIMEOUT_S": _spec(
         TIER_HOT,
         TARGET_SETTINGS,
