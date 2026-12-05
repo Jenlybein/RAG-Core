@@ -496,19 +496,65 @@ async def build_judge() -> RagasJudge:
     )
 
 
-def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = None):
+def _preferred_eval_scopes_for_dataset(dataset_id: str | None) -> list[tuple[str, str]]:
+    """按 ``dataset_id`` 解析优先使用的 ``(kb_id, es_index_name)`` 隔离索引候选序列。
+
+    若 ``dataset_id`` 在内置注册表中共享某套标准评测集语料（如 ``ragas-hard-v1`` 共享
+    ``hard-distractor-v1`` 的 114 篇高干扰语料），直接复用该标准评测集的隔离知识库与独立 ES 索引。
+    """
+
+    from app.eval.isolation import eval_index_name, eval_kb_id
+    from app.eval.registry import BUILTIN_DATASETS, DEFAULT_BUILTIN_DATASET_ID, get_builtin_dataset
+
+    scope_dataset_ids: list[str] = []
+    spec = get_builtin_dataset(dataset_id) if dataset_id else None
+    if spec is not None:
+        target_dir = spec.corpus_dir.resolve()
+        for std_id, std_spec in BUILTIN_DATASETS.items():
+            if std_spec.track == "standard" and std_spec.corpus_dir.resolve() == target_dir:
+                scope_dataset_ids.append(std_id)
+        if spec.dataset_id not in scope_dataset_ids:
+            scope_dataset_ids.append(spec.dataset_id)
+    elif dataset_id:
+        scope_dataset_ids.append(dataset_id)
+
+    if DEFAULT_BUILTIN_DATASET_ID not in scope_dataset_ids:
+        scope_dataset_ids.append(DEFAULT_BUILTIN_DATASET_ID)
+
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for ds_key in scope_dataset_ids:
+        for strategy in ("structure", "size"):
+            kb_id = eval_kb_id(ds_key, strategy)
+            if kb_id in seen:
+                continue
+            seen.add(kb_id)
+            pairs.append((kb_id, eval_index_name(ds_key, strategy)))
+    return pairs
+
+
+def build_retriever(
+    query_variant: str = "rewrite",
+    *,
+    endpoint: str | None = None,
+    dataset_id: str | None = None,
+):
     """进程内真实链路：按指定接口（retrieve/rewrite/decompose/research）返回真实召回片段正文。
 
-    优先使用标准评测已建好索引的隔离知识库（``eval-golden-v1-structure`` / ``eval-golden-v1-size``），
-    不存在时再回落旧 ``manifest.json`` 里的知识库列表，避免线上因旧 manifest KB ID 缺失导致全量报错。
+    按 ``dataset_id`` 路由至对应语料的隔离知识库与独立 ES 索引（例如 ``ragas-hard-v1`` 路由至
+    ``eval-hard-distractor-v1-structure`` + ``rag_chunks_eval_hard-distractor-v1_structure``），
+    并通过 ``pinned_eval_index`` 保证关键词 BM25 通道与向量通道落在同一套隔离索引内。
     """
+
+    from contextlib import nullcontext
 
     from sqlalchemy import select
 
     from app.core.config import settings
-    from app.db.async_session import AsyncSessionLocal
-    from app.models.knowledge_base import KnowledgeBase
     from app.core.exceptions import AppError, ErrorCode
+    from app.db.async_session import AsyncSessionLocal
+    from app.eval.isolation import pinned_eval_index
+    from app.models.knowledge_base import KnowledgeBase
     from app.providers.upstream_errors import extract_upstream_error
     from app.services.decompose_gate import decompose_retrieve
     from app.services.eval_manifest import load_manifest
@@ -521,6 +567,8 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
         query_variant=query_variant,
     )[0]
 
+    preferred_scopes = _preferred_eval_scopes_for_dataset(dataset_id)
+
     manifest_kb_ids: list[str] = []
     try:
         layouts, _empty_kb_id = load_manifest()
@@ -528,13 +576,12 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
     except Exception:  # noqa: BLE001
         manifest_kb_ids = []
 
-    resolved_kb_ids: list[str] | None = None
+    resolved_target: tuple[list[str], str | None] | None = None
 
-    async def _resolve_kb_ids(db: Any) -> list[str]:
-        nonlocal resolved_kb_ids
-        if resolved_kb_ids is not None:
-            return resolved_kb_ids
-        preferred = ("eval-golden-v1-structure", "eval-golden-v1-size")
+    async def _resolve_kb_and_index(db: Any) -> tuple[list[str], str | None]:
+        nonlocal resolved_target
+        if resolved_target is not None:
+            return resolved_target
         rows = (
             (
                 await db.execute(
@@ -547,16 +594,16 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
             .all()
         )
         existing = set(rows)
-        for candidate in preferred:
-            if candidate in existing:
-                resolved_kb_ids = [candidate]
-                return resolved_kb_ids
+        for kb_candidate, es_index in preferred_scopes:
+            if kb_candidate in existing:
+                resolved_target = ([kb_candidate], es_index)
+                return resolved_target
         valid_manifest = [kb_id for kb_id in manifest_kb_ids if kb_id in existing]
         if valid_manifest:
-            resolved_kb_ids = valid_manifest
-            return resolved_kb_ids
-        resolved_kb_ids = list(rows[:1]) if rows else manifest_kb_ids
-        return resolved_kb_ids
+            resolved_target = (valid_manifest, None)
+            return resolved_target
+        resolved_target = (list(rows[:1]) if rows else manifest_kb_ids, None)
+        return resolved_target
 
     def _chunk_meta_from_dict(idx: int, chunk: Mapping[str, Any]) -> dict[str, Any]:
         content = str(chunk.get("content") or "")
@@ -604,214 +651,52 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
             rerank=settings.RERANK_ENABLED,
         )
         async with AsyncSessionLocal() as db:
-            kb_ids = await _resolve_kb_ids(db)
-            if target_endpoint == "decompose":
-                response = await decompose_retrieve(
-                    db,
-                    tenant_id=settings.DEV_TENANT_ID,
-                    kb_ids=kb_ids,
-                    query=question,
-                    options=options,
-                    write_trace=False,
-                )
-                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
-                raw_chunks = response.get("retrieved_chunks") or []
-                ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
-                decomp = ret_meta.get("decomposition") or {}
-                raw_sub_results = response.get("sub_results") or []
-                sub_results_meta = [
-                    {
-                        "sub_query": str(sr.get("sub_query") or ""),
-                        "degraded_reason": sr.get("degraded_reason"),
-                        "chunks": [
-                            _chunk_meta_from_dict(ci, sc)
-                            for ci, sc in enumerate(sr.get("chunks") or [])
-                            if isinstance(sc, Mapping)
-                        ],
-                    }
-                    for sr in raw_sub_results
-                    if isinstance(sr, Mapping)
-                ]
-                trace: dict[str, Any] = {
-                    "endpoint": "decompose",
-                    "action": decomp.get("action"),
-                    "rewritten_query": decomp.get("rewritten_query"),
-                    "sub_queries": list(decomp.get("queries") or []),
-                    "sub_results": sub_results_meta,
-                    "rerank": bool(options.rerank),
-                    "latency_ms": latency_ms,
-                }
-                return RetrievalBundle(
-                    contexts=[str(c.get("content") or "") for c in raw_chunks],
-                    trace=trace,
-                    chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
-                )
-            if target_endpoint == "research":
-                captured_outcomes: list[Any] = []
-                research_data = await research_retrieve(
-                    db,
-                    tenant_id=settings.DEV_TENANT_ID,
-                    kb_ids=kb_ids,
-                    query=question,
-                    options=options,
-                    on_outcome=captured_outcomes.append,
-                    write_trace=False,
-                )
-                latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
-                materials = list(research_data.materials or [])
-                outcome = captured_outcomes[0] if captured_outcomes else None
-                plan = getattr(research_data, "plan", None)
-                plan_points = [
-                    str(getattr(p, "text", "") or "")
-                    for p in (getattr(plan, "points", None) or [])
-                    if getattr(p, "text", "")
-                ]
-                plan_points_detail = (
-                    [
-                        {
-                            "point_id": p.point_id,
-                            "text": p.text,
-                            "depends_on": list(getattr(p, "depends_on", ()) or ()),
-                        }
-                        for p in (outcome.points or ())
-                    ]
-                    if outcome is not None
-                    else [
-                        {
-                            "point_id": str(getattr(p, "point_id", f"A{i + 1}")),
-                            "text": str(getattr(p, "text", "") or ""),
-                            "depends_on": [],
-                        }
-                        for i, p in enumerate(getattr(plan, "points", None) or [])
-                    ]
-                )
-                plan_queries = [
-                    str(getattr(q, "query", "") or q)
-                    for q in (getattr(plan, "queries", None) or [])
-                    if q
-                ]
-                plan_queries_detail = (
-                    [
-                        {
-                            "point_id": q.point_id,
-                            "query": q.query,
-                            "round": q.round,
-                            "reason": getattr(q, "reason", None),
-                        }
-                        for q in (outcome.queries or ())
-                    ]
-                    if outcome is not None
-                    else [
-                        {
-                            "point_id": str(getattr(q, "point_id", "")),
-                            "query": str(getattr(q, "query", "") or q),
-                            "round": int(getattr(q, "round", 1) or 1),
-                            "reason": getattr(q, "reason", None),
-                        }
-                        for q in (getattr(plan, "queries", None) or [])
-                    ]
-                )
-                cov = getattr(research_data, "coverage", None)
-                gaps = list(getattr(cov, "gaps", None) or [])
-                coverage_points = (
-                    [
-                        {
-                            "point_id": v.point_id,
-                            "status": v.status,
-                            "evidence_ids": list(getattr(v, "evidence_ids", ()) or ()),
-                            "bridge_fact": getattr(v, "extracted_fact", None) or None,
-                        }
-                        for v in (outcome.coverage or ())
-                    ]
-                    if outcome is not None
-                    else [
-                        {
-                            "point_id": str(getattr(cp_item, "point_id", "")),
-                            "status": str(getattr(cp_item, "status", "unknown")),
-                            "evidence_ids": list(getattr(cp_item, "evidence_ids", None) or []),
-                            "bridge_fact": None,
-                        }
-                        for cp_item in (getattr(cov, "points", None) or [])
-                    ]
-                )
-                rounds = getattr(research_data, "rounds", None)
-                rmeta = getattr(research_data, "metadata", None)
-                raw_citations = list(getattr(research_data, "citations", None) or [])
-                serialized_citations = [
-                    c.model_dump(mode="json")
-                    if hasattr(c, "model_dump")
-                    else (dict(c) if isinstance(c, Mapping) else {"text": str(c)})
-                    for c in raw_citations
-                ]
-                raw_stop_reason = getattr(rmeta, "stop_reason", None)
-                trace = {
-                    "endpoint": "research",
-                    "route": getattr(outcome, "route", None),
-                    "plan_reason": getattr(outcome, "plan_reason", None),
-                    "rewritten_query": getattr(outcome, "rewritten_query", None),
-                    "stop_reason": getattr(raw_stop_reason, "value", raw_stop_reason),
-                    "evidence_state": getattr(rmeta, "evidence_state", None),
-                    "model_calls": getattr(rmeta, "model_calls", None),
-                    "searches": getattr(rounds, "searches", None),
-                    "followup_rounds": getattr(rounds, "followup", None),
-                    "plan_points": plan_points,
-                    "plan_points_detail": plan_points_detail,
-                    "plan_queries": plan_queries,
-                    "plan_queries_detail": plan_queries_detail,
-                    "coverage_points": coverage_points,
-                    "hops": list(getattr(outcome, "hop_trace", ()) or ()),
-                    "gaps": gaps,
-                    "research_answer": getattr(research_data, "answer", None),
-                    "citations": serialized_citations,
-                    "rerank": bool(options.rerank),
-                    "latency_ms": latency_ms,
-                }
-                return RetrievalBundle(
-                    contexts=[str(getattr(item, "content", "") or "") for item in materials],
-                    trace=trace,
-                    chunks=[_chunk_meta_from_obj(i, item) for i, item in enumerate(materials)],
-                )
-            ret_response: dict[str, Any] | None = None
-            max_attempts = 2 if target_endpoint == "rewrite" else 1
-            for attempt in range(max_attempts):
-                try:
-                    ret_response = await retrieve(
-                        db,
-                        tenant_id=settings.DEV_TENANT_ID,
-                        write_trace=False,
-                        kb_ids=kb_ids,
-                        query=question,
-                        options=options,
-                        query_variant="direct" if target_endpoint == "retrieve" else "rewrite",
-                    )
-                    break
-                except AppError as exc:
-                    upstream_info = extract_upstream_error(exc)
-                    is_fatal = bool(upstream_info and upstream_info.is_fatal)
-                    if (
-                        attempt + 1 < max_attempts
-                        and exc.code == ErrorCode.MODEL_CALL_FAILED
-                        and not is_fatal
-                    ):
-                        logger.warning(
-                            "side_evidence_rewrite_transient_retry",
-                            attempt=attempt + 1,
-                        )
-                        await asyncio.sleep(1.0)
-                        continue
-                    raise
-            assert ret_response is not None
+            kb_ids, es_index = await _resolve_kb_and_index(db)
+            index_ctx = pinned_eval_index(es_index) if es_index else nullcontext()
+            with index_ctx:
+                return await _run_with_db(db, kb_ids, question, options, started)
+
+    async def _run_with_db(
+        db: Any,
+        kb_ids: list[str],
+        question: str,
+        options: Any,
+        started: float,
+    ) -> RetrievalBundle:
+        if target_endpoint == "decompose":
+            response = await decompose_retrieve(
+                db,
+                tenant_id=settings.DEV_TENANT_ID,
+                kb_ids=kb_ids,
+                query=question,
+                options=options,
+                write_trace=False,
+            )
             latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            raw_chunks = ret_response.get("retrieved_chunks") or []
-            ret_meta = (ret_response.get("metadata") or {}).get("retrieval") or {}
-            q_opt = ret_meta.get("query_optimization") or {}
-            trace = {
-                "endpoint": target_endpoint,
-                "mode": options.mode,
+            raw_chunks = response.get("retrieved_chunks") or []
+            ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
+            decomp = ret_meta.get("decomposition") or {}
+            raw_sub_results = response.get("sub_results") or []
+            sub_results_meta = [
+                {
+                    "sub_query": str(sr.get("sub_query") or ""),
+                    "degraded_reason": sr.get("degraded_reason"),
+                    "chunks": [
+                        _chunk_meta_from_dict(ci, sc)
+                        for ci, sc in enumerate(sr.get("chunks") or [])
+                        if isinstance(sc, Mapping)
+                    ],
+                }
+                for sr in raw_sub_results
+                if isinstance(sr, Mapping)
+            ]
+            trace: dict[str, Any] = {
+                "endpoint": "decompose",
+                "action": decomp.get("action"),
+                "rewritten_query": decomp.get("rewritten_query"),
+                "sub_queries": list(decomp.get("queries") or []),
+                "sub_results": sub_results_meta,
                 "rerank": bool(options.rerank),
-                "action": q_opt.get("action"),
-                "rewritten_query": q_opt.get("rewritten_query"),
-                "recall_queries": list(q_opt.get("recall_queries") or []),
                 "latency_ms": latency_ms,
             }
             return RetrievalBundle(
@@ -819,6 +704,179 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                 trace=trace,
                 chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
             )
+        if target_endpoint == "research":
+            captured_outcomes: list[Any] = []
+            research_data = await research_retrieve(
+                db,
+                tenant_id=settings.DEV_TENANT_ID,
+                kb_ids=kb_ids,
+                query=question,
+                options=options,
+                on_outcome=captured_outcomes.append,
+                write_trace=False,
+            )
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+            materials = list(research_data.materials or [])
+            outcome = captured_outcomes[0] if captured_outcomes else None
+            plan = getattr(research_data, "plan", None)
+            plan_points = [
+                str(getattr(p, "text", "") or "")
+                for p in (getattr(plan, "points", None) or [])
+                if getattr(p, "text", "")
+            ]
+            plan_points_detail = (
+                [
+                    {
+                        "point_id": p.point_id,
+                        "text": p.text,
+                        "depends_on": list(getattr(p, "depends_on", ()) or ()),
+                    }
+                    for p in (outcome.points or ())
+                ]
+                if outcome is not None
+                else [
+                    {
+                        "point_id": str(getattr(p, "point_id", f"A{i + 1}")),
+                        "text": str(getattr(p, "text", "") or ""),
+                        "depends_on": [],
+                    }
+                    for i, p in enumerate(getattr(plan, "points", None) or [])
+                ]
+            )
+            plan_queries = [
+                str(getattr(q, "query", "") or q)
+                for q in (getattr(plan, "queries", None) or [])
+                if q
+            ]
+            plan_queries_detail = (
+                [
+                    {
+                        "point_id": q.point_id,
+                        "query": q.query,
+                        "round": q.round,
+                        "reason": getattr(q, "reason", None),
+                    }
+                    for q in (outcome.queries or ())
+                ]
+                if outcome is not None
+                else [
+                    {
+                        "point_id": str(getattr(q, "point_id", "")),
+                        "query": str(getattr(q, "query", "") or q),
+                        "round": int(getattr(q, "round", 1) or 1),
+                        "reason": getattr(q, "reason", None),
+                    }
+                    for q in (getattr(plan, "queries", None) or [])
+                ]
+            )
+            cov = getattr(research_data, "coverage", None)
+            gaps = list(getattr(cov, "gaps", None) or [])
+            coverage_points = (
+                [
+                    {
+                        "point_id": v.point_id,
+                        "status": v.status,
+                        "evidence_ids": list(getattr(v, "evidence_ids", ()) or ()),
+                        "bridge_fact": getattr(v, "extracted_fact", None) or None,
+                    }
+                    for v in (outcome.coverage or ())
+                ]
+                if outcome is not None
+                else [
+                    {
+                        "point_id": str(getattr(cp_item, "point_id", "")),
+                        "status": str(getattr(cp_item, "status", "unknown")),
+                        "evidence_ids": list(getattr(cp_item, "evidence_ids", None) or []),
+                        "bridge_fact": None,
+                    }
+                    for cp_item in (getattr(cov, "points", None) or [])
+                ]
+            )
+            rounds = getattr(research_data, "rounds", None)
+            rmeta = getattr(research_data, "metadata", None)
+            raw_citations = list(getattr(research_data, "citations", None) or [])
+            serialized_citations = [
+                c.model_dump(mode="json")
+                if hasattr(c, "model_dump")
+                else (dict(c) if isinstance(c, Mapping) else {"text": str(c)})
+                for c in raw_citations
+            ]
+            raw_stop_reason = getattr(rmeta, "stop_reason", None)
+            trace = {
+                "endpoint": "research",
+                "route": getattr(outcome, "route", None),
+                "plan_reason": getattr(outcome, "plan_reason", None),
+                "rewritten_query": getattr(outcome, "rewritten_query", None),
+                "stop_reason": getattr(raw_stop_reason, "value", raw_stop_reason),
+                "evidence_state": getattr(rmeta, "evidence_state", None),
+                "model_calls": getattr(rmeta, "model_calls", None),
+                "searches": getattr(rounds, "searches", None),
+                "followup_rounds": getattr(rounds, "followup", None),
+                "plan_points": plan_points,
+                "plan_points_detail": plan_points_detail,
+                "plan_queries": plan_queries,
+                "plan_queries_detail": plan_queries_detail,
+                "coverage_points": coverage_points,
+                "hops": list(getattr(outcome, "hop_trace", ()) or ()),
+                "gaps": gaps,
+                "research_answer": getattr(research_data, "answer", None),
+                "citations": serialized_citations,
+                "rerank": bool(options.rerank),
+                "latency_ms": latency_ms,
+            }
+            return RetrievalBundle(
+                contexts=[str(getattr(item, "content", "") or "") for item in materials],
+                trace=trace,
+                chunks=[_chunk_meta_from_obj(i, item) for i, item in enumerate(materials)],
+            )
+        ret_response: dict[str, Any] | None = None
+        max_attempts = 2 if target_endpoint == "rewrite" else 1
+        for attempt in range(max_attempts):
+            try:
+                ret_response = await retrieve(
+                    db,
+                    tenant_id=settings.DEV_TENANT_ID,
+                    write_trace=False,
+                    kb_ids=kb_ids,
+                    query=question,
+                    options=options,
+                    query_variant="direct" if target_endpoint == "retrieve" else "rewrite",
+                )
+                break
+            except AppError as exc:
+                upstream_info = extract_upstream_error(exc)
+                is_fatal = bool(upstream_info and upstream_info.is_fatal)
+                if (
+                    attempt + 1 < max_attempts
+                    and exc.code == ErrorCode.MODEL_CALL_FAILED
+                    and not is_fatal
+                ):
+                    logger.warning(
+                        "side_evidence_rewrite_transient_retry",
+                        attempt=attempt + 1,
+                    )
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
+        assert ret_response is not None
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        raw_chunks = ret_response.get("retrieved_chunks") or []
+        ret_meta = (ret_response.get("metadata") or {}).get("retrieval") or {}
+        q_opt = ret_meta.get("query_optimization") or {}
+        trace = {
+            "endpoint": target_endpoint,
+            "mode": options.mode,
+            "rerank": bool(options.rerank),
+            "action": q_opt.get("action"),
+            "rewritten_query": q_opt.get("rewritten_query"),
+            "recall_queries": list(q_opt.get("recall_queries") or []),
+            "latency_ms": latency_ms,
+        }
+        return RetrievalBundle(
+            contexts=[str(c.get("content") or "") for c in raw_chunks],
+            trace=trace,
+            chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
+        )
 
     return _run
 
@@ -842,7 +900,9 @@ async def run_once(
 
     ordered_endpoints = normalize_ragas_endpoints(endpoints=endpoints, query_variant=query_variant)
     judge = await build_judge()
-    retrievers = {ep: build_retriever(endpoint=ep) for ep in ordered_endpoints}
+    retrievers = {
+        ep: build_retriever(endpoint=ep, dataset_id=dataset_id) for ep in ordered_endpoints
+    }
     return await run_multi_endpoint_side_evidence(
         cases=cases,
         judge=judge,

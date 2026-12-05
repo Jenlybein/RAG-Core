@@ -591,7 +591,7 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
     assert hard_spec.is_available() is True
 
     avail_ids = [spec.dataset_id for spec in list_builtin_datasets(only_available=True)]
-    assert avail_ids == ["golden-v1", "hard-distractor-v1", "ragas-complex-v1"]
+    assert avail_ids == ["golden-v1", "hard-distractor-v1", "ragas-complex-v1", "ragas-hard-v1"]
 
     class _MemorySettingsCache:
         def __init__(self) -> None:
@@ -669,10 +669,11 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
 
             sync_resp = client.post("/console/eval/datasets/sync").json()
             assert sync_resp["code"] == 0
-            assert sync_resp["data"]["synced_count"] == 3
+            assert sync_resp["data"]["synced_count"] == 4
             synced_by_id = {row.id: row for row in db._rows[EvalDataset]}
             assert synced_by_id["golden-v1"].question_count == 201
             assert synced_by_id["hard-distractor-v1"].question_count == 137
+            assert synced_by_id["ragas-hard-v1"].question_count == 90
 
             est_resp = client.post(
                 "/console/eval/runs/estimate",
