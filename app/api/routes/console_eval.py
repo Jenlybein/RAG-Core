@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import shutil
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -363,6 +364,33 @@ async def read_side_evidence_chunk_excerpts(
         text = str(content or "").strip()
         excerpts[str(cid)] = text[:600] + ("…" if len(text) > 600 else "")
     return ok({"run_id": run_id, "excerpts": excerpts})
+
+
+@router.delete(
+    "/eval/side-evidence/{run_id}",
+    response_model=ApiResponse[dict],
+    summary="删除一条已完成/失败的 RAGAS 语义评测记录及其磁盘产物（运行中或排队中不可删）",
+)
+async def delete_side_evidence_run(
+    run_id: str = PathParam(..., description="RAGAS 评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+) -> ApiResponse[dict]:
+    if not _RUN_ID.match(run_id):
+        raise AppError(ErrorCode.PARAM_ERROR, f"无效的 RAGAS 跑批 ID：{run_id}")
+    run_dir = RUNS_ROOT / run_id
+    if not run_dir.is_dir():
+        raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
+
+    status_doc = await asyncio.to_thread(_read_status, run_dir) or {}
+    cur_status = str(status_doc.get("status") or "queued").lower()
+    if cur_status in ("queued", "running"):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "运行中或排队中的 RAGAS 评测任务不可删除，请等待执行完成",
+        )
+
+    await asyncio.to_thread(shutil.rmtree, run_dir)
+    return ok({"run_id": run_id, "deleted": True})
 
 
 @router.get(
@@ -1566,10 +1594,103 @@ async def resume_eval_run(
     row.error = None
     row.finished_at = None
     row.hatchet_run_id = None
+    row.summary_metrics = None
     target_run_id = row.id
     await async_commit_now(db)
     await _dispatch_eval_run_and_persist_id(row, run_id=target_run_id, resume=True)
     return ok(_serialize_run(row))
+
+
+class RerunStagesRequest(BaseModel):
+    """按阶段单独重跑请求体（清除选定阶段磁盘缓存并复用其余已完成阶段产物）。"""
+
+    stages: list[str] = Field(
+        ..., min_length=1, description="要单独重跑的阶段列表（如 ['stage7']）"
+    )
+
+
+@router.post(
+    "/eval/runs/{run_id}/rerun-stages",
+    response_model=ApiResponse[dict],
+    summary="可选单独重跑某次标准评测的指定阶段（其余阶段复用磁盘缓存，不重复烧额度）",
+)
+async def rerun_eval_run_stages(
+    body: RerunStagesRequest,
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status in (EvalRunStatus.QUEUED, EvalRunStatus.RUNNING):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"运行中或排队中的评测任务不可重跑阶段（当前：{row.status}）",
+        )
+    if row.run_type == EvalRunType.SUITE_R:
+        raise AppError(ErrorCode.PARAM_ERROR, "Suite R 评测暂不支持按检索阶段单独重跑")
+
+    try:
+        requested_stages = list(parse_stage_selection(body.stages))
+    except ValueError as exc:
+        raise AppError(ErrorCode.PARAM_ERROR, str(exc)) from exc
+
+    planned_stages = [str(s) for s in (row.stages or [])]
+    invalid_stages = [s for s in requested_stages if s not in planned_stages]
+    if invalid_stages:
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            f"阶段 {', '.join(invalid_stages)} 不在当前跑批计划内（已有：{', '.join(planned_stages)}）",
+        )
+
+    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
+    for st in requested_stages:
+        stage_dir = run_dir / st
+        if stage_dir.is_dir():
+            await asyncio.to_thread(shutil.rmtree, stage_dir, True)
+
+    row.status = EvalRunStatus.QUEUED
+    row.error = None
+    row.finished_at = None
+    row.hatchet_run_id = None
+    row.summary_metrics = None
+    target_run_id = row.id
+    await async_commit_now(db)
+    await _dispatch_eval_run_and_persist_id(row, run_id=target_run_id, resume=True)
+    return ok(_serialize_run(row))
+
+
+@router.delete(
+    "/eval/runs/{run_id}",
+    response_model=ApiResponse[dict],
+    summary="删除一条标准指标评测跑批记录及其落盘产物（运行中或排队中不可删）",
+)
+async def delete_eval_run(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+    if row.status in (EvalRunStatus.QUEUED, EvalRunStatus.RUNNING):
+        raise AppError(
+            ErrorCode.PARAM_ERROR,
+            "运行中或排队中的评测任务不可删除，请先中断后再删",
+        )
+
+    await db.delete(row)
+    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
+
+    async def _purge_artifacts() -> None:
+        if run_dir.is_dir():
+            await asyncio.to_thread(shutil.rmtree, run_dir, True)
+
+    tx.after_commit(_purge_artifacts)
+    return ok({"run_id": run_id, "deleted": True})
 
 
 @router.post(

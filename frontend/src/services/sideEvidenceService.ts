@@ -288,3 +288,12 @@ export function fetchSideEvidenceChunkExcerpts(
     `/console/eval/side-evidence/${encodeURIComponent(runId)}/chunk-excerpts`,
   )
 }
+
+/** 删除已完成/失败的 RAGAS 语义评测记录及其磁盘产物（运行中或排队中后端会拒绝）。 */
+export function deleteSideEvidenceRun(
+  runId: string,
+): Promise<{ run_id: string; deleted: boolean }> {
+  return consoleHttp.delete<{ run_id: string; deleted: boolean }>(
+    `/console/eval/side-evidence/${encodeURIComponent(runId)}`,
+  )
+}

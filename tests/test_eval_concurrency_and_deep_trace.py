@@ -354,3 +354,160 @@ async def test_eval_run_cases_defaults_to_single_stage_with_cross_stage_scores(
     assert resp_s1.data is not None
     assert resp_s1.data["active_stage"] == "stage1"
     assert list(resp_s1.data["stages_cases"].keys()) == ["stage1"]
+
+
+def test_compact_materials_by_support_prefers_multi_point_consensus() -> None:
+    """跨要点支撑共识度优先：同时支撑 2 个要点的核心证据排在只支撑 1 个要点的边缘高分之前。"""
+
+    from app.services.research.evidence import compact_materials_by_support
+    from app.services.research.state import SUPPORT_SUPPORTED, PointVerdict
+
+    materials = [
+        {"chunk_id": "coupon", "rerank_score": 0.99},  # E1: 仅支撑 A3
+        {"chunk_id": "shipping", "rerank_score": 0.95},  # E2: 同时支撑 A1 与 A2
+        {"chunk_id": "extra", "rerank_score": 0.80},  # E3: 仅支撑 A1
+    ]
+    coverage = [
+        PointVerdict(point_id="A1", status=SUPPORT_SUPPORTED, evidence_ids=("E2", "E3")),
+        PointVerdict(point_id="A2", status=SUPPORT_SUPPORTED, evidence_ids=("E2",)),
+        PointVerdict(point_id="A3", status=SUPPORT_SUPPORTED, evidence_ids=("E1",)),
+    ]
+
+    reordered, _rounds, remapped, tier1_count = compact_materials_by_support(
+        materials=materials,
+        material_rounds=[1, 1, 1],
+        coverage=coverage,
+    )
+    assert tier1_count == 3
+    assert reordered[0]["chunk_id"] == "shipping"
+    assert remapped[0].evidence_ids[0] == "E1"
+    assert remapped[1].evidence_ids == ("E1",)
+
+
+@pytest.mark.asyncio
+async def test_rerun_eval_stages_and_delete_guards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """按阶段单独重跑仅清空目标阶段缓存并触发 resume；运行中任务禁止重跑与删除。"""
+
+    from app.api.routes import console_eval as ce
+    from app.core.exceptions import AppError
+    from app.models.eval_run import EvalRunStatus, EvalRunType
+
+    run_id = "20261205T170000Z-abc123"
+    run_dir = tmp_path / run_id
+    for st in ("stage6", "stage7"):
+        (run_dir / st).mkdir(parents=True, exist_ok=True)
+        (run_dir / st / "results.json").write_text("{}", encoding="utf-8")
+
+    class _FakeRun:
+        id = run_id
+        dataset_id = "golden-v1"
+        run_type = EvalRunType.LADDER
+        stages = ["stage6", "stage7"]
+        status = EvalRunStatus.OK
+        error: str | None = None
+        finished_at: Any = None
+        hatchet_run_id: str | None = None
+        config_snapshot: dict[str, Any] = {}
+        comparability_key: dict[str, Any] = {}
+        budget_estimate: Any = None
+        progress: Any = None
+        summary_metrics: Any = None
+        is_baseline = False
+        artifact_path: str | None = None
+        created_by: str | None = "admin"
+        created_at: Any = None
+        started_at: Any = None
+
+    fake_run = _FakeRun()
+    deleted_rows: list[Any] = []
+    dispatched: list[tuple[str, bool]] = []
+    after_commits: list[Any] = []
+
+    class _FakeDB:
+        async def get(self, _model: Any, pk: Any) -> Any:
+            return fake_run if pk == run_id else None
+
+        async def delete(self, obj: Any) -> None:
+            deleted_rows.append(obj)
+
+    class _FakeTx:
+        def after_commit(self, fn: Any) -> None:
+            after_commits.append(fn)
+
+    async def _fake_commit(_db: Any) -> None:
+        return None
+
+    async def _fake_dispatch(_row: Any, *, run_id: str, resume: bool = False) -> None:
+        dispatched.append((run_id, resume))
+
+    monkeypatch.setattr(ce, "EVAL_SUBSYSTEM_RUNS_ROOT", tmp_path)
+    monkeypatch.setattr(ce, "async_commit_now", _fake_commit)
+    monkeypatch.setattr(ce, "_dispatch_eval_run_and_persist_id", _fake_dispatch)
+
+    # 1. 重跑 stage7：仅清除 stage7 目录，保留 stage6 缓存，并以 resume=True 投递
+    resp = await ce.rerun_eval_run_stages(
+        body=ce.RerunStagesRequest(stages=["stage7"]),
+        run_id=run_id,
+        identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+        tx=_FakeTx(),  # type: ignore[arg-type]
+    )
+    assert resp.data is not None
+    assert (run_dir / "stage6").is_dir()
+    assert not (run_dir / "stage7").exists()
+    assert dispatched == [(run_id, True)]
+    assert fake_run.status == EvalRunStatus.QUEUED
+
+    # 2. 排队/运行中不可删除，也不可再次重跑
+    with pytest.raises(AppError):
+        await ce.delete_eval_run(
+            run_id=run_id,
+            identity=None,  # type: ignore[arg-type]
+            db=_FakeDB(),  # type: ignore[arg-type]
+            tx=_FakeTx(),  # type: ignore[arg-type]
+        )
+    with pytest.raises(AppError):
+        await ce.rerun_eval_run_stages(
+            body=ce.RerunStagesRequest(stages=["stage6"]),
+            run_id=run_id,
+            identity=None,  # type: ignore[arg-type]
+            db=_FakeDB(),  # type: ignore[arg-type]
+            tx=_FakeTx(),  # type: ignore[arg-type]
+        )
+
+    # 3. 终态可删除并清理磁盘产物
+    fake_run.status = EvalRunStatus.OK
+    del_resp = await ce.delete_eval_run(
+        run_id=run_id,
+        identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+        tx=_FakeTx(),  # type: ignore[arg-type]
+    )
+    assert del_resp.data == {"run_id": run_id, "deleted": True}
+    assert deleted_rows == [fake_run]
+    for cb in after_commits:
+        await cb()
+    assert not run_dir.exists()
+
+    # 4. RAGAS 删除守卫：running 拒绝、ok 删除目录
+    se_root = tmp_path / "se"
+    se_id = "20261205T170001Z"
+    se_dir = se_root / se_id
+    se_dir.mkdir(parents=True)
+    (se_dir / "status.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
+    monkeypatch.setattr(ce, "RUNS_ROOT", se_root)
+
+    with pytest.raises(AppError):
+        await ce.delete_side_evidence_run(
+            run_id=se_id,
+            identity=None,  # type: ignore[arg-type]
+        )
+    (se_dir / "status.json").write_text(json.dumps({"status": "ok"}), encoding="utf-8")
+    se_del = await ce.delete_side_evidence_run(
+        run_id=se_id,
+        identity=None,  # type: ignore[arg-type]
+    )
+    assert se_del.data == {"run_id": se_id, "deleted": True}
+    assert not se_dir.exists()

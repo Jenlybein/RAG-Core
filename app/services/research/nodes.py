@@ -386,7 +386,8 @@ async def direct_search_node(state: ResearchState, config: RunnableConfig) -> di
     batches: Sequence[Sequence[Mapping[str, Any]]]
     if runtime.direct_search is not None and queries:
         raw_query = state["query"]
-        planned_q = queries[0].query.strip()
+        raw_rewritten = state.get("rewritten_query")
+        planned_q = raw_rewritten.strip() if isinstance(raw_rewritten, str) else ""
         rewritten = planned_q if planned_q and planned_q != raw_query.strip() else None
         batches = [await runtime.direct_search(raw_query, rewritten)]
         search_inc = 1
