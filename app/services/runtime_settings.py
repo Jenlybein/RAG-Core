@@ -1469,3 +1469,21 @@ def _written_note(*, hot: tuple[str, ...], restart: tuple[str, ...]) -> str:
     if hot:
         return NOTE_HOT
     return NOTE_RESTART
+
+
+def research_finalizer_timeout_seconds() -> float:
+    """受控 Research 生成阶段单次调用硬超时（运行期热生效读口）。"""
+
+    return float(settings.RESEARCH_FINALIZER_TIMEOUT_SECONDS)
+
+
+def research_decider_max_material_chars() -> int:
+    """受控 Research 覆盖判定提示词聚合材料字符预算（运行期热生效读口）。"""
+
+    return int(settings.RESEARCH_DECIDER_MAX_MATERIAL_CHARS)
+
+
+def research_decider_max_item_chars() -> int:
+    """受控 Research 覆盖判定提示词单条材料字符上限（运行期热生效读口）。"""
+
+    return int(settings.RESEARCH_DECIDER_MAX_ITEM_CHARS)

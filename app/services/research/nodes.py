@@ -77,10 +77,10 @@ from app.services.research.state import (
 )
 from app.services.research_limits import (
     DEFAULT_RESEARCH_LIMITS,
-    FINALIZER_TIMEOUT_SECONDS,
     ResearchLimits,
     StopReason,
 )
+from app.services.runtime_settings import research_finalizer_timeout_seconds
 from app.services.trace_identity import tenant_fingerprint
 
 if TYPE_CHECKING:
@@ -205,7 +205,7 @@ async def call_finalize_once(
         next_calls += 1
         raw = await asyncio.wait_for(
             provider.chat_structured(AnswerOut, system=FINALIZER_SYSTEM, user=prompt),
-            timeout=FINALIZER_TIMEOUT_SECONDS,
+            timeout=research_finalizer_timeout_seconds(),
         )
         result = finalize_answer(raw, materials=materials, uncovered=uncovered)
     except AnswerRejected as exc:
