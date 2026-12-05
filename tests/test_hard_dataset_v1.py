@@ -591,7 +591,7 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
     assert hard_spec.is_available() is True
 
     avail_ids = [spec.dataset_id for spec in list_builtin_datasets(only_available=True)]
-    assert avail_ids == ["golden-v1", "hard-distractor-v1"]
+    assert avail_ids == ["golden-v1", "hard-distractor-v1", "ragas-complex-v1"]
 
     class _MemorySettingsCache:
         def __init__(self) -> None:

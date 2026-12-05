@@ -83,7 +83,7 @@ def test_rewrite_uses_the_single_default_role(monkeypatch: pytest.MonkeyPatch) -
     assert outcome.query == "退款多久到账"
     assert outcome.action == "expand"
     assert outcome.duration_ms >= 0
-    assert roles == ["default"]
+    assert roles == ["scene:query_rewrite"]
 
 
 def test_default_rewrite_timeout_is_6000ms() -> None:

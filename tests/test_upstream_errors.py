@@ -339,7 +339,7 @@ async def test_rewrite_decompose_and_research_preserve_upstream_attribution_and_
         async def chat_structured(self, *_args: object, **_kwargs: object) -> object:
             raise ark_billing_err
 
-    async def _failing_factory() -> _FailingLLM:
+    async def _failing_factory(*_args: object, **_kwargs: object) -> _FailingLLM:
         return _FailingLLM()
 
     monkeypatch.setattr("app.providers.llm.get_llm_provider", _failing_factory)
