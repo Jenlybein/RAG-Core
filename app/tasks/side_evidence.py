@@ -46,6 +46,7 @@ class SideEvidenceInput(BaseModel):
     answers_path: str | None = None
     dataset_id: str = "ragas-complex-v1"
     query_variant: str = "rewrite"
+    endpoints: list[str] | None = None
     tenant_id: str | None = None
 
 
@@ -60,6 +61,7 @@ async def _run_side_evidence(
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
     query_variant: str = "rewrite",
+    endpoints: list[str] | None = None,
 ) -> dict[str, Any]:
     """在 Hatchet Worker 原生事件循环中跑一轮 RAGAS 语义评测。**不关共享客户端**——归 Worker lifespan。"""
 
@@ -75,6 +77,7 @@ async def _run_side_evidence(
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
         query_variant=query_variant,
+        endpoints=endpoints,
     )
 
 
@@ -171,6 +174,7 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
             dataset_version=dataset_version,
             dataset_fingerprint=dataset_fingerprint,
             query_variant=input.query_variant or "rewrite",
+            endpoints=input.endpoints,
         )
         logger.info(
             "side evidence finished",

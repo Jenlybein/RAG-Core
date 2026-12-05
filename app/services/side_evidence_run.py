@@ -24,7 +24,10 @@ from typing import Any, Sequence
 import structlog
 
 from app.services.result_collapse import MAX_UNIT_CHARS_DEFAULT
-from app.services.side_evidence import run_side_evidence
+from app.services.side_evidence import (
+    normalize_ragas_endpoints,
+    run_multi_endpoint_side_evidence,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -220,8 +223,8 @@ async def build_judge() -> RagasJudge:
     )
 
 
-def build_retriever(query_variant: str = "rewrite"):
-    """进程内真实链路：给定问题，回「这次真正返回的片段正文」。
+def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = None):
+    """进程内真实链路：按指定接口（retrieve/rewrite/decompose/research）返回真实召回片段正文。
 
     优先使用标准评测已建好索引的隔离知识库（``eval-golden-v1-structure`` / ``eval-golden-v1-size``），
     不存在时再回落旧 ``manifest.json`` 里的知识库列表，避免线上因旧 manifest KB ID 缺失导致全量报错。
@@ -232,9 +235,16 @@ def build_retriever(query_variant: str = "rewrite"):
     from app.core.config import settings
     from app.db.async_session import AsyncSessionLocal
     from app.models.knowledge_base import KnowledgeBase
+    from app.services.decompose_gate import decompose_retrieve
     from app.services.eval_manifest import load_manifest
     from app.services.rag_service import retrieve
+    from app.services.research_gate import research_retrieve
     from app.services.retrieval_options import RetrievalOptions
+
+    target_endpoint = normalize_ragas_endpoints(
+        endpoints=[endpoint] if endpoint else None,
+        query_variant=query_variant,
+    )[0]
 
     manifest_kb_ids: list[str] = []
     try:
@@ -274,24 +284,45 @@ def build_retriever(query_variant: str = "rewrite"):
         return resolved_kb_ids
 
     async def _run(question: str) -> list[str]:
+        options = RetrievalOptions(
+            mode="hybrid",
+            top_k=settings.TOP_K,
+            fold_to_sections=True,
+            expand_table_rows=True,
+            max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
+            rerank=settings.RERANK_ENABLED,
+        )
         async with AsyncSessionLocal() as db:
             kb_ids = await _resolve_kb_ids(db)
+            if target_endpoint == "decompose":
+                response = await decompose_retrieve(
+                    db,
+                    tenant_id=settings.DEV_TENANT_ID,
+                    kb_ids=kb_ids,
+                    query=question,
+                    options=options,
+                    write_trace=False,
+                )
+                return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
+            if target_endpoint == "research":
+                research_data = await research_retrieve(
+                    db,
+                    tenant_id=settings.DEV_TENANT_ID,
+                    kb_ids=kb_ids,
+                    query=question,
+                    options=options,
+                    write_trace=False,
+                )
+                return [str(getattr(item, "content", "") or "") for item in research_data.materials]
             response = await retrieve(
                 db,
                 tenant_id=settings.DEV_TENANT_ID,
                 write_trace=False,
                 kb_ids=kb_ids,
                 query=question,
-                options=RetrievalOptions(
-                    mode="hybrid",
-                    top_k=settings.TOP_K,
-                    fold_to_sections=True,
-                    expand_table_rows=True,
-                    max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
-                    rerank=settings.RERANK_ENABLED,
-                ),
+                options=options,
                 query_variant="direct"
-                if query_variant == "direct"
+                if target_endpoint == "retrieve"
                 else ("rewrite" if settings.QUERY_REWRITE_ENABLED else "direct"),
             )
         return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
@@ -310,15 +341,20 @@ async def run_once(
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
     query_variant: str = "rewrite",
+    endpoints: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """一次完整跑批：装配裁判与召回 → 跑 → 落盘。控制台触发与命令行共用这一条。"""
+    """一次完整跑批：装配裁判与多接口召回 → 跑 → 落盘。控制台触发与命令行共用这一条。"""
 
     from app.core.config import settings
 
-    return await run_side_evidence(
+    ordered_endpoints = normalize_ragas_endpoints(endpoints=endpoints, query_variant=query_variant)
+    judge = await build_judge()
+    retrievers = {ep: build_retriever(endpoint=ep) for ep in ordered_endpoints}
+    return await run_multi_endpoint_side_evidence(
         cases=cases,
-        judge=await build_judge(),
-        retrieve=build_retriever(query_variant=query_variant),
+        judge=judge,
+        retrievers=retrievers,
+        endpoints=ordered_endpoints,
         out_dir=out_dir,
         run_id=run_id,
         limit=limit,
@@ -327,7 +363,6 @@ async def run_once(
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
-        query_variant=query_variant,
     )
 
 

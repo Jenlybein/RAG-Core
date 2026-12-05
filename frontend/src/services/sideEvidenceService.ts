@@ -21,44 +21,67 @@ export interface SideEvidenceCaseResult {
   error?: string | null
 }
 
+export type RagasEndpoint = 'retrieve' | 'rewrite' | 'decompose' | 'research'
+
+export interface SideEvidenceSummary {
+  context_precision?: number | null
+  context_recall?: number | null
+  faithfulness?: number | null
+  answer_relevancy?: number | null
+  count?: number
+  scored?: number
+  unscored?: number
+  by_type?: Record<
+    string,
+    {
+      count?: number
+      scored?: number
+      context_precision?: number | null
+      context_recall?: number | null
+      faithfulness?: number | null
+      answer_relevancy?: number | null
+    }
+  >
+}
+
+export interface SideEvidenceEndpointDetail {
+  endpoint: RagasEndpoint | string
+  summary?: SideEvidenceSummary | null
+  cases?: SideEvidenceCaseResult[]
+}
+
+export interface SideEvidenceEndpointSummary {
+  endpoint: RagasEndpoint | string
+  context_precision?: number | null
+  context_recall?: number | null
+  faithfulness?: number | null
+  answer_relevancy?: number | null
+  scored?: number
+  count?: number
+}
+
 export interface SideEvidenceStatus {
   run_id: string
   /** `queued`（任务还在队列里）/ `running` / `ok` / `partial` / `failed`。 */
   status: string
   judge_model?: string | null
   error?: string | null
-  summary?: {
-    context_precision?: number | null
-    context_recall?: number | null
-    faithfulness?: number | null
-    answer_relevancy?: number | null
-    count?: number
-    scored?: number
-    unscored?: number
-    by_type?: Record<
-      string,
-      {
-        count?: number
-        scored?: number
-        context_precision?: number | null
-        context_recall?: number | null
-        faithfulness?: number | null
-        answer_relevancy?: number | null
-      }
-    >
-  } | null
+  summary?: SideEvidenceSummary | null
   dataset_id?: string | null
   dataset_version?: string | null
   dataset_fingerprint?: string | null
   query_variant?: string | null
+  endpoints?: string[]
+  endpoints_detail?: SideEvidenceEndpointDetail[]
   cases?: SideEvidenceCaseResult[]
   report_path?: string | null
-  progress?: { done?: number; total?: number } | null
+  progress?: { done?: number; total?: number; current_endpoint?: string } | null
 }
 
 export interface SideEvidenceTriggerRequest {
   dataset_id?: string
   query_variant?: 'direct' | 'rewrite'
+  endpoints?: RagasEndpoint[]
   limit?: number
 }
 
@@ -67,6 +90,7 @@ export interface SideEvidenceTrigger {
   status: string
   dataset_id?: string
   query_variant?: string
+  endpoints?: string[]
   note: string
 }
 
@@ -90,12 +114,14 @@ export interface SideEvidenceRun {
   status: string
   judge_model?: string | null
   error?: string | null
-  summary?: SideEvidenceStatus['summary']
+  summary?: SideEvidenceSummary | null
   has_report: boolean
   dataset_id?: string | null
   dataset_version?: string | null
   dataset_fingerprint?: string | null
   query_variant?: string | null
+  endpoints?: string[]
+  endpoints_summary?: SideEvidenceEndpointSummary[]
 }
 
 export interface SideEvidenceRunsPayload {
