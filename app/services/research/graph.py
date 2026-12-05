@@ -209,6 +209,9 @@ async def run_research(
         "kb_context": cleaned_kb_context,
         "route": ROUTE_PARALLEL,
         "is_direct_fast_path": False,
+        "rewritten_query": None,
+        "plan_reason": None,
+        "hop_trace": [],
         "points": [],
         "queries": [],
         "materials": [],
@@ -267,6 +270,10 @@ async def run_research(
         sub_search_degraded=_dedupe(runtime.sub_search_degraded),
         answer_rejected_reason=answer_rejected_reason,
         coverage=coverage,
+        route=str(final_state.get("route") or ROUTE_PARALLEL),
+        rewritten_query=final_state.get("rewritten_query"),
+        plan_reason=final_state.get("plan_reason"),
+        hop_trace=tuple(final_state.get("hop_trace") or ()),
     )
     logger.info(
         "research finished",

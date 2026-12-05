@@ -203,6 +203,10 @@ class ResearchOutcome:
     sub_search_degraded: tuple[str, ...] = ()
     answer_rejected_reason: str | None = None
     coverage: tuple[PointVerdict, ...] = ()
+    route: str = ROUTE_PARALLEL
+    rewritten_query: str | None = None
+    plan_reason: str | None = None
+    hop_trace: tuple[dict[str, Any], ...] = ()
 
     @property
     def gaps(self) -> tuple[str, ...]:
@@ -261,6 +265,9 @@ class ResearchState(TypedDict, total=False):
     kb_context: str | None
     route: str
     is_direct_fast_path: bool
+    rewritten_query: str | None
+    plan_reason: str | None
+    hop_trace: list[dict[str, Any]]
     points: list[PlanPoint]
     queries: list[PlanQuery]
     materials: list[dict[str, Any]]

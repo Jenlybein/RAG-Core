@@ -15,6 +15,46 @@ export interface SideEvidenceChunkMeta {
   heading_path?: string
   score?: number | null
   char_len?: number
+  hit_status?: 'hit' | 'trap' | 'miss' | string
+  excerpt?: string | null
+}
+
+export interface SideEvidenceSubQueryResult {
+  sub_query: string
+  degraded_reason?: string | null
+  chunks: SideEvidenceChunkMeta[]
+}
+
+export interface SideEvidenceResearchPoint {
+  point_id: string
+  text: string
+  depends_on?: string[]
+}
+
+export interface SideEvidenceResearchQuery {
+  point_id?: string
+  query: string
+  round?: number
+  reason?: string | null
+  chunks?: SideEvidenceChunkMeta[]
+}
+
+export interface SideEvidenceCoveragePoint {
+  point_id: string
+  status: 'supported' | 'none' | 'unknown' | string
+  evidence_ids?: string[]
+  bridge_fact?: string | null
+}
+
+export interface SideEvidenceHopStep {
+  step: 'search' | 'judge' | 'followup' | 'recheck' | string
+  round?: number
+  route?: string | null
+  added_count?: number
+  queries?: SideEvidenceResearchQuery[]
+  coverage?: SideEvidenceCoveragePoint[]
+  gaps?: string[]
+  proposed_queries?: SideEvidenceResearchQuery[]
 }
 
 export interface SideEvidenceRetrievalTrace {
@@ -22,11 +62,18 @@ export interface SideEvidenceRetrievalTrace {
   mode?: string
   rerank?: boolean
   action?: string | null
+  route?: string | null
+  plan_reason?: string | null
   rewritten_query?: string | null
   recall_queries?: string[]
   sub_queries?: string[]
+  sub_results?: SideEvidenceSubQueryResult[]
   plan_points?: string[]
+  plan_points_detail?: SideEvidenceResearchPoint[]
   plan_queries?: string[]
+  plan_queries_detail?: SideEvidenceResearchQuery[]
+  coverage_points?: SideEvidenceCoveragePoint[]
+  hops?: SideEvidenceHopStep[]
   stop_reason?: string | null
   evidence_state?: string | null
   followup_rounds?: number | null
@@ -36,6 +83,40 @@ export interface SideEvidenceRetrievalTrace {
   research_answer?: string | null
   citations?: Array<number | string | Record<string, unknown>>
   latency_ms?: number | null
+}
+
+export interface RagasCpJudgeItem {
+  rank: number
+  verdict: 0 | 1
+  reason: string
+}
+
+export interface RagasCrJudgeItem {
+  statement: string
+  attributed: 0 | 1
+  reason: string
+}
+
+export interface RagasFaithJudgeItem {
+  statement: string
+  verdict: 0 | 1
+  reason: string
+}
+
+export interface RagasRelevancyJudgeDetail {
+  all_noncommittal: boolean
+  generated_questions: Array<{
+    question: string
+    noncommittal: boolean
+    similarity: number
+  }>
+}
+
+export interface RagasJudgeDetails {
+  context_precision?: RagasCpJudgeItem[]
+  context_recall?: RagasCrJudgeItem[]
+  faithfulness?: RagasFaithJudgeItem[]
+  answer_relevancy?: RagasRelevancyJudgeDetail
 }
 
 export interface SideEvidenceCaseResult {
@@ -51,6 +132,7 @@ export interface SideEvidenceCaseResult {
   error?: string | null
   retrieval_trace?: SideEvidenceRetrievalTrace | null
   retrieved_chunks?: SideEvidenceChunkMeta[] | null
+  judge_details?: RagasJudgeDetails | null
 }
 
 export type RagasEndpoint = 'retrieve' | 'rewrite' | 'decompose' | 'research'

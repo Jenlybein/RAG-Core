@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 import time
@@ -54,6 +55,7 @@ class RagasJudge:
         answer_relevancy: Any = None,
         client: Any = None,
         extra_body: dict[str, Any] | None = None,
+        metrics_parallel: bool = True,
     ) -> None:
         self._model = model
         self._precision = precision
@@ -62,6 +64,7 @@ class RagasJudge:
         self._answer_relevancy = answer_relevancy
         self._client = client
         self._extra_body = extra_body
+        self._metrics_parallel = metrics_parallel
 
     @property
     def model(self) -> str:
@@ -109,6 +112,55 @@ class RagasJudge:
             reference=reference,
         )
 
+    async def context_precision_detailed(
+        self, *, question: str, contexts: Sequence[str], reference: str
+    ) -> tuple[float | None, list[dict[str, Any]] | None]:
+        """评判 Context Precision 并保留每条切片的 verdict 与裁判理由（开启并行时逐切片并发调用）。"""
+
+        if self._precision is None or not question or not reference or not contexts:
+            return await self.context_precision(
+                question=question, contexts=contexts, reference=reference
+            ), None
+        try:
+            from ragas.metrics.collections.context_precision.util import (
+                ContextPrecisionInput,
+                ContextPrecisionOutput,
+            )
+
+            prompt_obj = getattr(self._precision, "prompt", None)
+            llm_obj = getattr(self._precision, "llm", None)
+            calc_ap = getattr(self._precision, "_calculate_average_precision", None)
+            if prompt_obj is None or llm_obj is None or not callable(calc_ap):
+                return await self.context_precision(
+                    question=question, contexts=contexts, reference=reference
+                ), None
+
+            async def _judge_chunk(idx: int, ctx: str) -> tuple[int, dict[str, Any]]:
+                input_data = ContextPrecisionInput(question=question, context=ctx, answer=reference)
+                prompt_str = prompt_obj.to_string(input_data)
+                out = await llm_obj.agenerate(prompt_str, ContextPrecisionOutput)
+                verdict = 1 if int(getattr(out, "verdict", 0) or 0) else 0
+                reason = str(getattr(out, "reason", "") or "").strip()
+                return verdict, {"rank": idx + 1, "verdict": verdict, "reason": reason}
+
+            if self._metrics_parallel and len(contexts) > 1:
+                pairs = list(
+                    await asyncio.gather(*(_judge_chunk(i, c) for i, c in enumerate(contexts)))
+                )
+            else:
+                pairs = [await _judge_chunk(i, c) for i, c in enumerate(contexts)]
+
+            verdicts = [p[0] for p in pairs]
+            details = [p[1] for p in pairs]
+            score = float(calc_ap(verdicts))
+            if score != score:
+                return None, details
+            return score, details
+        except ImportError:
+            return await self.context_precision(
+                question=question, contexts=contexts, reference=reference
+            ), None
+
     async def context_recall(
         self, *, question: str, contexts: Sequence[str], reference: str
     ) -> float | None:
@@ -118,6 +170,52 @@ class RagasJudge:
             retrieved_contexts=list(contexts),
             reference=reference,
         )
+
+    async def context_recall_detailed(
+        self, *, question: str, contexts: Sequence[str], reference: str
+    ) -> tuple[float | None, list[dict[str, Any]] | None]:
+        """评判 Context Recall 并保留标准答案每个原子陈述句的覆盖判定与裁判理由。"""
+
+        if self._recall is None or not question or not reference or not contexts:
+            return await self.context_recall(
+                question=question, contexts=contexts, reference=reference
+            ), None
+        try:
+            from ragas.metrics.collections.context_recall.util import (
+                ContextRecallInput,
+                ContextRecallOutput,
+            )
+
+            prompt_obj = getattr(self._recall, "prompt", None)
+            llm_obj = getattr(self._recall, "llm", None)
+            if prompt_obj is None or llm_obj is None:
+                return await self.context_recall(
+                    question=question, contexts=contexts, reference=reference
+                ), None
+
+            context_str = "\n".join(contexts)
+            input_data = ContextRecallInput(
+                question=question, context=context_str, answer=reference
+            )
+            prompt_str = prompt_obj.to_string(input_data)
+            out = await llm_obj.agenerate(prompt_str, ContextRecallOutput)
+            classifications = list(getattr(out, "classifications", None) or [])
+            if not classifications:
+                return None, []
+            details: list[dict[str, Any]] = [
+                {
+                    "statement": str(getattr(c, "statement", "") or "").strip(),
+                    "attributed": 1 if int(getattr(c, "attributed", 0) or 0) else 0,
+                    "reason": str(getattr(c, "reason", "") or "").strip(),
+                }
+                for c in classifications
+            ]
+            score = sum(int(item["attributed"]) for item in details) / len(details)
+            return float(score), details
+        except ImportError:
+            return await self.context_recall(
+                question=question, contexts=contexts, reference=reference
+            ), None
 
     async def faithfulness(
         self, *, question: str, contexts: Sequence[str], response: str
@@ -129,12 +227,120 @@ class RagasJudge:
             response=response,
         )
 
+    async def faithfulness_detailed(
+        self, *, question: str, contexts: Sequence[str], response: str
+    ) -> tuple[float | None, list[dict[str, Any]] | None]:
+        """评判 Faithfulness 并保留模型回答每条原子论断的 NLI 判定与裁判理由。"""
+
+        if self._faithfulness is None or not question or not response or not contexts:
+            return await self.faithfulness(
+                question=question, contexts=contexts, response=response
+            ), None
+        create_stmts = getattr(self._faithfulness, "_create_statements", None)
+        create_verdicts = getattr(self._faithfulness, "_create_verdicts", None)
+        compute_score = getattr(self._faithfulness, "_compute_score", None)
+        if not (callable(create_stmts) and callable(create_verdicts) and callable(compute_score)):
+            return await self.faithfulness(
+                question=question, contexts=contexts, response=response
+            ), None
+
+        statements = await create_stmts(question, response)
+        if not statements:
+            return None, []
+        context_str = "\n".join(contexts)
+        verdicts_out = await create_verdicts(statements, context_str)
+        raw_items = list(getattr(verdicts_out, "statements", None) or [])
+        details = [
+            {
+                "statement": str(getattr(item, "statement", "") or "").strip(),
+                "verdict": 1 if int(getattr(item, "verdict", 0) or 0) else 0,
+                "reason": str(getattr(item, "reason", "") or "").strip(),
+            }
+            for item in raw_items
+        ]
+        score = float(compute_score(verdicts_out))
+        if score != score:
+            return None, details
+        return score, details
+
     async def answer_relevancy(self, *, question: str, response: str) -> float | None:
         return await self._score(
             self._answer_relevancy,
             user_input=question,
             response=response,
         )
+
+    async def answer_relevancy_detailed(
+        self, *, question: str, response: str
+    ) -> tuple[float | None, dict[str, Any] | None]:
+        """评判 Answer Relevancy 并保留反推问题、noncommittal 标记与逐句语义相似度。"""
+
+        if self._answer_relevancy is None or not question or not response:
+            return await self.answer_relevancy(question=question, response=response), None
+        try:
+            import numpy as np
+            from ragas.metrics.collections.answer_relevancy.util import (
+                AnswerRelevanceInput,
+                AnswerRelevanceOutput,
+            )
+
+            prompt_obj = getattr(self._answer_relevancy, "prompt", None)
+            llm_obj = getattr(self._answer_relevancy, "llm", None)
+            emb_obj = getattr(self._answer_relevancy, "embeddings", None)
+            strictness = max(1, int(getattr(self._answer_relevancy, "strictness", 3) or 3))
+            if prompt_obj is None or llm_obj is None or emb_obj is None:
+                return await self.answer_relevancy(question=question, response=response), None
+
+            prompt_str = prompt_obj.to_string(AnswerRelevanceInput(response=response))
+
+            async def _gen_one() -> Any:
+                return await llm_obj.agenerate(prompt_str, AnswerRelevanceOutput)
+
+            if self._metrics_parallel and strictness > 1:
+                outs = list(await asyncio.gather(*(_gen_one() for _ in range(strictness))))
+            else:
+                outs = [await _gen_one() for _ in range(strictness)]
+
+            generated_questions: list[str] = []
+            noncommittal_flags: list[bool] = []
+            for out in outs:
+                q_text = str(getattr(out, "question", "") or "").strip()
+                if q_text:
+                    generated_questions.append(q_text)
+                    noncommittal_flags.append(bool(getattr(out, "noncommittal", 0)))
+
+            if not generated_questions:
+                return 0.0, {"all_noncommittal": True, "generated_questions": []}
+
+            all_noncommittal = all(noncommittal_flags)
+            q_vec_raw, gen_vecs_raw = await asyncio.gather(
+                emb_obj.aembed_text(question),
+                emb_obj.aembed_texts(generated_questions),
+            )
+            question_vec = np.asarray(q_vec_raw).reshape(1, -1)
+            gen_question_vec = np.asarray(gen_vecs_raw).reshape(len(generated_questions), -1)
+            norm = np.linalg.norm(gen_question_vec, axis=1) * np.linalg.norm(question_vec, axis=1)
+            norm = np.where(norm == 0, 1e-12, norm)
+            cosine_sim = np.dot(gen_question_vec, question_vec.T).reshape(-1) / norm
+            score = float(cosine_sim.mean() * int(not all_noncommittal))
+            details = {
+                "all_noncommittal": all_noncommittal,
+                "generated_questions": [
+                    {
+                        "question": gq,
+                        "noncommittal": nc,
+                        "similarity": round(float(sim), 4),
+                    }
+                    for gq, nc, sim in zip(
+                        generated_questions, noncommittal_flags, cosine_sim.tolist(), strict=False
+                    )
+                ],
+            }
+            if score != score:
+                return None, details
+            return score, details
+        except ImportError:
+            return await self.answer_relevancy(question=question, response=response), None
 
 
 #: 各预设供应商的默认兼容地址（当 model_configs.base_url 留空时使用，绝不能因为 base_url 为空而丢弃库里有效的 api_key）。
@@ -185,10 +391,14 @@ async def build_judge() -> RagasJudge:
         provider_name = "ark" if "volces.com" in (base_url or "") else ""
         logger.warning("side_evidence_judge_falls_back_to_env", model=model, has_key=bool(api_key))
 
-    client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120)
+    judge_timeout = max(15, int(getattr(settings, "SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS", 120)))
+    judge_max_tokens = max(1024, int(getattr(settings, "SIDE_EVIDENCE_JUDGE_MAX_TOKENS", 8192)))
+    metrics_parallel = bool(getattr(settings, "SIDE_EVIDENCE_METRICS_PARALLEL", True))
+
+    client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=judge_timeout)
     # 火山方舟思考模型在默认 max_tokens=1024 下会把预算耗尽在思考链里导致 IncompleteOutputException，
     # 显式放大 max_tokens 并在 ark 供应商下关闭思考模式（与 app/providers/llm 同口径）。
-    llm_kwargs: dict[str, Any] = {"max_tokens": 8192}
+    llm_kwargs: dict[str, Any] = {"max_tokens": judge_max_tokens}
     extra_body: dict[str, Any] | None = None
     if provider_name == "ark" or "volces.com" in (base_url or ""):
         extra_body = {"thinking": {"type": "disabled"}}
@@ -209,7 +419,7 @@ async def build_judge() -> RagasJudge:
         emb_api_key = str(settings.MODEL_API_KEY or api_key or "")
         emb_base_url = str(settings.MODEL_BASE_URL or base_url or "")
         emb_model = settings.EMBEDDING_MODEL or "text-embedding-v3"
-        emb_client = AsyncOpenAI(base_url=emb_base_url, api_key=emb_api_key, timeout=120)
+        emb_client = AsyncOpenAI(base_url=emb_base_url, api_key=emb_api_key, timeout=judge_timeout)
         ragas_embeddings = embedding_factory("openai", model=emb_model, client=emb_client)
         rel_metric = AnswerRelevancy(llm=llm, embeddings=ragas_embeddings)
     except Exception:  # noqa: BLE001
@@ -277,6 +487,7 @@ async def build_judge() -> RagasJudge:
         answer_relevancy=rel_metric,
         client=client,
         extra_body=extra_body,
+        metrics_parallel=metrics_parallel,
     )
 
 
@@ -400,11 +611,26 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                 raw_chunks = response.get("retrieved_chunks") or []
                 ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
                 decomp = ret_meta.get("decomposition") or {}
+                raw_sub_results = response.get("sub_results") or []
+                sub_results_meta = [
+                    {
+                        "sub_query": str(sr.get("sub_query") or ""),
+                        "degraded_reason": sr.get("degraded_reason"),
+                        "chunks": [
+                            _chunk_meta_from_dict(ci, sc)
+                            for ci, sc in enumerate(sr.get("chunks") or [])
+                            if isinstance(sc, Mapping)
+                        ],
+                    }
+                    for sr in raw_sub_results
+                    if isinstance(sr, Mapping)
+                ]
                 trace: dict[str, Any] = {
                     "endpoint": "decompose",
                     "action": decomp.get("action"),
                     "rewritten_query": decomp.get("rewritten_query"),
                     "sub_queries": list(decomp.get("queries") or []),
+                    "sub_results": sub_results_meta,
                     "rerank": bool(options.rerank),
                     "latency_ms": latency_ms,
                 }
@@ -414,43 +640,122 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                     chunks=[_chunk_meta_from_dict(i, c) for i, c in enumerate(raw_chunks)],
                 )
             if target_endpoint == "research":
+                captured_outcomes: list[Any] = []
                 research_data = await research_retrieve(
                     db,
                     tenant_id=settings.DEV_TENANT_ID,
                     kb_ids=kb_ids,
                     query=question,
                     options=options,
+                    on_outcome=captured_outcomes.append,
                     write_trace=False,
                 )
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
                 materials = list(research_data.materials or [])
+                outcome = captured_outcomes[0] if captured_outcomes else None
                 plan = getattr(research_data, "plan", None)
                 plan_points = [
                     str(getattr(p, "text", "") or "")
                     for p in (getattr(plan, "points", None) or [])
                     if getattr(p, "text", "")
                 ]
+                plan_points_detail = (
+                    [
+                        {
+                            "point_id": p.point_id,
+                            "text": p.text,
+                            "depends_on": list(getattr(p, "depends_on", ()) or ()),
+                        }
+                        for p in (outcome.points or ())
+                    ]
+                    if outcome is not None
+                    else [
+                        {
+                            "point_id": str(getattr(p, "point_id", f"A{i + 1}")),
+                            "text": str(getattr(p, "text", "") or ""),
+                            "depends_on": [],
+                        }
+                        for i, p in enumerate(getattr(plan, "points", None) or [])
+                    ]
+                )
                 plan_queries = [
                     str(getattr(q, "query", "") or q)
                     for q in (getattr(plan, "queries", None) or [])
                     if q
                 ]
+                plan_queries_detail = (
+                    [
+                        {
+                            "point_id": q.point_id,
+                            "query": q.query,
+                            "round": q.round,
+                            "reason": getattr(q, "reason", None),
+                        }
+                        for q in (outcome.queries or ())
+                    ]
+                    if outcome is not None
+                    else [
+                        {
+                            "point_id": str(getattr(q, "point_id", "")),
+                            "query": str(getattr(q, "query", "") or q),
+                            "round": int(getattr(q, "round", 1) or 1),
+                            "reason": getattr(q, "reason", None),
+                        }
+                        for q in (getattr(plan, "queries", None) or [])
+                    ]
+                )
                 cov = getattr(research_data, "coverage", None)
                 gaps = list(getattr(cov, "gaps", None) or [])
+                coverage_points = (
+                    [
+                        {
+                            "point_id": v.point_id,
+                            "status": v.status,
+                            "evidence_ids": list(getattr(v, "evidence_ids", ()) or ()),
+                            "bridge_fact": getattr(v, "extracted_fact", None) or None,
+                        }
+                        for v in (outcome.coverage or ())
+                    ]
+                    if outcome is not None
+                    else [
+                        {
+                            "point_id": str(getattr(cp_item, "point_id", "")),
+                            "status": str(getattr(cp_item, "status", "unknown")),
+                            "evidence_ids": list(getattr(cp_item, "evidence_ids", None) or []),
+                            "bridge_fact": None,
+                        }
+                        for cp_item in (getattr(cov, "points", None) or [])
+                    ]
+                )
                 rounds = getattr(research_data, "rounds", None)
                 rmeta = getattr(research_data, "metadata", None)
+                raw_citations = list(getattr(research_data, "citations", None) or [])
+                serialized_citations = [
+                    c.model_dump(mode="json")
+                    if hasattr(c, "model_dump")
+                    else (dict(c) if isinstance(c, Mapping) else {"text": str(c)})
+                    for c in raw_citations
+                ]
+                raw_stop_reason = getattr(rmeta, "stop_reason", None)
                 trace = {
                     "endpoint": "research",
-                    "stop_reason": getattr(rmeta, "stop_reason", None),
+                    "route": getattr(outcome, "route", None),
+                    "plan_reason": getattr(outcome, "plan_reason", None),
+                    "rewritten_query": getattr(outcome, "rewritten_query", None),
+                    "stop_reason": getattr(raw_stop_reason, "value", raw_stop_reason),
                     "evidence_state": getattr(rmeta, "evidence_state", None),
                     "model_calls": getattr(rmeta, "model_calls", None),
                     "searches": getattr(rounds, "searches", None),
                     "followup_rounds": getattr(rounds, "followup", None),
                     "plan_points": plan_points,
+                    "plan_points_detail": plan_points_detail,
                     "plan_queries": plan_queries,
+                    "plan_queries_detail": plan_queries_detail,
+                    "coverage_points": coverage_points,
+                    "hops": list(getattr(outcome, "hop_trace", ()) or ()),
                     "gaps": gaps,
                     "research_answer": getattr(research_data, "answer", None),
-                    "citations": list(getattr(research_data, "citations", None) or []),
+                    "citations": serialized_citations,
                     "rerank": bool(options.rerank),
                     "latency_ms": latency_ms,
                 }
@@ -520,6 +825,7 @@ async def run_once(
         limit=limit,
         tenant_id=tenant_id,
         concurrency=settings.SIDE_EVIDENCE_CONCURRENCY,
+        metrics_parallel=settings.SIDE_EVIDENCE_METRICS_PARALLEL,
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,

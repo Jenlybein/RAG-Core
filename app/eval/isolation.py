@@ -119,16 +119,29 @@ def build_eval_scope(
     )
 
 
+_EVAL_INDEX_PIN_COUNT: int = 0
+_EVAL_INDEX_BASE: str | None = None
+
+
 @contextmanager
 def pinned_eval_index(index_name: str) -> Iterator[None]:
-    """在上下文内将 ``settings.ELASTICSEARCH_INDEX`` 钉死到评测隔离索引并确保退出恢复。"""
+    """在上下文内将 ``settings.ELASTICSEARCH_INDEX`` 钉死到评测隔离索引并支持并发重入安全恢复。"""
+    global _EVAL_INDEX_PIN_COUNT, _EVAL_INDEX_BASE
     assert_eval_index(index_name)
+    if _EVAL_INDEX_PIN_COUNT == 0:
+        _EVAL_INDEX_BASE = settings.ELASTICSEARCH_INDEX
     previous = settings.ELASTICSEARCH_INDEX
+    _EVAL_INDEX_PIN_COUNT += 1
     settings.ELASTICSEARCH_INDEX = index_name
     try:
         yield
     finally:
-        settings.ELASTICSEARCH_INDEX = previous
+        _EVAL_INDEX_PIN_COUNT = max(0, _EVAL_INDEX_PIN_COUNT - 1)
+        if _EVAL_INDEX_PIN_COUNT == 0:
+            settings.ELASTICSEARCH_INDEX = (
+                _EVAL_INDEX_BASE if _EVAL_INDEX_BASE is not None else previous
+            )
+            _EVAL_INDEX_BASE = None
 
 
 class EvalIsolationBackend(Protocol):

@@ -37,6 +37,7 @@ const BACKEND_SETTING_SPEC_KEYS: readonly string[] = [
   'EMBEDDING_MODEL',
   'EMBEDDING_PROVIDER',
   'ENABLE_MCP',
+  'EVAL_CONCURRENCY',
   'HATCHET_CLIENT_HOST_PORT',
   'HATCHET_CLIENT_SERVER_URL',
   'HATCHET_CLIENT_TLS_STRATEGY',
@@ -83,6 +84,9 @@ const BACKEND_SETTING_SPEC_KEYS: readonly string[] = [
   'SECTION_CONTEXT_MAX_INPUT_CHARS',
   'SECTION_CONTEXT_TIMEOUT_MS',
   'SIDE_EVIDENCE_CONCURRENCY',
+  'SIDE_EVIDENCE_JUDGE_MAX_TOKENS',
+  'SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS',
+  'SIDE_EVIDENCE_METRICS_PARALLEL',
   'TABLE_MAX_ROWS_PER_CHUNK',
   'TENANT_MAX_CONCURRENT_INDEX',
   'TOP_K',
@@ -110,21 +114,22 @@ function rowOf(key: string, overrides: Partial<SettingRow> = {}): SettingRow {
   }
 }
 
-describe('settingsSections：7 个能力子页与白名单完整映射', () => {
-  it('定义了 7 个子页，且顺序与侧边栏导航一致', () => {
+describe('settingsSections：8 个能力子页与白名单完整映射', () => {
+  it('定义了 8 个子页，且顺序与侧边栏导航一致', () => {
     expect(SETTINGS_SECTIONS.map((s) => s.id)).toEqual([
       'retrieval',
       'query',
       'rerank',
       'research',
       'indexing',
+      'evaluation',
       'runtime',
       'infra',
     ])
   })
 
-  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 73 项参数', () => {
-    expect(BACKEND_SETTING_SPEC_KEYS.length).toBe(73)
+  it('零重复键，且 100% 覆盖后端 SETTING_SPECS 全部 77 项参数', () => {
+    expect(BACKEND_SETTING_SPEC_KEYS.length).toBe(77)
     const uniqueMapped = new Set(ALL_MAPPED_SETTING_KEYS)
     expect(uniqueMapped.size).toBe(ALL_MAPPED_SETTING_KEYS.length)
 
@@ -154,7 +159,11 @@ describe('settingsSections：7 个能力子页与白名单完整映射', () => {
     expect(sectionIdOfKey('RESEARCH_DECIDER_MAX_ITEM_CHARS')).toBe('research')
     expect(sectionIdOfKey('WORKER_SLOTS')).toBe('runtime')
     expect(sectionIdOfKey('TENANT_MAX_CONCURRENT_INDEX')).toBe('runtime')
-    expect(sectionIdOfKey('SIDE_EVIDENCE_CONCURRENCY')).toBe('runtime')
+    expect(sectionIdOfKey('EVAL_CONCURRENCY')).toBe('evaluation')
+    expect(sectionIdOfKey('SIDE_EVIDENCE_CONCURRENCY')).toBe('evaluation')
+    expect(sectionIdOfKey('SIDE_EVIDENCE_METRICS_PARALLEL')).toBe('evaluation')
+    expect(sectionIdOfKey('SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS')).toBe('evaluation')
+    expect(sectionIdOfKey('SIDE_EVIDENCE_JUDGE_MAX_TOKENS')).toBe('evaluation')
     expect(sectionIdOfKey('KEY_VERIFY_CACHE_TTL_SECONDS')).toBe('runtime')
     expect(sectionIdOfKey('TRACE_JSONL_RETENTION_DAYS')).toBe('runtime')
     expect(sectionIdOfKey('RETENTION_DOCUMENT_VERSIONS')).toBe('runtime')

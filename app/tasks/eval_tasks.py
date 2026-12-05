@@ -408,6 +408,15 @@ async def execute_eval_run(
                             "current_stage": stage_key,
                         }
 
+                use_eval_concurrency = (
+                    retrieve_fn is None and decompose_fn is None and research_fn is None
+                )
+                stage_concurrency = (
+                    max(1, int(getattr(settings, "EVAL_CONCURRENCY", 4)))
+                    if use_eval_concurrency
+                    else 1
+                )
+
                 res = await run_stage(
                     stage_key,
                     dataset,
@@ -424,6 +433,8 @@ async def execute_eval_run(
                     decompose_fn=decompose_fn,
                     research_fn=research_fn,
                     on_progress=_on_progress,
+                    concurrency=stage_concurrency,
+                    session_factory=AsyncSessionLocal if use_eval_concurrency else None,
                 )
                 stage_results.append(res)
                 if res.operational.get("aborted"):
