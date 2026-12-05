@@ -80,12 +80,27 @@ _BUILTIN_DATASET_SPECS: dict[str, BuiltinDatasetSpec] = {
     "ragas-complex-v1": BuiltinDatasetSpec(
         dataset_id="ragas-complex-v1",
         name="RAGAS 复杂语义评测集 (ragas-complex-v1)",
-        version="v1",
+        version="v2",
         corpus_dir=REPO_ROOT / "eval" / "corpus",
         questions_path=REPO_ROOT / "eval" / "ragas_complex.json",
         kb_name=DEFAULT_EVAL_KB_NAME,
         kb_description=DEFAULT_EVAL_KB_DESCRIPTION,
-        description_template="RAGAS 四维语义评测专用复杂题库（{question_count} 题，含金标 Reference 参考答案）",
+        description_template="RAGAS 四维语义评测专用复杂题库（{question_count} 题，21 篇标准语料，含金标 Reference 参考答案）",
+        suite_r_cases_path=None,
+        track="ragas",
+    ),
+    "ragas-hard-v1": BuiltinDatasetSpec(
+        dataset_id="ragas-hard-v1",
+        name="RAGAS 高干扰复杂语义评测集 (ragas-hard-v1)",
+        version="v1",
+        corpus_dir=REPO_ROOT / "eval" / "corpus_hard",
+        questions_path=REPO_ROOT / "eval" / "ragas_hard.json",
+        kb_name=HARD_DISTRACTOR_KB_NAME,
+        kb_description=HARD_DISTRACTOR_KB_DESCRIPTION,
+        description_template=(
+            "RAGAS 四维语义高干扰压测题库"
+            "（114 篇多格式与同域干扰语料，{question_count} 题，覆盖改写去噪、跨文档分解、2–3 跳顺序多跳与对抗陷阱，含金标 Reference）"
+        ),
         suite_r_cases_path=None,
         track="ragas",
     ),

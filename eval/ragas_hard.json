@@ -1,0 +1,728 @@
+{
+  "k": 5,
+  "track": "ragas",
+  "version": "v1",
+  "corpus_ref": "hard-distractor-v1",
+  "questions": [
+    {
+      "id": "ragas-hard-01",
+      "type": "colloquial",
+      "slice": "rewrite_target",
+      "query": "直营采购的汇聚网关过保后寄回官方维修中心拆机体检要收多少钱？看完报价决定不修了的话这笔钱能退吗？里面固态硬盘怕泄密能不能自己先拆下来留现场？",
+      "reference": "单台过保设备寄回星穹维修中心需收取 380 元开箱检测费；若客户确认接受报价并实施维修，该检测费全额减免，但若放弃维修选择原件退回或委托环保报废，检测费不予退还。政企与金融客户返修 NG-510 或 NG-520 汇聚网关时，可勾选「硬盘不返厂（Keep Your Drive）」增值条款，由客户现场拆除 NVMe 固态盘后再寄回机箱；若整机寄回，维修中心将在拆检前执行 NIST SP 800-88 Purge 级覆写擦除，并在 RMA 结单时签发带数字签名的《存储介质数据清除证明》。",
+      "note": "[hq001] 口语化问直营过保检测费（380元、修则全免、不修不退）与硬盘不返厂，对抗 dist_mf_warranty_partner_oem（520元/折抵50%/不支持硬盘不返厂）。"
+    },
+    {
+      "id": "ragas-hard-02",
+      "type": "colloquial",
+      "slice": "rewrite_target",
+      "query": "后台把事件回调的验签秘钥点了一次轮换，老秘钥是不是当场就作废了？下游业务方来不及马上发版改配置，有没有过渡窗口可以新旧两套同时认？",
+      "reference": "旧密钥不会当场作废。在管理台触发 Webhook Signing Secret 轮换后，旧密钥自动进入 48 小时双签宽限期以实现零停机轮换。宽限期内，云控推送器会同时使用新旧两个密钥计算 v1= 摘要并写入 X-Nebula-Signature，下游消费端可同时兼容新旧两套密钥；待客户完成配置更新并确认全部使用新密钥验签通过后，旧密钥于第 48 小时自动失效销毁。",
+      "note": "[hq003] 口语化问双密钥 48 小时双签宽限期，目标为原生 HTML，对抗 dist_mf_webhook_v1_md5_spec。"
+    },
+    {
+      "id": "ragas-hard-03",
+      "type": "colloquial",
+      "slice": "rewrite_target",
+      "query": "给全厂几百台边缘盒子推新固件之前，听说得提前三天先跑一遍只读体检把闪存快磨穿、磁盘降级或者缓存快满的机器摘出来，不达标的设备会被怎么处理？",
+      "reference": "创建正式发布计划（RolloutPlan）前 72 小时，运维主管（fleet_ops_lead）须运行 nebula-otactl preflight --plan <plan_id> 执行只读体检，任一条件不达标的单台设备将被自动标记为 EXCLUDED_UNHEALTHY 并移出本轮批次，绝不带病强升。红线条件包括：NG-410/NG-420 的 eMMC 擦写磨损度 >= 85% 或文件系统已只读，NG-510/NG-520 的 NVMe RAID1 处于 degraded/resyncing 状态，或目标分区剩余可用空间不足固件解包体积的 2.5 倍；NG-420 Pro 本地 72 小时 NVMe 缓存占用超过 60%；双路电源单路失电或 SoC/NPU 温度高于 80℃；mTLS 证书剩余有效期不足 7 天，或 4G/5G 链路丢包率 > 3%、RSRP < -105 dBm。",
+      "note": "[hq005] 口语化问升级前 72 小时静态预检与自动移出批次机制，目标为超长文档，对抗 dist_long_edge_upgrade_usb_offline。"
+    },
+    {
+      "id": "ragas-hard-04",
+      "type": "jargon_cross_lang",
+      "slice": "rewrite_target",
+      "query": "安全运营想把云控操作审计事件实时外发到自建日志分析平台，走加密传输的系统日志通道和批量压缩推送通道时，对双向证书校验、单批刷新条数或秒数以及失败本地缓存时长各是什么规格？",
+      "reference": "审计事件实时外发至自建 SIEM 时，加密系统日志通道采用 Syslog over TLS（RFC 5424），支持 CEF 扩展格式，强制执行双向 mTLS 证书校验，端到端延迟小于 3 秒。批量压缩推送通道采用 Splunk HEC / OpenSearch Sink，支持批量压缩 JSON 推送，按单批 200 条或 5 秒触发刷新，推送失败时自动退避并在本地缓存 24 小时。",
+      "note": "[hq007] 工程语义问加密 Syslog 与批量 JSON 推送规格，零 RFC 5424 / Splunk HEC 泄露，对抗 dist_mf_audit_v1_syslog_legacy。"
+    },
+    {
+      "id": "ragas-hard-05",
+      "type": "jargon_cross_lang",
+      "slice": "rewrite_target",
+      "query": "容器编排集群里给承载边缘长连接的接入层副本配弹性缩容时，怎么防止流量刚回落就缩得太急把几万台在线设备打回重连风暴？缩容稳定观察时长以及优先删掉连接最少副本的排空保护怎么配合？",
+      "reference": "针对承载长连接的 nebula-ingest 接入层，平台通过三道防线防止缩容引发重连风暴：第一，在 behavior.scaleDown 中强制设置 stabilizationWindowSeconds: 900（15 分钟冷却观测窗），且每 5 分钟最多缩容 10% 或 1 个 Pod；第二，开启 Kubernetes PodDeletionCost 动态注解，由 nebula-operator 每 30 秒按各 Pod 实时在线连接数写入 controller.kubernetes.io/pod-deletion-cost，引导 ReplicaSet 缩容时永远优先销毁连接数最少的 Pod；第三，任何缩容须严格遵守 PDB（maxUnavailable: 1），且待选中 Pod 完成 150 秒优雅迁移排空后才释放配额。",
+      "note": "[hq009] 云原生语义问缩容防震荡窗口（900s）与连接排空保护，零 KEDA/scaleDown/stabilizationWindowSeconds/PodDeletionCost 泄露，对抗 dist_long_k8s_helm_v3_manual_ops。"
+    },
+    {
+      "id": "ragas-hard-06",
+      "type": "symptom_to_term",
+      "slice": "rewrite_target",
+      "query": "车间一台标准导轨款工业边缘网关通电后网络转发都正常，但面板上供电橙色灯一秒一闪地慢闪，下挂的摄像机全部没通上电，这对应什么硬件故障码、八成是外部直流电源接错了什么？",
+      "reference": "该现象对应标准导轨款工业边缘网关 NG-420 的硬件故障码 NG-E4202（输入电压不足致 PoE 锁闭），面板指示灯特征为 POE 橙灯慢闪（1 Hz）。根因是现场误接了 24 V 直流电源但开启了 PoE 端口供电，导致 PoE 供电锁闭、下挂摄像机无法通电，需更换为 48 V 工业电源解决。",
+      "note": "[hq012] 零错误码灯态现象映射 NG-420 误接 24V 导致 NG-E4202 PoE 锁闭，对抗兄弟机型手册。"
+    },
+    {
+      "id": "ragas-hard-07",
+      "type": "symptom_to_term",
+      "slice": "rewrite_target",
+      "query": "汇聚网关从老版本固件升到最新大版本后，园区跨自治系统动态路由邻居明明显示已经建连成功，但路由表里一条前缀都收发不进来，听说新版路由协议栈默认有条强制策略卡住了，具体怎么回事？",
+      "reference": "老版本 v3.1 与 v3.4 基于 Quagga，默认允许未配置 route-map 的 eBGP 邻居直接收发全量前缀；自 v3.8 升级至 FRR 8.4 起（v4.3 为 FRR 10.0），协议栈默认启用 RFC 8212 安全规则（bgp ebgp-requires-policy），任何未显式绑定入向与出向 route-map 的 eBGP 对等体将只建连（Established）却拒绝收发任何路由。升级前必须补齐精确的 ip prefix-list 并为邻居绑定入向与出向 route-map，禁止仅靠放开 no bgp ebgp-requires-policy 蒙混过关。",
+      "note": "[hq013] 升级现象映射 FRR 8.4 默认强制策略要求补齐 prefix-list/route-map，对抗 dist_long_network_v3_ospf。"
+    },
+    {
+      "id": "ragas-hard-08",
+      "type": "symptom_to_term",
+      "slice": "rewrite_target",
+      "query": "工业园区停电复电瞬间，单台云控接入节点一秒涌进上万台设备同时发起传输层握手，宿主机处理器负载并不高却大量静默丢握手包甚至回重置包，是操作系统内核哪两个连接队列默认太小溢出了？",
+      "reference": "溢出的是内核 Socket 全连接队列（Accept 队列，默认 net.core.somaxconn = 4096）与 TCP 半连接队列（默认 net.ipv4.tcp_max_syn_backlog = 1024）。单台 nebula-ingest 节点 1 秒涌入超过 15,000 个新建 TCP SYN 请求时，两队列会立刻溢出，内核悄然丢弃 SYN 包或回发 RST，引发客户端 1s → 3s → 7s 指数退避。生产环境需将 somaxconn 与 tcp_max_syn_backlog 统一拉升至 65535，并配合将 net.core.netdev_max_backlog 设为 250000、net.core.netdev_budget 提升至 600。",
+      "note": "[hq015] 重连风暴现象映射内核全连接/半连接队列溢出，对抗 dist_long_perf_small_tenant_profile。"
+    },
+    {
+      "id": "ragas-hard-09",
+      "type": "noisy_context",
+      "slice": "rewrite_target",
+      "query": "【项目群纪要】销售一直催着月底前把两百台工业网关一口气切完好回款，实施经理又嫌麻烦想周五晚上全量割接，客户信息部主任气得拍桌子怕切坏了退不回去。麻烦查下政企上线实施规范里分批割接强制按哪四个百分比递增、每批间隔多久，全量后旧系统旁路回退开关要留几天？",
+      "reference": "按政企上线实施规范，M4 割接期间严禁一次性全量切流，必须按 10% → 30% → 60% → 100% 四个比例分批递增。每批割接之间至少间隔 24 小时观察窗。全量割接完成后，旧系统旁路回退开关仍须保留 14 个自然日。",
+      "note": "[hq017] 长群聊噪音包裹原生 DOCX 10%→30%→60%→100% 割接节奏与 14 天回退开关保留期，对抗 dist_mf_onboarding_saas_lite。"
+    },
+    {
+      "id": "ragas-hard-10",
+      "type": "noisy_context",
+      "slice": "rewrite_target",
+      "query": "【值班吐槽】客户那边数据团队刚上线个高频轮询脚本，把云端接口狂打一直触发限流拦截，群里有人说让现场重启盒子，也有人说干脆加钱升套餐，其实他们就是下周要搞三天大促割接。我想确认下云控超限持续超过一分钟时，增强边缘和汇聚盒子本地会自动怎么降采样，大促前怎么提前申请临时的两倍突发额度？",
+      "reference": "NG-420 Pro 与 NG-510 在收到云控限流码 42901 持续超过 60 秒时，会自动启用边缘规则引擎，将非告警类高频传感器采样频率从 1Hz 降至 0.2Hz，并将明细数据暂存本地缓存。大促或迁移割接前 24 小时，可申请最长 72 小时的 2 倍临时突发配额包，审批通过后无需重启客户端即可即时生效。",
+      "note": "[hq018] 长值班噪音包裹原生 HTML 1Hz→0.2Hz 降采样与提前 24h 申请 72h 两倍突发包（零错误码泄露），对抗 dist_mf_quota_edge_local_api。"
+    },
+    {
+      "id": "ragas-hard-11",
+      "type": "implicit_constraint",
+      "slice": "rewrite_target",
+      "query": "我们德国工厂的网关出了严重故障，中国区总部的运维为了排障快一点，能不能把包含欧洲员工工号和运维地址的原始抓包诊断数据直接回传到国内分析集群排查？如果不允许，总部远程协助需要走什么审批授权？",
+      "reference": "绝对不允许。依据欧盟区域（GDPR）数据本地驻留约束，所有欧洲园区网关的控制面（9443）、遥测上报（8883）与审计日志冷存必须严格落地于德国法兰克福独立区（eu-central-1），绝对禁止将包含欧盟员工工号、运维 IP 地址或原始抓包报文的诊断数据跨境回传至中国境内或新加坡分析集群。若中国区总部 SRE 工程师确需远程协助欧洲工厂排查 P1 故障，必须先由欧洲数据保护官（DPO）在控制台签发有时效限制（最长 4 小时）且全程录屏的只读访问授权。",
+      "note": "[hq023] 隐含跨境禁令约束问法兰克福独立区驻留红线与欧洲数据保护官 4 小时录屏只读授权，对抗 dist_long_compliance_iso27001_draft。"
+    },
+    {
+      "id": "ragas-hard-12",
+      "type": "implicit_constraint",
+      "slice": "rewrite_target",
+      "query": "万一华东同城双中心同时遭遇地域级断网不可用，华南异地灾备中心能不能直接靠集群自动投票选主接管写入？如果不能自动切主，灾备总指挥在提升异地主库前必须先执行哪一步人工带外隔离动作？",
+      "reference": "不能自动切主。由于异地中心 AZ-C 仅持有 0 或 1 票仲裁权，无法依赖 etcd 多数派自动选主，必须走显式人工授权的带外栅栏隔离（STONITH）流程。提升异地主库前，灾备总指挥必须先在带外管理网（OOB）或云侧安全组切断 AZ-A 与 AZ-B 的出口 BGP（179）宣告，并将两中心的 nebula-apigw 与 nebula-ingest 入口全部置为维护拒绝态，确保旧主库不再接收任何新写入；随后校验 AZ-C 级联备库最新 WAL 重放时间戳与对象存储 WAL 归档分片，确认 RPO 偏差 ≤ 15 s 后，再执行 Patroni 强制提升并生成新的 Timeline。",
+      "note": "[hq025] 隐含异地容灾约束问 AZ-C 无自动多数派选主权、须人工带外隔离切断原主中心路由与写入口，对抗 dist_long_dr_single_az_cold_standby。"
+    },
+    {
+      "id": "ragas-hard-13",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "不要看 v3.3 和 v3.4 历史发布说明里的 8443 管理端口、TLS 1.1 过渡开关与 30 秒心跳旧规，也别查 v4.0 和 v4.1 的参数快照，只核对 v4.3 LTS 最新生效的管理接口端口、设备离线判定时长和访问凭证自动续签提前量。",
+      "reference": "NebulaOS v4.3 LTS 现行生效参数为：1）云控管理 API 端口为 TCP 9443（gRPC/HTTPS，已彻底移除 8443）；2）网关设备正常心跳周期为 15 秒，丢包 3 次（45 秒）预检，60 秒正式判离线；3）设备访问令牌 TTL 为 2 小时，到期前 20 分钟自动无感续签。",
+      "note": "[hq131] 显式否定排除 v3.3/v3.4/v4.0/v4.1 历史发布说明干扰，仅查 v4.3 LTS 现行核心参数表（9443、15s/60s、2h/提前20m）。"
+    },
+    {
+      "id": "ragas-hard-14",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "不是问 NG-410 导轨款停服限制、NG-420 串口接线或 NG-420 Pro 视觉推理散热，也不要看 NG-510 带外管理口与替换说明，我只查旗舰款 NG-520 两块主控升级时能不能长期跑不同版本、前后升哪一块，以及缺第三地见证节点时双活模式会怎样？",
+      "reference": "旗舰款 NG-520 的主控板 MPU-A 与 MPU-B 必须保持完全一致的 NebulaOS 主次版本与补丁号，严禁两块主控长期运行不同版本。执行 ISSU（不中断业务升级）时，须先升级备板、校验会话同步正常并触发倒换后，再升级原主板。部署跨机房双活集群必须接入第三独立地理位置的仲裁节点（Witness）；若缺少第三地见证节点进行双机房无仲裁部署，将无法激活双活写模式，且自动丧失 99.99%/99.995% 高等级 SLA 赔付资格。",
+      "note": "[hq132] 显式否定排除四款兄弟硬件手册干扰，仅查 NG-520 双主控 ISSU 锁步与双活仲裁限制。"
+    },
+    {
+      "id": "ragas-hard-15",
+      "type": "negation_exclusion",
+      "slice": "rewrite_target",
+      "query": "别拿 2023 旧版协议的 15 分钟起赔门槛、中小企业商业标准版 99.5% 承诺或者普通企业版只给不可提现抵扣券的规则来套，我要核实政务与金融专享版的月度可用性目标、连续中断起算分钟数、封顶赔付比例以及能否直接现金折抵下期账单？",
+      "reference": "政务与金融行业专享版 SLA（POL-SLA-GOV-2025）承诺月度服务可用性为 99.995%（全月允许不可用时长约 2.16 分钟），不可用起算门槛压缩至连续中断 3 分钟（含）起算。违约赔付按标准阶梯表的 1.5 倍核算（15% / 37.5% / 75% 起跳），月度最高赔付上限为当月对应专享集群实付服务费的 80%。赔付支持直接现金折抵，客户可自主选择「直接现金折抵下期对公账单应付款」或服务抵扣券。",
+      "note": "[hq133] 显式否定排除 2023 旧版 SLA、商业标准版（dist_mf_sla_smb_edition）与普通企业版，仅查政务/金融专享版核心指标。"
+    },
+    {
+      "id": "ragas-hard-16",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【跨部门工单】华东厂区 NG-420 Pro 的 BGP 会话震荡和室外摄像头冷启动 PoE 跳闸刚处理完，采购部还在吵 50 台老旧 NG-410 停服以旧换新置换名额以及上个月 SLA 不可用违约抵扣券怎么申领，顺便技术同事刚把事件回调双密钥轮换、95 峰值带宽账单和自定义遥测标签配额核对完毕。最后帮问个财务小事：上个月开出去的票因为公司抬头写错了要重开，隔月改票得先在税务系统走什么单子、双审完几天内能重出新票？",
+      "reference": "已开具发票因公司抬头变更需要跨月红冲重开时，不能当日作废重开，须先由客户在电子税务局确认《红字发票信息确认单》。随后经星穹财务经理与税务专员双重审核通过后，在 5 个工作日内重开蓝字发票。",
+      "note": "[hq136] 高密度同域工单噪音（BGP/PoE/NG-410置换/SLA抵扣/95峰值带宽/遥测标签）淹没，仅尾句口语问跨月红冲《红字发票信息确认单》与 5 工作日重开。"
+    },
+    {
+      "id": "ragas-hard-17",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【值班早会纪要】本周群里全在忙活几件大事：一是某车间 ES 遥测索引分片倾斜引发节点内存溢出正在迁冷温热分层，二是华南备机房季度容灾演练要核对 PG16 物理备份、Patroni 仲裁与 RPO 指标，三是客户投诉周五封网期不能走批量 OTA 灰度升级还在申请 L3 变更特批与紧急补单流程。顺带替新来的外包安全测试小哥问一句：如果他演练时意外摸到了别家租户的数据，最多只能截几条脱敏样本就必须立刻收手汇报？",
+      "reference": "根据渗透测试操作红线，一旦通过漏洞获得跨租户读取权限，最多仅允许截取不超过 3 条脱敏验证证据。同时须立即停止横向移动与批量拖库，并第一时间通知应急联系人汇报。",
+      "note": "[hq137] 高密度同域噪音（ES分片倾斜/容灾RPO/周五封网L3特批）淹没，仅尾句口语问越权验证最多截取 3 条脱敏证据并立即停手。"
+    },
+    {
+      "id": "ragas-hard-18",
+      "type": "noisy_ticket_flood",
+      "slice": "rewrite_target",
+      "query": "【项目复盘群】刚才例会上大家围绕几件急事吵了半天：硬件组说机房上架验收测 10G 万兆光模块收光功率与双机 VRRP 倒换差点没过关，网络组在追加密隧道跨运营商网关保活包与 DSCP 队列优先级，法务组又催着核对欧盟德国工厂数据本地驻留、气隙离网换证以及三年等保审计归档期限。散会前客户顺嘴问了一句：找外部集成商临时进控制台帮忙看故障，不直接给管理员密码的话，发的那种临时跨租户凭证最长能用几分钟？",
+      "reference": "第三方系统集成商（SI）通过受托访问（Delegated AssumeRole）换取的短期 STS 令牌最长有效 30 分钟，且客户侧随时可一键撤销。具体做法是严禁共享管理员账号或长期导出 API Key，由客户在控制台配置「外部受托主体信任策略」，指定被委托方租户 ID、最大授权角色（默认仅限 site_viewer 或只读诊断权限）以及最长 7 天的单次授权有效期。",
+      "note": "[hq138] 高密度同域噪音（机房光功率验收/VRRP/DSCP/GDPR/气隙换证/三年归档）淹没，仅尾句口语问代维短期 STS 令牌最长 30 分钟有效。"
+    },
+    {
+      "id": "ragas-hard-19",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "监控采集进程跑着跑着没留任何报错堆栈就被操作系统内核直接强杀、退出码 137，排查发现研发把每台设备的随机流水号塞进了指标维度里，导致内存里挂着的指标曲线数量暴涨。单实例通常卡在多少条警戒红线就会撑爆、一小时涨超多少比例会立刻报警？",
+      "reference": "该问题源于 Prometheus TSDB 活跃时间序列（prometheus_tsdb_head_series）膨胀引发的 OOM。开启 WAL 压缩时每 100 万条活跃时间序列约占 8～10 GB 常驻内存，生产 HA Prometheus 单副本（32 GB 内存上限）的活跃序列安全警戒线为 2,000,000 条（200 万条）。自监控规则规定，一旦 1 小时内活跃时间序列突增超过 20%，立即触发 P2 告警并锁定刚发布的新版本镜像。",
+      "note": "[hq141] 零术语运维黑话（内核强杀退出码137 + 指标曲线暴涨）经通用 CS 知识映射到 Prometheus TSDB 活跃时间序列（Head Series）200 万条 OOM 防线与 1h 增幅 20% 告警。"
+    },
+    {
+      "id": "ragas-hard-20",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "两座机房之间的专线抽风闪断了一下，两边节点各自以为对面彻底挂了，居然同时抢着当老大往数据库里写状态，把在线会话写得互相打架。后来架构组拍板改成三方投票表决，并规定失联那一边超过几秒必须自己封嘴只准看不准写、至少几份落盘才算写成功？",
+      "reference": "依据 CAB-2025-05 现行标准，双活网关已切换为三机房三节点 Raft 强一致仲裁（含第三地独立 Witness，全互联双路由 RTT ≤ 45 ms）。脑裂保护租约窗口设为 fencing_lease_ms = 1500，失联超过 1.5 秒的节点自动降级为只读，并秒级触发 NG-E5202 与 ALM-CACHE-6301 告警且禁止自动强升主。最小写入法定人数强制设为 min-replicas-to-write = 2，即至少 2 份多数派确认落盘才算写成功，少数派隔离区禁止放行任何写事务。",
+      "note": "[hq142] 零术语运维黑话（两边抢着当老大/失联自己封嘴）经通用分布式系统知识映射到三节点 Raft 仲裁、min-replicas-to-write=2 与 1.5s Fencing 只读降级。"
+    },
+    {
+      "id": "ragas-hard-21",
+      "type": "slang_to_term",
+      "slice": "rewrite_target",
+      "query": "内网给服务器对表的上游抽风以后，下面机器墙上钟跟云端歪了好几分钟，成片设备拿着刚领到的电子通行证去验身份全被当成过期假证打回来了。后来安全整改规定最少要接几路加密对表源、偏差超几秒不许猛调时间，以及通行证寿命和误差宽限收紧到了多少？",
+      "reference": "依据 CAB-2025-07（v4.3 现行强制标准），整改规则如下：1）强制接入不少于 3 路独立 NTS / PTP 加密授时源，启用中位数多数派投票自动剔除异常单源；2）运行期时间偏移超过 5 秒严禁执行硬跳变（Step），强制采用平滑步进（Slew）并上报 P2 告警；3）设备访问令牌（JWT）TTL 固定收紧至 2 小时（到期前 20 分钟自动无感续签），JWT 时钟偏移容忍窗口同步收紧至 ±30 秒。",
+      "note": "[hq143] 零术语运维黑话（服务器对表歪了/电子通行证被当过期假证）经通用运维知识映射到 3 路 NTS/PTP 授时、>5s 平滑步进与 JWT 2h / ±30s 收紧阈值。"
+    },
+    {
+      "id": "ragas-hard-22",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "db phys bak 3-tier cycle + keep days? binlog stream max loss sec & silent disk flip verify?",
+      "reference": "PostgreSQL 16 生产环境执行「双仓库（Local NFS/MinIO + 异地 S3 WORM）+ 三级频次」物理备份：每周日 02:00 从异步备库全量备份（Full），保留 4 份（覆盖 28 天 PITR）；每日 02:00 差异备份（Diff），保留 14 天；每 4 小时增量备份（Incr）加实时 WAL 流归档。任意误操作可恢复至故障前 1 秒，受 archive_timeout = 60s 限制，极端跨机房全毁下异地 RPO ≤ 60s。所有备份集启用 aes-256-cbc 加密（KMS/Vault 注入密钥），每次备份结束自动执行页面级 SHA-1 校验和验证，提前拦截静默磁盘位翻转（Bit Rot）。",
+      "note": "[hq146] 极简英文研发缩写（零 pgbackrest/WAL/RPO/Bit Rot 唯一字面泄露）查全量/差异/增量备份轮转、60s 归档 RPO 与页面校验防位翻转。"
+    },
+    {
+      "id": "ragas-hard-23",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "dist req trace head/tail sample ratio? err or slow >0.5s full keep & edge pubsub ctx pass?",
+      "reference": "OTel Collector 网关层对常规成功请求执行 1% 头部确定性采样；凡响应状态码为 5xx、gRPC 非 OK、单跳耗时 > 500ms 或属于高危控制指令（nebula-ota 固件触发、nebula-iam 证书吊销、远程跳闸控制）的整条调用链，均在尾部采样器中 100% 完整留存并关联至 Prometheus Exemplar。边缘透传边界上，HTTP OpenAPI（443/8443）与 gRPC（9443）天然携带 traceparent Metadata；MQTT 8883 自 v4.0 起通过 MQTT 5.0 User Properties 透传 traceparent，仅停留在 MQTT 3.1.1 的老旧 NG-410 由 nebula-ingest 入口自动补签新 trace_id。",
+      "note": "[hq147] 极简英文研发缩写（零 OTel/5xx/500ms/MQTT/traceparent 字面泄露）查 1% 头部采样、异常与长尾 100% 留存及边缘透传边界。"
+    },
+    {
+      "id": "ragas-hard-24",
+      "type": "dev_shorthand",
+      "slice": "rewrite_target",
+      "query": "p0 oncall temp priv esc max ttl, 2-man appr + 2fa, auto revoke & tmp ssh teardown?",
+      "reference": "P0 产线故障临时提权须走 nebula-iam 的 JIT Break-Glass（及时破窗提权）流程：申请人提交关联告警单号、目标设备列表与提权时长，上限 2 小时（如临时紧急 SSH 隧道可为 30 分钟）。系统自动路由至值班指挥官或 tenant_security_admin 进行双人审批，审批人不可与申请人为同一人且必须完成 Step-Up MFA，通过后签发绑定单次工单上下文的短期凭证并在审计日志标记 break_glass=true。到达有效期后权限在 3 秒内自动回收，强制关闭已开启的临时 SSH 隧道，并在次日生成专项合规复核清单发送给 security_auditor。",
+      "note": "[hq148] 极简英文研发缩写（零 JIT/Break-Glass/Step-Up MFA 字面泄露）查 P0 临时提权 2 小时上限、双人审批与 3 秒自动回收。"
+    },
+    {
+      "id": "ragas-hard-25",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "请全线横向对比 NG-410、NG-420、NG-420 Pro、NG-510 和 NG-520 五款工业网关的输入电源形态、PoE 对外供电预算以及标称工作温度范围。",
+      "reference": "五款网关供电、PoE 与温区对比如下：NG-410 为单路直流宽压 DC 12 V–24 V（无冗余），不支持 PoE，工作温度 -20 ℃ 至 +60 ℃；NG-420 为双路直流冗余 DC 24 V–48 V，4 口 PoE 总预算 60 W（单口上限 30 W，须接入 48 V 才启用，接 24 V 锁闭），工作温度 -30 ℃ 至 +65 ℃；NG-420 Pro 为独立隔离双路 1+1 DC 48 V–57 V，6 口 PoE 总预算 180 W（ETH1–2 单口 60 W、ETH3–6 单口 30 W），工作温度 -40 ℃ 至 +70 ℃（PoE > 150 W 降额至 +60 ℃）；NG-510 内置双路冗余电源（标配双 AC 100–240 V，可选双 DC -48 V），工作温度 -10 ℃ 至 +55 ℃；NG-520 为双热插拔 450 W 冗余电源（AC 100–240 V / 240 V HVDC 自适应），工作温度 0 ℃ 至 +50 ℃；NG-510 与 NG-520 机架款均不提供 PoE 对外供电。",
+      "note": "[hq026] 5 单元全系列五款硬件供电与温区横向对比。"
+    },
+    {
+      "id": "ragas-hard-26",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "对比 NG-410、NG-420、NG-420 Pro 和 NG-520 四款网关在光口速率配置、工业串口/总线类型以及并发会话表与 IPsec 隧道上限上的核心差异。",
+      "reference": "四款网关接口与容量差异如下：NG-410 无 SFP/SFP+ 光口，配 2 × 隔离式 RS-485（无 RS-232 与 CAN），支持 40,000 条并发会话与最多 16 条 IPsec 隧道；NG-420 配 1 × 1G SFP 光口（不支持 10G），配 2 × 隔离式 RS-485 + 1 × 隔离式 RS-232，支持 120,000 条并发会话与最多 48 条 IPsec 隧道；NG-420 Pro 配 2 × 10G SFP+ 光口，配 2 × 隔离式 RS-485 + 1 × 隔离式 CAN-FD（最高 5 Mbps，无 RS-232），支持 200,000 条并发会话与最多 64 条 IPsec 隧道；NG-520 配 8 × 10G SFP+ + 2 × 25G SFP28 光口，配 2 × RS-485、2 × Console（双主控独立）与 2 × IPMI/MGMT 带外口，支持 1,200,000 条并发会话与最多 512 条 IPsec 隧道。",
+      "note": "[hq027] 4 单元跨四份硬件手册的接口与吞吐会话容量对比。"
+    },
+    {
+      "id": "ragas-hard-27",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "纵向对比 NebulaOS v3.1、v3.4 LTS、v4.0 和 v4.3 LTS 四个里程碑版本在云控管理 API 端口、遥测上报端口、最低 TLS 协议版本及设备访问令牌 TTL 上的演进差异。",
+      "reference": "四个版本演进对比如下：v3.1 管理端口 TCP 8443，遥测明文 TCP 1883，最低 TLS 1.1（允许 RSA-CBC），令牌 TTL 24 小时；v3.4 LTS 维持管理端口 8443 与令牌 TTL 24 小时，遥测新增 TCP 8883（MQTTS）并将 1883 标为 DEPRECATED，最低 TLS 1.2（可回退 1.1）；v4.0 管理主端口迁至 TCP 9443（8443 仅只读兼容），遥测仅留 TCP 8883（强制 mTLS，彻底删除 1883），强制 TLS 1.2+（废止 TLS 1.1），令牌 TTL 收紧至 8 小时；v4.3 LTS 管理端口仅 TCP 9443（彻底移除 8443），遥测为 TCP 8883（强制 mTLS），默认 TLS 1.3、最低 TLS 1.2 AEAD 并全面禁用 CBC 套件，令牌 TTL 收紧至 2 小时（到期前 20 分钟自动无感续签）。",
+      "note": "[hq028] 4 单元跨四代版本发布说明的参数演进对比。"
+    },
+    {
+      "id": "ragas-hard-28",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "架构选型需要对比四个维度的容灾与高可用承诺：标准多可用区双活集群的可用区 RTT 与网关规模、两地三中心分级故障域 RPO/RTO 矩阵、企业版 SLA 商务合同三档容灾承诺，以及政务与金融专享 SLA 升级指标。",
+      "reference": "四个维度对比如下：1）标准多可用区双活形态支持 10,000～100,000 台网关，目标 SLA 99.95%，同城三可用区 RTT ≤ 3ms（骨干带宽 ≥ 2×25Gbps）。2）两地三中心分级矩阵中，PG16 元数据（nebula-ctrl）同城 RPO 0s/RTO ≤ 45s、异地 ≤ 15s/≤ 12 min；nebula-iam 同城 0s/≤ 30s、异地 ≤ 10s/≤ 8 min；nebula-apigw 同城 0s/≤ 15s、异地 0s/≤ 3 min；nebula-ingest 同城 ≤ 2s/≤ 60s、异地 ≤ 30s/≤ 10 min；nebula-search（ES 8.15）同城 ≤ 5s/≤ 90s、异地 ≤ 60s/≤ 18 min；边缘汇聚 NG-510/NG-520 同城 0s/≤ 1.5s、异地 0s/≤ 15s。3）企业版商务合同三档承诺为：专属两地三中心版 RPO ≤ 30 秒/RTO ≤ 15 分钟，金融政企版 ≤ 5 分钟/≤ 30 分钟，标准企业版 ≤ 15 分钟/≤ 60 分钟。4）政务/金融专享 SLA（POL-SLA-GOV-2025）将月度可用性提至 99.995%（约 2.16 分钟），起算门槛缩至连续中断 3 分钟，赔付按 1.5 倍核算且月上限提至 80%，支持现金折抵下期对公账单，P1 响应缩至 5 分钟内并指派专属 TAM。",
+      "note": "[hq029] 4 单元跨两篇超长架构手册、原生 PDF 合同与政务专享 SLA 横向对比。"
+    },
+    {
+      "id": "ragas-hard-29",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "对比普通企业租户、等保三级合规租户、纯物理隔离气隙网络（Air-Gap）以及金融政企版管理台 SIEM 审计四种口径下，审计日志留存期限（含 WORM 锁定期）及设备 mTLS 证书签发有效期的差异。",
+      "reference": "四种口径差异如下：1）普通企业租户：网关本地留存 90 天或 512 MB，云控 WORM 冷存至少 180 天（管理台 SIEM 口径为热存 180 天、对象存储冷归档 3 年），在线自动轮换设备 mTLS 证书有效期为 365 天；2）等保三级合规租户：网关本地留存 90 天或 512 MB，云控不可篡改冷存强制延长至不少于 365 天，并按小时生成国密 SM3 哈希链写入独立第三方时间戳存证库；3）纯物理隔离气隙网络（Air-Gap）：网关本地保持 90 天或 512 MB，须至少每 60 天通过单向导入光闸或加密专用移动介质导出 SM3 签名日志并入库保存不少于 365 天，设备 mTLS 证书改由 FIPS 140-3 Level 3 离线 USB 加密狗双人双密钥 PIN 签发，有效期强制压缩至不超过 180 天；4）金融政企版管理台 SIEM 审计（含等保三级合规包）：强制开启对象存储 WORM 不可篡改锁定 180 天，冷归档留存延长至 5 年，并按小时生成 SHA-256 哈希链摘要。",
+      "note": "[hq030] 4 单元跨三篇安全政策与原生 HTML 审计字典的留存与证书对比。"
+    },
+    {
+      "id": "ragas-hard-30",
+      "type": "multi_entity_compare",
+      "slice": "decompose_target",
+      "query": "对比标准企业版、金融政企版与两地三中心/超大联邦形态在四个维度的差异：API 频控配额与突发桶、商务合同月度可用性赔付阶梯、月度正式锁账回款账期，以及超大园区多区域联邦集群规模。",
+      "reference": "四个维度对比如下：1）API 频控与突发桶：控制面写接口分别为标准企业版 30 QPS/突发 90（日上限 500,000）、金融政企版 120 QPS/突发 360（日上限 3,000,000）、两地三中心版 300 QPS/突发 900（日上限 10,000,000，独立配额池）；混合检索查询分别为 20/60、80/240、200/600。2）商务合同月度可用性与赔付阶梯：标准企业版 99.90%（<99.90% 赔 10%、<99.00% 赔 25%，上限 30%）；金融政企版 99.95%（<99.95% 赔 15%、<99.00% 赔 35%，上限 50%）；两地三中心版 99.99%（<99.99% 赔 20%、<99.50% 赔 50%，上限 80%）。3）月度锁账与账期：每月 1 日 02:00（UTC+8）出预账单，客户有 2 个自然日核对窗，3 日 18:00 锁定正式账单进入回款账期，标准企业版月结 15 天，政企框架协议按合同执行月结 30 天或季结。4）超大园区多区域联邦形态面向 100,000～500,000 台网关，采用「全球控制面 + 区域接入面（Cell）」架构，单 Cell 封顶 80,000 台等效标准网关或 180,000 EPS，主区域故障时边缘网关 45 秒内重连至备用区域 Cell。",
+      "note": "[hq031] 4 单元横跨 HTML + PDF + DOCX + 超长部署手册的订阅与架构分级对比。"
+    },
+    {
+      "id": "ragas-hard-31",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "新签约政企大客户即将启动端到端交付，请一次性梳理五项硬指标：M0 到 M5 实施里程碑强制退出门禁、边缘到云控必放通防火墙端口、机房与现场控制柜接地电阻上限、年度渗透测试提前几个工作日书面授权，以及按网关型号折算云端容量的 SGU 系数。",
+      "reference": "M0–M5 强制退出门禁依次为：M0 确认 NG-410 至 520 配比、M1 OIDC 与 RBAC 双人复核通过、M2 NG-420 Pro/510 零丢包、M3 P99<350ms 且无中高危漏洞、M4 首日灰度<=10% 节点稳定、M5 连续 14 天无 P0/P1 告警。边缘至云控必放通双向端口：HTTPS 控制面 TCP 8443、MQTT over TLS TCP 8883、gRPC 批量采集 TCP 9443，以及 NG-510/NG-520 专线互联 BGP TCP 179 或 WireGuard UDP 51820。机房核心机柜接地电阻 ≤1.0 欧姆，工业现场弱电控制柜 ≤4.0 欧姆。渗透测试须启动前至少 5 个工作日向 Nebula-SRC 提交《渗透测试授权确认函》。SGU 系数：NG-410 0.4、NG-420 1.0、NG-420 Pro 稳态 2.5（nebula-ingest 补传峰值 6.0）、NG-510 12.0、NG-520 30.0。",
+      "note": "[hq034] 5 单元跨 DOCX + PDF + 超长部署手册的政企交付复合咨询。"
+    },
+    {
+      "id": "ragas-hard-32",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "外部研发团队要打通云控北向开放集成，请一并给出四项技术规范：OpenAPI 写接口幂等防重放缓存窗口与机制、Webhook 的 HMAC-SHA256 签名原文拼接规则、管理台核心审计事件字典中的危急风险事件，以及官方 SDK 的 Full Jitter 退避参数基线。",
+      "reference": "OpenAPI 写接口须携带 X-Idempotency-Key（最长 128 字符），nebula-apigw 将 (tenant_id, http_method, path, idempotency_key) 与请求体 SHA-256 摘要存入 Redis Sentinel 默认保留 24 小时：同键同体重复请求直接返回缓存响应并附 X-Idempotency-Replayed: true，并发未完成返回 409（GW-40902），同键修改请求体返回 422（GW-42203）。Webhook 签名原文按 {timestamp}.{event_id}.{raw_body} 拼接（原始 UTF-8 请求体未经 JSON 重排），须用常数时间比较函数（如 hmac.compare_digest）验签。核心审计字典中的危急风险事件共 3 项：iam.mfa.disabled、device.ssh.session_opened、dr.failover.triggered。SDK Full Jitter 退避基线为 base_ms=200、cap_ms=15000、max_attempts=5，含 Retry-After 时取 max(retry_after_ms, jitter_delay_ms)。",
+      "note": "[hq035] 4 单元跨超长 API 手册与三份原生 HTML 集成规范的复合咨询。"
+    },
+    {
+      "id": "ragas-hard-33",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "跨国制造企业财务部同时咨询四项账务流程：月度对账差异中重复上报与大额争议的调账审批层级、数电专票软件与硬件拆分税率及跨月红冲要求、新加坡/法兰克福海外节点跨境电汇币种汇率与手续费承担方，以及跨境外汇退款清算到账时限。",
+      "reference": "月度对账差异中，重复上报去重（BILL-ADJ-DEDUP，容差单次<=5000 元）由运营主管+技术核验审批（3 工作日内入账）；大额争议调账（BILL-ADJ-MAJOR，>20000 元无容差全量复核）由财务总监+商务VP审批（10 工作日内入账）。全电增值税专用发票于确认账单后 T+3 个工作日内开具，软件服务类税率 6%、工业网关硬件销售类税率 13%（混合合同严格拆分）；跨月红冲须客户在电子税务局确认《红字发票信息确认单》，经星穹财务经理与税务专员双重审核后 5 个工作日内重开蓝字发票。新加坡区支持 USD 或 SGD、法兰克福区统一用 EUR，境内以 CNY 汇总支付按出账日（次月 5 日）前一工作日央行人民币汇率中间价折算，SWIFT 电汇汇出行及中转行手续费由付款方承担（须选 OUR）。跨境外汇退款清算到账时限放宽至 12 个工作日，按原币种原路退回。",
+      "note": "[hq036] 4 单元跨原生 DOCX 财务规程与两篇跨境例外政策的复合咨询。"
+    },
+    {
+      "id": "ragas-hard-34",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "云控平台 SRE 架构评审需要一次核对五项生产基线：边缘网关 9108 指标经汇聚节点聚合推送模式、PostgreSQL 16 全量与差异备份的 3-2-1 轮转周期、对象存储纠删码与 WORM 防勒索锁定配置、K8s Operator 自愈防雪崩熔断红线，以及生产值班队列交接时间与备岗接管时限。",
+      "reference": "边缘 9108 指标严禁云端直接跨网 Pull：NG-510/NG-520 每 30s 本地抓取自身与所辖终端 /metrics，压缩后经 gRPC 9443 批量推至 nebula-ingest；NG-410/NG-420/NG-420 Pro 每 60s 随心跳上报硬件健康摘要由 nebula-ctrl 聚合导出。PG16 实行双仓库（Local NFS/MinIO + 异地 S3 WORM）备份：每周日 02:00 异步备库 Full 全量留最近 4 份（28 天 PITR），每日 02:00 Diff 差异留 14 天，每 4 小时 Incr 增量加实时 WAL 归档（异地 RPO≤60s）。MinIO 至少 4 节点×4 块 8TB 配 EC:4 纠删码（容损 4 盘或整 1 节点），备份桶开 Object Lock Compliance 锁定 30 天（合规归档桶 1095 天，ES 快照桶 Governance 30 天）。Operator 熔断红线：10 分钟内单微服务重建 Pod ≤25%、集群节点驱逐 ≤15%，触顶进 HEAL_CIRCUIT_OPEN 停销毁并报 P0 告警，且须走 Eviction API 尊重 PDB。值班队列统一每周一 10:00（UTC+8）交接，oncall-ctrl 与 oncall-sec-iam 3 分钟无应答转备，oncall-ingest、oncall-net-edge、oncall-dba 5 分钟转备。",
+      "note": "[hq037] 5 单元跨三篇超长运维手册深层 h4 与原生 PDF 值班手册的复合咨询。"
+    },
+    {
+      "id": "ragas-hard-35",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "企业安全合规官要求同步核查四项控制基线：等保三级三员分立角色职责与互斥校验、第三方渗透测试 CVSS 危急与高危漏洞确认/缓解/修复 SLA 矩阵、代维服务商受托访问令牌（Delegated AssumeRole）有效期，以及结构化日志中密钥与 PII 的零信任强制脱敏规则。",
+      "reference": "等保三级三员分立中：SysAdmin 负责网关纳管、路由与升级运维（无权改安全策略及查删审计日志），SecOfficer 负责加密基线、MFA/RBAC 与密钥管理（无权操作生产路由及删审计日志），SecAuditor 独占日志只读审计与导出（无权改配置或安全策略）；三角色自然人身份证/工号与 MFA 硬件令牌强制完全互斥。渗透测试 CVSS v3.1 SLA：危急（9.0–10.0）2 小时内确认、4 小时内临时缓解/WAF 规则生效、24 小时内热修；高危（7.0–8.9）8 小时内确认、24 小时内缓解、7 自然日内发布修复。代维受托信任策略默认仅限 site_viewer 或只读诊断，单次授权最长 7 天，换取的短期 STS 令牌最长有效 30 分钟且可一键撤销。日志零信任脱敏将 password/secret/token/authorization/private_key/preshared_key/x_api_key 字段替换为 [REDACTED]，对 msg 内 Bearer JWT、PEM 私钥块及大陆 11 位手机号（保留前 3 后 4 位）掩码，工业协议二进制报文仅允许输出前 64 字节十六进制摘要与帧校验和。",
+      "note": "[hq038] 4 单元跨等保细则、原生 DOCX 渗透规范与两篇超长手册的复合咨询。"
+    },
+    {
+      "id": "ragas-hard-36",
+      "type": "cross_doc_compound",
+      "slice": "decompose_target",
+      "query": "偏远无人值守风电场部署边缘网关，请一次性查清四项现场工程细则：NG-420 Pro 光纤与双 5G 蜂窝的三级优先级路由切换、WireGuard 隧道 1380 字节 MTU 与 TCP MSS Clamping 计算值、边缘网关 eMMC/NVMe 写放大抑制策略，以及复网后实时流与历史回补流的带宽配额比例。",
+      "reference": "NG-420 Pro 配置三级路由：Tier-1（Metric 10）为 sfp0 光纤；Tier-2（Metric 50）为 wwan0 主 5G（常驻保活，光纤断后 <1.5s 接管并策略降载）；Tier-3（Metric 100）为 wwan1 备 5G/LTE，双卡全断则转离线缓存，经 zstd 压缩写 128GB NVMe（96GB 环形队列最长撑 72h），任一上联恢复稳定 60 秒后打标 x-nebula-traffic-class: replay 补传。WireGuard 外层开销 60 B（1500−60=1440 B），考虑 PPPoE/5G GTP-U/VLAN 后 wg0 MTU 收敛至 1380 B，出隧道 TCP SYN 强制 MSS Clamping = 1340 B（MTU−40 B）。写放大抑制方面：NVMe 机型调度器设为 none、挂载 noatime,nodiratime,discard=async，用 4 MB fallocate 环形段配 io_uring 批量提交；eMMC 机型用 mq-deadline、vm.dirty_writeback_centisecs=1500（15 秒），RAM 内 zstd 级别 3 压缩攒满 256 KB 或 10 秒按 64 KB 擦除块对齐刷盘，WAF 从 14.2 降至 1.6。复网严格遵循实时流 80% 优先、历史回补流 20% 限速配额并响应云端背压。",
+      "note": "[hq039] 4 单元跨三篇超长技术手册深层 h4 的边缘现场复合咨询。"
+    },
+    {
+      "id": "ragas-hard-37",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "客户侧集成与告警通道同时暴露四类异常：SDK 调用控制面报 40904 配置版本冲突和 53001 网关离线、云控通知中心触发 ALM-INT-7104 线程池阻塞应急止血命令、新版通知中心连续失败多少次熔断及死信留存多久，以及外部看门狗探针如何检测 nebula-alert 自身失联。",
+      "reference": "SDK 报 40904（ConfigVersionConflict，HTTP 409，nebula-ctrl）为乐观锁版本号冲突，须重新 GET 最新 revision 合并后再 PATCH；报 53001（GatewayOffline，HTTP 502，nebula-ingest）为目标网关离线，不可直接重试，应改投异步离线指令队列（最长缓存 72h）。触发 ALM-INT-7104 时，先执行 notifyctl top-endpoints --blocked 识别占用线程超 15% 的外部域名，再立刻执行 notifyctl circuit-open <tenant_id> --ttl 15m 隔离止血。新版通知中心（CAB-2025-06）单端点连续失败 15 次自动熔断 10 分钟（半开探测 1 条成功即闭合），熔断及重试耗尽消息写入租户隔离死信队列（DLQ）保留 72 小时。外部看门狗探针每 60 秒校验一次 nebula_alert_watchdog_heartbeat，连续 3 个周期无心跳即由异地云账号独立监护服务直拨 SRE 总监电话（慢 Webhook 致 DLQ 堆积时执行 nebula-alertctl receiver isolate --id <slow_webhook> 隔离）。",
+      "note": "[hq042] 4 单元并发集成与告警链路排障，跨原生 HTML、复盘、CAB 与超长手册。"
+    },
+    {
+      "id": "ragas-hard-38",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "监控大屏同时弹出四个硬件专属故障码：NG-E4104、NG-E4207、NG-E4306 和 NG-E5203，请分别说明各自归属哪款工业网关、指示灯状态特征及现场排查或替换措施。",
+      "reference": "四个故障码分别归属与处置如下：1）NG-E4104 属 NG-410，为 RS-485 通道 1/2 总线短路，面板 SER 红灯快闪（4 Hz），系仪表线缆 A/B 接反或共模电压超标，应逐一拆线分段排查。2）NG-E4207 属 NG-420，为机壳内部过温降额（>72 ℃），ALM 红灯慢闪，系机柜散热不良且 PoE 满载，应降低 PoE 负载或加装柜内导流风扇。3）NG-E4306 属 NG-420 Pro，为非认证 10G SFP+ 光模块被拒，SFP+ 红灯常亮，系模块 EEPROM 厂商编码不在星穹白名单内，须更换 -IND 认证光模块。4）NG-E5203 属 NG-520，为 NVMe RAID1 单盘降级，DISK 橙灯快闪，备盘离线但业务无中断，应申请原厂 64 GB 工业级 NVMe 模块在线替换重建。",
+      "note": "[hq043] 4 单元跨四份硬件手册的并发专属故障码联合排障。"
+    },
+    {
+      "id": "ragas-hard-39",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "核心机房值班台并发四条高危告警：NG-510 上报 NG-E5104 万兆收光告警、NG-520 双活集群触发 ALM-CACHE-6301/NG-E5202 脑裂保护、遥测集群触发 ALM-OBS-5109 堆内存 OOM，以及容灾回切后 PG16 原主库出现时间线分叉需用 pg_rewind 恢复，各自的核心处置原则是什么？",
+      "reference": "1）NG-510 上报 NG-E5104 表示万兆 SFP+ 接收光功率低于 -14 dBm（SFP+ 橙灯常亮），应清洁尾纤端面或更换跳线。2）NG-520 触发 ALM-CACHE-6301/NG-E5202 脑裂保护时，严禁未确认对端写状态前盲目重连复制链路，须坚持「保留大流量区、隔离少数派区为只读」止血后再版本对账。3）ES 触发 ALM-OBS-5109（单节点堆内存持续 >92%）时，先在 Kafka 消费侧暂停高写入租户动态标签解析（保留核心数值入库），切忌并发重启全部 ES 节点，并对超 60 GB 异常分片只读冻结且强制 Rollover 新建分片。4）PG16 时间线分叉回切须前置开启 data_checksums=on 与 wal_log_hints=on，缺历史 WAL 时配 restore_command 经 pgbackrest 补齐，严禁手工删 pg_wal 或执行 pg_resetwal；若 AZ-C 已独立运行超 12 小时且写入超 80 GB，应改以 pgbackrest 增量基线重建从库，延迟收敛至 <512 KB 后平滑切换。",
+      "note": "[hq044] 4 单元跨硬件手册、两篇 P1/P2 复盘与超长容灾手册的并发核心机房排障。"
+    },
+    {
+      "id": "ragas-hard-40",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "云端数据面与安全平面并发四类问题：ALM-1101 遥测摄取积压伴随 PG16 WAL 膨胀、ALM-1301 检索集群 RED 分片未分配、ALM-1501 跨租户异常探测安全告警，以及 ES 8.15 节点垃圾回收长停顿时的 OpenJDK 21 ZGC/G1GC 堆内存调优要点。",
+      "reference": "1）ALM-1101 伴 PG16 WAL 膨胀：首分钟经 nebula-ctrl 限历史回补在实时流带宽 20% 以内，查杀 PG16 僵尸复制槽（active=false 且 retained_wal_bytes>10GB）与超 5 分钟 idle in transaction 会话，将 nebula-ingest 扩至 12 副本并临时调大 batch_flush_interval_ms=1000、batch_max_rows=2000，待 pg_wal 低于 40% 再放开限速。2）ALM-1301（ES RED）：先调 _cluster/allocation/explain 定位原因；磁盘超 95% 只读须清冷索引降至 82% 以下再解 read_only_allow_delete；字段爆炸则在 ingest 开 strict_schema_drop 并 rollover；allocate_empty_primary 仅限无副本且须值班指挥官与数据安全负责人书面批准。3）ALM-1501（GW-40302 超 5 次/分钟）：自动写入 Redis 冻结会话与 Key、apigw 3 秒内拒绝后续请求，并留存近 15 分钟请求头与源 IP 快照。4）64 GB 内存 ES 节点堆严禁 ≥32 GB，固定 -Xms30g -Xmx30g 并设 bootstrap.memory_lock: true；OpenJDK 21 启用分代 ZGC（-XX:+UseZGC -XX:+ZGenerational，STW P99.9 <1.2 ms），OpenJDK 17 保留 G1GC 并配 MaxGCPauseMillis=50、InitiatingHeapOccupancyPercent=35、G1ReservePercent=15。",
+      "note": "[hq045] 4 单元跨三篇超长运维手册深层 h4 的并发数据面与安全排障。"
+    },
+    {
+      "id": "ragas-hard-41",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "外部 MES 集成联调同时暴露三个接口问题：调用北向 OpenAPI 频繁报 GW-40102 签名校验失败、下发同步指令报 GW-50402 超时，以及 Webhook 消费端超时触发重试阶梯与连续 50 次失败熔断保护，请分别给出排查要点与重试熔断规格。",
+      "reference": "1）GW-40102（签名校验失败，不可盲目重试）重点排查三类问题：URL Query 参数未按 ASCII 字典序重排、代理网关改写 Host 头导致服务端参与签名的 host 与客户端不一致，或拼接 CanonicalRequest 使用了 \\r\\n 而非纯 LF \\n。2）GW-50402（同步指令等待边缘经 8883/9443 回执超时，默认最多等 10 秒）时指令可能已在边缘执行成功，严禁无保护直接重发，须先调 GET /v4/devices/{id}/commands/{cmd_id} 查询最终状态，或改用异步模式加 X-Idempotency-Key。3）Webhook 消费端须在 5 秒内返回 HTTP 200–299，否则按 0 秒、15 秒、60 秒、5 分钟、15 分钟（发异常预警邮件）、1 小时、3 小时、6 小时共 8 次指数阶梯投递（累计 10 小时 21 分钟），第 8 次失败转入死信队列（DLQ）保留 14 天；连续 50 次失败动态触发熔断暂停 15 分钟并报 webhook.endpoint.circuit_open 告警。",
+      "note": "[hq046] 3 单元跨超长 API 手册与原生 HTML Webhook 规范的并发接口排障。"
+    },
+    {
+      "id": "ragas-hard-42",
+      "type": "multi_symptom_triage",
+      "slice": "decompose_target",
+      "query": "一线值班 SRE 需要速查四大生产告警的应急止血动作与严禁事项：ALM-NET-3102（BGP 邻居翻滚）、ALM-TIME-1803（时钟偏差致令牌批量拒签）、ALM-FW-9012（OTA 双分区回滚死锁）和 ALM-SEC-4415（TLS 无共同密码套件拒连）。",
+      "reference": "1）ALM-NET-3102：严禁在路由震荡高峰期直接重启 NG-510/NG-520；应经独立带外管理口（MGMT/vrf-oob）执行 bgp neighbor <ip> shutdown 软隔离抖动对等体，待测纤修复且观测 24 小时无 CRC 错包后再恢复。2）ALM-TIME-1803：严禁在云控服务端临时调大时钟容忍窗口；须第一时间隔离污染授时源，引导设备切换至可信多源授时池校准。3）ALM-FW-9012（或 NG-E4307）：必须秒级中止后续全部分批 OTA 推送；已死锁节点经带外 Console 或 LAN4 救援模式挂载出厂安全模式导入旧版配置备份恢复。4）ALM-SEC-4415（no shared cipher）：严禁私自篡改全局配置放开全网弱加密；先临时回退至 v4.2.3 止血，再经隔离 VLAN 前置协议转换代理并走正式豁免审批流推进升级。",
+      "note": "[hq047] 4 单元跨四篇故障复盘报告的并发 P1/P2 止血禁令联合速查。"
+    },
+    {
+      "id": "ragas-hard-43",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "企业客户打算中途退订包年云控套餐并重开发票，请串联三项规则：开通满 5 天后退订的核算公式与手续费、「退款」与「退费」的资金路径区分与互斥校验，以及常规专票开具时限和抵扣券能否计入开票基数。",
+      "reference": "包年包月云控订阅开通超 5 个自然日中途退订的核算公式为：应退金额 = 订单实付现金金额 − 已使用天数按标准目录日单价折算费用 − 剩余未用金额的 8% 退订手续费（赠送代金券、满减抵扣及赠送时长不折现）；默认原路退回原支付渠道，客户主动勾选转账户余额可免除 8% 手续费。财务上严格区分「退款（Refund，实付本金原路退回原支付渠道且可自由支配）」与「退费（Credit，以平台余额或代金券发放，仅抵扣后续消费、不可提现且不开红字发票）」，同一订单在提单环节强制互斥校验，不得同时发起。常规全电专票在客户确认实付结算金额后 5 个工作日内开具（红冲重开须提交加盖公章申请表，3 个工作日内完成），抵扣券与补偿代金券金额均不计入开票基数。",
+      "note": "[hq049] 3 单元跨退货退款与计费规范的政策串联。"
+    },
+    {
+      "id": "ragas-hard-44",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "面向省级政务与金融专享大客户，请串联四份专项制度的承诺条款：专享版 SLA 月度可用性与 80% 赔付封顶、一级重保封网唯二破例情形与特批令签发人、等保三级年度第三方渗透测试与红蓝对抗频次，以及财政集中支付 T+45 对公账期与免自动停机规则。",
+      "reference": "政务/金融专享版 SLA（POL-SLA-GOV-2025）承诺月度可用性 99.995%（全月允许不可用约 2.16 分钟），连续中断 3 分钟（含）起算，按标准阶梯 1.5 倍赔付，月度最高赔付上限为当月专享集群实付服务费的 80%，支持现金折抵下期对公账单或服务抵扣券（P1 响应压至 5 分钟内）。一级封网唯二破例情形为 CVSS≥9.0 零日高危漏洞热修复或正在影响核心业务的 P1 故障止血，须由 CTO 或分管技术副总裁（VP）签发有效期 4 小时的一次性电子特批令（FREEZE-OVERRIDE-TOKEN）。等保三级要求每年至少完成 2 次 CNAS/CMA 资质第三方黑盒/灰盒渗透测试及 1 次全景红蓝对抗演练。财政对公客户签署补充协议后享 T+45 个自然日账期（期内不标欠费、不计日万分之五违约金），主账号打标 GOV-NO-AUTO-SUSPEND 严禁自动限流或停机，跨财年延迟超 45 天凭公章《财政付款排期说明函》最长追加 30 天人工挂起保护并支持先票后款。",
+      "note": "[hq050] 4 单元跨政务专享 SLA、封网例外、等保细则与财政计费例外的政策串联。"
+    },
+    {
+      "id": "ragas-hard-45",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "如果在一级重保封网期间突发 CVSS 9.6 零日高危漏洞，请串联安全与变更制度回答三点：严重漏洞的应急缓解与正式补丁发布 SLA、封网破例电子特批令的签发人与有效期，以及紧急变更执行前双人确认与事后补单红线。",
+      "reference": "CVSS 9.6 属严重/零日漏洞（9.0–10.0），按现行安全规范须在 24 小时内出具可落地临时缓解方案、72 小时内发布正式修复补丁，且符合一级封网唯二破例情形（CVSS≥9.0 零日高危漏洞热修复）。封网破例除常规双人技术复核外，须由公司 CTO 或分管技术副总裁（VP）在变更系统签发一次性电子特批令（FREEZE-OVERRIDE-TOKEN），有效期仅限 4 小时，执行结束后 24 小时内须向安全审计与客户代表同步《特批执行影响评估报告》。按紧急变更红线，执行前严禁单人盲操作，须经值班总监与变更经理线上语音或应急工单双人即时确认；止血完成后须在 24 小时内补交完整紧急变更单、操作录屏/命令审计日志及回滚验证结论。",
+      "note": "[hq051] 3 单元安全与变更制度串联应急零日漏洞热修复链路。"
+    },
+    {
+      "id": "ragas-hard-46",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "老客户厂区仍有存量 NG-410 且部分设备正在返修，请串联三项政策说明：NG-410 为何无法强行升级 v4.3、停服以旧换新残值折抵比例与 90 天并行过渡期权益，以及硬件 RMA 返修超过 7 天时云控订阅 License 如何申请冻结顺延。",
+      "reference": "NebulaOS v4.0 及以上（含现行 v4.3 LTS）已正式停止支持 NG-410 全批次硬件，NG-410 最高仅支持将于 2025 年 12 月 31 日终止安全补丁维护的 v3.4 LTS，且其采用单分区 eMMC 无双分区回滚保护（升级断电即变砖），不得强行刷机。存量外观无严重破损且可正常通电核验序列号的 NG-410 可享停服以旧换新政策（有效期至 2026 年 6 月 30 日）：按原采购发票含税单价折抵 25%–35% 残值（服役不满 24 个月最高 35%，满 24 个月以上 25%），不兑现现金，一对一抵扣换购 NG-420 或 NG-420 Pro 硬件货款，并免费赠送 90 天云控双机迁移过渡期（新旧并行不重复计收两份 Device License）。此外，硬件返厂 RMA 维修超过 7 个自然日的，客户可凭维修工单号申请按日冻结对应序列号的云控包年包月订阅时长，修毕重新上线后自动顺延有效期。",
+      "note": "[hq052] 3 单元硬件手册与退款/计费例外条款串联。"
+    },
+    {
+      "id": "ragas-hard-47",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "客户提出 SLA 索赔争议前，需先核对三条免责边界：计划内维护提前几天通知且落在什么窗口才免责、客户侧使用非认证光模块或网关并发超标多少比例拒不扩容属于免责，以及外部 DDoS 攻击超过合同多少 Gbps 高防清洗阈值时的责任归属。",
+      "reference": "1）计划内维护须同时满足两项条件才免责：常规 L2/L3 维护至少提前 7 个自然日通过站内信、邮件及客户经理三渠道通知（CVSS≥9.0 高危零日紧急修补至少提前 12 小时通告），且落在周一或周三 00:30–05:30 的标准发布窗口或客户定制产线窗口内执行。2）客户在 NG-420 Pro（10G SFP+）或 NG-520（25G SFP28）上擅自插入未经星穹认证的第三方光模块触发拒链（如 NG-E4306 或 NG-E5205）属免责；网关并发会话数或 IPsec 隧道数持续超过硬件手册标称上限的 120%，在平台提前 7 天发送容量预警工单后仍未扩容引发的丢包或宕机亦属免责。3）外部 DDoS 攻击峰值超过合同约定 50 Gbps 高防清洗阈值时触发降级免责（不享 SLA 赔付，建议增购高防清洗包）。",
+      "note": "[hq053] 3 单元跨 SLA 免责政策与原生 PDF 商务合同附件串联。"
+    },
+    {
+      "id": "ragas-hard-48",
+      "type": "cross_doc_policy_chain",
+      "slice": "decompose_target",
+      "query": "发生平台计量缺陷导致多扣费时，请完整串联四环规则：每 6 小时对账检出误差超 0.5% 的自动负向调账机制、极速原路退款总时限与 15% 补偿代金券规则、允许先打款后补发票红冲的绿色通道，以及普通账单争议的常规申诉受理期。",
+      "reference": "1）计费网关每 6 小时执行分布式租约与权威活跃设备资产表全量核对，发现配额漂移（ALM-TEN-8207）即释放幽灵配额并回溯起始时间；确认平台计量缺陷致当期单租户误差超 0.5% 时，免客申诉举证，24 小时内自动生成负数金额的《系统差错负向调整账单》。2）已实际扣款的自动触发 POL-REF-2025-A1 极速通道：3 个工作日内完成审批并零手续费 100% 全额原路退回多扣本金，同时额外发放误扣实付金额 15% 的平台补偿代金券（不可提现、不找零，有效期 180 天，可抵全线云控续费与按量账单）。3）已开专票走绿色通道，允许先行退回多扣本金并在 10 个工作日内后补完成发票红冲，严禁以红冲未结束卡压资金。4）普通账单争议须于账单生成后 30 个自然日内发起工单，财务与 APP-BILL-03 团队于 10 个工作日内完成用量核对。",
+      "note": "[hq054] 4 单元跨计费修订、退款修订与主干计费规范的账务闭环串联。"
+    },
+    {
+      "id": "ragas-hard-49",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "大客户项目代号 PRJ-EAST-GRID-07 准备做骨干站点巡检与网络割接，请顺着该项目绑定的硬件出厂批次追踪其关联的架构整改决议，最终拍板的快速检测间隔与切换耗时、路由抑制阈值与复用阈值分别是多少？",
+      "reference": "项目 PRJ-EAST-GRID-07（华东智能电网示范区）绑定的硬件出厂批次为 BATCH-2025Q2-PRO（NG-510 首批万兆光模块专项），该批次网络割接强制套用的架构整改决议为 CAB-2025-01。该决议最终拍板的强制标准为：BFD 快速检测强制开启，检测间隔 300 ms × 3 次丢失、切换耗时 900 ms；全局默认强制开启 BGP Route Flap Dampening，路由抑制阈值（Suppress Limit）为 2,000（触发即报 NG-E5103），路由复用阈值（Reuse Limit）为 750（衰减至 750 以下恢复通告；半衰期 15 分钟、每次翻滚罚分 1,000、最大抑制时长 60 分钟）。",
+      "note": "[hq123] 盲 3 跳：PRJ-EAST-GRID-07 -> BATCH-2025Q2-PRO -> CAB-2025-01 (min_cab_01)。"
+    },
+    {
+      "id": "ragas-hard-50",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 即将执行现场冷启动供电复检，请顺着该项目绑定的硬件批次反查对应的硬件微码治理决议，最终锁定的多端口错峰间隔、单口瞬态限流门限与独立关断持续时长分别是多少？",
+      "reference": "项目 PRJ-SOUTH-CHEM-12（华南精细化工园区）绑定的 NG-420 Pro 硬件批次为 BATCH-2025Q1-HW43，该批次室外负载冷启动浪涌过流（NG-E4304）对应的硬件微码治理决议为 CAB-2025-04。该决议最终锁定的强制参数为：多端口冷启动按 ETH1 → ETH6 强制错峰上电，相邻端口间隔 400 ms；单口瞬态浪涌限流门限为 45 W（针对 30 W 级负载）；当单口超 45 W 持续超过 120 ms 时仅独立关断故障单口，严禁连坐正常端口掉电（机内温感 < -20 ℃ 自动激活端口级斜坡软启动）。",
+      "note": "[hq124] 盲 3 跳：PRJ-SOUTH-CHEM-12 -> BATCH-2025Q1-HW43 -> CAB-2025-04 (min_cab_04)。"
+    },
+    {
+      "id": "ragas-hard-51",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 计划实施园区规模化网关固件升级，请沿其归属的强制治理轨道追溯最终生效的编排修订文件，其硬编码锁死的四阶段分批比例、首批最短观察时间及自动熔断失败率红线分别是多少？",
+      "reference": "项目 PRJ-SOUTH-CHEM-12 归口工业边缘零中断轨道 TRK-IND-03，规模化固件升级强制启用编排修订文件 POL-CHG-2025-A1（pol_change_amendment_2025）。服务端硬编码锁死的四阶段累计分批比例为：Stage 1 2%（总台数不足 50 台时严格为 1 台）、Stage 2 10%、Stage 3 30%、Stage 4 100%；首批（Stage 1）最短强制观察冷却期不少于 45 分钟（须 100% 成功且 0 次看门狗回退，其余三阶段均不少于或盯屏 30 分钟）。自动熔断失败率红线为 0.5%，四阶段任意时刻当前批次或累计失败率突破 0.5% 即毫秒级自动切断后续待下发任务并报 P1 告警，严禁人工强推。",
+      "note": "[hq125] 盲 3 跳：PRJ-SOUTH-CHEM-12 -> TRK-IND-03 -> POL-CHG-2025-A1 (pol_change_amendment_2025)。"
+    },
+    {
+      "id": "ragas-hard-52",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-NORTH-FIN-03 开展双活核心集群稳定性审计，请沿其绑定的硬件批次追溯对应整改决议原件，最终强制执行的仲裁拓扑、最小写入法定人数以及失联降级只读的保护租约时长分别是多少？",
+      "reference": "项目 PRJ-NORTH-FIN-03（华北城商行灾备核心网）绑定的 NG-520 硬件批次为 BATCH-2025Q3-CORE，对应整改决议为 CAB-2025-05。该决议最终强制执行的标准为：采用三机房三节点 Raft 强一致仲裁拓扑（含第三地独立 Witness，华北/华东/华中武汉全互联双路由且 RTT ≤45 ms）；最小写入法定人数强制为 min-replicas-to-write = 2（须多数派确认落盘，少数派隔离区禁止放行写事务）；脑裂保护租约时长为 fencing_lease_ms = 1500，即失联超 1.5 秒自动降级只读并秒级触发 NG-E5202 与 ALM-CACHE-6301，禁止自动强升主。",
+      "note": "[hq126] 盲 3 跳：PRJ-NORTH-FIN-03 -> BATCH-2025Q3-CORE -> CAB-2025-05 (min_cab_05)。"
+    },
+    {
+      "id": "ragas-hard-53",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "针对项目代号 PRJ-NORTH-FIN-03 的年度合规迎检，请沿其归属的强制治理轨道查证最终附加细则原件，该租户必须启用的角色互斥权限模式包含哪三个角色，以及云端不可篡改留存周期和校验算法分别是什么？",
+      "reference": "项目 PRJ-NORTH-FIN-03 归口金融等保强监管轨道 TRK-FIN-01（强制绑定等保三级合规包 PKG-MLPS3-2025），对应的附加细则为 pol_security_audit_addendum（《星穹等保三级与年度渗透审计附加细则》）。该租户必须启用「三员分立（Tri-Role Separation）」合规模式，包含系统管理员（SysAdmin）、安全保密员（SecOfficer）和安全审计员（SecAuditor）三个角色，三者的自然人身份证/工号与 MFA 硬件令牌强制完全互斥、严禁一人兼任两岗。云端不可篡改冷存留存周期须不少于 365 天（边缘本地留存 90 天或 512 MB），并每小时依托 NG-520 或云控 HSM 生成国密 SM3 密码杂凑摘要链同步写入独立第三方时间戳存证库防篡改。",
+      "note": "[hq127] 盲 3 跳：PRJ-NORTH-FIN-03 -> TRK-FIN-01 -> pol_security_audit_addendum。"
+    },
+    {
+      "id": "ragas-hard-54",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-WEST-MINE-19 的存量过渡期网关即将开展安全巡检，请沿该项目绑定的硬件批次追溯对应的架构治理决议，最终批准的最低授时源数量、禁止硬跳变的偏差阈值、令牌有效期以及时钟偏移容忍窗口分别是什么？",
+      "reference": "项目 PRJ-WEST-MINE-19（西北煤炭矿区老旧改造）存量 NG-410 绑定的硬件批次为 BATCH-2022Q4-410，其过渡期授时与令牌安全整改对应架构治理决议 CAB-2025-07。该决议最终批准的强制标准为：最低授时源数量不少于 3 路独立 NTS / PTP 加密授时源（中位数多数派投票，单源异常自动剔除）；运行期时间偏差大于 5 秒严禁硬跳变（Step），强制平滑步进（Slew）并报 P2；设备访问令牌（JWT）有效期固定收紧至 2 小时（到期前 20 分钟自动无感续签）；JWT 时钟偏移容忍窗口收紧至 ±30 秒。",
+      "note": "[hq128] 盲 3 跳：PRJ-WEST-MINE-19 -> BATCH-2022Q4-410 -> CAB-2025-07 (min_cab_07)。"
+    },
+    {
+      "id": "ragas-hard-55",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-AUTO-MES-09 怀疑本月账单出现平台系统多扣款，请沿其纳入的强制治理轨道追溯最终生效的退款补充通道，审核与原路打款压缩至几个工作日、是否免手续费以及额外补偿代金券的比例和有效期是多少？",
+      "reference": "项目 PRJ-AUTO-MES-09（华中新能源整车制造基地）归口多租户账务防泄漏轨道 TRK-TEN-04，对应生效的退款补充通道为 pol_refund_amendment_2025 增设的平台缺陷极速通道（POL-REF-2025-A1）。该通道将审核与原路打款到账总时限压缩至 3 个工作日内，实行零手续费、100% 全额原路退回多扣本金；同时额外发放误扣实付金额 15% 的平台补偿代金券，有效期 180 天（不可提现、不找零，可用于全线云控续费与按量账单抵扣）。",
+      "note": "[hq129] 盲 3 跳：PRJ-AUTO-MES-09 -> TRK-TEN-04 -> pol_refund_amendment_2025。"
+    },
+    {
+      "id": "ragas-hard-56",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "项目代号 PRJ-SOUTH-CHEM-12 开展边缘节点防失联安全复核，请沿其归口治理轨道追溯对应的证书架构决议原件，最终强制执行的存储槽位架构、单张证书最长有效期、首轮预轮换提前天数及升级 P1 紧急告警的时间红线分别是什么？",
+      "reference": "项目 PRJ-SOUTH-CHEM-12 归口工业边缘零中断轨道 TRK-IND-03，其边缘节点证书防失联对应的架构决议为 CAB-2025-02。该决议最终强制执行的标准为：证书存储采用双槽位原子切换架构（Slot-A / Slot-B，新证校验且预握手通过后才切换指针）；单张边缘设备证书最长有效期不超过 365 天；到期前 21 天启动首轮自动预轮换并同步报 P2 跟踪（错峰随机打散在 72 小时内防 CA 雪崩）；到期前 7 天仍未轮换成功立即升级为 P1 紧急告警并强制派单至 SEC-PKI-01 现场干预（失败每 6 小时指数退避重试）。",
+      "note": "[hq130] 盲 3 跳：PRJ-SOUTH-CHEM-12 -> TRK-IND-03 -> CAB-2025-02 (min_cab_02)。"
+    },
+    {
+      "id": "ragas-hard-57",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 1 月 19 日华东制造基地发生 INC-2025-01 故障并触发 ALM-NET-3102 告警后，事后评审委员会拍板的强制检测参数、核心量化阈值、存量改造验收截止日期以及今后放宽该标准的变更审批级别分别是什么？",
+      "reference": "INC-2025-01（ALM-NET-3102）事后固化为 CAB-2025-01 强制标准：强制开启 BFD 链路快速检测（300 ms 间隔 × 3 次丢失，900 ms 切换）并全局默认强制开启 BGP Route Flap Dampening。核心量化阈值为阻尼半衰期 15 分钟（每次翻滚罚分 1,000）、路由抑制阈值 2,000（触发即报 NG-E5103）、路由复用阈值 750、最大抑制时长 60 分钟。全部存量 NG-510/NG-520 多出口节点须在 2025 年 3 月 15 日前完成策略下发与模拟拔纤倒换验收（倒换时间 <1 秒）。依据 POL-CHG-2025，今后任何放宽该标准的申请均按 L3 高风险核心变更提前 5 个工作日提交 CAB 复审，严禁个人私自放宽。",
+      "note": "[hq101] 盲 2 跳：INC-2025-01 (inc_2025_01) -> CAB-2025-01 (min_cab_01)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-58",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 2 月 8 日发生 INC-2025-02 事故并触发 ALM-SEC-4208 后，事后评审委员会确立的新架构方案、周期上限、预警与升级时间窗口，以及写入切换前的校验步骤和回退保留时长分别是什么？",
+      "reference": "INC-2025-02（ALM-SEC-4208）事后固化为 CAB-2025-02 标准：证书存储改用双槽位原子切换架构（Slot-A / Slot-B），取代单文件原地覆写；单张边缘设备证书有效期上限不超过 365 天。预警与升级时间窗口为到期前 21 天启动首轮自动预轮换并报 P2 跟踪（72 小时内错峰打散，失败每 6 小时指数退避重试），到期前 7 天仍未成功立即升级 P1 紧急告警强制派单至 SEC-PKI-01 现场干预。新证书写入备用槽位后，须依次通过 SHA-256 完整性校验、私钥匹配验证，并向云控 9443 端口发起独立试探性 TLS 握手全部通过后才原子更新 active_slot 指针；旧槽位证书继续保留 14 天用于异常回退。",
+      "note": "[hq102] 盲 2 跳：INC-2025-02 (inc_2025_02) -> CAB-2025-02 (min_cab_02)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-59",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 3 月 4 日华东大区发生 INC-2025-03 事故并触发 ALM-OBS-5109 告警后，事后评审委员会锁死的容量硬上限、数据分层保留周期、免费配额与超额计费标准，以及大客户专属隔离触发门槛是什么？",
+      "reference": "INC-2025-03（ALM-OBS-5109）事后固化为 CAB-2025-03 强制标准：ES 索引滚动切分实行单主分片容量硬上限 32 GB 或满 7 天（先到即触发 ILM Rollover）。数据生命周期分层保留周期为热层 7 天（NVMe）→ 温层 30 天（SATA）→ 冷层对象存储 180 天。单租户自定义标签基数免费基础配额上限为 5,000 个唯一标签值，超出部分按 180 元/千个/月计费（见 POL-BILL-2025），单小时激增超 5 万个自动触发防爆熔断。大客户专属分片路由隔离触发门槛为日均遥测写入量超过 50 GB 或纳管网关超过 2,000 台，达标即自动分配独立物理索引前缀与专属分片池。",
+      "note": "[hq103] 盲 2 跳：INC-2025-03 (inc_2025_03) -> CAB-2025-03 (min_cab_03)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-60",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 3 月 27 日东北露天矿区发生 INC-2025-04 事故并触发 ALM-PWR-2405 后，事后拍板的硬件微码强制时序、单口保护门限、极寒触发温度以及实验室准出验证条件分别是什么？",
+      "reference": "INC-2025-04（ALM-PWR-2405）事后固化为 CAB-2025-04 硬件微码与固件标准：多端口冷启动按 ETH1 → ETH6 强制错峰上电，相邻端口间隔 400 ms；单口瞬态浪涌限流门限为 45 W（针对 30 W 级负载），单口超 45 W 持续超过 120 ms 时仅独立关断故障单口（NG-420 Pro 负载 >150 W 且环温 >60 ℃ 按优先级卸载）。极寒软启动触发温度为机内温感 < -20 ℃，自动激活端口级斜坡软启动。实验室准出验证条件为 OPS-HW-05 在 -35 ℃ 恒温箱内接入 6 台真实加热红外摄像头连续完成 50 次市电瞬断复电循环，0 次触发 NG-E4304 整机跳闸方准予合入 NebulaOS v4.2。",
+      "note": "[hq104] 盲 2 跳：INC-2025-04 (inc_2025_04) -> CAB-2025-04 (min_cab_04)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-61",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 4 月 18 日华北与华东之间发生 INC-2025-05 故障并触发 ALM-CACHE-6301 后，事后拍板的共识架构、法定写入人数、隔离保护窗口、专线时延要求以及上线前的演练验收轮次是什么？",
+      "reference": "INC-2025-05（触发 ALM-CACHE-6301）事后固化为 CAB-2025-05 现行标准（替代旧规 CAB-2024-05）：共识架构改为三机房三节点 Raft 强一致仲裁（含第三地独立 Witness）；最小写入法定人数强制 min-replicas-to-write = 2（多数派确认落盘）；隔离保护窗口设为 fencing_lease_ms = 1500（失联超 1.5 秒自动降级只读，冲突时禁止自动强升主）；跨机房仲裁专线要求华北/华东/华中（武汉 Witness）全互联双路由且 RTT ≤ 45 ms。上线前由 SRE-CORE-01 于 2025 年 6 月 15 日前建成武汉独立 Witness 节点，并在生产影子集群连续通过 10 轮「主动注入 25% 丢包与单边断纤」混沌演练（验证 1.5 秒内精准 Fencing 且 0 条双写分叉）后，随 v4.2 正式替换旧版 Redis 哨兵。",
+      "note": "[hq105] 盲 2 跳：INC-2025-05 (inc_2025_05) -> CAB-2025-05 (min_cab_05)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-62",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 5 月 11 日发生 INC-2025-06 事故并触发 ALM-INT-7104 后，事后评审决议对超时上限、退避重试阶梯、自动熔断与隔离留存时长，以及通道分池预留算力比例是怎么规定的？",
+      "reference": "INC-2025-06 事故（触发 ALM-INT-7104）事后固化为 CAB-2025-06 强制标准（替代旧规 CAB-2024-07）：连接超时硬限 3 秒、读取超时硬限 5 秒；失败重试改为异步指数退避 10 s → 30 s → 90 s → 300 s（上限 4 次）。自动熔断规定单端点连续失败 15 次自动熔断 10 分钟（半开探测 1 条成功即闭合），并按全异步事件驱动与单租户并发在途上限 32 个请求实现舱壁隔离；熔断及重试耗尽消息写入租户隔离死信队列（DLQ）保留 72 小时。通道分池方面，通知总线拆分为两条独立物理队列，其中专供 P1 短信、语音外呼与站内紧急弹窗的「高危生命线通道」独立预留 40% 算力，与承载第三方 Webhook、钉钉及企业微信的「外部集成通道」隔离。",
+      "note": "[hq106] 盲 2 跳：INC-2025-06 (inc_2025_06) -> CAB-2025-06 (min_cab_06)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-63",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 6 月 9 日华北石化园区发生 INC-2025-07 事故并触发 ALM-TIME-1803 后，事后拍板的源端最低数量、防跳变阈值、鉴权新基线以及封闭内网园区的替代落地方案分别是什么？",
+      "reference": "INC-2025-07 事故（触发 ALM-TIME-1803）事后固化为 CAB-2025-07 强制标准（替代旧规 CAB-2023-19）：授时源强制不少于 3 路独立 NTS/PTP 加密授时源（启用中位数多数派投票自动剔除异常单源）；运行期时间偏移超过 5 秒严禁硬跳变（Step），强制平滑步进（Slew）并报 P2 告警。v4.3 鉴权新基线将设备访问令牌（JWT）TTL 固定收紧至 2 小时（到期前 20 分钟自动无感续签），JWT 时钟偏移容忍窗口收紧至 ±30 秒。对于无法直连公网 NTS 的封闭内网（Air-Gap）园区，不得退回单台时钟服务器，须部署三路异构内网授时架构（如北斗原子钟主源 + GPS 独立授时备源 + 集团内网二级 Stratum-2 时钟服务器），三路均须开启对称密钥或 NTS 认证。",
+      "note": "[hq107] 盲 2 跳：INC-2025-07 (inc_2025_07) -> CAB-2025-07 (min_cab_07)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-64",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 7 月 22 日华南精细化工园区发生 INC-2025-08 故障并触发 ALM-FW-9012 后，事后决议对底层隔离保护、健康确认超时、分批推进节奏、首批观察时长与自动熔断门限分别锁死了哪些硬指标？",
+      "reference": "INC-2025-08 故障（触发 ALM-FW-9012）事后固化为 CAB-2025-08 与 POL-CHG-2025-A1 强制标准（替代旧规 CAB-2024-09）：底层配置库回滚隔离要求升级前冻结旧分区独立配置快照，新分区在独立副本迁移，不再共享单一 config.db 原地升级；硬件看门狗确认窗口由 Bootloader v2.4 将云控健康 ACK 超时设为 180 秒，超时则原子回退旧镜像与旧快照。分批推进节奏由平台硬性锁死四阶段金丝雀灰度比例 2% → 10% → 30% → 100%；首批 2% 节点观察冷却期不少于 45 分钟；任意批次失败率超过 0.5% 时毫秒级自动熔断暂停全任务。",
+      "note": "[hq108] 盲 2 跳：INC-2025-08 (inc_2025_08) -> CAB-2025-08 (min_cab_08)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-65",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 8 月 15 日发生 INC-2025-09 事故并触发 ALM-TEN-8207 后，事后评审委员会确立的新资源计数模型、自动巡检对账周期、误差自动核销门槛以及客户多扣款退还与补偿标准分别是什么？",
+      "reference": "INC-2025-09 事故（触发 ALM-TEN-8207）事后固化为 CAB-2025-09 议题一标准（替代旧规 CAB-2024-12），并联动 POL-BILL-2025-A1 与 POL-REF-2025-A1：资源配额扣减改用分布式租约绑定模型，以实时活跃资源表为唯一真相源；建立每 6 小时一次的全量资产-配额自动对账自愈周期，漂移大于 0 即刻修正并告警。平台计量误差超过 0.5% 自动生成负向调整账单，免客户举证；核实属平台缺陷导致多扣款的，3 个工作日内免手续费原路退回，并额外给予误扣额 15% 的代金券补偿。",
+      "note": "[hq109] 盲 2 跳：INC-2025-09 (inc_2025_09) -> CAB-2025-09 议题一 (min_cab_09)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-66",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "2025 年 9 月 19 日汽车焊装车间发生 INC-2025-10 事故并触发 ALM-SEC-4415 后，事后联合终审决议为存量老旧终端设立了哪四条受控过渡硬性红线（含隔离前提、最长时限与展期、审批角色及升级前扫描工具）？",
+      "reference": "INC-2025-10 事故（触发 ALM-SEC-4415）事后固化为 CAB-2025-09 议题二决议（联动 POL-SEC-2025-A1），重申 v4.3 LTS 默认启用 TLS 1.3 并全面禁用 CBC 弱加密套件、严禁主控制面全局降级，同时为已停产老旧 PLC/SCADA 代理设立四条红线：1）物理与网络强隔离：终端划入独立内网隔离 VLAN，边缘网关前置受控协议转换代理，上行云控仍强制 TLS 1.3/1.2 AEAD，禁止 CBC 流量穿越广域网；2）严格时限：单次豁免最长不超过 45 天，确有客观延期最多展期 1 次且不超过 30 天，期满自动关闭兼容代理端口；3）双签与审计：经 CISO（首席信息安全官）与 SecOps 负责人双人电子联签生效，并纳入周度巡检台账；4）前置扫描：v4.3 GA 升级包默认内置 tls-compat-probe 下行握手嗅探扫描工具，提前 72 小时暴露老旧 CBC 客户端。",
+      "note": "[hq110] 盲 2 跳：INC-2025-10 (inc_2025_10) -> CAB-2025-09 议题二 (min_cab_09)，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-67",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "因 INC-2025-05 事故暴露出部分降级理赔口径争议后，配套生效的补充修订对这类状态界定了怎样的起算门槛与折算比例，客户申领核验时直接引用的时间戳字段与核验工作日分别是多少？",
+      "reference": "INC-2025-05 事故后配套生效的补充修订 POL-SLA-2025-A1（自 2025 年 10 月 1 日起适用于企业双活版 99.99% 与政务金融专享版 99.995% 租户）界定了双活只读降级（Fencing Read-Only）折算规则：因平台侧异常触发 Fencing 保护导致控制面「只读可达但写操作被拒绝」连续持续超过 10 分钟，正式认定构成「部分不可用」（10 分钟以内快速自愈豁免不计入），按实际持续总分钟数的 50% 折算计入当月 SLA 不可用分钟数。核验口径方面，NebulaCloud 自 v4.2/v4.3 起将三节点 Raft 仲裁状态机的 fencing_enter_ts 与 fencing_exit_ts 写入租户只读可见的控制台事件时间轴，客户申领赔付时直接引用该事件 ID，即可在 3 个工作日内完成自动化核验。",
+      "note": "[hq111] 盲 2 跳：INC-2025-05 (inc_2025_05) -> pol_sla_amendment_2025，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-68",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "针对 INC-2025-08 故障事后签发的配套发布修订通知，当设备总数不足 50 台时第一阶段推送几台、后续各阶段最短观察冷却期分别是多久，且启动前强制核验哪些底层预检项？",
+      "reference": "INC-2025-08 故障后配套签发的发布修订通知 POL-CHG-2025-A1 在服务端 API 层硬编码锁死四阶段金丝雀灰度（2% → 10% → 30% → 100%）：当设备总台数不足 50 台时，Stage 1（金丝雀探针批）严格推送 1 台。各阶段最短观察冷却期分别为：Stage 1 不少于 45 分钟，Stage 2（10%）与 Stage 3（30%）均不少于 30 分钟，Stage 4（100%）全量完成后盯屏 30 分钟（任意阶段失败率超 0.5% 毫秒级自动熔断）。启动 Stage 1 前强制核验两项底层预检：一是 180 秒看门狗链路预检，核验目标网关已具备 Bootloader v2.4 与独立旧分区配置快照能力（未通过须先静默升级引导器）；二是向 NebulaOS v4.3 LTS 升级的批次额外强制挂载 tls-compat-probe 密码套件预扫描，确认无未报备老旧 CBC 终端。",
+      "note": "[hq112] 盲 2 跳：INC-2025-08 (inc_2025_08) -> pol_change_amendment_2025，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-69",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "针对 INC-2025-09 事故后增设的配套退款补充通道，审核打款总时限、额外补偿比例与有效期是多少，且针对已开具专票是否允许先行退回本金、后补冲红的时限为几个工作日？",
+      "reference": "INC-2025-09 事故后增设的平台缺陷极速退款通道 POL-REF-2025-A1 规定：审核与原路打款到账总时限压缩至 3 个工作日内，实行零手续费、100% 全额原路退回多扣本金；额外发放误扣实付金额 15% 的平台补偿代金券，不可提现、不找零，有效期 180 天（可用于全线云控续费与按量账单抵扣）。针对已开具的增值税专用发票，允许先行退回多扣本金并在 10 个工作日内后补完成发票红冲，由星穹财务部门专人主动发起红字信息确认单并协助客户一键勾选确认，不得以红冲审批未结束为由卡压退款资金。",
+      "note": "[hq113] 盲 2 跳：INC-2025-09 (inc_2025_09) -> pol_refund_amendment_2025，零跳 2 术语泄露。"
+    },
+    {
+      "id": "ragas-hard-70",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "现场查得某批工业网关出厂批次号为 BATCH-2025Q1-HW43，若核验出现硬件芯片失效，按其指向的质保文件，对应主力机型享受的标准质保期、延保上限、备件先行时效，以及旧件寄回期限和逾期补扣比例分别是多少？",
+      "reference": "出厂批次 BATCH-2025Q1-HW43 为 2025 年第一季度出厂的特定批次 NG-420 Pro 工业网关，经核验出现硬件级芯片失效时，售后中心优先开放 mf_pdf_hardware_warranty 规定的备件先行与返修保障。对应主力机型 NG-420 Pro 享受 36 个月标准质保、延保上限 60 个月，备件先行资格为金牌 48h 发货（RMA 周转 5 工作日）。旧件寄回期限为备件签收后 15 个自然日内须将故障旧件装入防静电袋寄回星穹华东或华南备件中心；逾期未寄回且未获商务延期批准的，系统将于第 20 个自然日按该型号官方挂牌价的 85% 自动生成补扣账单。",
+      "note": "[hq114] 盲 2 跳：BATCH-2025Q1-HW43 (dist_bridge_batch_recall_2025) -> mf_pdf_hardware_warranty。"
+    },
+    {
+      "id": "ragas-hard-71",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "现场上架核对到硬件出厂批次号为 BATCH-2025Q2-PRO 时，按照台账指向的交付验收文件，对应主力机型的必测吞吐基线、连续拷机时长，以及配套两种光口模块实测收光功率合格区间分别是什么？",
+      "reference": "出厂批次 BATCH-2025Q2-PRO 涵盖 2025 年第二季度交付的 NG-510 首批万兆 SFP+ 汇聚网关及随箱光模块，机房上架与巡检复验须严格依照 mf_pdf_datacenter_acceptance 执行。对应主力机型 NG-510 的必测吞吐基线为 11.2 Gbps，连续拷机时长为 48 小时（功耗上限 150W 双路，散热净空前后 1U 冷热通道）。配套的两种 10G SFP+ 光口模块实测收光功率合格区间分别为：多模短距模块（10G-SR）须位于 -1.0 dBm 至 -9.0 dBm，单模长距模块（10G-LR）须位于 -3.0 dBm 至 -11.0 dBm。",
+      "note": "[hq115] 盲 2 跳：BATCH-2025Q2-PRO (dist_bridge_batch_recall_2025) -> mf_pdf_datacenter_acceptance。"
+    },
+    {
+      "id": "ragas-hard-72",
+      "type": "sequential_multihop",
+      "slice": "sequential_multihop",
+      "query": "客户现网排查出大批出厂批次号为 BATCH-2022Q4-410 的存量设备准备整体退网换代，顺着台账指向的专项置换条款，服役满 24 个月与不满 24 个月的残值折抵比例、计划有效期以及免费赠送的迁移并行期分别是多少？",
+      "reference": "出厂批次 BATCH-2022Q4-410 属于 2022 年末批量交付的存量 NG-410 边缘网关（固件最高仅支持 v3.4 LTS，将于 2025 年 12 月 31 日终止安全补丁维护），整体退网换代适用 pol_refund_exceptions 中的停服升级以旧换新专项置换计划。外观无严重破损且可正常通电核验序列号的存量 NG-410 按原采购发票含税单价折抵：服役不满 24 个月按最高 35% 折抵，满 24 个月以上按 25% 折抵（不兑付现金，定向一对一抵扣采购新版 NG-420 或 NG-420 Pro 硬件货款）。该计划有效期至 2026 年 6 月 30 日，同时免费赠送 90 天云控双机迁移过渡期（并行期间不重复计收两份 Device License 费用）。",
+      "note": "[hq116] 盲 2 跳：BATCH-2022Q4-410 (dist_bridge_batch_recall_2025) -> pol_refund_exceptions。"
+    },
+    {
+      "id": "ragas-hard-73",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "官方直营买的标准化工业网关签收后能无理由退货几天？要是外箱已经拆封通电试过但外观完好，退货是不是免费不收整备折旧费？",
+      "reference": "依据 2025 现行版退货退款管理规范（POL-REF-2025），通过星穹官方直营渠道及授权一级代理商采购的标准化工业网关，无理由退货期限为签收次日起 7 个自然日内；其中仅外箱封条完整、配件齐全的未拆封退货零折旧费全额原路退款（客户承担寄回运费）。已拆封且无质量问题的设备退货并非免费：在签收次日起 7 个自然日内，机身无磕碰划痕且未绑定永久私有化授权的，须收取实付硬件金额 10% 的整备检测折旧费，余款原路退回。",
+      "note": "[hq056] 对抗软弃用手册 dist_soft_legacy_refund_sop 与 2023 旧版（15天/拆封免折旧），实为 7 自然日且拆封收 10% 折旧费。"
+    },
+    {
+      "id": "ragas-hard-74",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "包年包月云控订阅开通半个月后打算中途退订，是强制扣订单总额 20% 违约金按整月扣费而且只退平台账户余额，还是按实际使用天数折算并默认原路退款？",
+      "reference": "不是扣 20% 违约金且仅退平台余额，而是按实际使用天数折算并默认原路退回原支付渠道。依据 2025 现行版退货退款管理规范，包年包月云控订阅开通 5 个自然日（含）内可享每企业主账号限 1 次的 100% 全额原路退款；开通超过 5 天（如半个月）后中途退订不再收旧版 20% 违约金，应退金额为「订单实付现金金额 − 已使用天数按标准目录日单价折算费用 − 剩余未用金额的 8% 退订手续费」（赠送代金券、满减抵扣额度及免费赠送时长不折算现金退还）。审核通过后款项默认原路退回原支付渠道，客户亦可主动勾选转为账户余额以免除 8% 手续费。",
+      "note": "[hq057] 对抗软弃用手册 dist_soft_legacy_refund_sop 与 2023 旧版，实为按实际天数折算 + 剩余 8% 手续费 + 默认原路退回。"
+    },
+    {
+      "id": "ragas-hard-75",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "云控平台的企业标准版和企业双活版各自承诺几个 9 的月度服务可用性？单次非计划中断连续达到几分钟才起算不可用，单月赔付最高封顶比例是多少？",
+      "reference": "依据 2025 现行版 SLA，企业标准版（单区高可用）承诺月度服务可用性不低于 99.95%（全月允许不可用约 21.6 分钟），企业双活版（跨机房三节点 Raft 仲裁集群）承诺不低于 99.99%（全月允许不可用约 4.3 分钟）。单次非计划服务中断须连续达到 5 分钟（含）以上方计入不可用时长，不足 5 分钟的瞬时抖动不累计计入。未达标时按阶梯（10% / 25% / 50%）发放不可折现的服务抵扣券，常规企业租户单月累计赔付最高封顶为受影响实例当月实付服务费的 50%（政务/金融专享版例外，最高 80%）。",
+      "note": "[hq058] 对抗软弃用手册 dist_soft_legacy_sla_handbook（全线99.9%/15分钟/25%封顶），实为 99.95%&99.99%/5分钟/50%封顶。"
+    },
+    {
+      "id": "ragas-hard-76",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "如果云控平台上个月发生服务中断，企业客户最晚要在多久之内提交 SLA 赔付申领工单？发生 P1 致命故障时首次人工响应承诺是多少分钟以内？",
+      "reference": "依据 2025 现行版 SLA，企业租户最晚须在故障发生所在自然月结束后的次月起 30 个自然日内，通过控制台「服务保障 → SLA 赔付申领」提交工单（附受影响实例 ID、故障起止时间及告警截图），超过 30 日未提交视为自动放弃当月索赔权利（服务治理组 10 个工作日内复核，通过后 3 个工作日内发放有效期 180 天的抵扣券）。发生 P1 致命故障时，首次人工响应承诺为 10 分钟内（进展通告每 30 分钟一次，目标恢复时长 RTO 为 4 小时内）。",
+      "note": "[hq059] 对抗软弃用手册 dist_soft_legacy_sla_handbook 与 2023 旧版（60天申领/30分钟响应），实为次月起 30 自然日 / P1 10 分钟响应。"
+    },
+    {
+      "id": "ragas-hard-77",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "生产环境要安排 L2 和 L3 常规微服务发布或核心配置变更，标准发布窗口定在每周哪两天几点？每周五全天能不能照常推生产发布？",
+      "reference": "依据 2025 现行版生产环境变更与发布管理规范，所有 L2 与 L3 生产环境常规变更的标准发布窗口统一安排在每周周一与周三的 00:30–05:30（UTC+8）低谷维护时段内执行。每周五全天不能照常推常规生产发布：每周五全天（00:00–24:00）默认实施周末前封网，严禁发起任何 L2/L3 常规变更；此外国家法定节假日前 24 小时至假期结束次日 09:00 自动进入节日封网期，封网期内除高危零日漏洞应急修补与 P1 故障止血外一律禁止发布。",
+      "note": "[hq060] 对抗软弃用指南 dist_soft_legacy_change_guide（周二/四22:00）与非生产窗口 dist_mf_change_window_nonprod（每日20:00免封网），实为周一/周三 00:30–05:30 且周五全天封网。"
+    },
+    {
+      "id": "ragas-hard-78",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "生产线上突发 P1 故障需要走紧急变更马上止血，能不能让值班经理一个人拍板先操作、事后 72 小时内再补交电子变更单？",
+      "reference": "不能单人拍板，也不能拖延至 72 小时补单。依据 2025 现行版生产环境变更与发布管理规范，P1/P2 线上故障止血走紧急变更通道必须严守两条红线：一是执行前严禁值班人员单人拍板盲操作，必须经「值班总监」与「变更经理」线上语音或应急工单双人即时确认后方可执行；二是紧急止血完成后，操作方必须在 24 小时内补交完整紧急变更单、操作录屏/命令审计日志及回滚验证结论（已彻底废除旧版 72 小时补单惯例）。",
+      "note": "[hq061] 对抗软弃用指南 dist_soft_legacy_change_guide 与 2023 旧版（单人审批+72h补单），实为值班总监+变更经理双人确认且 24h 内补单。"
+    },
+    {
+      "id": "ragas-hard-79",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "通过官方直营渠道采购的 NG-520 汇聚网关享受几年标准质保、是否标配 4 小时同城备件先行？过保寄回维修中心的单台开箱检测费收多少、接受报价维修后能减免多少？",
+      "reference": "依据 mf_pdf_hardware_warranty，NG-520 汇聚网关享受 60 个月（5 年）标准质保（延保上限 84 个月，RMA 周转 2 工作日），且标配 4h 同城达备件先行服务。对于已超出质保期或判定为人为损坏寄回维修中心的设备，单台开箱检测费为 380 元；若客户确认接受报价并实施维修，该检测费全额减免；若客户放弃维修选择原件退回或委托环保报废，则检测费不予退还。",
+      "note": "[hq062] 对抗渠道 OEM 干扰文档 dist_mf_warranty_partner_oem（无4h先行/520元检测费仅折抵50%），实为直营 60 个月/4h 同城达/380 元修则全免。"
+    },
+    {
+      "id": "ragas-hard-80",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "云控平台向外部工单系统推送 Webhook 告警回调时，使用什么摘要算法验签防篡改、消费端失败后总共投递几次，最终投递耗尽的事件会在死信队列保留多少天？",
+      "reference": "依据 Webhook 事件推送签名验签与死信重试规范，平台使用 HMAC-SHA256 摘要算法验签防篡改，签名原文按 {timestamp}.{event_id}.{raw_body} 拼接，消费端必须使用常数时间比较函数（如 hmac.compare_digest）比对摘要以防计时侧信道攻击。消费端须在 5 秒内返回 HTTP 200–299，失败后按指数阶梯重试（间隔依次为 15 秒、60 秒、5 分钟、15 分钟、1 小时、3 小时、6 小时），总计投递 8 次（跨越约 10 小时 21 分钟）；最终投递耗尽的事件转入死信队列（DLQ）保留 14 天。",
+      "note": "[hq063] 对抗旧版干扰文档 dist_mf_webhook_v1_md5_spec（MD5/同步3次/无DLQ），实为 HMAC-SHA256 / 8 次投递 / DLQ 14 天。"
+    },
+    {
+      "id": "ragas-hard-81",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "管理台操作审计日志在金融政企版下开启不可篡改锁定多久、冷归档留存几年？往外部 SIEM 投递时是只走明文 UDP 514 还是支持加密 Syslog 与批量 JSON 推送？",
+      "reference": "依据管理台审计事件类型字典与 SIEM 投递格式规范，金融政企版与等保三级合规包强制开启对象存储 WORM（Write-Once-Read-Many）不可篡改锁定 180 天，冷归档留存延长至 5 年（并按小时生成 SHA-256 哈希链摘要供第三方司法与合规验真）。外部 SIEM 投递并非仅走明文 UDP 514，支持三类通道：1）Syslog over TLS（RFC 5424），支持 CEF 扩展、强制双向 mTLS 校验且端到端延迟小于 3 秒；2）Splunk HEC / OpenSearch Sink 批量压缩 JSON 推送（单批 200 条或 5 秒刷新，失败自动退避并本地缓存 24 小时）；3）面向日均超 500 万条大型政企租户的 Kafka SASL_SSL / S3 Parquet 归档。",
+      "note": "[hq064] 对抗旧版干扰文档 dist_mf_audit_v1_syslog_legacy（30天热存无WORM/明文UDP 514），实为 WORM 180 天 / 冷存 5 年 / RFC 5424 TLS & Splunk HEC。"
+    },
+    {
+      "id": "ragas-hard-82",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "我们公司已经连续 12 个月保持零逾期付款记录且处于有效年度框架合同期内，如果某个月内部走账延迟，欠费后的限流宽限期是不是和普通客户一样只有 5 天？宽限期内违约金怎么算？",
+      "reference": "不是 5 天。依据《星穹云控平台现行计费与账务管理规范》2025 修订版（修正 POL-BILL-2025 第 4.2 条），连续 12 个月保持零逾期付款记录且当前处于有效年度框架合同期内的企业租户（每月 1 日自动授予 Credit-Tier-A 标签），欠费限流宽限期由标准的 5 天延长至 10 天（即出账后第 8 日起进入 10 天只读限流缓冲，直至出账后第 18 日仍未结清方触发正式停机）。宽限期违约金按前 5 天免收逾期违约金、第 6 至第 10 天按标准日万分之五计收；若享受延长宽限后仍发生正式停机，次月起自动降回标准 5 天宽限期。",
+      "note": "[hq065] 修订覆写对抗：主干 pol_billing_current 为 5 天宽限，pol_billing_amendment_2025 对 Credit-Tier-A 延长至 10 天且前 5 天免违约金。"
+    },
+    {
+      "id": "ragas-hard-83",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "如果核查发现是云控平台自身的计量缺陷或异步丢消息造成我们当期账单误差超过 0.5%，还要客户自己导出日志发起常规争议工单举证吗？平台会怎么自动处理？",
+      "reference": "不需要客户自行发起争议工单或提供日志举证。依据计费管理规范 2025 修订版（新增 POL-BILL-2025 第 6.1 条），平台已建立主动核销兜底机制：计费网关按 CAB-2025-09 每 6 小时自动执行全量对账，发现配额漂移（ALM-TEN-8207）立即释放幽灵配额并锁定误差起点；当确认因平台计量缺陷、异步丢消息或计费规则 Bug 导致单租户当期计量误差超过 0.5% 时，系统在 24 小时内自动生成负数金额的《系统差错负向调整账单》；若已完成实际扣款或汇款核销，自动触发 POL-REF-2025-A1 极速通道，3 个工作日内免手续费原路退回，并同步发放误扣金额 15% 补偿代金券（不可提现，有效期 180 天）。",
+      "note": "[hq066] 修订覆写对抗：主干 pol_billing_current 为常规 30 天争议申诉，pol_billing_amendment_2025 规定误差超 0.5% 免举证 24h 自动负向调账。"
+    },
+    {
+      "id": "ragas-hard-84",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "全园区超过 20 台工业网关要通过云控批量推送 OTA 固件升级，服务端编排引擎硬编码锁死的各阶段分批比例、首批最短观察冷却时间，以及触发自动熔断停推的失败率阈值分别是多少？",
+      "reference": "依据工业网关批量 OTA 金丝雀发布修订通知，NebulaCloud OTA 编排引擎在服务端 API 层硬编码锁死的四阶段累计推送比例为 2% → 10% → 30% → 100%（其中 Stage 1 总台数不足 50 台时严格为 1 台，企图调大首批比例或跳过观察期均被直接拒单）。首批（Stage 1）最短强制观察冷却期不少于 45 分钟（Stage 2 与 Stage 3 均不少于 30 分钟，Stage 4 全量完成后盯屏 30 分钟）。触发自动熔断的失败率阈值为 0.5%：四阶段任意时刻当前批次或累计升级失败率突破 0.5%，OTA 引擎毫秒级自动切断后续全部待下发任务并触发 P1 告警通知 OPS-FW-04 与变更负责人，严禁人工强行覆盖继续推送。",
+      "note": "[hq067] 修订覆写+软弃用双重对抗：主干 pol_change_current 仅写常规 30 分钟观察，软弃用为 10%→50%→100%/15 分钟；pol_change_amendment_2025 锁死 2%→10%→30%→100% / 45 分钟 / 0.5% 熔断。"
+    },
+    {
+      "id": "ragas-hard-85",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "经核实属于云控平台系统缺陷导致的多扣款，审核加原路打款到账是不是要按常规等 5 个工作日、而且必须先等客户完成专票红冲才能放款？有没有额外补偿？",
+      "reference": "不需要按常规等 5 个工作日，也无需先等专票红冲结束才放款，且有额外补偿。依据平台缺陷极速退款通道补充通知（POL-REF-2025-A1），审核与原路打款到账总时限压缩至 3 个工作日内，零手续费 100% 全额原路退回多扣本金；针对已开具的增值税专用发票，由财务专人主动发起红字信息确认单并协助客户一键勾选确认，允许先行退回多扣本金并在 10 个工作日内后补完成发票红冲，严禁以红冲未结束卡压退款。此外，平台额外发放误扣实付金额 15% 的补偿代金券（不可提现、不找零，有效期 180 天，可用于全线云控续费与按量账单抵扣）。",
+      "note": "[hq068] 修订覆写对抗：主干 pol_refund_current 为 5 工作日且先红冲后放款，pol_refund_amendment_2025 压缩至 3 工作日、免手续费、15% 代金券且先打款后 10 工作日补红冲。"
+    },
+    {
+      "id": "ragas-hard-86",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "老车间一批已停产的西门子旧款 PLC 采集代理只认 CBC 加密套件，升级 v4.3 后直接握手失败连不上了，能否申请临时兼容豁免？单次最长批几天、最多展期几次、要哪两位负责人联签审批？",
+      "reference": "可以申请受控临时兼容豁免，但须经 tls-compat-probe 嗅探核实确属厂商已停产且短期无法更换固件，并同时满足 POL-SEC-2025-A1 四条硬性红线：受豁免终端必须划入独立内网隔离 VLAN，并在边缘网关本地前置协议转换代理仅在隔离 VLAN 内终结 CBC，上行出网仍强制 TLS 1.3；单次豁免最长不超过 45 天，确有客观延期最多仅允许展期 1 次且不超过 30 天（累计绝对封顶 75 天），期满零点系统自动强制关闭兼容代理端口；豁免工单须附产线终端改造替换排期表，经 CISO（首席信息安全官）与 SecOps 负责人双人电子联签方可生效（单人或普通 SRE 审批无效），并纳入安全审计组周度巡检台账。",
+      "note": "[hq069] 修订覆写对抗：主干 pol_security_current 强调默认禁用 CBC，pol_security_amendment_2025 定义隔离 VLAN 代理 45 天 + 最多展期 1 次 30 天 + CISO/SecOps 双签。"
+    },
+    {
+      "id": "ragas-hard-87",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "在完全不连互联网的涉密物理气隙网络（Air-Gap）里，用星穹官方离线 USB 硬件加密狗现场手工签发的边缘网关 mTLS 设备证书，有效期是不是和在线自动轮换一样最长 365 天？加密狗口令怎么保管？",
+      "reference": "不是 365 天，而是强制压缩至不超过 180 天。依据信息安全与合规离线隔离例外条款，针对绝对禁止连接互联网且无云控在线通道的纯物理隔离气隙网络（Air-Gap），经安全委员会备案后允许使用星穹官方配发的 FIPS 140-3 Level 3 离线 USB 硬件加密狗（Offline CA Token）在本地现场签发并导入设备 mTLS 证书；为弥补缺乏在线吊销列表（CRL）的风险，证书有效期强制压缩至不超过 180 天（短于在线自动轮换的 365 天）。加密狗口令采用双人双密钥 PIN 码门禁保管，由安全保密员与系统管理员分别保管半段口令。",
+      "note": "[hq070] 例外覆写对抗：主干 pol_security_current 为在线 365 天，pol_security_exceptions 压缩至 180 天且双人双密钥 PIN 码门禁。"
+    },
+    {
+      "id": "ragas-hard-88",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "跨机房专线波动触发保护机制把双活控制面切入只读模式（监控页面能看但无法下发策略或增删隧道），这种情况连续持续超过几分钟才认定为部分不可用、按多少比例折算进当月 SLA？",
+      "reference": "依据《星穹云控平台现行服务等级协议》2025 补充通知（自 2025 年 10 月 1 日起适用于企业双活版 99.99% 与政务金融专享版 99.995% 租户），因平台侧跨机房专线故障、仲裁节点失联或会话同步异常触发 Fencing 保护导致租户控制面「只读可达但写操作（策略下发、隧道变更、设备入网）被拒绝」时，连续持续超过 10 分钟正式认定构成「部分不可用」，并按实际持续总分钟数的 50% 折算计入当月 SLA 不可用分钟数参与阶梯赔付核算。若三节点 Raft 仲裁在 10 分钟以内完成选主切换与自动恢复可写，则视为正常高可用保护动作，豁免不计入不可用时长。",
+      "note": "[hq071] 修订覆写+软弃用双重对抗：pol_sla_current 为 5 分钟全断门槛，dist_soft_legacy_sla_handbook 将只读降级排除在外；pol_sla_amendment_2025 规定超 10 分钟按 50% 折算。"
+    },
+    {
+      "id": "ragas-hard-89",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "省级政务云与持牌国有银行签署行业专享服务框架后，月度可用性承诺、单次起赔门槛、赔付倍率与月度封顶比例，以及 P1 首次响应分别是多少？赔付能不能选择直接现金折抵下期对公账单？",
+      "reference": "依据政务与金融行业专享版 SLA 补充协议（POL-SLA-GOV-2025），月度服务可用性承诺提升至 99.995%（全月允许不可用约 2.16 分钟）；单次不可用起算门槛压缩至连续中断 3 分钟（含）起算；阶梯赔付按标准表的 1.5 倍核算（即 15% / 37.5% / 75% 起跳），月度最高赔付上限提升至当月对应专享集群实付服务费的 80%；P1 首次人工响应压缩至 5 分钟内，同步指派专属技术客户经理（TAM）全程驻群值守。赔付兑现方面，允许客户自主选择「直接现金折抵下期对公账单应付款」或服务抵扣券。",
+      "note": "[hq072] 专享覆写对抗：主干 pol_sla_current 为 99.99%/5分/50%封顶/仅抵扣券，pol_sla_gov_edition 为 99.995%/3分/1.5倍/80%封顶/5分响应/可现金折抵。"
+    },
+    {
+      "id": "ragas-hard-90",
+      "type": "adversarial_trap",
+      "slice": "core_regression",
+      "query": "现场想直接拿现有的 DC 24 V 工业电源给 NG-420 Pro 供电能不能正常开机？NG-420 Pro 要求的直流输入电压范围和整机 PoE 总预算分别是多少？",
+      "reference": "不能正常开机。不同于 NG-420 兼容 24 V/48 V，NG-420 Pro 内部电源架构专为 48 V–57 V 高功率 PoE 优化，接入 DC 24 V 将直接触发欠压闭锁无法开机。NG-420 Pro 要求的独立隔离双路直流输入电压范围严格限定为 DC 48 V 至 57 V（标称 54 V 工业电源最佳，支持双路 1+1 供电冗余，电源线截面积不小于 2.5 mm²）。其整机 PoE 总预算为 180 W，其中 ETH1–ETH2 支持 IEEE 802.3bt Type 3（单口硬件上限 60 W），ETH3–ETH6 支持 IEEE 802.3at（单口上限 30 W）。",
+      "note": "[hq073] 兄弟型号对抗：NG-420 兼容 24V/48V（60W PoE），NG-420 Pro 严格 48-57V（180W PoE）且接 24V 直接欠压闭锁无法开机。"
+    }
+  ]
+}

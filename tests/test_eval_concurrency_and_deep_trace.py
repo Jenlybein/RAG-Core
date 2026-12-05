@@ -633,3 +633,42 @@ async def test_rerun_eval_stages_and_delete_guards(
     )
     assert se_del.data == {"run_id": se_id, "deleted": True}
     assert not se_dir.exists()
+
+
+def test_ragas_hard_v1_scope_routing_and_dataset_integrity() -> None:
+    """ragas-hard-v1 指向 114 篇高干扰语料并自动路由至 hard-distractor-v1 隔离库与 ES 索引，90 题均含参考答案。"""
+
+    from app.eval.registry import get_builtin_dataset
+    from app.services.side_evidence_run import _preferred_eval_scopes_for_dataset
+
+    spec = get_builtin_dataset("ragas-hard-v1")
+    assert spec is not None
+    assert spec.track == "ragas"
+    assert spec.is_available() is True
+
+    hard_scopes = _preferred_eval_scopes_for_dataset("ragas-hard-v1")
+    assert hard_scopes[0] == (
+        "eval-hard-distractor-v1-structure",
+        "rag_chunks_eval_hard-distractor-v1_structure",
+    )
+    golden_scopes = _preferred_eval_scopes_for_dataset("ragas-complex-v1")
+    assert golden_scopes[0] == (
+        "eval-golden-v1-structure",
+        "rag_chunks_eval_golden-v1_structure",
+    )
+
+    payload = json.loads(spec.questions_path.read_text(encoding="utf-8"))
+    questions = payload.get("questions") or []
+    assert len(questions) == 90
+    ids = {q["id"] for q in questions}
+    assert len(ids) == 90
+    slices = {q["slice"] for q in questions}
+    assert {
+        "rewrite_target",
+        "decompose_target",
+        "sequential_multihop",
+        "core_regression",
+    } <= slices
+    for q in questions:
+        assert isinstance(q.get("query"), str) and len(q["query"].strip()) >= 8
+        assert isinstance(q.get("reference"), str) and len(q["reference"].strip()) >= 20

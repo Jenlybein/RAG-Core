@@ -153,13 +153,24 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
             except Exception as exc:  # noqa: BLE001
                 logger.warning("ragas_dataset_db_read_failed", error=type(exc).__name__)
 
-            if not cases and RAGAS_COMPLEX_PATH.is_file():
-                raw_ragas = await asyncio.to_thread(RAGAS_COMPLEX_PATH.read_text, encoding="utf-8")
-                payload = json.loads(raw_ragas)
-                cases = [dict(q) for q in (payload.get("questions") or []) if isinstance(q, dict)]
-                dataset_version = str(payload.get("version") or "v1")
-                dataset_fingerprint = compute_dataset_fingerprint(payload)
-            elif not cases and ANSWERS_PATH.is_file():
+            if not cases:
+                from app.eval.registry import get_builtin_dataset
+
+                builtin_spec = get_builtin_dataset(dataset_id)
+                fallback_path = (
+                    builtin_spec.questions_path
+                    if builtin_spec is not None and builtin_spec.questions_path.is_file()
+                    else RAGAS_COMPLEX_PATH
+                )
+                if fallback_path.is_file():
+                    raw_ragas = await asyncio.to_thread(fallback_path.read_text, encoding="utf-8")
+                    payload = json.loads(raw_ragas)
+                    cases = [
+                        dict(q) for q in (payload.get("questions") or []) if isinstance(q, dict)
+                    ]
+                    dataset_version = str(payload.get("version") or "v1")
+                    dataset_fingerprint = compute_dataset_fingerprint(payload)
+            if not cases and ANSWERS_PATH.is_file():
                 raw_answers = await asyncio.to_thread(ANSWERS_PATH.read_text, encoding="utf-8")
                 payload = json.loads(raw_answers)
                 cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
