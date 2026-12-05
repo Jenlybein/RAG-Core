@@ -228,6 +228,7 @@ export interface SideEvidenceRun {
   status: string
   judge_model?: string | null
   error?: string | null
+  progress?: { done?: number; total?: number; current_endpoint?: string } | null
   summary?: SideEvidenceSummary | null
   has_report: boolean
   dataset_id?: string | null

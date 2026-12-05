@@ -65,7 +65,11 @@ from app.services.eval_dispatch import (
     enqueue_eval_run,
 )
 from app.services.eval_manifest import REPO_ROOT
-from app.services.side_evidence import RAGAS_ENDPOINTS, normalize_ragas_endpoints
+from app.services.side_evidence import (
+    RAGAS_ENDPOINTS,
+    normalize_ragas_endpoints,
+    write_status as write_side_evidence_status,
+)
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
 
@@ -129,6 +133,20 @@ async def trigger_side_evidence(
     effective_limit = req.limit if (req is not None and req.limit is not None) else limit
     run_id = new_run_id()
     out_dir = RUNS_ROOT / run_id
+    # 投递前先原子落盘 queued 状态，确保历史列表立刻可见新任务且切页/刷新可自动挂接
+    await asyncio.to_thread(
+        write_side_evidence_status,
+        out_dir=out_dir,
+        run_id=run_id,
+        status="queued",
+        error=None,
+        judge_model=None,
+        tenant_id=settings.DEV_TENANT_ID,
+        progress={"done": 0, "total": 0, "current_endpoint": endpoints[0] if endpoints else None},
+        dataset_id=dataset_id,
+        query_variant=effective_variant,
+        endpoints=endpoints,
+    )
     await enqueue_side_evidence(
         run_id=run_id,
         out_dir=str(out_dir),
@@ -252,6 +270,7 @@ def list_side_evidence_runs(
                 "status": status.get("status", "queued"),
                 "judge_model": status.get("judge_model") or results.get("judge_model"),
                 "error": status.get("error"),
+                "progress": status.get("progress"),
                 "summary": results.get("summary"),
                 "has_report": (run_dir / "report.md").is_file(),
                 "dataset_id": status.get("dataset_id") or results.get("dataset_id"),
@@ -1668,11 +1687,15 @@ def _load_corpus_text_map(dataset_id: str | None) -> dict[str, str]:
 @router.get(
     "/eval/runs/{run_id}/cases",
     response_model=ApiResponse[dict],
-    summary="读一次标准指标评测 Run 各阶段的逐题明细（含题干、金标预期、召回正文预览与跨阶段对比）",
+    summary="读一次标准指标评测 Run 指定阶段的逐题明细（默认单阶段按需加载 + 全阶段轻量分数矩阵）",
 )
 async def get_eval_run_cases(
     run_id: str = PathParam(..., description="评测跑批 ID"),
-    stage: str | None = Query(None, description="可选：只返回指定阶段（如 stage7）"),
+    stage: str | None = Query(None, description="可选：指定返回哪一个阶段（默认返回最新阶段）"),
+    include_all: bool = Query(
+        False,
+        description="是否一次返回所有阶段完整明细（默认 false，仅返回单阶段以降低响应体积）",
+    ),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
@@ -1707,10 +1730,7 @@ async def get_eval_run_cases(
             "trap": list(q.get("trap") or []),
         }
 
-    # 2. 读取只读语料全文用于动态切出 chunk 正文预览
-    corpus_texts = await asyncio.to_thread(_load_corpus_text_map, row.dataset_id)
-
-    # 3. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
+    # 2. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
     planned_stages = [str(s) for s in (row.stages or [])]
     run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
     stages_cases = await asyncio.to_thread(_load_stage_cases_from_disk, run_dir, planned_stages)
@@ -1725,8 +1745,46 @@ async def get_eval_run_cases(
             if st_name and isinstance(raw_cases, list) and raw_cases:
                 stages_cases[st_name] = [dict(c) for c in raw_cases if isinstance(c, dict)]
 
-    # 4. 补全每道题的 query、expected 金标位置以及每个 returned chunk 的命中状态与正文预览
-    def _excerpt(doc_name: str, start: Any, end: Any, max_len: int = 600) -> str | None:
+    # 3. 提取轻量全阶段分数矩阵（不带正文 excerpt，体积极小），供展开任意题目时立即渲染跨阶段对比表
+    available_stages = list(stages_cases.keys())
+    cross_stage_scores: dict[str, list[dict[str, Any]]] = {}
+    for st_name, st_cases in stages_cases.items():
+        for case in st_cases:
+            qid = str(case.get("id") or "")
+            if not qid:
+                continue
+            cross_stage_scores.setdefault(qid, []).append(
+                {
+                    "stage": st_name,
+                    "hit_at_1": case.get("hit_at_1"),
+                    "hit_at_k": case.get("hit_at_k"),
+                    "full_hit_at_k": case.get("full_hit_at_k"),
+                    "reciprocal_rank": case.get("reciprocal_rank"),
+                    "ndcg_at_k": case.get("ndcg_at_k"),
+                    "delivered_tokens": case.get("delivered_tokens"),
+                    "latency_ms": case.get("latency_ms"),
+                }
+            )
+
+    active_stage: str | None
+    if stage and stage in stages_cases:
+        target_stages = [stage]
+        active_stage = stage
+    elif include_all:
+        target_stages = list(available_stages)
+        active_stage = available_stages[-1] if available_stages else None
+    else:
+        active_stage = available_stages[-1] if available_stages else None
+        target_stages = [active_stage] if active_stage else []
+
+    filtered_cases = {st_name: stages_cases[st_name] for st_name in target_stages}
+
+    # 4. 读取只读语料全文，仅对本次返回的阶段补全 query、金标位置与 chunk 正文预览
+    corpus_texts = (
+        await asyncio.to_thread(_load_corpus_text_map, row.dataset_id) if filtered_cases else {}
+    )
+
+    def _excerpt(doc_name: str, start: Any, end: Any, max_len: int = 500) -> str | None:
         full = corpus_texts.get(doc_name)
         if not full:
             return None
@@ -1742,7 +1800,7 @@ async def get_eval_run_cases(
             return snippet[:max_len] + "…"
         return snippet
 
-    for st_cases in stages_cases.values():
+    for st_cases in filtered_cases.values():
         for case in st_cases:
             qid = str(case.get("id") or "")
             qmeta = question_meta_map.get(qid)
@@ -1793,7 +1851,7 @@ async def get_eval_run_cases(
                         hit_status = "trap"
                 item["hit_status"] = hit_status
                 if not item.get("excerpt"):
-                    item["excerpt"] = _excerpt(doc_name, c_start, c_end, 600)
+                    item["excerpt"] = _excerpt(doc_name, c_start, c_end, 500)
                 return item
 
             returned_list = case.get("returned")
@@ -1822,15 +1880,6 @@ async def get_eval_run_cases(
                                     if isinstance(ch, dict)
                                 ]
 
-    available_stages = list(stages_cases.keys())
-    active_stage: str | None
-    if stage and stage in stages_cases:
-        filtered_cases = {stage: stages_cases[stage]}
-        active_stage = stage
-    else:
-        filtered_cases = stages_cases
-        active_stage = available_stages[-1] if available_stages else None
-
     return ok(
         {
             "run_id": run_id,
@@ -1838,5 +1887,6 @@ async def get_eval_run_cases(
             "stages": available_stages,
             "active_stage": active_stage,
             "stages_cases": filtered_cases,
+            "cross_stage_scores": cross_stage_scores,
         }
     )

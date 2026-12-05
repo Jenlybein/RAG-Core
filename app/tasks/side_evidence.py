@@ -19,9 +19,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+
+# 在 Worker 导入 ragas 前即禁用其内置遥测上报，防止同步 requests.post 阻塞事件循环。
+os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
 
 import structlog
 from hatchet_sdk import Context
@@ -110,6 +114,9 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
         error=None,
         judge_model="unknown",
         tenant_id=input.tenant_id,
+        dataset_id=input.dataset_id or "ragas-complex-v1",
+        query_variant=input.query_variant,
+        endpoints=input.endpoints,
     )
 
     try:

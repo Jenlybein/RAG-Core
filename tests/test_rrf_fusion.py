@@ -225,5 +225,25 @@ def test_default_k_is_60() -> None:
     assert fused[0]["rrf_score"] == pytest.approx(0.0327868852459016)  # 2/61
 
 
+def test_dual_channel_symmetric_tie_prefers_vector_rank() -> None:
+    """双路对称同分（v#1+b#2 对 v#2+b#1）优先向量名次，绝不按随机 chunk_id 字典序盲排。"""
+
+    vector_chunks = [
+        _chunk(chunk_id="z-gold", score=0.72),  # 向量第 1 名
+        _chunk(chunk_id="a-other", score=0.65),  # 向量第 2 名
+    ]
+    bm25_chunks = [
+        _chunk(chunk_id="a-other", score=9.0),  # 关键词第 1 名
+        _chunk(chunk_id="z-gold", score=8.6),  # 关键词第 2 名
+    ]
+
+    fused = fuse_by_rrf(vector_chunks, bm25_chunks, top_n=5)
+
+    assert [item["rrf_score"] for item in fused] == pytest.approx(
+        [1 / 61 + 1 / 62, 1 / 62 + 1 / 61]
+    )
+    assert _ids(fused) == ["z-gold", "a-other"]
+
+
 def test_empty_inputs_produce_empty_output() -> None:
     assert fuse_by_rrf([], [], top_n=5) == []
