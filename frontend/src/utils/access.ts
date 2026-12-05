@@ -81,7 +81,17 @@ export const ADMIN_NAV: readonly NavItem[] = [
   { to: '/admin/observability', label: '观测', group: '观测与评测', icon: 'observability' },
   { to: '/admin/traces', label: '检索记录', group: '观测与评测', icon: 'traces' },
   { to: '/admin/usage', label: '用量', group: '观测与评测', icon: 'usage' },
-  { to: '/admin/evaluation', label: '语义评测', group: '观测与评测', icon: 'evaluation' },
+  {
+    to: '/admin/evaluation',
+    label: '检索评测',
+    group: '观测与评测',
+    icon: 'evaluation',
+    children: [
+      { to: '/admin/evaluation/standard', label: '标准指标评测' },
+      { to: '/admin/evaluation/ragas', label: 'RAGAS 语义评测' },
+      { to: '/admin/evaluation/datasets', label: '评测集管理' },
+    ],
+  },
 ]
 
 /**

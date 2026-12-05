@@ -121,8 +121,27 @@ const routes = [
   },
   {
     path: '/admin/evaluation',
-    name: 'admin-evaluation',
-    meta: { title: '阶梯评测' },
+    redirect: '/admin/evaluation/standard',
+  },
+  {
+    path: '/admin/evaluation/standard',
+    name: 'admin-evaluation-standard',
+    meta: { title: '标准指标评测' },
+    props: { section: 'runs' },
+    component: () => import('../views/EvaluationPage.vue'),
+  },
+  {
+    path: '/admin/evaluation/ragas',
+    name: 'admin-evaluation-ragas',
+    meta: { title: 'RAGAS 语义评测' },
+    props: { section: 'side-evidence' },
+    component: () => import('../views/EvaluationPage.vue'),
+  },
+  {
+    path: '/admin/evaluation/datasets',
+    name: 'admin-evaluation-datasets',
+    meta: { title: '评测集管理' },
+    props: { section: 'datasets' },
     component: () => import('../views/EvaluationPage.vue'),
   },
   {

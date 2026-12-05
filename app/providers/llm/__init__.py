@@ -201,6 +201,11 @@ async def get_llm_provider(role: str = MODEL_DEFAULT, *, scene: str | None = Non
         if scene not in MODEL_SCENE_KEYS:
             raise ValueError(f"未知业务场景 {scene!r}，只支持 {MODEL_SCENE_KEYS}")
         lookup_key = f"{SCENE_LOOKUP_PREFIX}{scene}"
+    elif isinstance(role, str) and role.startswith(SCENE_LOOKUP_PREFIX):
+        scene_name = role[len(SCENE_LOOKUP_PREFIX) :]
+        if scene_name not in MODEL_SCENE_KEYS:
+            raise ValueError(f"未知业务场景 {scene_name!r}，只支持 {MODEL_SCENE_KEYS}")
+        lookup_key = role
     else:
         if not is_valid_role_name(role):
             raise ValueError(f"非法模型角色 {role!r}")

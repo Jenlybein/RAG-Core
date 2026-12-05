@@ -687,7 +687,9 @@ def test_mcp_rag_decompose_matches_http_decompose_data_shape(
 
     _patch_kernel_factories(monkeypatch, embedding=embedding, vector=vector, keyword=keyword)
     monkeypatch.setattr(settings, "RERANK_ENABLED", False)
-    monkeypatch.setattr("app.providers.llm.get_llm_provider", lambda: _async_val(llm))
+    monkeypatch.setattr(
+        "app.providers.llm.get_llm_provider", lambda *_args, **_kwargs: _async_val(llm)
+    )
 
     from app.api.deps import get_current_key
     from tests import fake_db

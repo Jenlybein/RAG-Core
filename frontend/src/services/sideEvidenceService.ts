@@ -8,6 +8,19 @@ import { consoleHttp } from '../lib/consoleHttp'
  * 并立刻返回 `run_id`，结论写在 `status.json` 里（由 Worker 落地）。
  */
 
+export interface SideEvidenceCaseResult {
+  id: string
+  type: string
+  question: string
+  cp?: number | null
+  cr?: number | null
+  faithfulness?: number | null
+  answer_relevancy?: number | null
+  response?: string
+  reference?: string
+  error?: string | null
+}
+
 export interface SideEvidenceStatus {
   run_id: string
   /** `queued`（任务还在队列里）/ `running` / `ok` / `partial` / `failed`。 */
@@ -22,29 +35,46 @@ export interface SideEvidenceStatus {
     count?: number
     scored?: number
     unscored?: number
+    by_type?: Record<
+      string,
+      {
+        count?: number
+        scored?: number
+        context_precision?: number | null
+        context_recall?: number | null
+        faithfulness?: number | null
+        answer_relevancy?: number | null
+      }
+    >
   } | null
   dataset_id?: string | null
   dataset_version?: string | null
   dataset_fingerprint?: string | null
+  query_variant?: string | null
+  cases?: SideEvidenceCaseResult[]
   report_path?: string | null
-  /**
-   * 跑批进行中的进度（`{"done": 12, "total": 50}`）；还没开始或已结束时可能为 `null`。
-   *
-   * 为什么需要它：一轮旁证要发上千次裁判请求，分钟级偏上。没有进度时界面只能显示一个
-   * 没有尽头的「running」，人只能猜。
-   */
   progress?: { done?: number; total?: number } | null
+}
+
+export interface SideEvidenceTriggerRequest {
+  dataset_id?: string
+  query_variant?: 'direct' | 'rewrite'
+  limit?: number
 }
 
 export interface SideEvidenceTrigger {
   run_id: string
   status: string
+  dataset_id?: string
+  query_variant?: string
   note: string
 }
 
-/** 触发一次跑批；返回的 `run_id` 拿去做轮询。 */
-export function triggerSideEvidence(): Promise<SideEvidenceTrigger> {
-  return consoleHttp.post<SideEvidenceTrigger>('/console/eval/side-evidence')
+/** 触发一次 RAGAS 语义评测跑批；返回的 `run_id` 拿去做轮询。 */
+export function triggerSideEvidence(
+  body?: SideEvidenceTriggerRequest,
+): Promise<SideEvidenceTrigger> {
+  return consoleHttp.post<SideEvidenceTrigger>('/console/eval/side-evidence', body ?? {})
 }
 
 /** 读一次跑批的状态与汇总（`queued` 也是成功响应）。 */
@@ -62,6 +92,10 @@ export interface SideEvidenceRun {
   error?: string | null
   summary?: SideEvidenceStatus['summary']
   has_report: boolean
+  dataset_id?: string | null
+  dataset_version?: string | null
+  dataset_fingerprint?: string | null
+  query_variant?: string | null
 }
 
 export interface SideEvidenceRunsPayload {

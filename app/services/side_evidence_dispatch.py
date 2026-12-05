@@ -49,17 +49,22 @@ async def enqueue_side_evidence(
     out_dir: str,
     limit: int | None = None,
     tenant_id: str | None = None,
+    dataset_id: str | None = None,
+    query_variant: str | None = None,
 ) -> str | None:
-    """原生异步投递一次语义旁证跑批任务，返回 Hatchet workflow run ID。"""
+    """原生异步投递一次 RAGAS 语义评测跑批任务，返回 Hatchet workflow run ID。"""
 
-    return await get_side_evidence_publisher().aio_dispatch(
-        {
-            "run_id": run_id,
-            "out_dir": out_dir,
-            "limit": limit,
-            "tenant_id": tenant_id,
-        }
-    )
+    payload: dict[str, object] = {
+        "run_id": run_id,
+        "out_dir": out_dir,
+        "limit": limit,
+        "tenant_id": tenant_id,
+    }
+    if dataset_id:
+        payload["dataset_id"] = dataset_id
+    if query_variant:
+        payload["query_variant"] = query_variant
+    return await get_side_evidence_publisher().aio_dispatch(payload)
 
 
 __all__ = [

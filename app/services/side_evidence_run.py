@@ -191,7 +191,7 @@ async def build_judge() -> RagasJudge:
     )
 
 
-def build_retriever():
+def build_retriever(query_variant: str = "rewrite"):
     """进程内真实链路：给定问题，回「这次真正返回的片段正文」。
 
     优先使用标准评测已建好索引的隔离知识库（``eval-golden-v1-structure`` / ``eval-golden-v1-size``），
@@ -261,7 +261,9 @@ def build_retriever():
                     max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
                     rerank=settings.RERANK_ENABLED,
                 ),
-                query_variant="rewrite" if settings.QUERY_REWRITE_ENABLED else "direct",
+                query_variant="direct"
+                if query_variant == "direct"
+                else ("rewrite" if settings.QUERY_REWRITE_ENABLED else "direct"),
             )
         return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
 
@@ -278,6 +280,7 @@ async def run_once(
     dataset_id: str | None = None,
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
+    query_variant: str = "rewrite",
 ) -> dict[str, Any]:
     """一次完整跑批：装配裁判与召回 → 跑 → 落盘。控制台触发与命令行共用这一条。"""
 
@@ -286,7 +289,7 @@ async def run_once(
     return await run_side_evidence(
         cases=cases,
         judge=await build_judge(),
-        retrieve=build_retriever(),
+        retrieve=build_retriever(query_variant=query_variant),
         out_dir=out_dir,
         run_id=run_id,
         limit=limit,
@@ -295,6 +298,7 @@ async def run_once(
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
+        query_variant=query_variant,
     )
 
 

@@ -231,6 +231,7 @@ def write_status(
     dataset_id: str | None = None,
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
+    query_variant: str | None = None,
 ) -> None:
     """写 ``status.json``——**原子替换**，因为它是别人正在读的唯一事实。"""
 
@@ -250,6 +251,8 @@ def write_status(
         payload["dataset_version"] = dataset_version
     if dataset_fingerprint:
         payload["dataset_fingerprint"] = dataset_fingerprint
+    if query_variant:
+        payload["query_variant"] = query_variant
 
     target = out_dir / "status.json"
     temporary = out_dir / ".status.json.tmp"
@@ -271,6 +274,7 @@ def write_run(
     dataset_id: str | None = None,
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
+    query_variant: str | None = None,
 ) -> None:
     """把一次 RAGAS 语义评测落成三个文件：报告、机读结果、状态。"""
 
@@ -291,6 +295,8 @@ def write_run(
         results_payload["dataset_version"] = dataset_version
     if dataset_fingerprint:
         results_payload["dataset_fingerprint"] = dataset_fingerprint
+    if query_variant:
+        results_payload["query_variant"] = query_variant
     (out_dir / "results.json").write_text(
         json.dumps(results_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -306,6 +312,7 @@ def write_run(
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
+        query_variant=query_variant,
     )
 
 
@@ -323,6 +330,7 @@ async def run_side_evidence(
     dataset_id: str | None = None,
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
+    query_variant: str | None = None,
 ) -> dict[str, Any]:
     """跑一遍 RAGAS 四维语义评测并落盘；返回汇总。**异步 + 有界并发**。"""
 
@@ -344,6 +352,7 @@ async def run_side_evidence(
             dataset_id=dataset_id,
             dataset_version=dataset_version,
             dataset_fingerprint=dataset_fingerprint,
+            query_variant=query_variant,
         )
 
     _progress()
@@ -430,6 +439,7 @@ async def run_side_evidence(
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
+        query_variant=query_variant,
     )
     return {"summary": summary, "status": status, "error": error}
 

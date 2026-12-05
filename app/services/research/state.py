@@ -290,7 +290,7 @@ async def _default_llm_factory() -> Any:
 
     from app.providers.llm import get_llm_provider
 
-    return await get_llm_provider(scene="research")
+    return await get_llm_provider("scene:research")
 
 
 @dataclass

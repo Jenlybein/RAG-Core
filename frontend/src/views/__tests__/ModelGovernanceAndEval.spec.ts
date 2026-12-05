@@ -137,16 +137,38 @@ describe('EvaluationPage dual-track studio UI', () => {
       limit: 10,
     })
 
-    const wrapper = mount(EvaluationPage, {
+    const stdWrapper = mount(EvaluationPage, {
+      props: { section: 'runs' },
       global: {
         plugins: [ElementPlus],
       },
     })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('标准指标评测')
-    expect(wrapper.text()).toContain('数据集管理')
-    expect(wrapper.text()).toContain('RAGAS 语义评测')
-    expect(wrapper.text()).toContain('旧版题库')
+    expect(stdWrapper.text()).toContain('标准指标评测')
+    expect(stdWrapper.text()).toContain('旧版题库')
+
+    const ragasWrapper = mount(EvaluationPage, {
+      props: { section: 'side-evidence' },
+      global: {
+        plugins: [ElementPlus],
+        stubs: { RouterLink: { template: '<a><slot /></a>' } },
+      },
+    })
+    await flushPromises()
+
+    expect(ragasWrapper.text()).toContain('RAGAS 语义评测')
+    expect(ragasWrapper.text()).toContain('开始 RAGAS 评测')
+
+    const dsWrapper = mount(EvaluationPage, {
+      props: { section: 'datasets' },
+      global: {
+        plugins: [ElementPlus],
+      },
+    })
+    await flushPromises()
+
+    expect(dsWrapper.text()).toContain('评测集管理')
+    expect(dsWrapper.text()).toContain('ragas-complex-v1')
   })
 })

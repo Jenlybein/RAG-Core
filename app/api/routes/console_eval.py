@@ -25,7 +25,7 @@ from typing import Any
 from uuid import uuid4
 
 import structlog
-from fastapi import APIRouter, Depends, Path as PathParam, Query, Response
+from fastapi import APIRouter, Body, Depends, Path as PathParam, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -83,44 +83,53 @@ _RUN_ID = re.compile(r"^\d{8}T\d{6}Z$")
 RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "side-evidence"
 
 
+class RagasTriggerRequest(BaseModel):
+    """RAGAS 语义评测触发参数（全部可选，保持无 body 调用向后兼容）。"""
+
+    dataset_id: str = Field("ragas-complex-v1", min_length=1, max_length=64)
+    query_variant: str = Field("rewrite", pattern="^(direct|rewrite)$")
+    limit: int | None = Field(None, ge=1, le=200)
+
+
 @router.post(
     "/eval/side-evidence",
     response_model=ApiResponse[dict],
-    summary="触发一次语义旁证跑批（不进闸门）",
+    summary="触发一次 RAGAS 四维语义评测跑批（非阻断体检）",
 )
 async def trigger_side_evidence(
     identity: ConsoleIdentity = Depends(get_console_admin),
     limit: int | None = None,
+    body: RagasTriggerRequest | None = Body(default=None),
 ) -> ApiResponse[dict]:
-    """投递一次跑批并立刻返回 ``run_id``；结果要靠查状态那条端点。"""
+    """投递一次 RAGAS 语义评测并立刻返回 ``run_id``；结果以 ``status.json`` 为准。"""
 
+    req = body if isinstance(body, RagasTriggerRequest) else None
+    dataset_id = req.dataset_id if req is not None else "ragas-complex-v1"
+    query_variant = req.query_variant if req is not None else "rewrite"
+    effective_limit = req.limit if (req is not None and req.limit is not None) else limit
     run_id = new_run_id()
     out_dir = RUNS_ROOT / run_id
     await enqueue_side_evidence(
         run_id=run_id,
         out_dir=str(out_dir),
-        limit=limit,
-        # 第 13 步：语义评测搬进管理员后台。管理员不属于任何租户（tenant_id 为空），
-        # 跑批身份固定为评测语料所属的开发租户——它是平台自检，不是某个租户的数据。
+        limit=effective_limit,
         tenant_id=settings.DEV_TENANT_ID,
+        dataset_id=dataset_id,
+        query_variant=query_variant,
     )
     return ok(
         {
             "run_id": run_id,
             "status": "queued",
-            "note": "旁证只提示、不阻断；结果以 status.json 为准（Worker 落后时这里是 queued）",
+            "dataset_id": dataset_id,
+            "query_variant": query_variant,
+            "note": "RAGAS 语义评测为非阻断体检；结果以 status.json 为准（Worker 繁忙时先排队）",
         }
     )
 
 
 def _queued(run_id: str) -> ApiResponse[dict]:
-    """「还没有结论」的统一答复：形状与有结论时**完全一致**，只是值都是空的。
-
-    三种情况都走这里——``run_id`` 形状不对、目录里还没有 ``status.json``、状态文件属于
-    别的租户。它们的对外答复必须一模一样（不区分「不存在」与「不属于你」），所以用同一个
-    构造函数而不是三份字面量：三份字面量迟早在字段上漂移，而漂移的表现是「前端某次拿到
-    的键少一个」，最难查的那种。
-    """
+    """「还没有结论」的统一答复：形状与有结论时**完全一致**，只是值都是空的。"""
 
     return ok(
         {
@@ -130,8 +139,12 @@ def _queued(run_id: str) -> ApiResponse[dict]:
             "error": None,
             "summary": None,
             "report_path": None,
-            # 形状与有结论时**完全一致**，只是值一律为空：多一个字段不会让前端分支变形。
             "progress": None,
+            "dataset_id": None,
+            "dataset_version": None,
+            "dataset_fingerprint": None,
+            "query_variant": None,
+            "cases": [],
         }
     )
 
@@ -148,39 +161,34 @@ def _read_status(run_dir: Path) -> dict | None:
         return None
 
 
-def _summary_of(run_dir: Path) -> dict | None:
+def _read_results_payload(run_dir: Path) -> dict[str, Any]:
     path = run_dir / "results.json"
     if not path.is_file():
-        return None
+        return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8")).get("summary")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except (ValueError, OSError):
-        return None
+        return {}
+
+
+def _summary_of(run_dir: Path) -> dict | None:
+    return _read_results_payload(run_dir).get("summary")
 
 
 @router.get(
     "/eval/side-evidence",
     response_model=ApiResponse[dict],
-    summary="最近若干次旁证跑批（控制台历史列表）",
+    summary="最近若干次 RAGAS 语义评测跑批（含题库版本指纹与检索策略）",
 )
 def list_side_evidence_runs(
     limit: int = 10,
     identity: ConsoleIdentity = Depends(get_console_admin),
 ) -> ApiResponse[dict]:
-    """按 run_id 倒序列出最近的跑批，**只列本租户的**。
-
-    归属口径与状态端点一致：状态文件里记着发起它那个租户，对不上就不列出来。老文件可能
-    没有 ``tenant_id``（加这个字段之前的产物），这类按「无主」保留——它们是本机历史，
-    不列出来反而让人以为「跑过的都丢了」。
-
-    ``run_id`` 是秒级时间戳形状，目录名排序即时间排序，不需要读文件里的时间戳。
-    """
-
     if not RUNS_ROOT.is_dir():
         return ok({"items": [], "limit": limit})
 
-    # 第 13 步：管理员看全部跑批（平台自检产物，不按租户隔离）。
-    items: list[dict] = []
+    items: list[dict[str, Any]] = []
     for run_dir in sorted(
         (p for p in RUNS_ROOT.iterdir() if p.is_dir() and _RUN_ID.match(p.name)),
         key=lambda p: p.name,
@@ -188,15 +196,21 @@ def list_side_evidence_runs(
     ):
         if len(items) >= limit:
             break
-        status = _read_status(run_dir)
+        status = _read_status(run_dir) or {}
+        results = _read_results_payload(run_dir)
         items.append(
             {
                 "run_id": run_dir.name,
-                "status": (status or {}).get("status", "queued"),
-                "judge_model": (status or {}).get("judge_model"),
-                "error": (status or {}).get("error"),
-                "summary": _summary_of(run_dir),
+                "status": status.get("status", "queued"),
+                "judge_model": status.get("judge_model") or results.get("judge_model"),
+                "error": status.get("error"),
+                "summary": results.get("summary"),
                 "has_report": (run_dir / "report.md").is_file(),
+                "dataset_id": status.get("dataset_id") or results.get("dataset_id"),
+                "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
+                "dataset_fingerprint": status.get("dataset_fingerprint")
+                or results.get("dataset_fingerprint"),
+                "query_variant": status.get("query_variant") or results.get("query_variant"),
             }
         )
     return ok({"items": items, "limit": limit})
@@ -205,22 +219,12 @@ def list_side_evidence_runs(
 @router.get(
     "/eval/side-evidence/{run_id}/report",
     response_model=ApiResponse[dict],
-    summary="读一次旁证跑批的报告原文（Markdown 文本）",
+    summary="读一次 RAGAS 语义评测跑批的报告原文（Markdown 文本）",
 )
 def read_side_evidence_report(
     run_id: str = PathParam(..., description="触发时返回的 run_id"),
     identity: ConsoleIdentity = Depends(get_console_admin),
 ) -> ApiResponse[dict]:
-    """把 ``report.md`` 的正文交给前端，由它在弹窗里渲染。
-
-    **为什么不让前端直接拼文件路径去取**：``report.md`` 在服务端磁盘上，浏览器没有那条
-    路径；而把 ``eval/runs/`` 整个目录当静态资源挂出去，等于把「按名字读任意文件」的能力
-    交给调用方。这里只认 ``_RUN_ID`` 形状、只读那一个固定文件名、并校验归属。
-
-    报告里**没有原文**（旁证只算分、不落问句正文），所以整段下发是安全的。
-    第 13 步：管理员读全部跑批报告，不再按租户归属过滤。
-    """
-
     if not _RUN_ID.match(run_id):
         return ok({"run_id": run_id, "report": None})
 
@@ -234,24 +238,13 @@ def read_side_evidence_report(
 @router.get(
     "/eval/side-evidence/{run_id}",
     response_model=ApiResponse[dict],
-    summary="读一次旁证跑批的状态与汇总",
+    summary="读一次 RAGAS 语义评测跑批的状态、四维汇总与逐题明细",
 )
 def side_evidence_status(
     run_id: str = PathParam(..., description="触发时返回的 run_id"),
     identity: ConsoleIdentity = Depends(get_console_admin),
 ) -> ApiResponse[dict]:
-    """读一轮跑批的状态、裁判模型与汇总；``queued`` 表示「还没有结论」，不是错误。
-
-    **这个装饰器曾经挂错了函数**（挂在内部助手 ``_queued`` 上），于是这条端点从 #109
-    实现那天起就一直回 ``queued``：界面上「正在排队」永远不结束，计时器无限增长，而
-    下面那个读目录的历史列表却如实显示 ``failed``——同一份文件、两个答案。
-    它之所以长期没被发现，是因为测试直接调 ``side_evidence_status(...)`` 而**没发请求**：
-    函数本身是对的，错的是「谁被注册到了这个路径上」。回归用例因此必须是 ASGI 级的
-    （见 `tests/test_console_side_evidence_runs.py` 里那条真请求）。
-    """
-
     if not _RUN_ID.match(run_id):
-        # 不属于本服务生成的形状：当作不存在，与跨租户同一个答复口径。
         return _queued(run_id)
 
     run_dir = RUNS_ROOT / run_id
@@ -259,20 +252,24 @@ def side_evidence_status(
     if status is None:
         return _queued(run_id)
 
-    # 第 13 步：管理员读全部跑批状态，不再按租户归属过滤（平台自检产物）。
+    results = _read_results_payload(run_dir)
     return ok(
         {
             "run_id": run_id,
             "status": status.get("status", "queued"),
-            "judge_model": status.get("judge_model"),
+            "judge_model": status.get("judge_model") or results.get("judge_model"),
             "error": status.get("error"),
-            "summary": _summary_of(run_dir),
+            "summary": results.get("summary"),
             "report_path": str(run_dir / "report.md")
             if (run_dir / "report.md").is_file()
             else None,
-            # 跑批过程中由跑批一侧每题原子更新一次（`{"done": n, "total": 50}`）：
-            # 界面据此画进度，而不是让「running」悬在那里让人猜还要多久。
             "progress": status.get("progress"),
+            "dataset_id": status.get("dataset_id") or results.get("dataset_id"),
+            "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
+            "dataset_fingerprint": status.get("dataset_fingerprint")
+            or results.get("dataset_fingerprint"),
+            "query_variant": status.get("query_variant") or results.get("query_variant"),
+            "cases": results.get("cases") if isinstance(results.get("cases"), list) else [],
         }
     )
 
