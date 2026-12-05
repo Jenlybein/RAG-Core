@@ -38,6 +38,42 @@ let costChart: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
 let disposeThemeWatch: (() => void) | null = null
 
+function detectDarkTheme(): boolean {
+  if (typeof document === 'undefined') return false
+  return document.documentElement.dataset.theme === 'dark' || document.documentElement.classList.contains('dark')
+}
+
+const isDarkTheme = ref<boolean>(detectDarkTheme())
+
+/**
+ * 6 条质量曲线采用全色轮高区分度色板（明/暗双主题独立调优，保证 WCAG 高对比度）：
+ * - hit@1：电光天蓝（199°）
+ * - hit@5：珊瑚红（0°，与 hit@1 成强冷暖反差）
+ * - MRR：明艳紫罗兰（270°，脱离蓝色系）
+ * - R@5：琥珀金（43°，与相邻 MRR 紫成互补反差）
+ * - NDCG@5：翡翠绿虚线（158°，与相邻 hit@1 蓝实线清晰区分）
+ * - Full-Hit@5：玫粉红（330°）
+ */
+const qualityColors = computed(() =>
+  isDarkTheme.value
+    ? {
+        hit1: '#38bdf8',
+        hitK: '#f87171',
+        mrr: '#c084fc',
+        recall: '#fbbf24',
+        ndcg: '#34d399',
+        fullHit: '#f472b6',
+      }
+    : {
+        hit1: '#0284c7',
+        hitK: '#dc2626',
+        mrr: '#9333ea',
+        recall: '#c26a00',
+        ndcg: '#059669',
+        fullHit: '#db2777',
+      },
+)
+
 const kValue = computed(() => props.stages[0]?.summary?.k ?? 5)
 
 const bestMetrics = computed(() => {
@@ -177,42 +213,47 @@ function renderCharts(): void {
     if (!qualityChart) {
       qualityChart = echarts.init(qualityChartRef.value)
     }
+    const colors = qualityColors.value
     const qualitySeries: Array<Record<string, unknown>> = [
       {
         name: 'hit@1',
         type: 'line',
         smooth: true,
         symbolSize: 6,
-        lineStyle: { width: 2.2 },
+        lineStyle: { width: 2.4, color: colors.hit1 },
+        emphasis: { focus: 'series' },
         data: hit1Data,
-        itemStyle: { color: palette.accent },
+        itemStyle: { color: colors.hit1 },
       },
       {
         name: `hit@${kValue.value}`,
         type: 'line',
         smooth: true,
         symbolSize: 6,
-        lineStyle: { width: 2.2 },
+        lineStyle: { width: 2.4, color: colors.hitK },
+        emphasis: { focus: 'series' },
         data: hitKData,
-        itemStyle: { color: palette.teal },
+        itemStyle: { color: colors.hitK },
       },
       {
         name: 'MRR',
         type: 'line',
         smooth: true,
         symbolSize: 6,
-        lineStyle: { width: 2.2 },
+        lineStyle: { width: 2.4, color: colors.mrr },
+        emphasis: { focus: 'series' },
         data: mrrData,
-        itemStyle: { color: palette.violet },
+        itemStyle: { color: colors.mrr },
       },
       {
         name: `R@${kValue.value}`,
         type: 'line',
         smooth: true,
         symbolSize: 6,
-        lineStyle: { width: 2.2 },
+        lineStyle: { width: 2.2, color: colors.recall },
+        emphasis: { focus: 'series' },
         data: recallData,
-        itemStyle: { color: palette.warm },
+        itemStyle: { color: colors.recall },
       },
     ]
     if (hasNdcg) {
@@ -221,9 +262,10 @@ function renderCharts(): void {
         type: 'line',
         smooth: true,
         symbolSize: 5,
-        lineStyle: { width: 1.8, type: 'dashed' },
+        lineStyle: { width: 2, type: 'dashed', color: colors.ndcg },
+        emphasis: { focus: 'series' },
         data: ndcgData,
-        itemStyle: { color: '#10b981' },
+        itemStyle: { color: colors.ndcg },
       })
     }
     if (hasFullHit) {
@@ -232,9 +274,10 @@ function renderCharts(): void {
         type: 'line',
         smooth: true,
         symbolSize: 5,
-        lineStyle: { width: 2 },
+        lineStyle: { width: 2.2, color: colors.fullHit },
+        emphasis: { focus: 'series' },
         data: fullHitData,
-        itemStyle: { color: '#ec4899' },
+        itemStyle: { color: colors.fullHit },
       })
     }
 
@@ -371,8 +414,12 @@ watch(
 )
 
 onMounted(() => {
+  isDarkTheme.value = detectDarkTheme()
   void nextTick().then(renderCharts)
-  disposeThemeWatch = onThemeChange(() => renderCharts())
+  disposeThemeWatch = onThemeChange(() => {
+    isDarkTheme.value = detectDarkTheme()
+    renderCharts()
+  })
   window.addEventListener('resize', resizeCharts)
 })
 
@@ -399,7 +446,7 @@ onBeforeUnmount(() => {
     <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-accent" />
+          <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: qualityColors.hit1 }" />
           <p class="kpi-label">最佳 hit@1</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestHit1?.val) }}</p>
@@ -407,7 +454,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#30b0c7]" />
+          <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: qualityColors.hitK }" />
           <p class="kpi-label">最佳 hit@{{ kValue }}</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestHitK?.val) }}</p>
@@ -415,7 +462,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#5e5ce6]" />
+          <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: qualityColors.mrr }" />
           <p class="kpi-label">最佳 MRR</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestMrr?.val) }}</p>
@@ -423,7 +470,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#10b981]" />
+          <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: qualityColors.ndcg }" />
           <p class="kpi-label">最佳 NDCG@{{ kValue }}</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestNdcg?.val) }}</p>
@@ -431,7 +478,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="kpi-card">
         <div class="flex items-center gap-1.5">
-          <span class="h-1.5 w-1.5 rounded-full bg-[#ec4899]" />
+          <span class="h-1.5 w-1.5 rounded-full" :style="{ backgroundColor: qualityColors.fullHit }" />
           <p class="kpi-label">最佳 Full-Hit@{{ kValue }}</p>
         </div>
         <p class="kpi-value">{{ pct(bestMetrics.bestFullHit?.val) }}</p>
