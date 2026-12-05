@@ -648,9 +648,9 @@ def compact_materials_by_support(
 ) -> tuple[list[dict[str, Any]], list[int], list[PointVerdict], int]:
     """支撑优先材料重排（Tier 1 跨要点轮转 → Tier 2），并同步重映射 ``coverage[].evidence_ids``。
 
-    Tier 1 采用「跨要点轮转 + 跨要点支撑共识度优先 + 同层置信分降序」：第 1 层每个已支撑要点各取
-    1 条核心证据，同层内与要点内均优先排入同时支撑多个要点的核心材料（纯内存计数，零额外重排调用），
-    再按置信分降序排列，既防止单要点霸屏挤掉多跳后续证据，又防止边缘单要点局部高分压过主问题核心证据。
+    Tier 1 采用「要点内按置信分保主证 + 同层跨要点按支撑共识度降序」：每个要点先按自身最高置信分选出
+    主证据，避免单要点独有的桥接证据被其他要点的共享低分块挤出第 1 层；同层跨要点再按
+    ``support_count``（纯内存计数，零额外重排调用）与置信分降序排列，让跨多要点核心证据站上前排。
     """
 
     support_count: dict[int, int] = {}
@@ -674,7 +674,6 @@ def compact_materials_by_support(
     for point_indices in per_point_raw:
         point_indices.sort(
             key=lambda i: (
-                -support_count.get(i, 1),
                 -_confidence_score(materials[i])[0],
                 -_confidence_score(materials[i])[1],
                 i,

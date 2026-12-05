@@ -316,27 +316,34 @@ async def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, A
     kb_context = state.get("kb_context")
     model_calls = state.get("model_calls", 0)
 
-    try:
-        provider = await runtime.get_provider()
-        model_calls += 1
-        raw = await provider.chat_structured(
-            ResearchPlan,
-            system=_planner_system(runtime.limits),
-            user=build_planner_prompt(query=query, kb_context=kb_context),
-        )
-    except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
-        upstream = extract_upstream_error(exc)
-        logger.warning(
-            "research planning model call failed",
-            tenant=tenant_fingerprint(tenant_id),
-            stage="plan",
-            error=type(exc).__name__,
-            **(upstream.log_fields() if upstream is not None else {}),
-        )
-        raise AppError(
-            ErrorCode.MODEL_CALL_FAILED,
-            data=upstream_error_data(upstream) if upstream is not None else None,
-        ) from exc
+    planner_system = _planner_system(runtime.limits)
+    planner_user = build_planner_prompt(query=query, kb_context=kb_context)
+
+    async def _invoke_planner(user_prompt: str) -> Any:
+        nonlocal model_calls
+        try:
+            provider = await runtime.get_provider()
+            model_calls += 1
+            return await provider.chat_structured(
+                ResearchPlan,
+                system=planner_system,
+                user=user_prompt,
+            )
+        except Exception as exc:  # noqa: BLE001 - 统一翻成可重试的业务失败
+            upstream = extract_upstream_error(exc)
+            logger.warning(
+                "research planning model call failed",
+                tenant=tenant_fingerprint(tenant_id),
+                stage="plan",
+                error=type(exc).__name__,
+                **(upstream.log_fields() if upstream is not None else {}),
+            )
+            raise AppError(
+                ErrorCode.MODEL_CALL_FAILED,
+                data=upstream_error_data(upstream) if upstream is not None else None,
+            ) from exc
+
+    raw = await _invoke_planner(planner_user)
 
     # 意图判定先于计划校验，且位于两段 try 之间，确保 no_content 抛 20033 而不会被吞成 50003。
     intent, reason = _plan_intent(raw)
@@ -348,20 +355,54 @@ async def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, A
             max_points=runtime.limits.max_points,
             max_first_round_queries=runtime.limits.max_first_round_queries,
         )
-    except Exception as exc:  # noqa: BLE001 - 形状不合法 = 这次模型回答没法用
+    except Exception as first_exc:  # noqa: BLE001 - 结构不合法时允许 1 次纠错重试，仍失败再抛 50003
         logger.warning(
             "research plan output rejected",
             tenant=tenant_fingerprint(tenant_id),
             stage="plan",
-            error=type(exc).__name__,
+            error=type(first_exc).__name__,
+            reason=str(first_exc),
+            retrying=model_calls < runtime.limits.max_model_calls,
         )
-        raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
+        if model_calls >= runtime.limits.max_model_calls:
+            raise AppError(ErrorCode.MODEL_CALL_FAILED) from first_exc
 
-    raw_rewritten = getattr(raw, "rewritten_query", None)
+        retry_prompt = (
+            f"{planner_user}\n\n"
+            f"【格式纠错】你上一轮输出的规划 JSON 未通过结构校验（原因：{first_exc}）。"
+            f"请重新输出严格合法的 ResearchPlan JSON："
+            f"1) points 必须为 1~{runtime.limits.max_points} 条非空要点；"
+            f"2) queries 必须为非空列表且每条 query 的 point 编号严格在 1..len(points) 范围内"
+            f'（即使 route="direct" 也须输出 1 条 point 与 1 条 point=1 的 query）。'
+        )
+        raw = await _invoke_planner(retry_prompt)
+        intent, reason = _plan_intent(raw)
+        ensure_search_intent(intent=intent, reason=reason)
+        try:
+            route, points, queries = _coerce_plan(
+                raw,
+                max_points=runtime.limits.max_points,
+                max_first_round_queries=runtime.limits.max_first_round_queries,
+            )
+        except Exception as retry_exc:  # noqa: BLE001 - 重试仍不合法，按契约整单 50003
+            logger.warning(
+                "research plan retry output rejected",
+                tenant=tenant_fingerprint(tenant_id),
+                stage="plan",
+                error=type(retry_exc).__name__,
+                reason=str(retry_exc),
+            )
+            raise AppError(ErrorCode.MODEL_CALL_FAILED) from retry_exc
+
+    raw_rewritten = (
+        raw.get("rewritten_query")
+        if isinstance(raw, Mapping)
+        else getattr(raw, "rewritten_query", None)
+    )
     rewritten_q = (
         raw_rewritten.strip() if isinstance(raw_rewritten, str) and raw_rewritten.strip() else None
     )
-    raw_reason = getattr(raw, "reason", None)
+    raw_reason = raw.get("reason") if isinstance(raw, Mapping) else getattr(raw, "reason", None)
     plan_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
     return {
         "route": route,

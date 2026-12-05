@@ -357,7 +357,7 @@ async def test_eval_run_cases_defaults_to_single_stage_with_cross_stage_scores(
 
 
 def test_compact_materials_by_support_prefers_multi_point_consensus() -> None:
-    """跨要点支撑共识度优先：同时支撑 2 个要点的核心证据排在只支撑 1 个要点的边缘高分之前。"""
+    """点内保主证、层内拼共识：要点内高分独有桥接证不被共享低分挤出第 1 层，层内跨要点共识仍优先。"""
 
     from app.services.research.evidence import compact_materials_by_support
     from app.services.research.state import SUPPORT_SUPPORTED, PointVerdict
@@ -365,23 +365,145 @@ def test_compact_materials_by_support_prefers_multi_point_consensus() -> None:
     materials = [
         {"chunk_id": "coupon", "rerank_score": 0.99},  # E1: 仅支撑 A3
         {"chunk_id": "shipping", "rerank_score": 0.95},  # E2: 同时支撑 A1 与 A2
-        {"chunk_id": "extra", "rerank_score": 0.80},  # E3: 仅支撑 A1
+        {"chunk_id": "bridge", "rerank_score": 0.98},  # E3: 仅支撑 A1，但比 E2 更贴合 A1
+        {"chunk_id": "tail", "rerank_score": 0.70},  # E4: A3 次要证据
     ]
     coverage = [
         PointVerdict(point_id="A1", status=SUPPORT_SUPPORTED, evidence_ids=("E2", "E3")),
         PointVerdict(point_id="A2", status=SUPPORT_SUPPORTED, evidence_ids=("E2",)),
-        PointVerdict(point_id="A3", status=SUPPORT_SUPPORTED, evidence_ids=("E1",)),
+        PointVerdict(point_id="A3", status=SUPPORT_SUPPORTED, evidence_ids=("E1", "E4")),
     ]
 
     reordered, _rounds, remapped, tier1_count = compact_materials_by_support(
         materials=materials,
-        material_rounds=[1, 1, 1],
+        material_rounds=[1, 1, 1, 1],
         coverage=coverage,
     )
-    assert tier1_count == 3
-    assert reordered[0]["chunk_id"] == "shipping"
-    assert remapped[0].evidence_ids[0] == "E1"
+    assert tier1_count == 4
+    # 第 1 层各要点分别取主证：A1→bridge(0.98), A2→shipping(0.95, count=2), A3→coupon(0.99)
+    # 同层内先按 support_count 降序、再按 rerank_score 降序：shipping > coupon > bridge，三者均在第 1 层！
+    assert [m["chunk_id"] for m in reordered[:3]] == ["shipping", "coupon", "bridge"]
+    assert reordered[3]["chunk_id"] == "tail"
     assert remapped[1].evidence_ids == ("E1",)
+
+
+@pytest.mark.asyncio
+async def test_rewrite_ineffective_denoise_downgrades_to_expand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """假去噪（把噪声工单压成超长分号关键词汤）自动降级为 expand，真正去噪保持 denoise。"""
+
+    from app.services.query import rewrite as rw
+
+    responses = [
+        rw.QueryRewrite(
+            intent="search",
+            action="denoise",
+            query="NG-420 Pro BGP会话震荡与跳闸处理；NG-410置换名额；SLA违约抵扣券申领；隔月发票抬头错误重开税务流程与双审出票时限",
+        ),
+        rw.QueryRewrite(
+            intent="search",
+            action="denoise",
+            query="隔月发票抬头错误红冲重开流程与双审出票时限",
+        ),
+    ]
+
+    class _FakeProvider:
+        async def chat_structured(self, *_args: Any, **_kwargs: Any) -> Any:
+            return responses.pop(0)
+
+    async def _fake_get_provider(_scene: str) -> Any:
+        return _FakeProvider()
+
+    import app.providers.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "get_llm_provider", _fake_get_provider)
+
+    noisy_ticket = (
+        "【跨部门工单】华东厂区 NG-420 Pro BGP 震荡刚处理完，采购部还在吵 NG-410 置换名额，"
+        "顺便核对完毕遥测配额。最后帮问个财务小事：上个月发票抬头写错要隔月重开怎么走流程？"
+    )
+    bad = await rw.rewrite_query(query=noisy_ticket)
+    assert bad.action == rw.ACTION_EXPAND
+
+    good = await rw.rewrite_query(query=noisy_ticket)
+    assert good.action == rw.ACTION_DENOISE
+    assert good.query == "隔月发票抬头错误红冲重开流程与双审出票时限"
+
+
+@pytest.mark.asyncio
+async def test_plan_node_retries_once_on_illegal_output() -> None:
+    """plan_node 遇 _IllegalOutput 附纠错提示重试 1 次：成功即放行，仍非法则按契约抛 50003。"""
+
+    from app.core.exceptions import AppError, ErrorCode
+    from app.services.research.nodes import ResearchRuntime, plan_node
+    from app.services.research.state import ResearchLimits
+
+    prompts_seen: list[str] = []
+
+    def _make_runtime(script: list[dict[str, Any]]) -> ResearchRuntime:
+        seq = list(script)
+
+        class _FakeProvider:
+            async def chat_structured(
+                self, _schema: Any, *, system: str, user: str
+            ) -> dict[str, Any]:
+                prompts_seen.append(user)
+                return seq.pop(0)
+
+        async def _factory() -> Any:
+            return _FakeProvider()
+
+        async def _dummy_search(_q: str) -> list[dict[str, Any]]:
+            return []
+
+        return ResearchRuntime(
+            llm_factory=_factory,
+            search=_dummy_search,
+            clock=lambda: 0.0,
+            limits=ResearchLimits(max_model_calls=5),
+        )
+
+    # 场景 1：首轮 queries 为空触发 _IllegalOutput，第 2 轮返回合法 direct 规划 → 成功
+    rt_ok = _make_runtime(
+        [
+            {"intent": "search", "route": "direct", "points": ["隔月重开发票流程"], "queries": []},
+            {
+                "intent": "search",
+                "route": "direct",
+                "points": ["隔月重开发票流程"],
+                "queries": [{"point": 1, "query": "隔月发票抬头错误红冲重开流程"}],
+                "rewritten_query": "隔月发票抬头错误红冲重开流程",
+            },
+        ]
+    )
+    out = await plan_node(
+        {"query": "【工单】隔月发票抬头写错怎么重开？", "tenant_id": "t1", "model_calls": 0},
+        {"configurable": {"runtime": rt_ok}},
+    )
+    assert out["route"] == "direct"
+    assert out["model_calls"] == 2
+    assert out["rewritten_query"] == "隔月发票抬头错误红冲重开流程"
+    assert len(prompts_seen) == 2 and "格式纠错" in prompts_seen[1]
+
+    # 场景 2：重试后仍非法 → 按契约抛 50003
+    rt_fail = _make_runtime(
+        [
+            {"intent": "search", "route": "parallel", "points": ["A"], "queries": []},
+            {
+                "intent": "search",
+                "route": "parallel",
+                "points": ["A"],
+                "queries": [{"point": 9, "query": "x"}],
+            },
+        ]
+    )
+    with pytest.raises(AppError) as caught:
+        await plan_node(
+            {"query": "test", "tenant_id": "t1", "model_calls": 0},
+            {"configurable": {"runtime": rt_fail}},
+        )
+    assert caught.value.code is ErrorCode.MODEL_CALL_FAILED
 
 
 @pytest.mark.asyncio
