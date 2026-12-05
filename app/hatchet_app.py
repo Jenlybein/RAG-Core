@@ -222,13 +222,14 @@ async def dispose_worker_resources(*, engine: AsyncEngine | None = None) -> None
 
 
 async def worker_lifespan(*, engine: AsyncEngine | None = None) -> AsyncGenerator[None, None]:
-    """Hatchet Worker 生命周期钩子：启动时注册数据库模型解析器，退出时释放连接池与 HTTP 客户端。"""
+    """Hatchet Worker 生命周期钩子：启动时注册数据库模型解析器并同步运行期热参数，退出时释放资源。"""
 
     try:
         from app.providers.llm import set_role_resolver
-        from app.services import model_config_service
+        from app.services import model_config_service, runtime_settings
 
         set_role_resolver(model_config_service.role_endpoint)
+        await asyncio.to_thread(runtime_settings.ensure_runtime_overrides)
     except Exception:  # noqa: BLE001 - 离线/极端环境注册失败记告警而不阻塞 Worker 启动
         logger.warning(
             "hatchet_worker_role_resolver_register_failed", worker=WORKER_NAME, exc_info=True

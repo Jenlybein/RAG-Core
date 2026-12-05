@@ -469,3 +469,53 @@ def test_ragas_retrieval_error_preserves_upstream_diagnostics_and_stage_cases_lo
     loaded = _load_stage_cases_from_disk(run_dir, ["stage0"])
     assert list(loaded.keys()) == ["stage0"]
     assert loaded["stage0"][0]["id"] == "q01"
+
+
+def test_research_direct_fast_path_passes_raw_and_rewritten_queries() -> None:
+    from app.services.research.graph import run_research
+    from app.services.research.state import PlannedQuery, ResearchPlan
+
+    captured: list[tuple[str, str | None]] = []
+
+    class _FakeLLM:
+        async def chat_structured(self, schema, *, system: str, user: str):
+            if schema is ResearchPlan:
+                return ResearchPlan(
+                    intent="search",
+                    route="direct",
+                    points=["查询限流错误码"],
+                    queries=[PlannedQuery(point=1, query="接口限流错误码排查")],
+                    rewritten_query="接口限流错误码排查",
+                )
+            return schema(answer="按文档 [1] 处理", citations=[1], uncovered_points=[])
+
+    async def _llm_factory():
+        return _FakeLLM()
+
+    async def _unused_search(_q: str):
+        raise AssertionError("direct_search should handle direct fast path")
+
+    async def _direct_search(raw_q: str, rewritten_q: str | None):
+        captured.append((raw_q, rewritten_q))
+        return [
+            {
+                "chunk_id": "c1",
+                "document_id": "d1",
+                "kb_id": "k1",
+                "title": "T",
+                "content": "错误码 E2048 表示限流",
+            }
+        ]
+
+    outcome = asyncio.run(
+        run_research(
+            query="接口老是 429 被限流怎么查？",
+            tenant_id="t1",
+            search=_unused_search,
+            direct_search=_direct_search,
+            llm_factory=_llm_factory,
+        )
+    )
+    assert captured == [("接口老是 429 被限流怎么查？", "接口限流错误码排查")]
+    assert outcome.searches == 1
+    assert len(outcome.materials) == 1

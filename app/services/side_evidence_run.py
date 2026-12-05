@@ -214,9 +214,64 @@ async def build_judge() -> RagasJudge:
         rel_metric = AnswerRelevancy(llm=llm, embeddings=ragas_embeddings)
     except Exception:  # noqa: BLE001
         rel_metric = None
+    precision_metric = ContextPrecisionWithReference(llm=llm)
+    try:
+        from ragas.metrics.collections.context_precision.util import (
+            ContextPrecisionInput,
+            ContextPrecisionOutput,
+            ContextPrecisionPrompt,
+        )
+
+        class _MultiChunkContextPrecisionPrompt(ContextPrecisionPrompt):
+            """校准后的多段拼合 Context Precision 提示词。
+
+            默认英文提示词容易让严格裁判模型要求「单条切片独自覆盖完整答案」，导致多跳/对比题里
+            每一条精准命中的分节切片都被误判为 verdict=0。此处明确：只要该切片直接提供了参考答案中
+            任意关键事实、数值、条件或子部分，即判 verdict=1。
+            """
+
+            instruction = (
+                "Given a question, a reference answer, and a single retrieved context chunk, "
+                "verify whether this context chunk is useful for arriving at the reference answer. "
+                "IMPORTANT: For multi-part, comparison, or multi-hop questions, the reference answer "
+                "is assembled from multiple chunks. Give verdict=1 if this context directly supports "
+                "ANY key fact, number, rule, condition, or sub-part of the reference answer "
+                "(it does NOT need to cover the entire answer by itself). "
+                "Give verdict=0 ONLY if the context is irrelevant, off-topic, or provides no fact "
+                "reflected in the reference answer. Output JSON with reason and verdict (1 or 0)."
+            )
+            examples = [
+                (
+                    ContextPrecisionInput(
+                        question="无理由退款、质量问题退款的申请时限和审核时限分别是多少？",
+                        context="## 退款审核时限\n提交申请后，审核在 2 个工作日内完成。材料不全时审核会挂起并通知补充。",
+                        answer="无理由退款须在签收次日零点起 7 天内提出，质量问题退款时限为 30 天，审核在 2 个工作日内完成。",
+                    ),
+                    ContextPrecisionOutput(
+                        reason="该切片直接给出了参考答案中「审核在 2 个工作日内完成」这一关键子事实；多问句答案由多条切片共同拼合，因此该切片有效。",
+                        verdict=1,
+                    ),
+                ),
+                (
+                    ContextPrecisionInput(
+                        question="无理由退款、质量问题退款的申请时限和审核时限分别是多少？",
+                        context="## 设备供电设计\n标准款与增强款使用外置适配器，机架款使用内置双电源模块。",
+                        answer="无理由退款须在签收次日零点起 7 天内提出，质量问题退款时限为 30 天，审核在 2 个工作日内完成。",
+                    ),
+                    ContextPrecisionOutput(
+                        reason="该切片讨论设备供电设计，与退款规则和参考答案完全无关。",
+                        verdict=0,
+                    ),
+                ),
+            ]
+
+        precision_metric.prompt = _MultiChunkContextPrecisionPrompt()
+    except Exception:  # noqa: BLE001
+        pass
+
     return RagasJudge(
         model=model,
-        precision=ContextPrecisionWithReference(llm=llm),
+        precision=precision_metric,
         recall=ContextRecall(llm=llm),
         faithfulness=faith_metric,
         answer_relevancy=rel_metric,
@@ -411,9 +466,7 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                 kb_ids=kb_ids,
                 query=question,
                 options=options,
-                query_variant="direct"
-                if target_endpoint == "retrieve"
-                else ("rewrite" if settings.QUERY_REWRITE_ENABLED else "direct"),
+                query_variant="direct" if target_endpoint == "retrieve" else "rewrite",
             )
             latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
             raw_chunks = response.get("retrieved_chunks") or []
