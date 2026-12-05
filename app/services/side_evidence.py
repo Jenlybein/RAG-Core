@@ -76,7 +76,14 @@ class CaseResult:
 
 #: 判分全部失败时的原因分类。顺序即优先级：**额度优先于凭据**——一轮里同时凑齐两件事时，
 #: 「去查 Key」会把一个其实只是等额度的账号拖去翻配置。
-_QUOTA_MARKERS = ("AccountQuotaExceeded", "429", "TooManyRequests", "quota")
+_QUOTA_MARKERS = (
+    "AccountQuotaExceeded",
+    "HTTP 429",
+    "code: 429",
+    "status 429",
+    "TooManyRequests",
+    "quota",
+)
 _AUTH_MARKERS = ("401", "403", "Unauthorized", "invalid_api_key", "AuthenticationError")
 #: 供应商在 429 里会写恢复时间（`reset at 2026-11-16 00:00:00 +0800 CST`）。
 #: 抽取是**尽力而为**：抽不到就不提时间，绝不让它是这条诊断的前提。
@@ -377,14 +384,26 @@ async def run_side_evidence(
                 response_text = ""
                 faith_score: float | None = None
                 rel_score: float | None = None
+                partial_errors: list[str] = []
                 if callable(gen_fn):
-                    response_text = str(await gen_fn(question, contexts) or "")
+                    try:
+                        response_text = str(await gen_fn(question, contexts) or "")
+                    except Exception as sub_exc:  # noqa: BLE001
+                        partial_errors.append(f"ref_gen: {type(sub_exc).__name__}: {sub_exc}")
                 if response_text and callable(faith_fn):
-                    faith_score = await faith_fn(
-                        question=question, contexts=contexts, response=response_text
-                    )
+                    try:
+                        faith_score = await faith_fn(
+                            question=question, contexts=contexts, response=response_text
+                        )
+                    except Exception as sub_exc:  # noqa: BLE001
+                        partial_errors.append(f"faithfulness: {type(sub_exc).__name__}: {sub_exc}")
                 if response_text and callable(rel_fn):
-                    rel_score = await rel_fn(question=question, response=response_text)
+                    try:
+                        rel_score = await rel_fn(question=question, response=response_text)
+                    except Exception as sub_exc:  # noqa: BLE001
+                        partial_errors.append(
+                            f"answer_relevancy: {type(sub_exc).__name__}: {sub_exc}"
+                        )
             return CaseResult(
                 id=str(case.get("id") or ""),
                 type=str(case.get("type") or "unknown"),
@@ -395,6 +414,7 @@ async def run_side_evidence(
                 answer_relevancy=rel_score,
                 response=response_text,
                 reference=reference,
+                error="; ".join(partial_errors) if partial_errors else None,
             )
         except Exception as exc:  # noqa: BLE001 - 单题失败不该炸掉整轮，但必须留痕
             return CaseResult(
