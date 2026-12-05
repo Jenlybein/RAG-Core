@@ -87,6 +87,8 @@ const sceneDraft = reactive<Record<string, string>>({})
 const rolesLoaded = ref(false)
 const savingGovernance = ref(false)
 
+const DEFAULT_SCENE_SENTINEL = '__default__'
+
 function syncDraftsFromData(): void {
   const bindings = roleBindings.value
   for (const key of Object.keys(pointers)) delete pointers[key]
@@ -98,8 +100,9 @@ function syncDraftsFromData(): void {
   for (const key of Object.keys(sceneInitial)) delete sceneInitial[key]
   for (const key of Object.keys(sceneDraft)) delete sceneDraft[key]
   for (const s of sceneRoutes.value) {
-    sceneInitial[s.scene] = s.role || ''
-    sceneDraft[s.scene] = s.role || ''
+    const val = s.role || DEFAULT_SCENE_SENTINEL
+    sceneInitial[s.scene] = val
+    sceneDraft[s.scene] = val
   }
 }
 
@@ -128,10 +131,10 @@ const dirtyRoles = computed<Array<{ name: string; config_id: string }>>(() => {
 const dirtyScenes = computed<Record<string, string>>(() => {
   const changes: Record<string, string> = {}
   for (const s of sceneRoutes.value) {
-    const nextVal = sceneDraft[s.scene] ?? ''
-    const prevVal = sceneInitial[s.scene] ?? ''
+    const nextVal = sceneDraft[s.scene] ?? DEFAULT_SCENE_SENTINEL
+    const prevVal = sceneInitial[s.scene] ?? DEFAULT_SCENE_SENTINEL
     if (nextVal !== prevVal) {
-      changes[s.scene] = nextVal
+      changes[s.scene] = nextVal === DEFAULT_SCENE_SENTINEL ? '' : nextVal
     }
   }
   return changes
@@ -148,8 +151,8 @@ function previewModelForScene(sceneKey: string): {
   provider: string
   model: string
 } {
-  const chosenRole = sceneDraft[sceneKey] || ''
-  const effectiveRole = chosenRole || 'default'
+  const chosenRaw = sceneDraft[sceneKey] || DEFAULT_SCENE_SENTINEL
+  const effectiveRole = chosenRaw === DEFAULT_SCENE_SENTINEL ? 'default' : chosenRaw
   const targetConfigId = roleDraft[effectiveRole] ?? pointers[effectiveRole] ?? ''
   const matched = configs.value.find((c) => c.id === targetConfigId)
   return {
@@ -528,7 +531,7 @@ onBeforeUnmount(() => {
                 class="!w-44"
                 placeholder="选择角色"
               >
-                <el-option value="" label="跟随 default" />
+                <el-option :value="DEFAULT_SCENE_SENTINEL" label="跟随 default" />
                 <el-option
                   v-for="r in roleBindings"
                   :key="r.name"

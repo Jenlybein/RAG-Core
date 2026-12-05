@@ -3355,7 +3355,7 @@ onUnmounted(() => {
               <span class="font-mono text-xs text-ink">{{ row.id }}</span>
             </template>
           </el-table-column>
-          <el-table-column prop="type" label="题型" width="104">
+          <el-table-column prop="type" label="题型" width="136">
             <template #default="{ row }">
               <span class="chip font-mono text-[11px]">{{ row.type }}</span>
             </template>

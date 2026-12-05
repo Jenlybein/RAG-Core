@@ -32,18 +32,19 @@ from app.services.eval_manifest import REPO_ROOT
 
 logger = structlog.get_logger(__name__)
 
-#: 旁证题库，**锚在仓库根**：Worker 的 cwd 不保证是仓库根，用相对路径会让「题库找不到」
-#: 变成一台机器一个样。
+#: 默认 RAGAS 复杂语义评测题库，锚在仓库根。
+RAGAS_COMPLEX_PATH = REPO_ROOT / "eval" / "ragas_complex.json"
 ANSWERS_PATH = REPO_ROOT / "eval" / "answers_v1.json"
 
 
 class SideEvidenceInput(BaseModel):
-    """Hatchet 语义旁证跑批任务入参契约。"""
+    """Hatchet RAGAS 语义评测跑批任务入参契约。"""
 
     run_id: str
     out_dir: str
     limit: int | None = None
     answers_path: str | None = None
+    dataset_id: str = "ragas-complex-v1"
     tenant_id: str | None = None
 
 
@@ -54,13 +55,23 @@ async def _run_side_evidence(
     run_id: str,
     limit: int | None,
     tenant_id: str | None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """在 Hatchet Worker 原生事件循环中跑一轮旁证。**不关共享客户端**——归 Worker lifespan。"""
+    """在 Hatchet Worker 原生事件循环中跑一轮 RAGAS 语义评测。**不关共享客户端**——归 Worker lifespan。"""
 
     from app.services.side_evidence_run import run_once
 
     return await run_once(
-        cases=cases, out_dir=out_dir, run_id=run_id, limit=limit, tenant_id=tenant_id
+        cases=cases,
+        out_dir=out_dir,
+        run_id=run_id,
+        limit=limit,
+        tenant_id=tenant_id,
+        dataset_id=dataset_id,
+        dataset_version=dataset_version,
+        dataset_fingerprint=dataset_fingerprint,
     )
 
 
@@ -89,10 +100,50 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
     )
 
     try:
-        answers_file = Path(input.answers_path or ANSWERS_PATH)
-        raw_answers = await asyncio.to_thread(answers_file.read_text, encoding="utf-8")
-        payload = json.loads(raw_answers)
-        cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
+        from app.eval.dataset import compute_dataset_fingerprint
+
+        dataset_id = input.dataset_id or "ragas-complex-v1"
+        dataset_version: str | None = None
+        dataset_fingerprint: str | None = None
+        cases: list[dict[str, Any]] = []
+
+        if input.answers_path:
+            answers_file = Path(input.answers_path)
+            raw_answers = await asyncio.to_thread(answers_file.read_text, encoding="utf-8")
+            payload = json.loads(raw_answers)
+            cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
+        else:
+            # 优先读取数据库中的 RAGAS 复杂题库（含管理员在线增删改的最新版本），回落仓库内置 JSON
+            try:
+                from app.db.async_session import AsyncSessionLocal
+                from app.models.eval_dataset import EvalDataset
+
+                async with AsyncSessionLocal() as db:
+                    ds_row = await db.get(EvalDataset, dataset_id)
+                if ds_row is not None and isinstance(ds_row.payload_json, dict):
+                    cases = [
+                        dict(q)
+                        for q in (ds_row.payload_json.get("questions") or [])
+                        if isinstance(q, dict)
+                    ]
+                    dataset_version = ds_row.version
+                    dataset_fingerprint = (
+                        ds_row.dataset_fingerprint or compute_dataset_fingerprint(ds_row.payload_json)
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ragas_dataset_db_read_failed", error=type(exc).__name__)
+
+            if not cases and RAGAS_COMPLEX_PATH.is_file():
+                raw_ragas = await asyncio.to_thread(RAGAS_COMPLEX_PATH.read_text, encoding="utf-8")
+                payload = json.loads(raw_ragas)
+                cases = [dict(q) for q in (payload.get("questions") or []) if isinstance(q, dict)]
+                dataset_version = str(payload.get("version") or "v1")
+                dataset_fingerprint = compute_dataset_fingerprint(payload)
+            elif not cases and ANSWERS_PATH.is_file():
+                raw_answers = await asyncio.to_thread(ANSWERS_PATH.read_text, encoding="utf-8")
+                payload = json.loads(raw_answers)
+                cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
+
         if not cases:
             await asyncio.to_thread(
                 write_run,
@@ -102,7 +153,7 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
                 summary={},
                 results=[],
                 status="failed",
-                error="没有可用的答案集：先跑 scripts/build_answer_set.py",
+                error="没有可用的答案集或 RAGAS 评测题库：请检查 ragas-complex-v1 题库配置",
                 tenant_id=input.tenant_id,
             )
             return {"status": "failed", "run_id": input.run_id}
@@ -113,6 +164,9 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
             run_id=input.run_id,
             limit=input.limit,
             tenant_id=input.tenant_id,
+            dataset_id=dataset_id,
+            dataset_version=dataset_version,
+            dataset_fingerprint=dataset_fingerprint,
         )
         logger.info(
             "side evidence finished",

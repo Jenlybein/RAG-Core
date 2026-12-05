@@ -188,31 +188,62 @@ async def build_judge() -> RagasJudge:
 
 
 def build_retriever():
-    """进程内真实链路：给定问题，回「这次真正返回的片段正文」。"""
+    """进程内真实链路：给定问题，回「这次真正返回的片段正文」。
+
+    优先使用标准评测已建好索引的隔离知识库（``eval-golden-v1-structure`` / ``eval-golden-v1-size``），
+    不存在时再回落旧 ``manifest.json`` 里的知识库列表，避免线上因旧 manifest KB ID 缺失导致全量报错。
+    """
+
+    from sqlalchemy import select
 
     from app.core.config import settings
     from app.db.async_session import AsyncSessionLocal
+    from app.models.knowledge_base import KnowledgeBase
     from app.services.eval_manifest import load_manifest
     from app.services.rag_service import retrieve
     from app.services.retrieval_options import RetrievalOptions
 
-    # 只取 manifest 里**有语料**的那几个库：清单还会带上留给「空结果」用例的空库
-    # ``kb-eval-empty``，那个库不在就不再建，检索会以「knowledge base not found」整单拒绝。
-    #
-    # 清单从 ``app.services.eval_manifest`` 读，**不是** ``scripts.eval_retrieval``：这条路径由
-    # Worker 执行，应用不该依赖评测脚本的私有函数（``scripts/`` 也没有 ``__init__.py``，
-    # 能不能 import 取决于 cwd）。
-    layouts, _empty_kb_id = load_manifest()
-    kb_ids = [layout.kb_id for layout in layouts]
+    manifest_kb_ids: list[str] = []
+    try:
+        layouts, _empty_kb_id = load_manifest()
+        manifest_kb_ids = [layout.kb_id for layout in layouts]
+    except Exception:  # noqa: BLE001
+        manifest_kb_ids = []
+
+    resolved_kb_ids: list[str] | None = None
+
+    async def _resolve_kb_ids(db: Any) -> list[str]:
+        nonlocal resolved_kb_ids
+        if resolved_kb_ids is not None:
+            return resolved_kb_ids
+        preferred = ("eval-golden-v1-structure", "eval-golden-v1-size")
+        rows = (
+            (
+                await db.execute(
+                    select(KnowledgeBase.id).where(KnowledgeBase.tenant_id == settings.DEV_TENANT_ID)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        existing = set(rows)
+        for candidate in preferred:
+            if candidate in existing:
+                resolved_kb_ids = [candidate]
+                return resolved_kb_ids
+        valid_manifest = [kb_id for kb_id in manifest_kb_ids if kb_id in existing]
+        if valid_manifest:
+            resolved_kb_ids = valid_manifest
+            return resolved_kb_ids
+        resolved_kb_ids = list(rows[:1]) if rows else manifest_kb_ids
+        return resolved_kb_ids
 
     async def _run(question: str) -> list[str]:
-        # 检索链路在异步栈上：旁证由 Hatchet 原生异步 Worker 执行，连接池跨任务复用。
         async with AsyncSessionLocal() as db:
+            kb_ids = await _resolve_kb_ids(db)
             response = await retrieve(
                 db,
                 tenant_id=settings.DEV_TENANT_ID,
-                # 旁证是**内部评测**跑的一次召回，不是租户的一次调用：不落用量账
-                # （第 14 步 #200）。否则开发者租户的用量会被评测跑分填满。
                 write_trace=False,
                 kb_ids=kb_ids,
                 query=question,
@@ -221,12 +252,9 @@ def build_retriever():
                     top_k=settings.TOP_K,
                     fold_to_sections=True,
                     expand_table_rows=True,
-                    # 评测跑分不写账，但正文上限要跟生产一致：否则「评测里好好的、
-                    # 线上被裁」这种差异会跑到指标里，而它其实与检索质量无关。
                     max_unit_chars=MAX_UNIT_CHARS_DEFAULT,
                     rerank=settings.RERANK_ENABLED,
                 ),
-                # 第 13 步：加工方式由端点表达。部署开着改写器就跑改写链，否则原句直查。
                 query_variant="rewrite" if settings.QUERY_REWRITE_ENABLED else "direct",
             )
         return [str(chunk.get("content") or "") for chunk in response["retrieved_chunks"]]
@@ -241,14 +269,11 @@ async def run_once(
     run_id: str,
     limit: int | None = None,
     tenant_id: str | None = None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """一次完整跑批：装配裁判与召回 → 跑 → 落盘。控制台触发与命令行共用这一条。
-
-    ``tenant_id`` 只在控制台触发时传：它决定状态文件里记多少归属信息，不参与「怎么跑」。
-
-    **它是异步的**，因为整轮要共用一个事件循环（见 ``RagasJudge._score`` 的注释）。
-    Hatchet 任务直接 ``await run_once(...)``，命令行脚本在自己进程里用 ``asyncio.run`` 桥接。
-    """
+    """一次完整跑批：装配裁判与召回 → 跑 → 落盘。控制台触发与命令行共用这一条。"""
 
     from app.core.config import settings
 
@@ -261,6 +286,9 @@ async def run_once(
         limit=limit,
         tenant_id=tenant_id,
         concurrency=settings.SIDE_EVIDENCE_CONCURRENCY,
+        dataset_id=dataset_id,
+        dataset_version=dataset_version,
+        dataset_fingerprint=dataset_fingerprint,
     )
 
 
