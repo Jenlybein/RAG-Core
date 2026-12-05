@@ -216,3 +216,141 @@ def test_write_run_handles_non_primitive_trace_values(tmp_path: Path) -> None:
     )
     payload = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
     assert payload["cases"][0]["retrieval_trace"]["citations"][0]["status"] == "supported"
+
+
+@pytest.mark.asyncio
+async def test_side_evidence_flushes_incremental_results_while_running(tmp_path: Path) -> None:
+    """RAGAS 跑批每完成一题即原子增量落盘 results.json，运行中途打开抽屉立即可见结果。"""
+
+    first_done = asyncio.Event()
+    allow_second = asyncio.Event()
+    observed_mid_run: dict[str, Any] = {}
+
+    class _SlowJudge:
+        model = "fake-inc-judge"
+
+        async def context_precision(
+            self, *, question: str, contexts: list[str], reference: str
+        ) -> float:
+            if "第2题" in question:
+                await first_done.wait()
+                observed_mid_run.update(
+                    json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+                )
+                allow_second.set()
+            return 1.0
+
+        async def context_recall(
+            self, *, question: str, contexts: list[str], reference: str
+        ) -> float:
+            return 1.0
+
+    async def fake_retrieve(q: str) -> RetrievalBundle:
+        return RetrievalBundle(contexts=[f"ctx for {q}"], trace={"endpoint": "retrieve"}, chunks=[])
+
+    # 用后台监视器等待第 1 题写盘，再放行第 2 题
+    async def _watch_and_release() -> None:
+        for _ in range(100):
+            res_path = tmp_path / "results.json"
+            if res_path.is_file():
+                data = json.loads(res_path.read_text(encoding="utf-8"))
+                if len(data.get("cases") or []) >= 1:
+                    first_done.set()
+                    return
+            await asyncio.sleep(0.02)
+        first_done.set()
+
+    watcher = asyncio.create_task(_watch_and_release())
+    res = await run_multi_endpoint_side_evidence(
+        cases=[
+            {"id": "c1", "type": "factual", "question": "第1题", "reference": "r1"},
+            {"id": "c2", "type": "factual", "question": "第2题", "reference": "r2"},
+        ],
+        judge=_SlowJudge(),  # type: ignore[arg-type]
+        retrievers={"retrieve": fake_retrieve},
+        endpoints=["retrieve"],
+        out_dir=tmp_path,
+        run_id="20261205T160000Z",
+        concurrency=2,
+        metrics_parallel=False,
+    )
+    await watcher
+    assert res["status"] == "ok"
+    assert len(observed_mid_run.get("cases") or []) >= 1
+    assert observed_mid_run["cases"][0]["id"] == "c1"
+
+
+@pytest.mark.asyncio
+async def test_eval_run_cases_defaults_to_single_stage_with_cross_stage_scores(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """标准评测题目明细默认只返回最新单阶段正文，同时提供全阶段轻量 cross_stage_scores。"""
+
+    from app.api.routes import console_eval as ce
+
+    run_id = "20261205T160001Z-abc123"
+    run_dir = tmp_path / run_id
+    for st, h1 in (("stage1", 0.0), ("stage2", 1.0)):
+        st_dir = run_dir / st
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "results.json").write_text(
+            json.dumps(
+                {
+                    "cases": [
+                        {
+                            "id": "q1",
+                            "type": "factual",
+                            "hit_at_1": h1,
+                            "hit_at_k": 1.0,
+                            "full_hit_at_k": 1.0,
+                            "reciprocal_rank": 1.0 if h1 else 0.5,
+                            "ndcg_at_k": 1.0,
+                            "delivered_tokens": 100,
+                            "latency_ms": 50.0,
+                            "returned": [{"document": "doc_a", "start": 0, "end": 10}],
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    class _FakeRun:
+        id = run_id
+        dataset_id = "fake-ds"
+        stages = ["stage1", "stage2"]
+        summary_metrics: dict[str, Any] = {}
+
+    class _FakeDB:
+        async def get(self, model: Any, pk: Any) -> Any:
+            if pk == run_id:
+                return _FakeRun()
+            return None
+
+    monkeypatch.setattr(ce, "EVAL_SUBSYSTEM_RUNS_ROOT", tmp_path)
+    monkeypatch.setattr(ce, "_load_corpus_text_map", lambda _ds: {"doc_a": "0123456789abcdef"})
+
+    resp_default = await ce.get_eval_run_cases(
+        run_id=run_id,
+        stage=None,
+        include_all=False,
+        identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+    )
+    data = resp_default.data
+    assert data is not None
+    assert data["stages"] == ["stage1", "stage2"]
+    assert data["active_stage"] == "stage2"
+    assert list(data["stages_cases"].keys()) == ["stage2"]
+    assert [row["stage"] for row in data["cross_stage_scores"]["q1"]] == ["stage1", "stage2"]
+
+    resp_s1 = await ce.get_eval_run_cases(
+        run_id=run_id,
+        stage="stage1",
+        include_all=False,
+        identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+    )
+    assert resp_s1.data is not None
+    assert resp_s1.data["active_stage"] == "stage1"
+    assert list(resp_s1.data["stages_cases"].keys()) == ["stage1"]

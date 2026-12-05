@@ -19,9 +19,14 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import time
 from typing import Any, Mapping, Sequence
+
+# 彻底关闭 ragas 内置遥测上报：ragas._analytics.track() 会在异步指标/嵌入方法里执行同步阻塞
+# requests.post(telemetry.ragas.io)，在国内网络环境下会直接卡死 Worker asyncio 事件循环数十秒。
+os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
 
 import structlog
 
@@ -503,6 +508,8 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
     from app.core.config import settings
     from app.db.async_session import AsyncSessionLocal
     from app.models.knowledge_base import KnowledgeBase
+    from app.core.exceptions import AppError, ErrorCode
+    from app.providers.upstream_errors import extract_upstream_error
     from app.services.decompose_gate import decompose_retrieve
     from app.services.eval_manifest import load_manifest
     from app.services.rag_service import retrieve
@@ -764,18 +771,39 @@ def build_retriever(query_variant: str = "rewrite", *, endpoint: str | None = No
                     trace=trace,
                     chunks=[_chunk_meta_from_obj(i, item) for i, item in enumerate(materials)],
                 )
-            response = await retrieve(
-                db,
-                tenant_id=settings.DEV_TENANT_ID,
-                write_trace=False,
-                kb_ids=kb_ids,
-                query=question,
-                options=options,
-                query_variant="direct" if target_endpoint == "retrieve" else "rewrite",
-            )
+            ret_response: dict[str, Any] | None = None
+            max_attempts = 2 if target_endpoint == "rewrite" else 1
+            for attempt in range(max_attempts):
+                try:
+                    ret_response = await retrieve(
+                        db,
+                        tenant_id=settings.DEV_TENANT_ID,
+                        write_trace=False,
+                        kb_ids=kb_ids,
+                        query=question,
+                        options=options,
+                        query_variant="direct" if target_endpoint == "retrieve" else "rewrite",
+                    )
+                    break
+                except AppError as exc:
+                    upstream_info = extract_upstream_error(exc)
+                    is_fatal = bool(upstream_info and upstream_info.is_fatal)
+                    if (
+                        attempt + 1 < max_attempts
+                        and exc.code == ErrorCode.MODEL_CALL_FAILED
+                        and not is_fatal
+                    ):
+                        logger.warning(
+                            "side_evidence_rewrite_transient_retry",
+                            attempt=attempt + 1,
+                        )
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
+            assert ret_response is not None
             latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
-            raw_chunks = response.get("retrieved_chunks") or []
-            ret_meta = (response.get("metadata") or {}).get("retrieval") or {}
+            raw_chunks = ret_response.get("retrieved_chunks") or []
+            ret_meta = (ret_response.get("metadata") or {}).get("retrieval") or {}
             q_opt = ret_meta.get("query_optimization") or {}
             trace = {
                 "endpoint": target_endpoint,

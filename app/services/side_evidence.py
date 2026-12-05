@@ -339,7 +339,7 @@ def write_status(
     run_id: str,
     status: str,
     error: str | None,
-    judge_model: str,
+    judge_model: str | None,
     tenant_id: str | None,
     progress: Mapping[str, Any] | None = None,
     dataset_id: str | None = None,
@@ -401,7 +401,8 @@ def write_run(
     """把一次 RAGAS 语义评测落成三个文件：报告、机读结果、状态。"""
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "report.md").write_text(
+    report_tmp = out_dir / ".report.md.tmp"
+    report_tmp.write_text(
         build_report(
             run_id=run_id,
             judge_model=judge_model,
@@ -411,6 +412,7 @@ def write_run(
         ),
         encoding="utf-8",
     )
+    os.replace(report_tmp, out_dir / "report.md")
     results_payload: dict[str, Any] = {
         "run_id": run_id,
         "judge_model": judge_model,
@@ -429,10 +431,12 @@ def write_run(
         results_payload["endpoints"] = list(endpoints)
     if endpoints_detail is not None:
         results_payload["endpoints_detail"] = [dict(entry) for entry in endpoints_detail]
-    (out_dir / "results.json").write_text(
+    results_tmp = out_dir / ".results.json.tmp"
+    results_tmp.write_text(
         json.dumps(results_payload, ensure_ascii=False, indent=2, default=_json_default),
         encoding="utf-8",
     )
+    os.replace(results_tmp, out_dir / "results.json")
     write_status(
         out_dir=out_dir,
         run_id=run_id,
@@ -625,7 +629,41 @@ async def run_multi_endpoint_side_evidence(
         else ("rewrite" if ordered_endpoints == ["rewrite"] else ",".join(ordered_endpoints))
     )
 
-    def _progress() -> None:
+    endpoints_detail: list[dict[str, Any]] = []
+    all_results: list[CaseResult] = []
+    last_results: list[CaseResult] = []
+    last_summary: dict[str, Any] = {}
+    flush_lock = asyncio.Lock()
+
+    def _write_progress_sync(
+        live_endpoints_detail: list[dict[str, Any]] | None = None,
+        live_cases: list[CaseResult] | None = None,
+        live_summary: dict[str, Any] | None = None,
+    ) -> None:
+        if live_endpoints_detail:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            partial_payload: dict[str, Any] = {
+                "run_id": run_id,
+                "judge_model": judge.model,
+                "summary": dict(live_summary or {}),
+                "cases": [item.__dict__ for item in (live_cases or [])],
+                "endpoints": list(ordered_endpoints),
+                "endpoints_detail": live_endpoints_detail,
+            }
+            if dataset_id:
+                partial_payload["dataset_id"] = dataset_id
+            if dataset_version:
+                partial_payload["dataset_version"] = dataset_version
+            if dataset_fingerprint:
+                partial_payload["dataset_fingerprint"] = dataset_fingerprint
+            if query_variant:
+                partial_payload["query_variant"] = query_variant
+            tmp_res = out_dir / ".results.json.tmp"
+            tmp_res.write_text(
+                json.dumps(partial_payload, ensure_ascii=False, indent=2, default=_json_default),
+                encoding="utf-8",
+            )
+            os.replace(tmp_res, out_dir / "results.json")
         write_status(
             out_dir=out_dir,
             run_id=run_id,
@@ -641,7 +679,32 @@ async def run_multi_endpoint_side_evidence(
             endpoints=ordered_endpoints,
         )
 
-    _progress()
+    async def _flush_progress(ep_slots: Sequence[CaseResult | None] | None = None) -> None:
+        async with flush_lock:
+            live_detail: list[dict[str, Any]] = [dict(entry) for entry in endpoints_detail]
+            live_cases_list: list[CaseResult] = list(last_results)
+            live_summary_dict: dict[str, Any] = dict(last_summary)
+            if ep_slots is not None:
+                completed_cur = [item for item in ep_slots if item is not None]
+                if completed_cur:
+                    cur_summary = aggregate(completed_cur)
+                    live_detail.append(
+                        {
+                            "endpoint": current_endpoint,
+                            "summary": cur_summary,
+                            "cases": [item.__dict__ for item in completed_cur],
+                        }
+                    )
+                    live_cases_list = completed_cur
+                    live_summary_dict = cur_summary
+            await asyncio.to_thread(
+                _write_progress_sync,
+                live_detail if live_detail else None,
+                live_cases_list if live_detail else None,
+                live_summary_dict if live_detail else None,
+            )
+
+    await _flush_progress()
 
     gen_fn = reference_generator or getattr(judge, "generate_reference_answer", None)
     cp_detail_fn = getattr(judge, "context_precision_detailed", None)
@@ -694,21 +757,19 @@ async def run_multi_endpoint_side_evidence(
             return await rel_fn(question=question, response=response_text), None
         return None, None
 
-    endpoints_detail: list[dict[str, Any]] = []
-    all_results: list[CaseResult] = []
-    last_results: list[CaseResult] = []
-    last_summary: dict[str, Any] = {}
-
     for ep in ordered_endpoints:
         current_endpoint = ep
-        _progress()
+        ep_slots: list[CaseResult | None] = [None] * len(selected)
+        await _flush_progress(ep_slots)
         retrieve_fn = retrievers[ep]
         semaphore = asyncio.Semaphore(slots)
 
         async def _score_one(
+            idx: int,
             case: Mapping[str, Any],
             _retrieve: Callable[[str], Awaitable[Sequence[str] | RetrievalBundle]] = retrieve_fn,
             _sem: asyncio.Semaphore = semaphore,
+            _slots: list[CaseResult | None] = ep_slots,
         ) -> CaseResult:
             nonlocal done
             question = str(case.get("question") or case.get("query") or "")
@@ -716,6 +777,7 @@ async def run_multi_endpoint_side_evidence(
             retrieval_trace: dict[str, Any] | None = None
             retrieved_chunks: list[dict[str, Any]] | None = None
             judge_details: dict[str, Any] = {}
+            outcome_case: CaseResult | None = None
             try:
                 async with _sem:
                     try:
@@ -727,7 +789,7 @@ async def run_multi_endpoint_side_evidence(
                         else:
                             contexts = list(raw_ret)
                     except Exception as ret_exc:  # noqa: BLE001
-                        return CaseResult(
+                        outcome_case = CaseResult(
                             id=str(case.get("id") or ""),
                             type=str(case.get("type") or "unknown"),
                             question=question,
@@ -738,6 +800,7 @@ async def run_multi_endpoint_side_evidence(
                             reference=reference,
                             error=_format_case_error(ret_exc, stage="retrieval"),
                         )
+                        return outcome_case
 
                     cp: float | None = None
                     cr: float | None = None
@@ -847,7 +910,7 @@ async def run_multi_endpoint_side_evidence(
                                 partial_errors.append(
                                     f"answer_relevancy: {type(sub_exc).__name__}: {sub_exc}"
                                 )
-                return CaseResult(
+                outcome_case = CaseResult(
                     id=str(case.get("id") or ""),
                     type=str(case.get("type") or "unknown"),
                     question=question,
@@ -862,8 +925,9 @@ async def run_multi_endpoint_side_evidence(
                     retrieved_chunks=retrieved_chunks,
                     judge_details=judge_details or None,
                 )
+                return outcome_case
             except Exception as exc:  # noqa: BLE001
-                return CaseResult(
+                outcome_case = CaseResult(
                     id=str(case.get("id") or ""),
                     type=str(case.get("type") or "unknown"),
                     question=question,
@@ -876,11 +940,14 @@ async def run_multi_endpoint_side_evidence(
                     retrieval_trace=retrieval_trace,
                     retrieved_chunks=retrieved_chunks,
                 )
+                return outcome_case
             finally:
+                if outcome_case is not None:
+                    _slots[idx] = outcome_case
                 done += 1
-                _progress()
+                await _flush_progress(_slots)
 
-        ep_results = list(await asyncio.gather(*(_score_one(c) for c in selected)))
+        ep_results = list(await asyncio.gather(*(_score_one(i, c) for i, c in enumerate(selected))))
         ep_summary = aggregate(ep_results)
         endpoints_detail.append(
             {
@@ -914,7 +981,8 @@ async def run_multi_endpoint_side_evidence(
         status = "ok"
         error = None
 
-    write_run(
+    await asyncio.to_thread(
+        write_run,
         out_dir=out_dir,
         run_id=run_id,
         judge_model=judge.model,

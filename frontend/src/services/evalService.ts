@@ -612,12 +612,24 @@ export interface EvalCaseItem {
   returned?: EvalCaseReturnedChunk[]
 }
 
+export interface EvalCrossStageScoreRow {
+  stage: string
+  hit_at_1?: number | null
+  hit_at_k?: number | null
+  full_hit_at_k?: number | null
+  reciprocal_rank?: number | null
+  ndcg_at_k?: number | null
+  delivered_tokens?: number | null
+  latency_ms?: number | null
+}
+
 export interface EvalRunCasesPayload {
   run_id: string
   dataset_id?: string | null
   stages: string[]
   active_stage?: string | null
   stages_cases: Record<string, EvalCaseItem[]>
+  cross_stage_scores?: Record<string, EvalCrossStageScoreRow[]>
 }
 
 export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {

@@ -41,6 +41,7 @@ import {
   type BudgetEstimate,
   type EvalCaseItem,
   type EvalCompareResult,
+  type EvalCrossStageScoreRow,
   type EvalDatasetDetail,
   type EvalDatasetItem,
   type EvalDatasetQuestion,
@@ -1034,10 +1035,12 @@ async function loadSideEvidenceReportInDrawer(runId: string): Promise<void> {
   }
 }
 
-// 标准指标评测「题目明细」工作台状态（按阶段加载 + 搜索 + 多维筛选 + 排序 + 展开对比）
+// 标准指标评测「题目明细」工作台状态（按阶段按需加载 + 搜索 + 多维筛选 + 排序 + 展开对比）
 const evalRunCasesRunId = ref<string | null>(null)
 const evalRunCasesStages = ref<string[]>([])
 const evalRunCasesByStage = ref<Record<string, EvalCaseItem[]>>({})
+const evalRunCrossStageScores = ref<Record<string, EvalCrossStageScoreRow[]>>({})
+const evalStageLoading = ref<Record<string, boolean>>({})
 const activeEvalCasesStage = ref<string>('')
 const evalRunCasesLoading = ref(false)
 const evalRunCasesError = ref<string | null>(null)
@@ -1112,7 +1115,24 @@ const filteredEvalCases = computed<EvalCaseItem[]>(() => {
   })
 })
 
-function crossStageScoresForEvalCase(caseId: string) {
+function crossStageScoresForEvalCase(caseId: string): EvalCrossStageScoreRow[] {
+  const precomputed = evalRunCrossStageScores.value[caseId]
+  if (precomputed && precomputed.length > 0) {
+    const byStage = new Map(precomputed.map((row) => [row.stage, row]))
+    return evalRunCasesStages.value.map(
+      (st) =>
+        byStage.get(st) ?? {
+          stage: st,
+          hit_at_1: null,
+          hit_at_k: null,
+          full_hit_at_k: null,
+          reciprocal_rank: null,
+          ndcg_at_k: null,
+          delivered_tokens: null,
+          latency_ms: null,
+        },
+    )
+  }
   return evalRunCasesStages.value.map((st) => {
     const found = (evalRunCasesByStage.value[st] ?? []).find((c) => c.id === caseId)
     return {
@@ -1128,6 +1148,43 @@ function crossStageScoresForEvalCase(caseId: string) {
   })
 }
 
+async function ensureEvalStageLoaded(stage: string): Promise<void> {
+  const runId = evalRunCasesRunId.value
+  if (!runId || !stage) return
+  if (Array.isArray(evalRunCasesByStage.value[stage]) && evalRunCasesByStage.value[stage].length > 0) {
+    return
+  }
+  if (evalStageLoading.value[stage]) return
+  evalStageLoading.value = { ...evalStageLoading.value, [stage]: true }
+  evalRunCasesError.value = null
+  try {
+    const payload = await fetchEvalRunCases(runId, stage)
+    if (evalRunCasesRunId.value !== runId) return
+    evalRunCasesByStage.value = {
+      ...evalRunCasesByStage.value,
+      ...(payload.stages_cases ?? {}),
+    }
+    if (
+      payload.cross_stage_scores &&
+      Object.keys(evalRunCrossStageScores.value).length === 0
+    ) {
+      evalRunCrossStageScores.value = payload.cross_stage_scores
+    }
+  } catch (error) {
+    if (evalRunCasesRunId.value !== runId) return
+    evalRunCasesError.value = errorText(error)
+  } finally {
+    if (evalRunCasesRunId.value === runId) {
+      evalStageLoading.value = { ...evalStageLoading.value, [stage]: false }
+    }
+  }
+}
+
+function selectActiveEvalCasesStage(stage: string): void {
+  activeEvalCasesStage.value = stage
+  void ensureEvalStageLoaded(stage)
+}
+
 async function loadEvalCasesInDrawer(runId: string): Promise<void> {
   if (evalRunCasesRunId.value === runId && evalRunCasesStages.value.length > 0) return
   evalRunCasesRunId.value = runId
@@ -1138,6 +1195,7 @@ async function loadEvalCasesInDrawer(runId: string): Promise<void> {
     if (evalRunCasesRunId.value !== runId) return
     evalRunCasesStages.value = payload.stages ?? []
     evalRunCasesByStage.value = payload.stages_cases ?? {}
+    evalRunCrossStageScores.value = payload.cross_stage_scores ?? {}
     activeEvalCasesStage.value =
       payload.active_stage ??
       (payload.stages?.length ? payload.stages[payload.stages.length - 1] : '')
@@ -1146,6 +1204,7 @@ async function loadEvalCasesInDrawer(runId: string): Promise<void> {
     evalRunCasesError.value = errorText(error)
     evalRunCasesStages.value = []
     evalRunCasesByStage.value = {}
+    evalRunCrossStageScores.value = {}
   } finally {
     if (evalRunCasesRunId.value === runId) {
       evalRunCasesLoading.value = false
@@ -1176,9 +1235,12 @@ async function openRunDrawer(
     evalRunCasesRunId.value = null
     evalRunCasesStages.value = []
     evalRunCasesByStage.value = {}
+    evalRunCrossStageScores.value = {}
+    evalStageLoading.value = {}
     activeEvalCasesStage.value = ''
     evalRunCasesError.value = null
     expandedEvalCaseIds.value = []
+    evalPerCaseStage.value = {}
     resetEvalCaseFilters()
   }
   drawerOpen.value = true
@@ -1257,6 +1319,7 @@ function evalCaseStageOf(caseId: string): string {
 
 function setEvalCaseStage(caseId: string, stage: string): void {
   evalPerCaseStage.value = { ...evalPerCaseStage.value, [caseId]: stage }
+  void ensureEvalStageLoaded(stage)
 }
 
 function evalCaseVariantOf(caseId: string, fallback: EvalCaseItem): EvalCaseItem {
@@ -1522,16 +1585,97 @@ const ragasComparePair = computed(() => {
   return { base, target, warnings, rows }
 })
 
+let sideEvidenceDrawerTimer: ReturnType<typeof setTimeout> | null = null
+let sideEvidenceDrawerExcerptCount = 0
+
+function stopSideEvidenceDrawerPolling(): void {
+  if (sideEvidenceDrawerTimer !== null) {
+    clearTimeout(sideEvidenceDrawerTimer)
+    sideEvidenceDrawerTimer = null
+  }
+}
+
+async function refreshSideEvidenceDrawer(runId: string, initial = false): Promise<void> {
+  if (initial) {
+    detailSideEvidenceCasesLoading.value = true
+  }
+  try {
+    const detail = await fetchSideEvidence(runId)
+    if (detailSideEvidenceRun.value?.run_id !== runId) return
+    const prevRun = detailSideEvidenceRun.value
+    detailSideEvidenceCases.value = detail.cases ?? []
+    const epDetail = detail.endpoints_detail ?? []
+    detailSideEvidenceEndpoints.value = epDetail
+    const epNames = epDetail.map((e) => e.endpoint)
+    if (epDetail.length > 0) {
+      if (!activeSideEvidenceEndpoint.value || !epNames.includes(activeSideEvidenceEndpoint.value)) {
+        activeSideEvidenceEndpoint.value = epDetail[epDetail.length - 1].endpoint
+      }
+    } else {
+      activeSideEvidenceEndpoint.value =
+        detail.endpoints?.[0] ?? (detail.query_variant === 'direct' ? 'retrieve' : 'rewrite')
+    }
+    const nextRun: SideEvidenceRun = {
+      ...prevRun,
+      status: detail.status ?? prevRun.status,
+      judge_model: detail.judge_model ?? prevRun.judge_model,
+      error: detail.error ?? null,
+      progress: detail.progress ?? prevRun.progress,
+      summary: detail.summary ?? prevRun.summary,
+      endpoints: detail.endpoints?.length ? detail.endpoints : prevRun.endpoints,
+      has_report: Boolean(detail.report_path) || prevRun.has_report,
+    }
+    detailSideEvidenceRun.value = nextRun
+
+    const totalCasesNow = epDetail.reduce((acc, ep) => acc + (ep.cases?.length ?? 0), 0) || (detail.cases?.length ?? 0)
+    if (totalCasesNow > sideEvidenceDrawerExcerptCount) {
+      sideEvidenceDrawerExcerptCount = totalCasesNow
+      void fetchSideEvidenceChunkExcerpts(runId)
+        .then((res) => {
+          if (detailSideEvidenceRun.value?.run_id === runId) {
+            sideEvidenceChunkExcerpts.value = res.excerpts ?? {}
+          }
+        })
+        .catch(() => {
+          // 正文回表失败不阻断明细查看
+        })
+    }
+
+    if (SIDE_EVIDENCE_TERMINAL.has(nextRun.status)) {
+      stopSideEvidenceDrawerPolling()
+      if (nextRun.has_report && reportText.value === null) {
+        void loadSideEvidenceReportInDrawer(runId)
+      }
+      void loadSideEvidenceRuns()
+    } else if (drawerOpen.value && drawerSource.value === 'side-evidence') {
+      stopSideEvidenceDrawerPolling()
+      sideEvidenceDrawerTimer = setTimeout(() => void refreshSideEvidenceDrawer(runId, false), 3000)
+    }
+  } catch {
+    if (initial) {
+      detailSideEvidenceCases.value = []
+      detailSideEvidenceEndpoints.value = []
+    }
+  } finally {
+    if (initial) {
+      detailSideEvidenceCasesLoading.value = false
+    }
+  }
+}
+
 async function openSideEvidenceDrawer(
   run: SideEvidenceRun,
   initialMode: 'metrics' | 'cases' | 'report' = 'metrics',
 ): Promise<void> {
+  stopSideEvidenceDrawerPolling()
+  sideEvidenceDrawerExcerptCount = 0
   drawerSource.value = 'side-evidence'
   detailRun.value = null
-  detailSideEvidenceRun.value = run
+  detailSideEvidenceRun.value = { ...run }
   detailSideEvidenceCases.value = []
   detailSideEvidenceEndpoints.value = []
   sideEvidenceChunkExcerpts.value = {}
+  activeSideEvidenceEndpoint.value = ''
   expandedRagasCaseIds.value = []
   expandedChunkKeys.value = []
   resetRagasCaseFilters()
@@ -1542,41 +1686,8 @@ async function openSideEvidenceDrawer(
     reportError.value = null
   }
   drawerOpen.value = true
-  detailSideEvidenceCasesLoading.value = true
-  try {
-    const detail = await fetchSideEvidence(run.run_id)
-    if (detailSideEvidenceRun.value?.run_id === run.run_id) {
-      detailSideEvidenceCases.value = detail.cases ?? []
-      const epDetail = detail.endpoints_detail ?? []
-      detailSideEvidenceEndpoints.value = epDetail
-      if (epDetail.length > 0) {
-        activeSideEvidenceEndpoint.value = epDetail[epDetail.length - 1].endpoint
-      } else {
-        activeSideEvidenceEndpoint.value =
-          detail.endpoints?.[0] ?? (detail.query_variant === 'direct' ? 'retrieve' : 'rewrite')
-      }
-      detailSideEvidenceRun.value = {
-        ...run,
-        summary: detail.summary ?? run.summary,
-        endpoints: detail.endpoints ?? run.endpoints,
-      }
-      void fetchSideEvidenceChunkExcerpts(run.run_id)
-        .then((res) => {
-          if (detailSideEvidenceRun.value?.run_id === run.run_id) {
-            sideEvidenceChunkExcerpts.value = res.excerpts ?? {}
-          }
-        })
-        .catch(() => {
-          // 正文回表失败不阻断明细查看
-        })
-    }
-  } catch {
-    detailSideEvidenceCases.value = []
-    detailSideEvidenceEndpoints.value = []
-  } finally {
-    detailSideEvidenceCasesLoading.value = false
-  }
-  if (run.has_report) {
+  await refreshSideEvidenceDrawer(run.run_id, true)
+  if (detailSideEvidenceRun.value?.has_report && reportText.value === null) {
     await loadSideEvidenceReportInDrawer(run.run_id)
   }
 }
@@ -1631,6 +1742,7 @@ function handleSideEvidenceCommand(run: SideEvidenceRun, cmd: SideEvidenceMenuCo
 
 function handleDrawerClosed(): void {
   reportLoading.value = false
+  stopSideEvidenceDrawerPolling()
 }
 
 // ──────────────────────────────────────────────── 评测集详情与题目 CRUD 抽屉
@@ -1808,8 +1920,19 @@ const sideEvidenceRunsError = ref<string | null>(null)
 async function loadSideEvidenceRuns(): Promise<void> {
   sideEvidenceRunsLoading.value = true
   try {
-    sideEvidenceRuns.value = (await fetchSideEvidenceRuns(10)).items
+    const items = (await fetchSideEvidenceRuns(10)).items
+    sideEvidenceRuns.value = items
     sideEvidenceRunsError.value = null
+    const liveRun = items.find((item) => !SIDE_EVIDENCE_TERMINAL.has(item.status))
+    if (liveRun && sideEvidenceRunId.value !== liveRun.run_id) {
+      sideEvidenceRunId.value = liveRun.run_id
+      sideEvidenceStatus.value = liveRun.status
+      sideEvidenceSummary.value = liveRun.summary ?? null
+      sideEvidenceJudgeModel.value = liveRun.judge_model ?? null
+      sideEvidenceRunError.value = liveRun.error ?? null
+      stopSideEvidencePolling()
+      void pollSideEvidence(liveRun.run_id)
+    }
   } catch (error) {
     sideEvidenceRunsError.value = errorText(error)
   } finally {
@@ -1843,6 +1966,20 @@ async function pollSideEvidence(runId: string): Promise<void> {
     sideEvidenceJudgeModel.value = state.judge_model ?? null
     sideEvidenceSummary.value = state.summary ?? null
     sideEvidenceRunError.value = state.error ?? null
+    // 同步更新历史表对应行的状态与进度，让列表与顶部横幅实时一致
+    sideEvidenceRuns.value = sideEvidenceRuns.value.map((row) =>
+      row.run_id === runId
+        ? {
+            ...row,
+            status: state.status,
+            progress: state.progress ?? row.progress,
+            judge_model: state.judge_model ?? row.judge_model,
+            summary: state.summary ?? row.summary,
+            error: state.error ?? null,
+            has_report: Boolean(state.report_path) || row.has_report,
+          }
+        : row,
+    )
     if (SIDE_EVIDENCE_TERMINAL.has(state.status)) {
       stopSideEvidencePolling()
       void loadSideEvidenceRuns()
@@ -1876,6 +2013,7 @@ async function startSideEvidence(): Promise<void> {
     sideEvidenceJudgeModel.value = null
     sideEvidenceQueuedSince.value = Date.now()
     sideEvidenceNow.value = Date.now()
+    void loadSideEvidenceRuns()
     void pollSideEvidence(started.run_id)
   } catch (error) {
     sideEvidenceError.value = errorText(error)
@@ -1897,6 +2035,7 @@ onMounted(() => {
 onUnmounted(() => {
   stopEvalRunPolling()
   stopSideEvidencePolling()
+  stopSideEvidenceDrawerPolling()
   if (sideEvidenceClock !== null) {
     clearInterval(sideEvidenceClock)
     sideEvidenceClock = null
@@ -2288,7 +2427,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="状态" width="128">
+              <el-table-column label="状态" width="156">
                 <template #default="{ row }">
                   <div class="flex flex-nowrap items-center gap-1.5">
                     <span
@@ -3051,7 +3190,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Run ID" width="154">
+              <el-table-column label="Run ID" width="148">
                 <template #default="{ row }">
                   <button
                     type="button"
@@ -3063,7 +3202,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="题库与版本" min-width="224">
+              <el-table-column label="题库与版本" min-width="196">
                 <template #default="{ row }">
                   <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
                     <span class="truncate font-mono text-xs text-ink" :title="row.dataset_id || 'answers_v1'">
@@ -3087,7 +3226,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="对比接口" width="136">
+              <el-table-column label="对比接口" width="120">
                 <template #default="{ row }">
                   <el-tooltip
                     :content="(row.endpoints && row.endpoints.length ? row.endpoints : [row.query_variant || 'rewrite']).map((e: string) => RAGAS_ENDPOINT_LABEL_MAP[e] || e).join(' · ')"
@@ -3100,13 +3239,26 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="裁判模型" min-width="148" show-overflow-tooltip>
+              <el-table-column label="状态" width="144">
                 <template #default="{ row }">
-                  <span class="whitespace-nowrap font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
+                  <div class="flex flex-nowrap items-center gap-1.5">
+                    <span
+                      class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
+                      :class="statusPillMeta(row.status).cls"
+                    >
+                      {{ statusPillMeta(row.status).label }}
+                    </span>
+                    <span
+                      v-if="!SIDE_EVIDENCE_TERMINAL.has(row.status) && row.progress && (row.progress.total ?? 0) > 0"
+                      class="whitespace-nowrap font-mono text-[11px] tabular-nums text-muted"
+                    >
+                      {{ row.progress.done ?? 0 }}/{{ row.progress.total }}
+                    </span>
+                  </div>
                 </template>
               </el-table-column>
 
-              <el-table-column width="78" align="right">
+              <el-table-column width="74" align="right">
                 <template #header>
                   <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>CP</span>
@@ -3120,7 +3272,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column width="78" align="right">
+              <el-table-column width="74" align="right">
                 <template #header>
                   <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>CR</span>
@@ -3134,7 +3286,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column width="94" align="right">
+              <el-table-column width="82" align="right">
                 <template #header>
                   <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>Faith</span>
@@ -3152,7 +3304,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column width="90" align="right">
+              <el-table-column width="78" align="right">
                 <template #header>
                   <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>Rel</span>
@@ -3170,14 +3322,9 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="状态" width="88">
+              <el-table-column label="裁判模型" min-width="136" show-overflow-tooltip>
                 <template #default="{ row }">
-                  <span
-                    class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
-                    :class="statusPillMeta(row.status).cls"
-                  >
-                    {{ statusPillMeta(row.status).label }}
-                  </span>
+                  <span class="whitespace-nowrap font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
                 </template>
               </el-table-column>
 
@@ -3527,6 +3674,39 @@ onUnmounted(() => {
         v-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'metrics'"
         class="space-y-5"
       >
+        <!-- 在跑 / 排队中的抽屉实时进度条（每完成一题自动增量刷新，无需关闭抽屉） -->
+        <div
+          v-if="!SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)"
+          class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-control border border-indexing-border bg-indexing-bg/50 px-3.5 py-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+              :class="statusPillMeta(detailSideEvidenceRun.status).cls"
+            >
+              {{ statusPillMeta(detailSideEvidenceRun.status).label }}
+            </span>
+            <span v-if="detailSideEvidenceRun.progress?.current_endpoint" class="chip font-mono text-[11px]">
+              当前接口：{{ RAGAS_ENDPOINT_LABEL_MAP[detailSideEvidenceRun.progress.current_endpoint] ?? detailSideEvidenceRun.progress.current_endpoint }}
+            </span>
+            <span class="text-muted">每完成一题自动增量刷新总览与明细</span>
+          </div>
+          <div
+            v-if="detailSideEvidenceRun.progress && (detailSideEvidenceRun.progress.total ?? 0) > 0"
+            class="flex min-w-[160px] flex-1 items-center gap-2.5"
+          >
+            <el-progress
+              class="flex-1"
+              :percentage="Math.round(((detailSideEvidenceRun.progress.done ?? 0) / Math.max(1, detailSideEvidenceRun.progress.total ?? 1)) * 100)"
+              :stroke-width="6"
+              :show-text="false"
+            />
+            <span class="shrink-0 font-mono text-xs tabular-nums text-muted">
+              {{ detailSideEvidenceRun.progress.done ?? 0 }} / {{ detailSideEvidenceRun.progress.total }}
+            </span>
+          </div>
+        </div>
+
         <p v-if="detailSideEvidenceRun.error" class="callout callout--fail text-xs">
           {{ detailSideEvidenceRun.error }}
         </p>
@@ -3856,7 +4036,11 @@ onUnmounted(() => {
             <el-table-column prop="scored" label="已评分" width="100" align="right" />
           </el-table>
           <p v-else class="rounded-control border border-dashed border-line py-6 text-center text-xs text-muted">
-            本轮暂无分题型统计明细，可切换至「Markdown 报告」查看完整原始输出。
+            {{
+              !SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)
+                ? '评测任务正在进行中，首题评分完成后将自动实时呈现四维指标与分题型明细…'
+                : '本轮暂无分题型统计明细，可切换至「Markdown 报告」查看完整原始输出。'
+            }}
           </p>
         </div>
       </div>
@@ -3866,6 +4050,38 @@ onUnmounted(() => {
         v-else-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'cases'"
         class="space-y-4"
       >
+        <div
+          v-if="!SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)"
+          class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-control border border-indexing-border bg-indexing-bg/50 px-3.5 py-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="inline-flex items-center rounded-pill border px-2 py-0.5 text-[11px] font-medium"
+              :class="statusPillMeta(detailSideEvidenceRun.status).cls"
+            >
+              {{ statusPillMeta(detailSideEvidenceRun.status).label }}
+            </span>
+            <span v-if="detailSideEvidenceRun.progress?.current_endpoint" class="chip font-mono text-[11px]">
+              当前接口：{{ RAGAS_ENDPOINT_LABEL_MAP[detailSideEvidenceRun.progress.current_endpoint] ?? detailSideEvidenceRun.progress.current_endpoint }}
+            </span>
+            <span class="text-muted">已完成题目实时增量写入，无需关闭抽屉</span>
+          </div>
+          <div
+            v-if="detailSideEvidenceRun.progress && (detailSideEvidenceRun.progress.total ?? 0) > 0"
+            class="flex min-w-[160px] flex-1 items-center gap-2.5"
+          >
+            <el-progress
+              class="flex-1"
+              :percentage="Math.round(((detailSideEvidenceRun.progress.done ?? 0) / Math.max(1, detailSideEvidenceRun.progress.total ?? 1)) * 100)"
+              :stroke-width="6"
+              :show-text="false"
+            />
+            <span class="shrink-0 font-mono text-xs tabular-nums text-muted">
+              {{ detailSideEvidenceRun.progress.done ?? 0 }} / {{ detailSideEvidenceRun.progress.total }}
+            </span>
+          </div>
+        </div>
+
         <!-- 半透明磨砂吸顶控制栏 -->
         <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
           <!-- 接口分段切换（多接口时直接显式露出，一步切换） -->
@@ -3975,7 +4191,11 @@ onUnmounted(() => {
           v-else-if="filteredSideEvidenceCases.length === 0"
           class="rounded-control border border-dashed border-line py-10 text-center text-xs text-muted"
         >
-          没有符合当前搜索或分类条件的题目。
+          {{
+            activeSideEvidenceCases.length === 0 && !SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)
+              ? '评测任务正在执行中，首个题目评分完成后将自动出现在下方列表…'
+              : '没有符合当前搜索或分类条件的题目。'
+          }}
         </p>
 
         <div v-else class="space-y-3">
@@ -4815,15 +5035,19 @@ onUnmounted(() => {
                 type="button"
                 role="tab"
                 :aria-selected="activeEvalCasesStage === st"
-                class="wb-seg-btn rounded-[6px] px-2.5 py-1 text-[11px] font-medium"
+                class="wb-seg-btn inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1 text-[11px] font-medium"
                 :class="
                   activeEvalCasesStage === st
                     ? 'bg-surface text-ink shadow-sm'
                     : 'text-muted hover:text-ink'
                 "
-                @click="activeEvalCasesStage = st"
+                @click="selectActiveEvalCasesStage(st)"
               >
-                {{ EVAL_STAGE_SHORT_LABELS[st] ?? st }}
+                <span>{{ EVAL_STAGE_SHORT_LABELS[st] ?? st }}</span>
+                <span
+                  v-if="evalStageLoading[st]"
+                  class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
+                />
               </button>
             </div>
           </div>
@@ -4907,7 +5131,7 @@ onUnmounted(() => {
           {{ evalRunCasesError }}
         </p>
 
-        <el-skeleton v-else-if="evalRunCasesLoading" :rows="6" animated />
+        <el-skeleton v-else-if="evalRunCasesLoading || evalStageLoading[activeEvalCasesStage]" :rows="6" animated />
 
         <p
           v-else-if="filteredEvalCases.length === 0"
@@ -5040,7 +5264,15 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <template v-for="activeEvalCase in [evalCaseVariantOf(c.id, c)]" :key="`${c.id}-${evalCaseStageOf(c.id)}`">
+              <div
+                v-if="evalStageLoading[evalCaseStageOf(c.id)] && !(evalRunCasesByStage[evalCaseStageOf(c.id)]?.length)"
+                class="rounded-control border border-line/80 bg-surface px-4 py-3 text-xs text-muted"
+              >
+                正在按需加载 {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }} 阶段明细…
+              </div>
+
+              <template v-else>
+                <template v-for="activeEvalCase in [evalCaseVariantOf(c.id, c)]" :key="`${c.id}-${evalCaseStageOf(c.id)}`">
                 <p v-if="activeEvalCase.error" class="callout callout--fail py-2 text-xs">
                   执行异常：{{ activeEvalCase.error }}
                 </p>
@@ -5222,6 +5454,7 @@ onUnmounted(() => {
                     </div>
                   </div>
                 </div>
+                </template>
               </template>
             </div>
           </div>

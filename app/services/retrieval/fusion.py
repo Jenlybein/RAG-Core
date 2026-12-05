@@ -82,19 +82,29 @@ def fuse_by_rrf(
 def _fusion_sort_key(entry: dict[str, Any]) -> tuple:
     """确定性排序键，顺序即契约：
 
-    融合分降序 → 双路命中优先 → 两路中最佳名次 → ``kb_id`` → ``chunk_id``。
+    融合分降序 → 双路命中优先 → 两路中最佳名次 →（双路对称同分时向量名次优先、向量分降序）→
+    ``kb_id`` → ``chunk_id``。
 
-    前三条决定「谁更相关」，后两条只负责「一样相关时谁在前面」。因为
-    ``1/(k+rank)`` 在固定 k 下是严格凸的，真正同分的两条必然名次多重集相同，
-    所以第二、三条只在浮点碰撞时才会真正发力；即便如此，顺序也必须写死——
-    这正是父 spec 要求「同分有确定性 tie-breaker」的原因。
+    单路命中同分（如一方仅向量第 1、另一方仅关键词第 1）保持既有 ``kb_id → chunk_id`` 契约；
+    双路对称同分（如 ``v#1+b#2`` 对 ``v#2+b#1``）则按向量语义名次与余弦相似度决胜，避免落入
+    ``chunk_id`` UUID 字典序盲排。
     """
 
     ranks = [rank for rank in (entry["vector_rank"], entry["bm25_rank"]) if rank is not None]
+    dual_tie_vec_rank = (
+        entry["vector_rank"] if len(ranks) == 2 and entry["vector_rank"] is not None else 0
+    )
+    dual_tie_vec_score = (
+        -float(entry["vector_score"])
+        if len(ranks) == 2 and isinstance(entry.get("vector_score"), (int, float))
+        else 0.0
+    )
     return (
         -entry["rrf_score"],
         -len(ranks),
         min(ranks),
+        dual_tie_vec_rank,
+        dual_tie_vec_score,
         entry["kb_id"] or "",
         entry["chunk_id"],
     )
