@@ -10,7 +10,9 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import EvalCharts from '../components/EvalCharts.vue'
+import InfoHint from '../components/InfoHint.vue'
 import PageHeader from '../components/PageHeader.vue'
+import RagasCharts from '../components/RagasCharts.vue'
 import {
   ALL_LADDER_STAGE_VALUES,
   EVAL_LADDER_PRESETS,
@@ -49,8 +51,11 @@ import {
   fetchSideEvidenceReport,
   fetchSideEvidenceRuns,
   triggerSideEvidence,
+  type RagasEndpoint,
   type SideEvidenceCaseResult,
+  type SideEvidenceEndpointDetail,
   type SideEvidenceRun,
+  type SideEvidenceSummary,
 } from '../services/sideEvidenceService'
 import { fetchModelConfigs } from '../services/consoleModels'
 import { errorText } from '../utils/errorText'
@@ -300,7 +305,84 @@ function stopEvalRunPolling(): void {
 const standardDatasets = computed(() => datasets.value.filter((d) => d.track !== 'ragas'))
 const ragasDatasets = computed(() => datasets.value.filter((d) => d.track === 'ragas'))
 const selectedRagasDatasetId = ref<string>('ragas-complex-v1')
-const ragasQueryVariant = ref<'rewrite' | 'direct'>('rewrite')
+
+const RAGAS_ENDPOINT_OPTIONS: ReadonlyArray<{
+  value: RagasEndpoint
+  label: string
+  path: string
+  desc: string
+}> = [
+  { value: 'retrieve', label: '普通检索', path: '/rag/retrieve', desc: '原句混合检索 + 重排（基线）' },
+  { value: 'rewrite', label: '改写检索', path: '/rag/rewrite-retrieve', desc: 'LLM 查询改写后检索' },
+  { value: 'decompose', label: '拆解检索', path: '/rag/decompose', desc: '单问直查或多子查询并行拆解' },
+  { value: 'research', label: '深度研究', path: '/rag/research', desc: '多轮规划 + 覆盖判定 + 定向补证' },
+]
+
+const RAGAS_ENDPOINT_ORDER: RagasEndpoint[] = ['retrieve', 'rewrite', 'decompose', 'research']
+
+const RAGAS_ENDPOINT_PRESETS: ReadonlyArray<{ label: string; endpoints: RagasEndpoint[] }> = [
+  { label: '全选 4 接口', endpoints: ['retrieve', 'rewrite', 'decompose', 'research'] },
+  { label: '基础 2 路', endpoints: ['retrieve', 'rewrite'] },
+  { label: '高阶 2 路', endpoints: ['decompose', 'research'] },
+]
+
+const RAGAS_ENDPOINT_LABEL_MAP: Record<string, string> = {
+  retrieve: '普通检索',
+  direct: '普通检索',
+  rewrite: '改写检索',
+  decompose: '拆解检索',
+  research: '深度研究',
+}
+
+const RAGAS_TYPE_LABEL_MAP: Record<string, string> = {
+  multi_hop: '多跳推理',
+  comparison: '横向对比',
+  troubleshooting: '故障排查',
+  policy: '条款规则',
+  integration: '系统集成',
+  factual: '事实单点',
+  unanswerable: '无解拒答',
+}
+
+const RAGAS_METRIC_HINTS = {
+  context_precision:
+    'Context Precision（上下文精确率）：召回片段中真正支撑标准参考答案的有效片段占比与排序靠前程度，越高说明噪点越少、排序越准。',
+  context_recall:
+    'Context Recall（上下文召回率）：标准参考答案里的关键事实被召回片段覆盖的比例，越高说明漏召越少。',
+  faithfulness:
+    'Faithfulness（回答忠实度）：离线固定参考生成的回答中，每一条事实陈述能被召回上下文直接印证的比例，越高说明幻觉越少。',
+  answer_relevancy:
+    'Answer Relevancy（答案相关性）：离线参考回答与用户原问题的语义切题程度，越高说明回答越紧扣问题核心。',
+} as const
+
+const selectedRagasEndpoints = ref<RagasEndpoint[]>(['retrieve', 'rewrite'])
+const ragasEndpointPopoverOpen = ref(false)
+
+function toggleRagasEndpoint(ep: RagasEndpoint): void {
+  const cur = new Set(selectedRagasEndpoints.value)
+  if (cur.has(ep)) {
+    if (cur.size <= 1) return
+    cur.delete(ep)
+  } else {
+    cur.add(ep)
+  }
+  selectedRagasEndpoints.value = RAGAS_ENDPOINT_ORDER.filter((item) => cur.has(item))
+}
+
+function applyRagasEndpointPreset(eps: RagasEndpoint[]): void {
+  selectedRagasEndpoints.value = [...eps]
+}
+
+function formatRagasEndpointsLabel(eps: string[] | null | undefined, fallbackVariant?: string | null): string {
+  const list =
+    eps && eps.length > 0
+      ? eps
+      : [fallbackVariant === 'direct' ? 'retrieve' : 'rewrite']
+  if (list.length === 4) return '全选 4 接口'
+  if (list.length === 1) return RAGAS_ENDPOINT_LABEL_MAP[list[0]] ?? list[0]
+  return `${list.map((ep) => RAGAS_ENDPOINT_LABEL_MAP[ep] ?? ep).join(' + ')} (${list.length}路)`
+}
+
 const activeRagasRoute = ref<{
   effective_role: string
   provider: string
@@ -739,7 +821,7 @@ function handleRunCommand(run: EvalRunItem, cmd: RunMenuCommand): void {
 
 const drawerOpen = ref(false)
 const drawerSource = ref<'eval' | 'side-evidence'>('eval')
-const drawerMode = ref<'metrics' | 'report'>('metrics')
+const drawerMode = ref<'metrics' | 'cases' | 'report'>('metrics')
 const detailRun = ref<EvalRunItem | null>(null)
 const detailSideEvidenceRun = ref<SideEvidenceRun | null>(null)
 const metricPerspective = ref<'ranking' | 'delivered'>('ranking')
@@ -982,8 +1064,159 @@ async function openRunDrawer(run: EvalRunItem, initialMode: 'metrics' | 'report'
 }
 
 const detailSideEvidenceCases = ref<SideEvidenceCaseResult[]>([])
+const detailSideEvidenceEndpoints = ref<SideEvidenceEndpointDetail[]>([])
+const activeSideEvidenceEndpoint = ref<string>('rewrite')
 const detailSideEvidenceCasesLoading = ref(false)
 const ragasSelectedRunIds = ref<string[]>([])
+
+// 题目明细工作台：搜索 / 分类 / 分数桶 / 排序 / 展开状态
+const ragasCaseSearch = ref('')
+const ragasCaseTypeFilter = ref<string>('all')
+const ragasCaseScoreFilter = ref<'all' | 'low' | 'high' | 'error'>('all')
+const ragasCaseSort = ref<'default' | 'cp_asc' | 'cr_asc' | 'faith_asc' | 'rel_asc'>('default')
+const expandedRagasCaseIds = ref<string[]>([])
+
+function toggleRagasCaseExpand(caseId: string): void {
+  if (expandedRagasCaseIds.value.includes(caseId)) {
+    expandedRagasCaseIds.value = expandedRagasCaseIds.value.filter((id) => id !== caseId)
+  } else {
+    expandedRagasCaseIds.value = [...expandedRagasCaseIds.value, caseId]
+  }
+}
+
+function resetRagasCaseFilters(): void {
+  ragasCaseSearch.value = ''
+  ragasCaseTypeFilter.value = 'all'
+  ragasCaseScoreFilter.value = 'all'
+  ragasCaseSort.value = 'default'
+}
+
+const activeSideEvidenceEndpointDetail = computed<SideEvidenceEndpointDetail | null>(() => {
+  if (detailSideEvidenceEndpoints.value.length === 0) return null
+  return (
+    detailSideEvidenceEndpoints.value.find(
+      (item) => item.endpoint === activeSideEvidenceEndpoint.value,
+    ) ?? detailSideEvidenceEndpoints.value[detailSideEvidenceEndpoints.value.length - 1]
+  )
+})
+
+const activeSideEvidenceSummary = computed<SideEvidenceSummary | null>(() => {
+  return activeSideEvidenceEndpointDetail.value?.summary ?? detailSideEvidenceRun.value?.summary ?? null
+})
+
+const activeSideEvidenceCases = computed<SideEvidenceCaseResult[]>(() => {
+  if (activeSideEvidenceEndpointDetail.value?.cases) {
+    return activeSideEvidenceEndpointDetail.value.cases
+  }
+  return detailSideEvidenceCases.value
+})
+
+const structuredSideEvidenceByType = computed(() => {
+  const byType = activeSideEvidenceSummary.value?.by_type
+  if (byType && Object.keys(byType).length > 0) {
+    return Object.entries(byType)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([type, block]) => ({
+        type,
+        label: RAGAS_TYPE_LABEL_MAP[type] ?? type,
+        cp: block.context_precision ?? null,
+        cr: block.context_recall ?? null,
+        faithfulness: block.faithfulness ?? null,
+        answer_relevancy: block.answer_relevancy ?? null,
+        scored: block.scored ?? 0,
+        count: block.count ?? block.scored ?? 0,
+      }))
+  }
+  return []
+})
+
+const ragasCaseTypeOptions = computed(() => {
+  const types = new Set<string>()
+  for (const c of activeSideEvidenceCases.value) {
+    if (c.type) types.add(c.type)
+  }
+  return Array.from(types).sort()
+})
+
+function ragasCaseMinScore(c: SideEvidenceCaseResult): number | null {
+  const vals = [c.cp, c.cr, c.faithfulness, c.answer_relevancy].filter(
+    (v): v is number => typeof v === 'number' && !Number.isNaN(v),
+  )
+  if (vals.length === 0) return null
+  return Math.min(...vals)
+}
+
+function ragasCaseAvgScore(c: SideEvidenceCaseResult): number | null {
+  const vals = [c.cp, c.cr, c.faithfulness, c.answer_relevancy].filter(
+    (v): v is number => typeof v === 'number' && !Number.isNaN(v),
+  )
+  if (vals.length === 0) return null
+  return vals.reduce((a, b) => a + b, 0) / vals.length
+}
+
+const filteredSideEvidenceCases = computed<SideEvidenceCaseResult[]>(() => {
+  const kw = ragasCaseSearch.value.trim().toLowerCase()
+  const typeF = ragasCaseTypeFilter.value
+  const scoreF = ragasCaseScoreFilter.value
+
+  const list = activeSideEvidenceCases.value.filter((c) => {
+    if (typeF !== 'all' && c.type !== typeF) return false
+    if (scoreF === 'error') {
+      if (!c.error) return false
+    } else if (scoreF === 'low') {
+      const minS = ragasCaseMinScore(c)
+      if (minS === null || minS >= 0.6) return false
+    } else if (scoreF === 'high') {
+      const avgS = ragasCaseAvgScore(c)
+      if (avgS === null || avgS < 0.8) return false
+    }
+    if (kw) {
+      const haystack = `${c.id} ${c.type} ${c.question} ${c.response ?? ''} ${c.reference ?? ''}`.toLowerCase()
+      if (!haystack.includes(kw)) return false
+    }
+    return true
+  })
+
+  if (ragasCaseSort.value === 'default') return list
+  const keyMap = {
+    cp_asc: 'cp',
+    cr_asc: 'cr',
+    faith_asc: 'faithfulness',
+    rel_asc: 'answer_relevancy',
+  } as const
+  const field = keyMap[ragasCaseSort.value]
+  return [...list].sort((a, b) => {
+    const av = a[field]
+    const bv = b[field]
+    const na = typeof av === 'number' ? av : Number.POSITIVE_INFINITY
+    const nb = typeof bv === 'number' ? bv : Number.POSITIVE_INFINITY
+    return na - nb
+  })
+})
+
+function crossEndpointScoresForCase(caseId: string) {
+  return detailSideEvidenceEndpoints.value.map((ep) => {
+    const found = (ep.cases ?? []).find((c) => c.id === caseId)
+    return {
+      endpoint: ep.endpoint,
+      label: RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint,
+      cp: found?.cp ?? null,
+      cr: found?.cr ?? null,
+      faithfulness: found?.faithfulness ?? null,
+      answer_relevancy: found?.answer_relevancy ?? null,
+      error: found?.error ?? null,
+    }
+  })
+}
+
+function ragasScoreBadgeClass(val: number | null | undefined): string {
+  if (typeof val !== 'number' || Number.isNaN(val)) {
+    return 'border-line bg-surface-muted text-muted'
+  }
+  if (val >= 0.8) return 'border-ok-border bg-ok-bg/60 text-ok'
+  if (val < 0.6) return 'border-fail-border bg-fail-bg/60 text-fail'
+  return 'border-line bg-surface-muted text-ink'
+}
 
 function toggleRagasSelect(runId: string): void {
   const idx = ragasSelectedRunIds.value.indexOf(runId)
@@ -1017,10 +1250,30 @@ const ragasComparePair = computed(() => {
     )
   }
   const metrics = [
-    { key: 'context_precision', label: 'Context Precision (CP)', group: '检索' },
-    { key: 'context_recall', label: 'Context Recall (CR)', group: '检索' },
-    { key: 'faithfulness', label: 'Faithfulness（忠实度）', group: '生成' },
-    { key: 'answer_relevancy', label: 'Answer Relevancy（相关性）', group: '生成' },
+    {
+      key: 'context_precision',
+      label: 'Context Precision (CP)',
+      group: '检索',
+      hint: RAGAS_METRIC_HINTS.context_precision,
+    },
+    {
+      key: 'context_recall',
+      label: 'Context Recall (CR)',
+      group: '检索',
+      hint: RAGAS_METRIC_HINTS.context_recall,
+    },
+    {
+      key: 'faithfulness',
+      label: 'Faithfulness（忠实度）',
+      group: '生成',
+      hint: RAGAS_METRIC_HINTS.faithfulness,
+    },
+    {
+      key: 'answer_relevancy',
+      label: 'Answer Relevancy（相关性）',
+      group: '生成',
+      hint: RAGAS_METRIC_HINTS.answer_relevancy,
+    },
   ] as const
   const rows = metrics.map((m) => {
     const bv = base.summary?.[m.key] ?? null
@@ -1033,12 +1286,15 @@ const ragasComparePair = computed(() => {
 
 async function openSideEvidenceDrawer(
   run: SideEvidenceRun,
-  initialMode: 'metrics' | 'report' = 'metrics',
+  initialMode: 'metrics' | 'cases' | 'report' = 'metrics',
 ): Promise<void> {
   drawerSource.value = 'side-evidence'
   detailRun.value = null
   detailSideEvidenceRun.value = run
   detailSideEvidenceCases.value = []
+  detailSideEvidenceEndpoints.value = []
+  expandedRagasCaseIds.value = []
+  resetRagasCaseFilters()
   drawerMode.value = initialMode
   if (reportRunId.value !== run.run_id) {
     reportRunId.value = null
@@ -1051,12 +1307,23 @@ async function openSideEvidenceDrawer(
     const detail = await fetchSideEvidence(run.run_id)
     if (detailSideEvidenceRun.value?.run_id === run.run_id) {
       detailSideEvidenceCases.value = detail.cases ?? []
-      if (detail.summary) {
-        detailSideEvidenceRun.value = { ...run, summary: detail.summary }
+      const epDetail = detail.endpoints_detail ?? []
+      detailSideEvidenceEndpoints.value = epDetail
+      if (epDetail.length > 0) {
+        activeSideEvidenceEndpoint.value = epDetail[epDetail.length - 1].endpoint
+      } else {
+        activeSideEvidenceEndpoint.value =
+          detail.endpoints?.[0] ?? (detail.query_variant === 'direct' ? 'retrieve' : 'rewrite')
+      }
+      detailSideEvidenceRun.value = {
+        ...run,
+        summary: detail.summary ?? run.summary,
+        endpoints: detail.endpoints ?? run.endpoints,
       }
     }
   } catch {
     detailSideEvidenceCases.value = []
+    detailSideEvidenceEndpoints.value = []
   } finally {
     detailSideEvidenceCasesLoading.value = false
   }
@@ -1065,7 +1332,7 @@ async function openSideEvidenceDrawer(
   }
 }
 
-function switchDrawerMode(mode: 'metrics' | 'report'): void {
+function switchDrawerMode(mode: 'metrics' | 'cases' | 'report'): void {
   drawerMode.value = mode
   if (mode === 'report' && drawerSource.value === 'eval' && detailRun.value) {
     void loadEvalReportInDrawer(detailRun.value.id)
@@ -1253,7 +1520,7 @@ async function removeQuestion(q: EvalDatasetQuestion): Promise<void> {
 
 const sideEvidenceRunId = ref<string | null>(null)
 const sideEvidenceStatus = ref<string>('')
-const sideEvidenceProgress = ref<{ done: number; total: number } | null>(null)
+const sideEvidenceProgress = ref<{ done: number; total: number; current_endpoint?: string } | null>(null)
 const sideEvidenceJudgeModel = ref<string | null>(null)
 const sideEvidenceSummary = ref<{
   context_precision?: number | null
@@ -1316,7 +1583,11 @@ async function pollSideEvidence(runId: string): Promise<void> {
     const progress = state.progress
     sideEvidenceProgress.value =
       progress && typeof progress.done === 'number' && typeof progress.total === 'number'
-        ? { done: progress.done, total: progress.total }
+        ? {
+            done: progress.done,
+            total: progress.total,
+            current_endpoint: progress.current_endpoint,
+          }
         : null
     sideEvidenceJudgeModel.value = state.judge_model ?? null
     sideEvidenceSummary.value = state.summary ?? null
@@ -1341,9 +1612,12 @@ async function startSideEvidence(): Promise<void> {
   sideEvidenceRunError.value = null
   stopSideEvidencePolling()
   try {
+    const endpointsToRun: RagasEndpoint[] =
+      selectedRagasEndpoints.value.length > 0 ? [...selectedRagasEndpoints.value] : ['rewrite']
     const started = await triggerSideEvidence({
       dataset_id: selectedRagasDatasetId.value || 'ragas-complex-v1',
-      query_variant: ragasQueryVariant.value,
+      endpoints: endpointsToRun,
+      query_variant: endpointsToRun.length === 1 && endpointsToRun[0] === 'retrieve' ? 'direct' : 'rewrite',
     })
     sideEvidenceRunId.value = started.run_id
     sideEvidenceStatus.value = started.status
@@ -2299,41 +2573,72 @@ onUnmounted(() => {
                 />
               </el-select>
 
-              <!-- 检索策略分段切换 -->
-              <div
-                role="radiogroup"
-                aria-label="RAGAS 检索策略"
-                class="inline-flex items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5 text-xs"
+              <!-- 多接口对比选择器（对齐标准指标评测的阶梯选择器） -->
+              <el-popover
+                v-model:visible="ragasEndpointPopoverOpen"
+                placement="bottom-start"
+                :width="360"
+                trigger="click"
               >
-                <button
-                  type="button"
-                  role="radio"
-                  :aria-checked="ragasQueryVariant === 'rewrite'"
-                  class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
-                  :class="
-                    ragasQueryVariant === 'rewrite'
-                      ? 'bg-surface text-ink shadow-sm'
-                      : 'text-muted hover:text-ink'
-                  "
-                  @click="ragasQueryVariant = 'rewrite'"
-                >
-                  查询改写
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  :aria-checked="ragasQueryVariant === 'direct'"
-                  class="pressable rounded-[6px] px-2.5 py-1 font-medium transition-colors duration-150"
-                  :class="
-                    ragasQueryVariant === 'direct'
-                      ? 'bg-surface text-ink shadow-sm'
-                      : 'text-muted hover:text-ink'
-                  "
-                  @click="ragasQueryVariant = 'direct'"
-                >
-                  原句直查
-                </button>
-              </div>
+                <template #reference>
+                  <button
+                    type="button"
+                    aria-label="选择 RAGAS 对比接口"
+                    class="pressable inline-flex h-8 items-center gap-2 rounded-small border border-line bg-surface px-3 text-xs font-medium text-ink transition-colors hover:border-line-strong"
+                  >
+                    <span class="text-muted">对比接口</span>
+                    <span class="font-mono text-ink">
+                      {{ formatRagasEndpointsLabel(selectedRagasEndpoints) }}
+                    </span>
+                    <span class="text-[10px] text-faint">▾</span>
+                  </button>
+                </template>
+                <div class="space-y-3 p-1">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-semibold text-ink">选择要评测对比的数据面接口</span>
+                    <span class="font-mono text-[11px] text-muted">
+                      已选 {{ selectedRagasEndpoints.length }} / 4
+                    </span>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="preset in RAGAS_ENDPOINT_PRESETS"
+                      :key="preset.label"
+                      type="button"
+                      class="pressable rounded-pill border border-line bg-surface-muted px-2.5 py-0.5 text-[11px] text-muted transition-colors hover:border-accent/50 hover:text-ink"
+                      @click="applyRagasEndpointPreset(preset.endpoints)"
+                    >
+                      {{ preset.label }}
+                    </button>
+                  </div>
+                  <div class="space-y-1.5">
+                    <label
+                      v-for="opt in RAGAS_ENDPOINT_OPTIONS"
+                      :key="opt.value"
+                      class="flex cursor-pointer items-start gap-2.5 rounded-small border px-2.5 py-2 transition-colors"
+                      :class="
+                        selectedRagasEndpoints.includes(opt.value)
+                          ? 'border-accent/45 bg-accent/5'
+                          : 'border-line/70 bg-surface hover:border-line-strong'
+                      "
+                    >
+                      <input
+                        type="checkbox"
+                        class="mt-0.5 h-3.5 w-3.5 cursor-pointer accent-[var(--color-accent)]"
+                        :checked="selectedRagasEndpoints.includes(opt.value)"
+                        @change="toggleRagasEndpoint(opt.value)"
+                      />
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5">
+                          <span class="text-xs font-medium text-ink">{{ opt.label }}</span>
+                          <code class="font-mono text-[10px] text-muted">{{ opt.path }}</code>
+                        </div>
+                        <p class="mt-0.5 text-[11px] text-muted">{{ opt.desc }}</p>
+                      </div>
+                    </label>
+                  </div>
+                </div>
+              </el-popover>
 
               <!-- 实时裁判路由预览（点击可跳模型配置页） -->
               <RouterLink
@@ -2384,6 +2689,9 @@ onUnmounted(() => {
                 <span class="font-mono text-ink">{{ sideEvidenceRunId }}</span>
                 <span v-if="sideEvidenceJudgeModel" class="text-muted">
                   裁判 <span class="font-mono text-ink">{{ sideEvidenceJudgeModel }}</span>
+                </span>
+                <span v-if="sideEvidenceProgress?.current_endpoint" class="chip font-mono text-[11px]">
+                  当前接口：{{ RAGAS_ENDPOINT_LABEL_MAP[sideEvidenceProgress.current_endpoint] ?? sideEvidenceProgress.current_endpoint }}
                 </span>
               </div>
 
@@ -2521,21 +2829,32 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="检索策略" width="92">
+              <el-table-column label="对比接口" min-width="136">
                 <template #default="{ row }">
-                  <span class="chip font-mono text-[11px]">
-                    {{ row.query_variant === 'direct' ? '原句直查' : '查询改写' }}
-                  </span>
+                  <el-tooltip
+                    :content="(row.endpoints && row.endpoints.length ? row.endpoints : [row.query_variant || 'rewrite']).map((e: string) => RAGAS_ENDPOINT_LABEL_MAP[e] || e).join(' · ')"
+                    placement="top"
+                  >
+                    <span class="chip font-mono text-[11px]">
+                      {{ formatRagasEndpointsLabel(row.endpoints, row.query_variant) }}
+                    </span>
+                  </el-tooltip>
                 </template>
               </el-table-column>
 
-              <el-table-column label="裁判模型" min-width="170" show-overflow-tooltip>
+              <el-table-column label="裁判模型" min-width="156" show-overflow-tooltip>
                 <template #default="{ row }">
                   <span class="font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
                 </template>
               </el-table-column>
 
-              <el-table-column label="CP" width="88" align="right">
+              <el-table-column width="86" align="right">
+                <template #header>
+                  <span class="inline-flex items-center justify-end gap-1">
+                    <span>CP</span>
+                    <InfoHint :text="RAGAS_METRIC_HINTS.context_precision" label="Context Precision 说明" />
+                  </span>
+                </template>
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-ink">
                     {{ row.summary ? formatPercent(row.summary.context_precision) : '—' }}
@@ -2543,7 +2862,13 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="CR" width="82" align="right">
+              <el-table-column width="86" align="right">
+                <template #header>
+                  <span class="inline-flex items-center justify-end gap-1">
+                    <span>CR</span>
+                    <InfoHint :text="RAGAS_METRIC_HINTS.context_recall" label="Context Recall 说明" />
+                  </span>
+                </template>
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-ink">
                     {{ row.summary ? formatPercent(row.summary.context_recall) : '—' }}
@@ -2551,7 +2876,13 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Faithfulness" width="100" align="right">
+              <el-table-column width="108" align="right">
+                <template #header>
+                  <span class="inline-flex items-center justify-end gap-1">
+                    <span>Faithfulness</span>
+                    <InfoHint :text="RAGAS_METRIC_HINTS.faithfulness" label="Faithfulness 说明" />
+                  </span>
+                </template>
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-ink">
                     {{
@@ -2563,7 +2894,13 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Relevancy" width="96" align="right">
+              <el-table-column width="104" align="right">
+                <template #header>
+                  <span class="inline-flex items-center justify-end gap-1">
+                    <span>Relevancy</span>
+                    <InfoHint :text="RAGAS_METRIC_HINTS.answer_relevancy" label="Answer Relevancy 说明" />
+                  </span>
+                </template>
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-ink">
                     {{
@@ -2575,16 +2912,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="已评 / 未评" width="108" align="right">
-                <template #default="{ row }">
-                  <span v-if="row.summary" class="font-mono text-xs tabular-nums text-muted">
-                    {{ row.summary.scored ?? 0 }} / {{ row.summary.unscored ?? 0 }}
-                  </span>
-                  <span v-else class="text-xs text-muted">—</span>
-                </template>
-              </el-table-column>
-
-              <el-table-column label="状态" width="112">
+              <el-table-column label="状态" width="96">
                 <template #default="{ row }">
                   <span
                     class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
@@ -2595,7 +2923,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="操作" width="148" fixed="right" align="right">
+              <el-table-column label="操作" width="176" fixed="right" align="right">
                 <template #default="{ row }">
                   <div class="inline-flex items-center justify-end gap-1.5">
                     <el-button
@@ -2604,7 +2932,14 @@ onUnmounted(() => {
                       plain
                       @click="openSideEvidenceDrawer(row as SideEvidenceRun, 'metrics')"
                     >
-                      详情
+                      总览
+                    </el-button>
+                    <el-button
+                      size="small"
+                      plain
+                      @click="openSideEvidenceDrawer(row as SideEvidenceRun, 'cases')"
+                    >
+                      明细
                     </el-button>
 
                     <el-dropdown
@@ -2675,7 +3010,14 @@ onUnmounted(() => {
                   <span class="chip text-[11px]">{{ row.group }}</span>
                 </template>
               </el-table-column>
-              <el-table-column prop="label" label="RAGAS 指标" min-width="200" />
+              <el-table-column prop="label" label="RAGAS 指标" min-width="220">
+                <template #default="{ row }">
+                  <span class="inline-flex items-center gap-1.5">
+                    <span>{{ row.label }}</span>
+                    <InfoHint v-if="row.hint" :text="row.hint" :label="`${row.label} 说明`" />
+                  </span>
+                </template>
+              </el-table-column>
               <el-table-column label="Base" width="110" align="right">
                 <template #default="{ row }">
                   <span class="font-mono text-xs tabular-nums text-muted">
@@ -2835,7 +3177,7 @@ onUnmounted(() => {
             <div
               class="inline-flex items-center rounded-control border border-line bg-surface-sunken p-0.5"
               role="tablist"
-              aria-label="旁证详情视图切换"
+              aria-label="RAGAS 评测视图切换"
             >
               <button
                 type="button"
@@ -2849,7 +3191,27 @@ onUnmounted(() => {
                 "
                 @click="switchDrawerMode('metrics')"
               >
-                可视化与指标
+                指标总览
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerMode === 'cases'"
+                class="pressable inline-flex items-center gap-1 rounded-small px-3 py-1 text-xs font-medium transition-colors"
+                :class="
+                  drawerMode === 'cases'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="switchDrawerMode('cases')"
+              >
+                <span>题目明细</span>
+                <span
+                  v-if="activeSideEvidenceCases.length > 0"
+                  class="rounded-pill bg-surface-muted px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-muted"
+                >
+                  {{ activeSideEvidenceCases.length }}
+                </span>
               </button>
               <button
                 type="button"
@@ -2882,7 +3244,7 @@ onUnmounted(() => {
         </div>
       </template>
 
-      <!-- 视图 1A：语义旁证可视化与指标（与跑批与分析同款卡片/表格语言） -->
+      <!-- 视图 1A：RAGAS 指标总览（KPI + ECharts 图表 + 多接口对比表 + 分题型表） -->
       <div
         v-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'metrics'"
         class="space-y-5"
@@ -2907,28 +3269,61 @@ onUnmounted(() => {
           ，离线固定参考生成不侵入生产检索边界。
         </div>
 
-        <!-- 2 + 2 对称四维 RAGAS KPI 卡（左：检索质量，右：生成质量） -->
+        <!-- 多接口视角切换条（当本轮评测覆盖 2 个及以上接口时出现） -->
+        <div
+          v-if="detailSideEvidenceEndpoints.length > 1"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-surface-muted/60 px-3.5 py-2"
+        >
+          <div class="flex items-center gap-1.5 text-xs text-muted">
+            <span class="font-medium text-ink">当前查看接口</span>
+            <InfoHint text="切换下方四维 KPI 卡与分题型明细的展示视角；多接口横向对比图始终展示全部已跑接口。" />
+          </div>
+          <div class="inline-flex flex-wrap items-center gap-1">
+            <button
+              v-for="ep in detailSideEvidenceEndpoints"
+              :key="ep.endpoint"
+              type="button"
+              class="pressable rounded-pill border px-2.5 py-0.5 text-xs font-medium transition-colors"
+              :class="
+                activeSideEvidenceEndpoint === ep.endpoint
+                  ? 'border-accent bg-accent text-white shadow-sm'
+                  : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink'
+              "
+              @click="activeSideEvidenceEndpoint = ep.endpoint"
+            >
+              {{ RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 2 + 2 对称四维 RAGAS KPI 卡（左：检索质量，右：生成质量，全部带悬停讲解） -->
         <div class="grid gap-3 md:grid-cols-2">
           <div class="panel p-3.5 space-y-2.5">
             <p class="text-[11px] font-semibold uppercase tracking-wide text-muted">检索质量（Retrieval）</p>
             <div class="grid grid-cols-2 gap-3">
               <div class="rounded-control border border-line bg-surface p-3">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full bg-accent" />
-                  <p class="text-[11px] text-muted">Context Precision</p>
+                <div class="flex items-center justify-between gap-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 rounded-full bg-accent" />
+                    <p class="text-[11px] text-muted">Context Precision</p>
+                  </div>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_precision" label="Context Precision 说明" />
                 </div>
                 <p class="metric-value mt-1.5">
-                  {{ detailSideEvidenceRun.summary ? formatPercent(detailSideEvidenceRun.summary.context_precision) : '—' }}
+                  {{ activeSideEvidenceSummary ? formatPercent(activeSideEvidenceSummary.context_precision) : '—' }}
                 </p>
                 <p class="mt-0.5 text-[11px] text-muted">上下文精确率</p>
               </div>
               <div class="rounded-control border border-line bg-surface p-3">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full bg-[#30b0c7]" />
-                  <p class="text-[11px] text-muted">Context Recall</p>
+                <div class="flex items-center justify-between gap-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 rounded-full bg-[#30b0c7]" />
+                    <p class="text-[11px] text-muted">Context Recall</p>
+                  </div>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_recall" label="Context Recall 说明" />
                 </div>
                 <p class="metric-value mt-1.5">
-                  {{ detailSideEvidenceRun.summary ? formatPercent(detailSideEvidenceRun.summary.context_recall) : '—' }}
+                  {{ activeSideEvidenceSummary ? formatPercent(activeSideEvidenceSummary.context_recall) : '—' }}
                 </p>
                 <p class="mt-0.5 text-[11px] text-muted">上下文召回率</p>
               </div>
@@ -2939,28 +3334,34 @@ onUnmounted(() => {
             <p class="text-[11px] font-semibold uppercase tracking-wide text-muted">生成质量（Generation · 离线参考生成）</p>
             <div class="grid grid-cols-2 gap-3">
               <div class="rounded-control border border-line bg-surface p-3">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full bg-ok" />
-                  <p class="text-[11px] text-muted">Faithfulness</p>
+                <div class="flex items-center justify-between gap-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 rounded-full bg-ok" />
+                    <p class="text-[11px] text-muted">Faithfulness</p>
+                  </div>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.faithfulness" label="Faithfulness 说明" />
                 </div>
                 <p class="metric-value mt-1.5">
                   {{
-                    detailSideEvidenceRun.summary?.faithfulness != null
-                      ? formatPercent(detailSideEvidenceRun.summary.faithfulness)
+                    activeSideEvidenceSummary?.faithfulness != null
+                      ? formatPercent(activeSideEvidenceSummary.faithfulness)
                       : '—'
                   }}
                 </p>
                 <p class="mt-0.5 text-[11px] text-muted">回答忠实度</p>
               </div>
               <div class="rounded-control border border-line bg-surface p-3">
-                <div class="flex items-center gap-1.5">
-                  <span class="h-1.5 w-1.5 rounded-full bg-indexing" />
-                  <p class="text-[11px] text-muted">Answer Relevancy</p>
+                <div class="flex items-center justify-between gap-1">
+                  <div class="flex items-center gap-1.5">
+                    <span class="h-1.5 w-1.5 rounded-full bg-indexing" />
+                    <p class="text-[11px] text-muted">Answer Relevancy</p>
+                  </div>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.answer_relevancy" label="Answer Relevancy 说明" />
                 </div>
                 <p class="metric-value mt-1.5">
                   {{
-                    detailSideEvidenceRun.summary?.answer_relevancy != null
-                      ? formatPercent(detailSideEvidenceRun.summary.answer_relevancy)
+                    activeSideEvidenceSummary?.answer_relevancy != null
+                      ? formatPercent(activeSideEvidenceSummary.answer_relevancy)
                       : '—'
                   }}
                 </p>
@@ -2970,99 +3371,211 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div class="flex flex-wrap items-center gap-3 text-xs text-muted">
-          <span>
-            已评分：<strong class="font-mono tabular-nums text-ok">{{ detailSideEvidenceRun.summary?.scored ?? 0 }}</strong>
-          </span>
-          <span>
-            未评分（已排除分母）：<strong class="font-mono tabular-nums text-indexing">{{ detailSideEvidenceRun.summary?.unscored ?? 0 }}</strong>
-          </span>
-          <span v-if="detailSideEvidenceRun.dataset_id" class="font-mono">
-            题库：{{ detailSideEvidenceRun.dataset_id }} {{ detailSideEvidenceRun.dataset_version || '' }}
-          </span>
+        <div class="flex flex-wrap items-center justify-between gap-3 text-xs text-muted">
+          <div class="flex flex-wrap items-center gap-3">
+            <span>
+              已评分：<strong class="font-mono tabular-nums text-ok">{{ activeSideEvidenceSummary?.scored ?? 0 }}</strong>
+            </span>
+            <span>
+              未评分（已排除分母）：<strong class="font-mono tabular-nums text-indexing">{{ activeSideEvidenceSummary?.unscored ?? 0 }}</strong>
+            </span>
+            <span v-if="detailSideEvidenceRun.dataset_id" class="font-mono">
+              题库：{{ detailSideEvidenceRun.dataset_id }} {{ detailSideEvidenceRun.dataset_version || '' }}
+            </span>
+          </div>
+          <el-button
+            size="small"
+            type="primary"
+            link
+            @click="switchDrawerMode('cases')"
+          >
+            查看 {{ activeSideEvidenceCases.length }} 道题目明细 →
+          </el-button>
         </div>
 
-        <!-- 逐题复盘清单（离线参考回答 vs 金标 Reference + 四维得分） -->
-        <div class="space-y-2.5">
-          <div class="flex items-center justify-between">
-            <h3 class="text-xs font-semibold text-ink">逐题四维复盘</h3>
-            <span v-if="detailSideEvidenceCasesLoading" class="text-xs text-muted">正在加载逐题结果…</span>
-            <span v-else class="text-xs text-muted tabular-nums">{{ detailSideEvidenceCases.length }} 题</span>
-          </div>
+        <!-- ECharts 可视化看板（多接口四维对比 + 分题型表现） -->
+        <RagasCharts
+          v-if="detailSideEvidenceEndpoints.length > 0 || activeSideEvidenceSummary"
+          :endpoints-detail="detailSideEvidenceEndpoints"
+          :active-endpoint="activeSideEvidenceEndpoint"
+          :active-summary="activeSideEvidenceSummary"
+        />
 
-          <div v-if="detailSideEvidenceCases.length > 0" class="space-y-2.5">
-            <div
-              v-for="c in detailSideEvidenceCases"
-              :key="c.id"
-              class="rounded-control border border-line bg-surface p-3.5 space-y-2"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-2">
-                  <span class="font-mono text-xs font-semibold text-ink">{{ c.id }}</span>
-                  <span class="chip font-mono text-[11px]">{{ c.type }}</span>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5">
-                    CP {{ c.cp != null ? formatPercent(c.cp) : '—' }}
-                  </span>
-                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5">
-                    CR {{ c.cr != null ? formatPercent(c.cr) : '—' }}
-                  </span>
-                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5">
-                    Faith {{ c.faithfulness != null ? formatPercent(c.faithfulness) : '—' }}
-                  </span>
-                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5">
-                    Rel {{ c.answer_relevancy != null ? formatPercent(c.answer_relevancy) : '—' }}
-                  </span>
-                </div>
-              </div>
-              <p class="text-xs font-medium text-ink">{{ c.question }}</p>
-              <p v-if="c.error" class="callout callout--fail py-1.5 text-[11px]">
-                裁判失败（已排除分母）：{{ c.error }}
-              </p>
-              <div v-if="c.response || c.reference" class="grid gap-2 sm:grid-cols-2 text-[11px]">
-                <div class="rounded-small border border-line/70 bg-surface-muted/60 p-2.5">
-                  <p class="font-medium text-muted">离线参考回答 (Response)</p>
-                  <p class="mt-1 leading-relaxed text-ink">{{ c.response || '—' }}</p>
-                </div>
-                <div class="rounded-small border border-line/70 bg-surface-muted/60 p-2.5">
-                  <p class="font-medium text-muted">标准参考答案 (Reference)</p>
-                  <p class="mt-1 leading-relaxed text-ink">{{ c.reference || '—' }}</p>
-                </div>
-              </div>
-            </div>
+        <!-- 多接口四维横向对比表（当评测多个接口时展示） -->
+        <div v-if="detailSideEvidenceEndpoints.length > 1" class="space-y-2.5">
+          <div class="flex items-center gap-1.5">
+            <h3 class="text-xs font-semibold text-ink">多接口四维横向对比</h3>
+            <InfoHint text="点击任意接口行可快速切换上方 KPI 与分题型视角。" />
           </div>
+          <el-table :data="detailSideEvidenceEndpoints" size="small" class="w-full">
+            <el-table-column label="接口" min-width="150">
+              <template #default="{ row }">
+                <button
+                  type="button"
+                  class="pressable inline-flex items-center gap-1.5 text-left font-medium"
+                  :class="activeSideEvidenceEndpoint === row.endpoint ? 'text-accent' : 'text-ink hover:text-accent'"
+                  @click="activeSideEvidenceEndpoint = row.endpoint"
+                >
+                  <span>{{ RAGAS_ENDPOINT_LABEL_MAP[row.endpoint] ?? row.endpoint }}</span>
+                  <code class="font-mono text-[11px] text-muted">{{ row.endpoint }}</code>
+                </button>
+              </template>
+            </el-table-column>
+            <el-table-column width="96" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>CP</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_precision" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.summary ? formatPercent(row.summary.context_precision) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="96" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>CR</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_recall" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.summary ? formatPercent(row.summary.context_recall) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="112" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>Faithfulness</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.faithfulness" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.summary?.faithfulness != null ? formatPercent(row.summary.faithfulness) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="110" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>Relevancy</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.answer_relevancy" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.summary?.answer_relevancy != null ? formatPercent(row.summary.answer_relevancy) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="已评" width="84" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-muted">
+                  {{ row.summary?.scored ?? 0 }} / {{ row.summary?.count ?? 0 }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
         </div>
 
-        <!-- 结构化分题型明细 -->
+        <!-- 结构化分题型四维明细 -->
         <div class="space-y-2.5">
           <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold text-ink">分题型旁证指标</h3>
-            <span v-if="reportLoading" class="text-xs text-muted">正在解析报告明细…</span>
+            <h3 class="text-xs font-semibold text-ink">分题型四维指标</h3>
+            <span v-if="detailSideEvidenceCasesLoading" class="text-xs text-muted">正在加载明细…</span>
           </div>
 
-          <el-skeleton v-if="reportLoading && parsedSideEvidenceByType.length === 0" :rows="3" animated />
-          <el-table v-else-if="parsedSideEvidenceByType.length > 0" :data="parsedSideEvidenceByType" size="small" class="w-full">
+          <el-table
+            v-if="structuredSideEvidenceByType.length > 0"
+            :data="structuredSideEvidenceByType"
+            size="small"
+            class="w-full"
+          >
+            <el-table-column label="题型" min-width="150">
+              <template #default="{ row }">
+                <span class="text-xs font-medium text-ink">{{ row.label }}</span>
+                <code class="ml-1.5 font-mono text-[11px] text-muted">{{ row.type }}</code>
+              </template>
+            </el-table-column>
+            <el-table-column width="96" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>CP</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_precision" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.cp != null ? formatPercent(row.cp) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="96" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>CR</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.context_recall" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.cr != null ? formatPercent(row.cr) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="112" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>Faithfulness</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.faithfulness" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.faithfulness != null ? formatPercent(row.faithfulness) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column width="110" align="right">
+              <template #header>
+                <span class="inline-flex items-center justify-end gap-1">
+                  <span>Relevancy</span>
+                  <InfoHint :text="RAGAS_METRIC_HINTS.answer_relevancy" />
+                </span>
+              </template>
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-ink">
+                  {{ row.answer_relevancy != null ? formatPercent(row.answer_relevancy) : '—' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="已评分" width="84" align="right">
+              <template #default="{ row }">
+                <span class="font-mono text-xs tabular-nums text-muted">
+                  {{ row.scored }} / {{ row.count }}
+                </span>
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-table
+            v-else-if="parsedSideEvidenceByType.length > 0"
+            :data="parsedSideEvidenceByType"
+            size="small"
+            class="w-full"
+          >
             <el-table-column prop="type" label="题型" min-width="160">
               <template #default="{ row }">
                 <span class="font-mono text-xs text-ink">{{ row.type }}</span>
               </template>
             </el-table-column>
-            <el-table-column prop="cp" label="CP" width="120" align="right">
-              <template #default="{ row }">
-                <span class="font-mono text-xs tabular-nums text-ink">{{ row.cp }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="cr" label="CR" width="120" align="right">
-              <template #default="{ row }">
-                <span class="font-mono text-xs tabular-nums text-ink">{{ row.cr }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="scored" label="已评分" width="100" align="right">
-              <template #default="{ row }">
-                <span class="font-mono text-xs tabular-nums text-muted">{{ row.scored }}</span>
-              </template>
-            </el-table-column>
+            <el-table-column prop="cp" label="CP" width="120" align="right" />
+            <el-table-column prop="cr" label="CR" width="120" align="right" />
+            <el-table-column prop="scored" label="已评分" width="100" align="right" />
           </el-table>
           <p v-else class="rounded-control border border-dashed border-line py-6 text-center text-xs text-muted">
             本轮暂无分题型统计明细，可切换至「Markdown 报告」查看完整原始输出。
@@ -3078,6 +3591,216 @@ onUnmounted(() => {
             </el-button>
           </div>
           <pre class="overflow-x-auto rounded-control border border-line bg-surface-sunken px-3.5 py-2.5 font-mono text-xs text-ink"><code>{{ parsedSideEvidenceReproCmd }}</code></pre>
+        </div>
+      </div>
+
+      <!-- 视图 1A-2：RAGAS 题目明细工作台（搜索 + 多维分类筛选 + 排序 + 单题完整展开） -->
+      <div
+        v-else-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'cases'"
+        class="space-y-4"
+      >
+        <!-- 搜索与多维筛选栏 -->
+        <div class="panel p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <el-input
+              v-model="ragasCaseSearch"
+              placeholder="搜索题号、问题、离线参考回答或标准答案…"
+              clearable
+              size="small"
+              class="min-w-[220px] flex-1"
+            />
+
+            <el-select
+              v-if="detailSideEvidenceEndpoints.length > 1"
+              v-model="activeSideEvidenceEndpoint"
+              size="small"
+              class="w-36"
+              aria-label="按接口筛选"
+            >
+              <el-option
+                v-for="ep in detailSideEvidenceEndpoints"
+                :key="ep.endpoint"
+                :label="RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint"
+                :value="ep.endpoint"
+              />
+            </el-select>
+
+            <el-select
+              v-model="ragasCaseTypeFilter"
+              size="small"
+              class="w-36"
+              aria-label="按题型筛选"
+            >
+              <el-option label="全部题型" value="all" />
+              <el-option
+                v-for="t in ragasCaseTypeOptions"
+                :key="t"
+                :label="RAGAS_TYPE_LABEL_MAP[t] ? `${RAGAS_TYPE_LABEL_MAP[t]} (${t})` : t"
+                :value="t"
+              />
+            </el-select>
+
+            <el-select
+              v-model="ragasCaseScoreFilter"
+              size="small"
+              class="w-40"
+              aria-label="按得分状态筛选"
+            >
+              <el-option label="全部得分状态" value="all" />
+              <el-option label="低分待优化 (<60%)" value="low" />
+              <el-option label="高分优秀 (≥80%)" value="high" />
+              <el-option label="裁判异常 / 未评" value="error" />
+            </el-select>
+
+            <el-select
+              v-model="ragasCaseSort"
+              size="small"
+              class="w-44"
+              aria-label="排序方式"
+            >
+              <el-option label="默认题号顺序" value="default" />
+              <el-option label="CP 从低到高" value="cp_asc" />
+              <el-option label="CR 从低到高" value="cr_asc" />
+              <el-option label="Faithfulness 从低到高" value="faith_asc" />
+              <el-option label="Relevancy 从低到高" value="rel_asc" />
+            </el-select>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+            <div class="flex items-center gap-2">
+              <span class="tabular-nums">
+                匹配 <strong class="font-mono text-ink">{{ filteredSideEvidenceCases.length }}</strong>
+                / {{ activeSideEvidenceCases.length }} 题
+              </span>
+              <span v-if="detailSideEvidenceEndpoints.length > 1" class="chip font-mono text-[11px]">
+                当前视角：{{ RAGAS_ENDPOINT_LABEL_MAP[activeSideEvidenceEndpoint] ?? activeSideEvidenceEndpoint }}
+              </span>
+            </div>
+            <el-button
+              v-if="ragasCaseSearch || ragasCaseTypeFilter !== 'all' || ragasCaseScoreFilter !== 'all' || ragasCaseSort !== 'default'"
+              link
+              size="small"
+              type="primary"
+              @click="resetRagasCaseFilters"
+            >
+              重置筛选
+            </el-button>
+          </div>
+        </div>
+
+        <el-skeleton v-if="detailSideEvidenceCasesLoading" :rows="5" animated />
+
+        <p
+          v-else-if="filteredSideEvidenceCases.length === 0"
+          class="rounded-control border border-dashed border-line py-10 text-center text-xs text-muted"
+        >
+          没有符合当前搜索或分类条件的题目。
+        </p>
+
+        <div v-else class="space-y-2.5">
+          <div
+            v-for="c in filteredSideEvidenceCases"
+            :key="`${activeSideEvidenceEndpoint}-${c.id}`"
+            class="overflow-hidden rounded-control border border-line bg-surface transition-colors hover:border-line-strong"
+          >
+            <!-- 紧凑单题摘要行（点击展开完整单题详情） -->
+            <button
+              type="button"
+              class="flex w-full flex-col gap-2 px-3.5 py-3 text-left"
+              @click="toggleRagasCaseExpand(c.id)"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-xs font-semibold text-ink">{{ c.id }}</span>
+                  <span class="chip text-[11px]">
+                    {{ RAGAS_TYPE_LABEL_MAP[c.type] ?? c.type }}
+                  </span>
+                  <span
+                    v-if="c.error"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                  >
+                    裁判异常
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.cp)">
+                    CP {{ c.cp != null ? formatPercent(c.cp) : '—' }}
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.cr)">
+                    CR {{ c.cr != null ? formatPercent(c.cr) : '—' }}
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.faithfulness)">
+                    Faith {{ c.faithfulness != null ? formatPercent(c.faithfulness) : '—' }}
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.answer_relevancy)">
+                    Rel {{ c.answer_relevancy != null ? formatPercent(c.answer_relevancy) : '—' }}
+                  </span>
+                  <span class="ml-1 text-[11px] text-muted">
+                    {{ expandedRagasCaseIds.includes(c.id) ? '收起 ▲' : '详情 ▼' }}
+                  </span>
+                </div>
+              </div>
+              <p class="text-xs font-medium leading-relaxed text-ink">{{ c.question }}</p>
+            </button>
+
+            <!-- 展开后的单题完整详情 -->
+            <div
+              v-if="expandedRagasCaseIds.includes(c.id)"
+              class="space-y-3 border-t border-line bg-surface-muted/40 px-3.5 py-3"
+            >
+              <p v-if="c.error" class="callout callout--fail py-1.5 text-[11px]">
+                裁判失败（已排除分母）：{{ c.error }}
+              </p>
+
+              <!-- 多接口单题横向得分对比小表 -->
+              <div v-if="detailSideEvidenceEndpoints.length > 1" class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-muted">该题在各接口下的四维得分对比</p>
+                <div class="overflow-x-auto rounded-small border border-line bg-surface">
+                  <table class="w-full text-left text-[11px]">
+                    <thead class="border-b border-line bg-surface-muted/60 text-muted">
+                      <tr>
+                        <th class="px-2.5 py-1.5 font-medium">接口</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">CP</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">CR</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Faithfulness</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Relevancy</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-line/60 font-mono tabular-nums">
+                      <tr
+                        v-for="epRow in crossEndpointScoresForCase(c.id)"
+                        :key="epRow.endpoint"
+                        :class="epRow.endpoint === activeSideEvidenceEndpoint ? 'bg-accent/5' : ''"
+                      >
+                        <td class="px-2.5 py-1.5 font-sans text-ink">
+                          {{ epRow.label }}
+                          <span v-if="epRow.endpoint === activeSideEvidenceEndpoint" class="ml-1 text-[10px] text-accent">
+                            (当前)
+                          </span>
+                        </td>
+                        <td class="px-2.5 py-1.5 text-right">{{ epRow.cp != null ? formatPercent(epRow.cp) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ epRow.cr != null ? formatPercent(epRow.cr) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ epRow.faithfulness != null ? formatPercent(epRow.faithfulness) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ epRow.answer_relevancy != null ? formatPercent(epRow.answer_relevancy) : '—' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- 离线参考回答 vs 金标参考答案 并排对照 -->
+              <div class="grid gap-2.5 sm:grid-cols-2 text-xs">
+                <div class="rounded-small border border-line/80 bg-surface p-3">
+                  <p class="text-[11px] font-semibold text-muted">离线参考回答 (Response)</p>
+                  <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.response || '（无生成内容）' }}</p>
+                </div>
+                <div class="rounded-small border border-line/80 bg-surface p-3">
+                  <p class="text-[11px] font-semibold text-muted">标准参考答案 (Reference)</p>
+                  <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.reference || '（未填写参考答案）' }}</p>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 

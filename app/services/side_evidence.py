@@ -31,6 +31,42 @@ from app.utils.report_format import as_metric
 #: 旁证子集固定 50 题（#98 已定）。少于这个数不是「跑得快」，是「另一把尺子」。
 SIDE_EVIDENCE_CASE_COUNT = 50
 
+#: RAGAS 语义评测支持的四大数据面接口（按检索复杂度升序排列）。
+RAGAS_ENDPOINTS: tuple[str, ...] = ("retrieve", "rewrite", "decompose", "research")
+
+#: 接口中文标签（用于 Markdown 报告与状态回显）。
+RAGAS_ENDPOINT_LABELS: dict[str, str] = {
+    "retrieve": "普通检索 (/rag/retrieve)",
+    "rewrite": "改写检索 (/rag/rewrite-retrieve)",
+    "decompose": "拆解检索 (/rag/decompose)",
+    "research": "深度研究 (/rag/research)",
+}
+
+
+def normalize_ragas_endpoints(
+    endpoints: Sequence[str] | None = None,
+    query_variant: str | None = None,
+) -> list[str]:
+    """把入参 ``endpoints`` / 旧 ``query_variant`` 归一化为规范有序的接口列表。"""
+
+    if endpoints:
+        seen: set[str] = set()
+        for raw in endpoints:
+            val = str(raw or "").strip().lower()
+            if val == "direct":
+                val = "retrieve"
+            if val in RAGAS_ENDPOINTS:
+                seen.add(val)
+        ordered = [ep for ep in RAGAS_ENDPOINTS if ep in seen]
+        if ordered:
+            return ordered
+    variant = str(query_variant or "rewrite").strip().lower()
+    if variant == "direct" or variant == "retrieve":
+        return ["retrieve"]
+    if variant in RAGAS_ENDPOINTS:
+        return [variant]
+    return ["rewrite"]
+
 
 class Judge(Protocol):
     """裁判的最小形状：给定问题、召回片段、参考答案，返回 0~1 或 ``None``（没评上）。
@@ -157,7 +193,12 @@ def aggregate(results: Sequence[CaseResult]) -> dict[str, Any]:
 
 
 def build_report(
-    *, run_id: str, judge_model: str, summary: Mapping[str, Any], results: Sequence[CaseResult]
+    *,
+    run_id: str,
+    judge_model: str,
+    summary: Mapping[str, Any],
+    results: Sequence[CaseResult],
+    endpoints_detail: Sequence[Mapping[str, Any]] | None = None,
 ) -> str:
     """人读报告。第一行就是「这是评测、不阻断」与「哪把尺子」，防止被当成门禁读数。"""
 
@@ -172,6 +213,28 @@ def build_report(
         f"> 裁判模型：`{judge_model}`。**换裁判 = 换尺子**：与不同模型的报告不可直接比较，"
         "报告里会标「不可比」。",
         "",
+    ]
+
+    if endpoints_detail and len(endpoints_detail) > 1:
+        lines += [
+            "## 多接口横向对比",
+            "",
+            "| 接口 | CP | CR | Faithfulness | Answer Relevancy | 已评分 |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for ep_entry in endpoints_detail:
+            ep_name = str(ep_entry.get("endpoint") or "unknown")
+            ep_label = RAGAS_ENDPOINT_LABELS.get(ep_name, ep_name)
+            ep_sum = ep_entry.get("summary") or {}
+            lines.append(
+                f"| {ep_label} | {_fmt(ep_sum.get('context_precision'))} | "
+                f"{_fmt(ep_sum.get('context_recall'))} | {_fmt(ep_sum.get('faithfulness'))} | "
+                f"{_fmt(ep_sum.get('answer_relevancy'))} | "
+                f"{ep_sum.get('scored', 0)}/{ep_sum.get('count', 0)} |"
+            )
+        lines.append("")
+
+    lines += [
         "## 汇总",
         "",
         "| 指标 | 值 | 已评分 | 未评分 |",
@@ -239,6 +302,7 @@ def write_status(
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
     query_variant: str | None = None,
+    endpoints: Sequence[str] | None = None,
 ) -> None:
     """写 ``status.json``——**原子替换**，因为它是别人正在读的唯一事实。"""
 
@@ -260,6 +324,8 @@ def write_status(
         payload["dataset_fingerprint"] = dataset_fingerprint
     if query_variant:
         payload["query_variant"] = query_variant
+    if endpoints:
+        payload["endpoints"] = list(endpoints)
 
     target = out_dir / "status.json"
     temporary = out_dir / ".status.json.tmp"
@@ -282,12 +348,20 @@ def write_run(
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
     query_variant: str | None = None,
+    endpoints: Sequence[str] | None = None,
+    endpoints_detail: Sequence[Mapping[str, Any]] | None = None,
 ) -> None:
     """把一次 RAGAS 语义评测落成三个文件：报告、机读结果、状态。"""
 
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "report.md").write_text(
-        build_report(run_id=run_id, judge_model=judge_model, summary=summary, results=results),
+        build_report(
+            run_id=run_id,
+            judge_model=judge_model,
+            summary=summary,
+            results=results,
+            endpoints_detail=endpoints_detail,
+        ),
         encoding="utf-8",
     )
     results_payload: dict[str, Any] = {
@@ -304,6 +378,10 @@ def write_run(
         results_payload["dataset_fingerprint"] = dataset_fingerprint
     if query_variant:
         results_payload["query_variant"] = query_variant
+    if endpoints:
+        results_payload["endpoints"] = list(endpoints)
+    if endpoints_detail is not None:
+        results_payload["endpoints_detail"] = [dict(entry) for entry in endpoints_detail]
     (out_dir / "results.json").write_text(
         json.dumps(results_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -320,6 +398,7 @@ def write_run(
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
         query_variant=query_variant,
+        endpoints=endpoints,
     )
 
 
@@ -464,12 +543,204 @@ async def run_side_evidence(
     return {"summary": summary, "status": status, "error": error}
 
 
+async def run_multi_endpoint_side_evidence(
+    *,
+    cases: Sequence[Mapping[str, Any]],
+    judge: Judge,
+    retrievers: Mapping[str, Callable[[str], Awaitable[Sequence[str]]]],
+    endpoints: Sequence[str],
+    out_dir: Path,
+    run_id: str,
+    limit: int | None = None,
+    tenant_id: str | None = None,
+    concurrency: int = 1,
+    reference_generator: Callable[[str, Sequence[str]], Awaitable[str]] | None = None,
+    dataset_id: str | None = None,
+    dataset_version: str | None = None,
+    dataset_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """按选定的多个数据面接口（retrieve/rewrite/decompose/research）逐接口跑四维 RAGAS 语义评测。
+
+    所有接口共享同一份题库与同一把裁判尺子；结果同时写入 ``endpoints_detail``（供多接口横向对比
+    图表与逐题切换）和顶层 ``summary`` / ``cases``（默认取最后一个高阶接口，向后兼容旧列表视图）。
+    """
+
+    ordered_endpoints = normalize_ragas_endpoints(endpoints)
+    selected = list(cases)[:limit] if limit else list(cases)
+    total = len(selected) * len(ordered_endpoints)
+    slots = max(1, concurrency)
+    done = 0
+    current_endpoint = ordered_endpoints[0]
+    query_variant = (
+        "direct"
+        if ordered_endpoints == ["retrieve"]
+        else ("rewrite" if ordered_endpoints == ["rewrite"] else ",".join(ordered_endpoints))
+    )
+
+    def _progress() -> None:
+        write_status(
+            out_dir=out_dir,
+            run_id=run_id,
+            status="running",
+            error=None,
+            judge_model=judge.model,
+            tenant_id=tenant_id,
+            progress={"done": done, "total": total, "current_endpoint": current_endpoint},
+            dataset_id=dataset_id,
+            dataset_version=dataset_version,
+            dataset_fingerprint=dataset_fingerprint,
+            query_variant=query_variant,
+            endpoints=ordered_endpoints,
+        )
+
+    _progress()
+
+    gen_fn = reference_generator or getattr(judge, "generate_reference_answer", None)
+    faith_fn = getattr(judge, "faithfulness", None)
+    rel_fn = getattr(judge, "answer_relevancy", None)
+
+    endpoints_detail: list[dict[str, Any]] = []
+    all_results: list[CaseResult] = []
+    last_results: list[CaseResult] = []
+    last_summary: dict[str, Any] = {}
+
+    for ep in ordered_endpoints:
+        current_endpoint = ep
+        _progress()
+        retrieve_fn = retrievers[ep]
+        semaphore = asyncio.Semaphore(slots)
+
+        async def _score_one(
+            case: Mapping[str, Any],
+            _retrieve: Callable[[str], Awaitable[Sequence[str]]] = retrieve_fn,
+            _sem: asyncio.Semaphore = semaphore,
+        ) -> CaseResult:
+            nonlocal done
+            question = str(case.get("question") or case.get("query") or "")
+            reference = str(case.get("reference") or case.get("answer") or "")
+            try:
+                async with _sem:
+                    contexts = list(await _retrieve(question))
+                    cp = await judge.context_precision(
+                        question=question, contexts=contexts, reference=reference
+                    )
+                    cr = await judge.context_recall(
+                        question=question, contexts=contexts, reference=reference
+                    )
+                    response_text = ""
+                    faith_score: float | None = None
+                    rel_score: float | None = None
+                    partial_errors: list[str] = []
+                    if callable(gen_fn):
+                        try:
+                            response_text = str(await gen_fn(question, contexts) or "")
+                        except Exception as sub_exc:  # noqa: BLE001
+                            partial_errors.append(f"ref_gen: {type(sub_exc).__name__}: {sub_exc}")
+                    if response_text and callable(faith_fn):
+                        try:
+                            faith_score = await faith_fn(
+                                question=question, contexts=contexts, response=response_text
+                            )
+                        except Exception as sub_exc:  # noqa: BLE001
+                            partial_errors.append(
+                                f"faithfulness: {type(sub_exc).__name__}: {sub_exc}"
+                            )
+                    if response_text and callable(rel_fn):
+                        try:
+                            rel_score = await rel_fn(question=question, response=response_text)
+                        except Exception as sub_exc:  # noqa: BLE001
+                            partial_errors.append(
+                                f"answer_relevancy: {type(sub_exc).__name__}: {sub_exc}"
+                            )
+                return CaseResult(
+                    id=str(case.get("id") or ""),
+                    type=str(case.get("type") or "unknown"),
+                    question=question,
+                    cp=cp,
+                    cr=cr,
+                    faithfulness=faith_score,
+                    answer_relevancy=rel_score,
+                    response=response_text,
+                    reference=reference,
+                    error="; ".join(partial_errors) if partial_errors else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return CaseResult(
+                    id=str(case.get("id") or ""),
+                    type=str(case.get("type") or "unknown"),
+                    question=question,
+                    cp=None,
+                    cr=None,
+                    faithfulness=None,
+                    answer_relevancy=None,
+                    reference=reference,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            finally:
+                done += 1
+                _progress()
+
+        ep_results = list(await asyncio.gather(*(_score_one(c) for c in selected)))
+        ep_summary = aggregate(ep_results)
+        endpoints_detail.append(
+            {
+                "endpoint": ep,
+                "summary": ep_summary,
+                "cases": [item.__dict__ for item in ep_results],
+            }
+        )
+        all_results.extend(ep_results)
+        last_results = ep_results
+        last_summary = ep_summary
+
+    total_scored = sum(1 for item in all_results if item.scored)
+    total_unscored = sum(1 for item in all_results if not item.scored)
+    if total_scored == 0:
+        status = "failed"
+        error = diagnose_all_unscored([r.error for r in all_results if r.error])
+    elif total_unscored > 0:
+        status = "partial"
+        error = f"{total_unscored} 条评测记录没评上（裁判配额 / 超时 / 限流），已从平均里排除"
+    else:
+        status = "ok"
+        error = None
+
+    write_run(
+        out_dir=out_dir,
+        run_id=run_id,
+        judge_model=judge.model,
+        summary=last_summary,
+        results=last_results,
+        status=status,
+        error=error,
+        tenant_id=tenant_id,
+        progress={"done": total, "total": total, "current_endpoint": ordered_endpoints[-1]},
+        dataset_id=dataset_id,
+        dataset_version=dataset_version,
+        dataset_fingerprint=dataset_fingerprint,
+        query_variant=query_variant,
+        endpoints=ordered_endpoints,
+        endpoints_detail=endpoints_detail,
+    )
+    return {
+        "summary": last_summary,
+        "endpoints": ordered_endpoints,
+        "endpoints_detail": endpoints_detail,
+        "status": status,
+        "error": error,
+    }
+
+
 __all__ = [
     "CaseResult",
     "Judge",
+    "RAGAS_ENDPOINTS",
+    "RAGAS_ENDPOINT_LABELS",
     "SIDE_EVIDENCE_CASE_COUNT",
     "aggregate",
     "build_report",
+    "normalize_ragas_endpoints",
+    "run_multi_endpoint_side_evidence",
     "run_side_evidence",
     "write_run",
 ]

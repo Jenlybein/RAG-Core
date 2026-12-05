@@ -669,7 +669,7 @@ def test_registry_and_console_api_expose_both_golden_and_hard_distractor_dataset
 
             sync_resp = client.post("/console/eval/datasets/sync").json()
             assert sync_resp["code"] == 0
-            assert sync_resp["data"]["synced_count"] == 2
+            assert sync_resp["data"]["synced_count"] == 3
             synced_by_id = {row.id: row for row in db._rows[EvalDataset]}
             assert synced_by_id["golden-v1"].question_count == 201
             assert synced_by_id["hard-distractor-v1"].question_count == 137

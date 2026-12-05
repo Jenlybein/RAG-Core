@@ -11,7 +11,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from app.core.config import settings
 from app.services.research.state import (
     SUPPORT_NONE,
     SUPPORT_SUPPORTED,
@@ -19,6 +18,8 @@ from app.services.research.state import (
     PointVerdict,
 )
 from app.services.research_limits import (
+    DECIDER_MAX_ITEM_CHARS,
+    DECIDER_MAX_MATERIAL_CHARS,
     MAX_FIRST_ROUND_QUERIES,
     MAX_FOLLOWUP_QUERIES,
     MAX_FOLLOWUP_ROUNDS,
@@ -175,8 +176,8 @@ def _render_materials(
     )
     total_chars = sum(len(str(row.get("content") or "")) for row in materials)
     p1_chars = sum(len(str(materials[idx - 1].get("content") or "")) for idx in p1)
-    max_material_chars = settings.RESEARCH_DECIDER_MAX_MATERIAL_CHARS
-    max_item_chars = settings.RESEARCH_DECIDER_MAX_ITEM_CHARS
+    max_material_chars = DECIDER_MAX_MATERIAL_CHARS
+    max_item_chars = DECIDER_MAX_ITEM_CHARS
     budget = max_material_chars
 
     lines: list[str] = []

@@ -25,7 +25,11 @@ from app.models.account import Account
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
 from app.models.plan import PLAN_CODES, PLAN_PRESETS, Plan, plan_row_of
-from app.services.side_evidence import run_side_evidence
+from app.services.side_evidence import (
+    normalize_ragas_endpoints,
+    run_multi_endpoint_side_evidence,
+    run_side_evidence,
+)
 from tests.fake_db import MemoryPlanCache, RecordingSession, override_all_db
 
 ADMIN_ID = "00000000-0000-4000-8000-000000000092"
@@ -358,3 +362,63 @@ def test_full_four_metric_ragas_pipeline_excludes_errors_from_average(tmp_path: 
     assert saved_results["dataset_fingerprint"] == "deadbeef12345678"
     assert saved_results["cases"][0]["response"].startswith("基于上下文回答：")
     assert saved_results["cases"][1]["error"] is not None
+
+
+def test_multi_endpoint_ragas_pipeline_writes_comparison_and_preserves_back_compat(
+    tmp_path: Path,
+) -> None:
+    assert normalize_ragas_endpoints(["research", "direct", "rewrite"]) == [
+        "retrieve",
+        "rewrite",
+        "research",
+    ]
+    assert normalize_ragas_endpoints(None, "direct") == ["retrieve"]
+    assert normalize_ragas_endpoints(None, "rewrite") == ["rewrite"]
+
+    cases = [
+        {"id": "r1", "type": "multi_hop", "query": "复杂多跳题", "reference": "标准答案1"},
+        {"id": "r2", "type": "comparison", "query": "对比题", "reference": "标准答案2"},
+    ]
+
+    async def _make_retriever(ep: str):
+        async def _fn(q: str) -> Sequence[str]:
+            return [f"[{ep}] 片段：{q}"]
+
+        return _fn
+
+    async def _run() -> dict:
+        retrievers = {
+            ep: await _make_retriever(ep) for ep in ("retrieve", "rewrite", "decompose", "research")
+        }
+        return await run_multi_endpoint_side_evidence(
+            cases=cases,
+            judge=_FakeFourMetricJudge(),
+            retrievers=retrievers,
+            endpoints=["research", "retrieve", "rewrite", "decompose"],
+            out_dir=tmp_path,
+            run_id="20261205T110000Z",
+            dataset_id="ragas-complex-v1",
+            dataset_version="v1",
+            dataset_fingerprint="abcd1234efgh5678",
+        )
+
+    result = asyncio.run(_run())
+    assert result["status"] == "ok"
+    assert result["endpoints"] == ["retrieve", "rewrite", "decompose", "research"]
+    assert len(result["endpoints_detail"]) == 4
+
+    saved_results = json.loads((tmp_path / "results.json").read_text(encoding="utf-8"))
+    assert saved_results["endpoints"] == ["retrieve", "rewrite", "decompose", "research"]
+    assert [e["endpoint"] for e in saved_results["endpoints_detail"]] == [
+        "retrieve",
+        "rewrite",
+        "decompose",
+        "research",
+    ]
+    assert saved_results["summary"]["scored"] == 2
+    assert saved_results["cases"][0]["response"].startswith("基于上下文回答：[research]")
+
+    report_md = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "## 多接口横向对比" in report_md
+    assert "普通检索 (/rag/retrieve)" in report_md
+    assert "深度研究 (/rag/research)" in report_md

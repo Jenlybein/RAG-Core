@@ -13,6 +13,9 @@ import EvaluationPage from '../EvaluationPage.vue'
 vi.mock('../../components/EvalCharts.vue', () => ({
   default: { template: '<div class="eval-charts-stub" />' },
 }))
+vi.mock('../../components/RagasCharts.vue', () => ({
+  default: { template: '<div class="ragas-charts-stub" />' },
+}))
 
 describe('ModelsPage three-layer governance UI', () => {
   it('renders scene routing preview, model roles, and blocks deleting referenced roles', async () => {
@@ -133,7 +136,27 @@ describe('EvaluationPage dual-track studio UI', () => {
       limit: 20,
     })
     vi.spyOn(sideEvidenceService, 'fetchSideEvidenceRuns').mockResolvedValue({
-      items: [],
+      items: [
+        {
+          run_id: '20261205T110000Z',
+          status: 'ok',
+          judge_model: 'deepseek-chat',
+          has_report: true,
+          dataset_id: 'ragas-complex-v1',
+          dataset_version: 'v1',
+          dataset_fingerprint: '1122334455667788',
+          endpoints: ['retrieve', 'rewrite', 'decompose', 'research'],
+          summary: {
+            context_precision: 0.82,
+            context_recall: 0.76,
+            faithfulness: 0.91,
+            answer_relevancy: 0.84,
+            scored: 16,
+            unscored: 0,
+            count: 16,
+          },
+        },
+      ],
       limit: 10,
     })
 
@@ -158,6 +181,10 @@ describe('EvaluationPage dual-track studio UI', () => {
     await flushPromises()
 
     expect(ragasWrapper.text()).toContain('RAGAS 语义评测')
+    expect(ragasWrapper.text()).toContain('对比接口')
+    expect(ragasWrapper.text()).toContain('全选 4 接口')
+    expect(ragasWrapper.text()).toContain('总览')
+    expect(ragasWrapper.text()).toContain('明细')
     expect(ragasWrapper.text()).toContain('开始 RAGAS 评测')
 
     const dsWrapper = mount(EvaluationPage, {

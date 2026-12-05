@@ -65,6 +65,7 @@ from app.services.eval_dispatch import (
     enqueue_eval_run,
 )
 from app.services.eval_manifest import REPO_ROOT
+from app.services.side_evidence import RAGAS_ENDPOINTS, normalize_ragas_endpoints
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
 
@@ -88,13 +89,17 @@ class RagasTriggerRequest(BaseModel):
 
     dataset_id: str = Field("ragas-complex-v1", min_length=1, max_length=64)
     query_variant: str = Field("rewrite", pattern="^(direct|rewrite)$")
+    endpoints: list[str] | None = Field(
+        default=None,
+        description="多选对比接口列表（retrieve/rewrite/decompose/research）；缺省回退 query_variant",
+    )
     limit: int | None = Field(None, ge=1, le=200)
 
 
 @router.post(
     "/eval/side-evidence",
     response_model=ApiResponse[dict],
-    summary="触发一次 RAGAS 四维语义评测跑批（非阻断体检）",
+    summary="触发一次 RAGAS 四维语义评测跑批（支持多接口横向对比）",
 )
 async def trigger_side_evidence(
     identity: ConsoleIdentity = Depends(get_console_admin),
@@ -106,6 +111,21 @@ async def trigger_side_evidence(
     req = body if isinstance(body, RagasTriggerRequest) else None
     dataset_id = req.dataset_id if req is not None else "ragas-complex-v1"
     query_variant = req.query_variant if req is not None else "rewrite"
+    raw_endpoints = req.endpoints if req is not None else None
+    if raw_endpoints is not None:
+        allowed = set(RAGAS_ENDPOINTS) | {"direct"}
+        invalid = [ep for ep in raw_endpoints if str(ep or "").strip().lower() not in allowed]
+        if invalid:
+            raise AppError(
+                ErrorCode.PARAM_ERROR,
+                f"不支持的 RAGAS 评测接口: {', '.join(invalid)}（可选: {', '.join(RAGAS_ENDPOINTS)}）",
+            )
+    endpoints = normalize_ragas_endpoints(endpoints=raw_endpoints, query_variant=query_variant)
+    effective_variant = (
+        "direct"
+        if endpoints == ["retrieve"]
+        else ("rewrite" if endpoints == ["rewrite"] else ",".join(endpoints))
+    )
     effective_limit = req.limit if (req is not None and req.limit is not None) else limit
     run_id = new_run_id()
     out_dir = RUNS_ROOT / run_id
@@ -115,14 +135,16 @@ async def trigger_side_evidence(
         limit=effective_limit,
         tenant_id=settings.DEV_TENANT_ID,
         dataset_id=dataset_id,
-        query_variant=query_variant,
+        query_variant=effective_variant,
+        endpoints=endpoints,
     )
     return ok(
         {
             "run_id": run_id,
             "status": "queued",
             "dataset_id": dataset_id,
-            "query_variant": query_variant,
+            "query_variant": effective_variant,
+            "endpoints": endpoints,
             "note": "RAGAS 语义评测为非阻断体检；结果以 status.json 为准（Worker 繁忙时先排队）",
         }
     )
@@ -144,6 +166,8 @@ def _queued(run_id: str) -> ApiResponse[dict]:
             "dataset_version": None,
             "dataset_fingerprint": None,
             "query_variant": None,
+            "endpoints": [],
+            "endpoints_detail": [],
             "cases": [],
         }
     )
@@ -198,6 +222,30 @@ def list_side_evidence_runs(
             break
         status = _read_status(run_dir) or {}
         results = _read_results_payload(run_dir)
+        raw_eps = status.get("endpoints") or results.get("endpoints")
+        qv = status.get("query_variant") or results.get("query_variant")
+        endpoints = normalize_ragas_endpoints(
+            endpoints=raw_eps if isinstance(raw_eps, list) else None,
+            query_variant=qv,
+        )
+        raw_detail = results.get("endpoints_detail")
+        endpoints_summary: list[dict[str, Any]] = []
+        if isinstance(raw_detail, list):
+            for entry in raw_detail:
+                if not isinstance(entry, dict):
+                    continue
+                ep_sum = entry.get("summary") or {}
+                endpoints_summary.append(
+                    {
+                        "endpoint": entry.get("endpoint"),
+                        "context_precision": ep_sum.get("context_precision"),
+                        "context_recall": ep_sum.get("context_recall"),
+                        "faithfulness": ep_sum.get("faithfulness"),
+                        "answer_relevancy": ep_sum.get("answer_relevancy"),
+                        "scored": ep_sum.get("scored"),
+                        "count": ep_sum.get("count"),
+                    }
+                )
         items.append(
             {
                 "run_id": run_dir.name,
@@ -210,7 +258,9 @@ def list_side_evidence_runs(
                 "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
                 "dataset_fingerprint": status.get("dataset_fingerprint")
                 or results.get("dataset_fingerprint"),
-                "query_variant": status.get("query_variant") or results.get("query_variant"),
+                "query_variant": qv,
+                "endpoints": endpoints,
+                "endpoints_summary": endpoints_summary,
             }
         )
     return ok({"items": items, "limit": limit})
@@ -253,6 +303,27 @@ def side_evidence_status(
         return _queued(run_id)
 
     results = _read_results_payload(run_dir)
+    raw_eps = status.get("endpoints") or results.get("endpoints")
+    qv = status.get("query_variant") or results.get("query_variant")
+    endpoints = normalize_ragas_endpoints(
+        endpoints=raw_eps if isinstance(raw_eps, list) else None,
+        query_variant=qv,
+    )
+    cases_list = results.get("cases") if isinstance(results.get("cases"), list) else []
+    raw_detail = results.get("endpoints_detail")
+    if isinstance(raw_detail, list) and raw_detail:
+        endpoints_detail = raw_detail
+    elif results.get("summary") is not None:
+        endpoints_detail = [
+            {
+                "endpoint": endpoints[0],
+                "summary": results.get("summary"),
+                "cases": cases_list,
+            }
+        ]
+    else:
+        endpoints_detail = []
+
     return ok(
         {
             "run_id": run_id,
@@ -268,8 +339,10 @@ def side_evidence_status(
             "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
             "dataset_fingerprint": status.get("dataset_fingerprint")
             or results.get("dataset_fingerprint"),
-            "query_variant": status.get("query_variant") or results.get("query_variant"),
-            "cases": results.get("cases") if isinstance(results.get("cases"), list) else [],
+            "query_variant": qv,
+            "endpoints": endpoints,
+            "endpoints_detail": endpoints_detail,
+            "cases": cases_list,
         }
     )
 
