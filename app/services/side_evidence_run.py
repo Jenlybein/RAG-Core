@@ -126,8 +126,14 @@ class RagasJudge:
         )
 
 
-#: 库里没有模型配置、``.env`` 也没填 ``LLM_BASE_URL`` 时的兜底地址。
-ARK_DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
+#: 各预设供应商的默认兼容地址（当 model_configs.base_url 留空时使用，绝不能因为 base_url 为空而丢弃库里有效的 api_key）。
+_VENDOR_DEFAULT_BASE_URLS: dict[str, str] = {
+    "ark": "https://ark.cn-beijing.volces.com/api/v3",
+    "deepseek": "https://api.deepseek.com/v1",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "openai": "https://api.openai.com/v1",
+}
+ARK_DEFAULT_BASE_URL = _VENDOR_DEFAULT_BASE_URLS["ark"]
 
 
 async def build_judge() -> RagasJudge:
@@ -148,12 +154,18 @@ async def build_judge() -> RagasJudge:
             spec = await model_config_service.resolve_role_config(
                 f"{SCENE_LOOKUP_PREFIX}ragas_eval", db=db
             )
-        if spec is not None:
-            base_url, model, api_key = spec.base_url, spec.model, spec.api_key
+        if spec is not None and spec.model and spec.api_key:
+            model = spec.model
+            api_key = spec.api_key
+            base_url = (
+                spec.base_url.strip()
+                or _VENDOR_DEFAULT_BASE_URLS.get(spec.provider.strip().lower(), "")
+                or ARK_DEFAULT_BASE_URL
+            )
     except Exception as exc:  # noqa: BLE001 - 读配置失败不该让旁证整轮跑不了
         logger.warning("side_evidence_model_config_unreadable", error=type(exc).__name__)
 
-    if not (base_url and model and api_key):
+    if not (model and api_key):
         base_url = settings.LLM_BASE_URL or ARK_DEFAULT_BASE_URL
         model = settings.LLM_MODEL
         api_key = getattr(settings, "ARK_API_KEY", "")
