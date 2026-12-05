@@ -26,6 +26,7 @@ import {
   fetchEvalDatasetDetail,
   fetchEvalDatasets,
   fetchEvalRun,
+  fetchEvalRunCases,
   fetchEvalRunReport,
   fetchEvalRuns,
   formatStageSelectionSummary,
@@ -36,6 +37,7 @@ import {
   triggerEvalRun,
   updateEvalDatasetQuestion,
   type BudgetEstimate,
+  type EvalCaseItem,
   type EvalCompareResult,
   type EvalDatasetDetail,
   type EvalDatasetItem,
@@ -1041,7 +1043,129 @@ async function loadSideEvidenceReportInDrawer(runId: string): Promise<void> {
   }
 }
 
-async function openRunDrawer(run: EvalRunItem, initialMode: 'metrics' | 'report' = 'metrics'): Promise<void> {
+// 标准指标评测「题目明细」工作台状态（按阶段加载 + 搜索 + 多维筛选 + 排序 + 展开对比）
+const evalRunCasesRunId = ref<string | null>(null)
+const evalRunCasesStages = ref<string[]>([])
+const evalRunCasesByStage = ref<Record<string, EvalCaseItem[]>>({})
+const activeEvalCasesStage = ref<string>('')
+const evalRunCasesLoading = ref(false)
+const evalRunCasesError = ref<string | null>(null)
+const evalCaseSearch = ref('')
+const evalCaseTypeFilter = ref<string>('all')
+const evalCaseStatusFilter = ref<'all' | 'miss' | 'partial' | 'full' | 'trap' | 'error'>('all')
+const evalCaseSort = ref<'default' | 'rr_asc' | 'hit_asc' | 'ndcg_asc' | 'latency_desc' | 'tokens_desc'>('default')
+const expandedEvalCaseIds = ref<string[]>([])
+
+function toggleEvalCaseExpand(caseId: string): void {
+  if (expandedEvalCaseIds.value.includes(caseId)) {
+    expandedEvalCaseIds.value = expandedEvalCaseIds.value.filter((id) => id !== caseId)
+  } else {
+    expandedEvalCaseIds.value = [...expandedEvalCaseIds.value, caseId]
+  }
+}
+
+function resetEvalCaseFilters(): void {
+  evalCaseSearch.value = ''
+  evalCaseTypeFilter.value = 'all'
+  evalCaseStatusFilter.value = 'all'
+  evalCaseSort.value = 'default'
+}
+
+const activeEvalCases = computed<EvalCaseItem[]>(() => {
+  if (!activeEvalCasesStage.value) return []
+  return evalRunCasesByStage.value[activeEvalCasesStage.value] ?? []
+})
+
+const evalCaseTypeOptions = computed<string[]>(() => {
+  const set = new Set<string>()
+  for (const c of activeEvalCases.value) {
+    if (c.type) set.add(c.type)
+  }
+  return Array.from(set).sort()
+})
+
+const filteredEvalCases = computed<EvalCaseItem[]>(() => {
+  const kw = evalCaseSearch.value.trim().toLowerCase()
+  const typeF = evalCaseTypeFilter.value
+  const statusF = evalCaseStatusFilter.value
+
+  const list = activeEvalCases.value.filter((c) => {
+    if (typeF !== 'all' && c.type !== typeF) return false
+    if (statusF === 'miss' && (c.hit_at_k ?? 1) > 0) return false
+    if (statusF === 'partial' && !((c.hit_at_k ?? 0) > 0 && (c.full_hit_at_k ?? 1) < 1)) return false
+    if (statusF === 'full' && (c.full_hit_at_k ?? 0) < 1) return false
+    if (statusF === 'trap' && !c.trap_at_1 && !c.trap_in_top_k) return false
+    if (statusF === 'error' && !c.degraded && !c.error) return false
+    if (kw) {
+      const hay = `${c.id} ${c.query ?? ''} ${c.type ?? ''} ${c.slice ?? ''}`.toLowerCase()
+      if (!hay.includes(kw)) return false
+    }
+    return true
+  })
+
+  if (evalCaseSort.value === 'default') return list
+  return [...list].sort((a, b) => {
+    if (evalCaseSort.value === 'rr_asc') {
+      return (a.reciprocal_rank ?? 9) - (b.reciprocal_rank ?? 9)
+    }
+    if (evalCaseSort.value === 'hit_asc') {
+      return (a.hit_at_k ?? 9) - (b.hit_at_k ?? 9)
+    }
+    if (evalCaseSort.value === 'ndcg_asc') {
+      return (a.ndcg_at_k ?? 9) - (b.ndcg_at_k ?? 9)
+    }
+    if (evalCaseSort.value === 'latency_desc') {
+      return (b.latency_ms ?? -1) - (a.latency_ms ?? -1)
+    }
+    return (b.delivered_tokens ?? -1) - (a.delivered_tokens ?? -1)
+  })
+})
+
+function crossStageScoresForEvalCase(caseId: string) {
+  return evalRunCasesStages.value.map((st) => {
+    const found = (evalRunCasesByStage.value[st] ?? []).find((c) => c.id === caseId)
+    return {
+      stage: st,
+      hit_at_1: found?.hit_at_1 ?? null,
+      hit_at_k: found?.hit_at_k ?? null,
+      full_hit_at_k: found?.full_hit_at_k ?? null,
+      reciprocal_rank: found?.reciprocal_rank ?? null,
+      ndcg_at_k: found?.ndcg_at_k ?? null,
+      delivered_tokens: found?.delivered_tokens ?? null,
+      latency_ms: found?.latency_ms ?? null,
+    }
+  })
+}
+
+async function loadEvalCasesInDrawer(runId: string): Promise<void> {
+  if (evalRunCasesRunId.value === runId && evalRunCasesStages.value.length > 0) return
+  evalRunCasesRunId.value = runId
+  evalRunCasesLoading.value = true
+  evalRunCasesError.value = null
+  try {
+    const payload = await fetchEvalRunCases(runId)
+    if (evalRunCasesRunId.value !== runId) return
+    evalRunCasesStages.value = payload.stages ?? []
+    evalRunCasesByStage.value = payload.stages_cases ?? {}
+    activeEvalCasesStage.value =
+      payload.active_stage ??
+      (payload.stages?.length ? payload.stages[payload.stages.length - 1] : '')
+  } catch (error) {
+    if (evalRunCasesRunId.value !== runId) return
+    evalRunCasesError.value = errorText(error)
+    evalRunCasesStages.value = []
+    evalRunCasesByStage.value = {}
+  } finally {
+    if (evalRunCasesRunId.value === runId) {
+      evalRunCasesLoading.value = false
+    }
+  }
+}
+
+async function openRunDrawer(
+  run: EvalRunItem,
+  initialMode: 'metrics' | 'cases' | 'report' = 'metrics',
+): Promise<void> {
   drawerSource.value = 'eval'
   detailRun.value = run
   detailSideEvidenceRun.value = null
@@ -1057,9 +1181,20 @@ async function openRunDrawer(run: EvalRunItem, initialMode: 'metrics' | 'report'
     reportText.value = null
     reportError.value = null
   }
+  if (evalRunCasesRunId.value !== run.id) {
+    evalRunCasesRunId.value = null
+    evalRunCasesStages.value = []
+    evalRunCasesByStage.value = {}
+    activeEvalCasesStage.value = ''
+    evalRunCasesError.value = null
+    expandedEvalCaseIds.value = []
+    resetEvalCaseFilters()
+  }
   drawerOpen.value = true
   if (initialMode === 'report') {
     await loadEvalReportInDrawer(run.id)
+  } else if (initialMode === 'cases') {
+    await loadEvalCasesInDrawer(run.id)
   }
 }
 
@@ -1336,6 +1471,8 @@ function switchDrawerMode(mode: 'metrics' | 'cases' | 'report'): void {
   drawerMode.value = mode
   if (mode === 'report' && drawerSource.value === 'eval' && detailRun.value) {
     void loadEvalReportInDrawer(detailRun.value.id)
+  } else if (mode === 'cases' && drawerSource.value === 'eval' && detailRun.value) {
+    void loadEvalCasesInDrawer(detailRun.value.id)
   } else if (
     mode === 'report' &&
     drawerSource.value === 'side-evidence' &&
@@ -2056,7 +2193,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="操作" width="148" fixed="right" align="right">
+              <el-table-column label="操作" width="176" fixed="right" align="right">
                 <template #default="{ row }">
                   <div class="inline-flex items-center justify-end gap-1.5">
                     <el-button
@@ -2065,7 +2202,14 @@ onUnmounted(() => {
                       plain
                       @click="openRunDrawer(row as EvalRunItem, 'metrics')"
                     >
-                      详情
+                      总览
+                    </el-button>
+                    <el-button
+                      size="small"
+                      plain
+                      @click="openRunDrawer(row as EvalRunItem, 'cases')"
+                    >
+                      明细
                     </el-button>
 
                     <el-dropdown
@@ -3129,7 +3273,27 @@ onUnmounted(() => {
                 "
                 @click="switchDrawerMode('metrics')"
               >
-                可视化与指标
+                指标总览
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="drawerMode === 'cases'"
+                class="pressable inline-flex items-center gap-1 rounded-small px-3 py-1 text-xs font-medium transition-colors"
+                :class="
+                  drawerMode === 'cases'
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="switchDrawerMode('cases')"
+              >
+                <span>题目明细</span>
+                <span
+                  v-if="activeEvalCases.length > 0"
+                  class="rounded-pill bg-surface-muted px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-muted"
+                >
+                  {{ activeEvalCases.length }}
+                </span>
               </button>
               <button
                 type="button"
@@ -3719,7 +3883,7 @@ onUnmounted(() => {
                     v-if="c.error"
                     class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
                   >
-                    裁判异常
+                    {{ c.error.startsWith('[retrieval]') ? '检索异常' : '裁判异常' }}
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
@@ -4343,6 +4507,257 @@ onUnmounted(() => {
         >
           当前暂无已完成阶段的评测数据。
         </p>
+      </div>
+
+      <!-- 视图 1B-2：标准指标评测题目明细工作台（阶段切换 + 搜索 + 分类筛选 + 排序 + 跨阶段展开） -->
+      <div
+        v-else-if="drawerSource === 'eval' && detailRun && drawerMode === 'cases'"
+        class="space-y-4"
+      >
+        <div class="panel p-3.5 space-y-3">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <el-input
+              v-model="evalCaseSearch"
+              placeholder="搜索题号、问句、题型或能力切片…"
+              clearable
+              size="small"
+              class="min-w-[220px] flex-1"
+            />
+
+            <el-select
+              v-if="evalRunCasesStages.length > 0"
+              v-model="activeEvalCasesStage"
+              size="small"
+              class="w-32"
+              aria-label="选择阶段"
+            >
+              <el-option
+                v-for="st in evalRunCasesStages"
+                :key="st"
+                :label="st"
+                :value="st"
+              />
+            </el-select>
+
+            <el-select
+              v-model="evalCaseTypeFilter"
+              size="small"
+              class="w-36"
+              aria-label="按题型筛选"
+            >
+              <el-option label="全部题型" value="all" />
+              <el-option
+                v-for="t in evalCaseTypeOptions"
+                :key="t"
+                :label="t"
+                :value="t"
+              />
+            </el-select>
+
+            <el-select
+              v-model="evalCaseStatusFilter"
+              size="small"
+              class="w-40"
+              aria-label="按命中状态筛选"
+            >
+              <el-option label="全部命中状态" value="all" />
+              <el-option label="未命中 (Hit=0)" value="miss" />
+              <el-option label="部分命中 (Full-Hit<1)" value="partial" />
+              <el-option label="全命中 (Full-Hit=1)" value="full" />
+              <el-option label="踩中干扰陷阱" value="trap" />
+              <el-option label="降级或报错" value="error" />
+            </el-select>
+
+            <el-select
+              v-model="evalCaseSort"
+              size="small"
+              class="w-40"
+              aria-label="排序方式"
+            >
+              <el-option label="默认题号顺序" value="default" />
+              <el-option label="RR 从低到高" value="rr_asc" />
+              <el-option label="Hit@K 从低到高" value="hit_asc" />
+              <el-option label="NDCG 从低到高" value="ndcg_asc" />
+              <el-option label="耗时从高到低" value="latency_desc" />
+              <el-option label="交付 Token 降序" value="tokens_desc" />
+            </el-select>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+            <div class="flex items-center gap-2">
+              <span class="tabular-nums">
+                匹配 <strong class="font-mono text-ink">{{ filteredEvalCases.length }}</strong>
+                / {{ activeEvalCases.length }} 题
+              </span>
+              <span v-if="activeEvalCasesStage" class="chip font-mono text-[11px]">
+                当前阶段：{{ activeEvalCasesStage }}
+              </span>
+            </div>
+            <el-button
+              v-if="evalCaseSearch || evalCaseTypeFilter !== 'all' || evalCaseStatusFilter !== 'all' || evalCaseSort !== 'default'"
+              link
+              size="small"
+              type="primary"
+              @click="resetEvalCaseFilters"
+            >
+              重置筛选
+            </el-button>
+          </div>
+        </div>
+
+        <p v-if="evalRunCasesError" class="callout callout--fail text-xs">
+          {{ evalRunCasesError }}
+        </p>
+
+        <el-skeleton v-else-if="evalRunCasesLoading" :rows="6" animated />
+
+        <p
+          v-else-if="filteredEvalCases.length === 0"
+          class="rounded-control border border-dashed border-line py-10 text-center text-xs text-muted"
+        >
+          {{ activeEvalCases.length === 0 ? '该跑批暂无逐题落盘明细。' : '没有符合当前搜索或筛选条件的题目。' }}
+        </p>
+
+        <div v-else class="space-y-2.5">
+          <div
+            v-for="c in filteredEvalCases"
+            :key="`${activeEvalCasesStage}-${c.id}`"
+            class="overflow-hidden rounded-control border border-line bg-surface transition-colors hover:border-line-strong"
+          >
+            <button
+              type="button"
+              class="flex w-full flex-col gap-2 px-3.5 py-3 text-left"
+              @click="toggleEvalCaseExpand(c.id)"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-mono text-xs font-semibold text-ink">{{ c.id }}</span>
+                  <span v-if="c.type" class="chip font-mono text-[11px]">{{ c.type }}</span>
+                  <span v-if="c.slice" class="chip text-[11px]">{{ c.slice }}</span>
+                  <span
+                    v-if="c.trap_at_1"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                  >
+                    Top1 陷阱
+                  </span>
+                  <span
+                    v-else-if="c.trap_in_top_k"
+                    class="rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium text-indexing"
+                  >
+                    含陷阱
+                  </span>
+                  <span
+                    v-if="c.degraded || c.error"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                  >
+                    {{ c.error ? '执行异常' : '已降级' }}
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.hit_at_k)">
+                    Hit {{ c.hit_at_k != null ? formatPercent(c.hit_at_k) : '—' }}
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.full_hit_at_k)">
+                    Full {{ c.full_hit_at_k != null ? formatPercent(c.full_hit_at_k) : '—' }}
+                  </span>
+                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.reciprocal_rank)">
+                    RR {{ c.reciprocal_rank != null ? c.reciprocal_rank.toFixed(2) : '—' }}
+                  </span>
+                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-muted">
+                    {{ c.latency_ms != null ? `${Math.round(c.latency_ms)}ms` : '—' }}
+                  </span>
+                  <span class="ml-1 text-[11px] text-muted">
+                    {{ expandedEvalCaseIds.includes(c.id) ? '收起 ▲' : '详情 ▼' }}
+                  </span>
+                </div>
+              </div>
+              <p v-if="c.query" class="text-xs font-medium leading-relaxed text-ink">{{ c.query }}</p>
+            </button>
+
+            <div
+              v-if="expandedEvalCaseIds.includes(c.id)"
+              class="space-y-3 border-t border-line bg-surface-muted/40 px-3.5 py-3"
+            >
+              <p v-if="c.error" class="callout callout--fail py-1.5 text-[11px]">
+                执行异常：{{ c.error }}
+              </p>
+
+              <!-- 单题结构指标快照 -->
+              <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-muted">
+                <span>Hit@1: <strong class="text-ink">{{ c.hit_at_1 != null ? formatPercent(c.hit_at_1) : '—' }}</strong></span>
+                <span>R@{{ c.k ?? 5 }}: <strong class="text-ink">{{ c.recall_at_k != null ? formatPercent(c.recall_at_k) : '—' }}</strong></span>
+                <span>NDCG@{{ c.k ?? 5 }}: <strong class="text-ink">{{ c.ndcg_at_k != null ? formatPercent(c.ndcg_at_k) : '—' }}</strong></span>
+                <span>CP/CR: <strong class="text-ink">{{ c.cp_at_k != null ? formatPercent(c.cp_at_k) : '—' }} / {{ c.cr_at_k != null ? formatPercent(c.cr_at_k) : '—' }}</strong></span>
+                <span>交付: <strong class="text-ink">{{ c.delivered_tokens ?? '—' }} tok</strong></span>
+              </div>
+
+              <!-- 跨阶段演进小表（多阶段跑批时展示该题在 S0..S7 的变化） -->
+              <div v-if="evalRunCasesStages.length > 1" class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-muted">该题跨阶段指标演进</p>
+                <div class="overflow-x-auto rounded-small border border-line bg-surface">
+                  <table class="w-full text-left text-[11px]">
+                    <thead class="border-b border-line bg-surface-muted/60 text-muted">
+                      <tr>
+                        <th class="px-2.5 py-1.5 font-medium">阶段</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Hit@1</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Hit@K</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Full-Hit</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">RR</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">NDCG</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">Token</th>
+                        <th class="px-2.5 py-1.5 text-right font-medium">耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-line/60 font-mono tabular-nums">
+                      <tr
+                        v-for="stRow in crossStageScoresForEvalCase(c.id)"
+                        :key="stRow.stage"
+                        :class="stRow.stage === activeEvalCasesStage ? 'bg-accent/5' : ''"
+                      >
+                        <td class="px-2.5 py-1.5 text-ink">
+                          {{ stRow.stage }}
+                          <span v-if="stRow.stage === activeEvalCasesStage" class="ml-1 font-sans text-[10px] text-accent">
+                            (当前)
+                          </span>
+                        </td>
+                        <td class="px-2.5 py-1.5 text-right">{{ stRow.hit_at_1 != null ? formatPercent(stRow.hit_at_1) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ stRow.hit_at_k != null ? formatPercent(stRow.hit_at_k) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ stRow.full_hit_at_k != null ? formatPercent(stRow.full_hit_at_k) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ stRow.reciprocal_rank != null ? stRow.reciprocal_rank.toFixed(2) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right">{{ stRow.ndcg_at_k != null ? formatPercent(stRow.ndcg_at_k) : '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right text-muted">{{ stRow.delivered_tokens ?? '—' }}</td>
+                        <td class="px-2.5 py-1.5 text-right text-muted">{{ stRow.latency_ms != null ? `${Math.round(stRow.latency_ms)}ms` : '—' }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <!-- 召回片段出处清单（仅结构化元数据，零正文） -->
+              <div v-if="c.returned && c.returned.length > 0" class="space-y-1.5">
+                <p class="text-[11px] font-semibold text-muted">
+                  Top-{{ c.returned.length }} 召回切片出处（结构元数据）
+                </p>
+                <div class="space-y-1">
+                  <div
+                    v-for="(chunk, idx) in c.returned"
+                    :key="`${c.id}-ret-${idx}`"
+                    class="flex flex-wrap items-center justify-between gap-2 rounded-small border border-line/70 bg-surface px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div class="flex min-w-0 items-center gap-2">
+                      <span class="font-mono text-muted">#{{ idx + 1 }}</span>
+                      <span class="font-mono font-medium text-ink">{{ chunk.document || '—' }}</span>
+                      <span v-if="chunk.heading_path" class="truncate text-muted">{{ chunk.heading_path }}</span>
+                    </div>
+                    <span class="shrink-0 font-mono text-[10px] text-faint">
+                      {{ chunk.chunk_type || 'text' }} · [{{ chunk.start ?? 0 }}, {{ chunk.end ?? 0 }}]
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- 视图 2：Markdown 报告 -->

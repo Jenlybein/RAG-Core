@@ -283,6 +283,25 @@ def build_report(
     return "\n".join(lines)
 
 
+def _format_case_error(exc: Exception, *, stage: str | None = None) -> str:
+    """把单题异常（尤其是携带上游状态码的 AppError）格式化为可读诊断串。"""
+
+    prefix = f"[{stage}] " if stage else ""
+    base = f"{type(exc).__name__}: {exc}"
+    data = getattr(exc, "data", None)
+    if isinstance(data, Mapping):
+        raw_upstream = data.get("upstream")
+        upstream: Mapping[str, Any] = raw_upstream if isinstance(raw_upstream, Mapping) else data
+        parts: list[str] = []
+        for key in ("provider", "status_code", "upstream_code", "code"):
+            val = upstream.get(key)
+            if val is not None and str(val).strip():
+                parts.append(f"{key}={val}")
+        if parts:
+            return f"{prefix}{base} ({', '.join(parts)})"
+    return f"{prefix}{base}"
+
+
 def _fmt(value: Any) -> str:
     """报告里的分数渲染：``None`` 印成 ``n/a``，不是 0。"""
 
@@ -620,7 +639,20 @@ async def run_multi_endpoint_side_evidence(
             reference = str(case.get("reference") or case.get("answer") or "")
             try:
                 async with _sem:
-                    contexts = list(await _retrieve(question))
+                    try:
+                        contexts = list(await _retrieve(question))
+                    except Exception as ret_exc:  # noqa: BLE001
+                        return CaseResult(
+                            id=str(case.get("id") or ""),
+                            type=str(case.get("type") or "unknown"),
+                            question=question,
+                            cp=None,
+                            cr=None,
+                            faithfulness=None,
+                            answer_relevancy=None,
+                            reference=reference,
+                            error=_format_case_error(ret_exc, stage="retrieval"),
+                        )
                     cp = await judge.context_precision(
                         question=question, contexts=contexts, reference=reference
                     )
@@ -674,7 +706,7 @@ async def run_multi_endpoint_side_evidence(
                     faithfulness=None,
                     answer_relevancy=None,
                     reference=reference,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=_format_case_error(exc, stage="judge"),
                 )
             finally:
                 done += 1
