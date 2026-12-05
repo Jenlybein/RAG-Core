@@ -1,6 +1,6 @@
 """add track and dataset_fingerprint columns to eval_datasets (#311)
 
-Revision ID: 0003_eval_dataset_track_fingerprint
+Revision ID: 0003_eval_dataset_fingerprint
 Revises: 0002_eval_hatchet_run_id
 Create Date: 2026-12-05 16:25:00
 """
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0003_eval_dataset_track_fingerprint"
+revision: str = "0003_eval_dataset_fingerprint"
 down_revision: str | None = "0002_eval_hatchet_run_id"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
