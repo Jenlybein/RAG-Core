@@ -48,6 +48,7 @@ class RagasJudge:
         faithfulness: Any = None,
         answer_relevancy: Any = None,
         client: Any = None,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         self._model = model
         self._precision = precision
@@ -55,6 +56,7 @@ class RagasJudge:
         self._faithfulness = faithfulness
         self._answer_relevancy = answer_relevancy
         self._client = client
+        self._extra_body = extra_body
 
     @property
     def model(self) -> str:
@@ -75,14 +77,18 @@ class RagasJudge:
         if self._client is None or not contexts:
             return ""
         joined = "\n\n".join(f"[{i + 1}] {ctx}" for i, ctx in enumerate(contexts))
-        completion = await self._client.chat.completions.create(
-            model=self._model,
-            temperature=0.0,
-            messages=[
+        kwargs: dict[str, Any] = {
+            "model": self._model,
+            "temperature": 0.0,
+            "max_tokens": 1024,
+            "messages": [
                 {"role": "system", "content": _REFERENCE_GEN_SYSTEM},
                 {"role": "user", "content": f"问题：{question}\n\n检索上下文：\n{joined}"},
             ],
-        )
+        }
+        if self._extra_body:
+            kwargs["extra_body"] = self._extra_body
+        completion = await self._client.chat.completions.create(**kwargs)
         choices = getattr(completion, "choices", None) or []
         if not choices:
             return ""
@@ -149,6 +155,7 @@ async def build_judge() -> RagasJudge:
     from app.services import model_config_service
 
     base_url = api_key = model = None
+    provider_name = ""
     try:
         async with AsyncSessionLocal() as db:
             spec = await model_config_service.resolve_role_config(
@@ -157,9 +164,10 @@ async def build_judge() -> RagasJudge:
         if spec is not None and spec.model and spec.api_key:
             model = spec.model
             api_key = spec.api_key
+            provider_name = spec.provider.strip().lower()
             base_url = (
                 spec.base_url.strip()
-                or _VENDOR_DEFAULT_BASE_URLS.get(spec.provider.strip().lower(), "")
+                or _VENDOR_DEFAULT_BASE_URLS.get(provider_name, "")
                 or ARK_DEFAULT_BASE_URL
             )
     except Exception as exc:  # noqa: BLE001 - 读配置失败不该让旁证整轮跑不了
@@ -169,10 +177,18 @@ async def build_judge() -> RagasJudge:
         base_url = settings.LLM_BASE_URL or ARK_DEFAULT_BASE_URL
         model = settings.LLM_MODEL
         api_key = getattr(settings, "ARK_API_KEY", "")
+        provider_name = "ark" if "volces.com" in (base_url or "") else ""
         logger.warning("side_evidence_judge_falls_back_to_env", model=model, has_key=bool(api_key))
 
     client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120)
-    llm = llm_factory(model, client=client)
+    # 火山方舟思考模型在默认 max_tokens=1024 下会把预算耗尽在思考链里导致 IncompleteOutputException，
+    # 显式放大 max_tokens 并在 ark 供应商下关闭思考模式（与 app/providers/llm 同口径）。
+    llm_kwargs: dict[str, Any] = {"max_tokens": 8192}
+    extra_body: dict[str, Any] | None = None
+    if provider_name == "ark" or "volces.com" in (base_url or ""):
+        extra_body = {"thinking": {"type": "disabled"}}
+        llm_kwargs["extra_body"] = extra_body
+    llm = llm_factory(model, client=client, **llm_kwargs)
     faith_metric = None
     rel_metric = None
     try:
@@ -200,6 +216,7 @@ async def build_judge() -> RagasJudge:
         faithfulness=faith_metric,
         answer_relevancy=rel_metric,
         client=client,
+        extra_body=extra_body,
     )
 
 
