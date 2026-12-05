@@ -305,6 +305,9 @@ class Settings(BaseSettings):
     HYBRID_RECALL_TOP_K: int = 20
     # 混合检索与池内多句合并共用的 RRF 平滑常数 k（1~500，默认 60）。
     RRF_K: int = Field(default=60, ge=1, le=500)
+    # 混合检索 RRF 向量路 / BM25 关键词路加权系数（0.0~5.0，默认各 1.0 等权；两路之和必须 > 0）。
+    RRF_VECTOR_WEIGHT: float = Field(default=1.0, ge=0.0, le=5.0)
+    RRF_BM25_WEIGHT: float = Field(default=1.0, ge=0.0, le=5.0)
     # ── 清扫器数据保留期热参数（#305/#306）──
     RETENTION_DOCUMENT_VERSIONS: int = Field(default=3, ge=1, le=20)
     RETENTION_INDEX_GENERATIONS: int = Field(default=2, ge=1, le=10)
@@ -339,6 +342,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TENANT_MAX_CONCURRENT_INDEX 不能超过 WORKER_SLOTS"
                 f"（当前 {self.TENANT_MAX_CONCURRENT_INDEX} > {self.WORKER_SLOTS}）。"
+            )
+        if (self.RRF_VECTOR_WEIGHT + self.RRF_BM25_WEIGHT) <= 0.0:
+            raise ValueError(
+                "RRF_VECTOR_WEIGHT 与 RRF_BM25_WEIGHT 不能同时为 0"
+                f"（当前 {self.RRF_VECTOR_WEIGHT!r} / {self.RRF_BM25_WEIGHT!r}）。"
             )
         return self
 

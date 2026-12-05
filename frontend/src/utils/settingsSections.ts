@@ -67,12 +67,14 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
       {
         id: 'retrieval-hybrid',
         title: '混合召回与默认参数',
-        subtitle: '控制默认检索模式、返回条数、双路候选池深度、RRF 融合常数与关键词超时降级',
+        subtitle: '控制默认检索模式、返回条数、双路候选池深度、RRF 融合常数与两路加权比、关键词超时降级',
         keys: [
           'RETRIEVAL_MODE',
           'TOP_K',
           'HYBRID_RECALL_TOP_K',
           'RRF_K',
+          'RRF_VECTOR_WEIGHT',
+          'RRF_BM25_WEIGHT',
           'KEYWORD_SEARCH_TIMEOUT_S',
         ],
       },
@@ -331,6 +333,20 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     description: '混合检索与多句池内合并共用的 RRF 平滑常数，值越小越偏重头部名次',
     unit: '排名常数',
     step: 5,
+  },
+  RRF_VECTOR_WEIGHT: {
+    key: 'RRF_VECTOR_WEIGHT',
+    label: 'RRF 向量通道权重',
+    description: '混合检索 RRF 公式中向量语义路的权重（默认 1.0；语义主导场景常用 1.0 : 0.5 或 0.7 : 0.3）',
+    unit: '权重',
+    step: 0.1,
+  },
+  RRF_BM25_WEIGHT: {
+    key: 'RRF_BM25_WEIGHT',
+    label: 'RRF 关键词通道权重',
+    description: '混合检索 RRF 公式中 BM25 关键词路的权重（默认 1.0；降为 0.5 可减少口语题字面噪声干扰）',
+    unit: '权重',
+    step: 0.1,
   },
   KEYWORD_SEARCH_TIMEOUT_S: {
     key: 'KEYWORD_SEARCH_TIMEOUT_S',

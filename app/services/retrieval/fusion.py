@@ -32,13 +32,16 @@ def fuse_by_rrf(
     bm25_chunks: list[dict],
     *,
     rrf_k: int | None = None,
+    vector_weight: float | None = None,
+    bm25_weight: float | None = None,
     top_n: int,
 ) -> list[dict]:
     """把两路召回揉成一个有序列表；纯函数，同样输入必得同样输出。
 
-    ``rrf_k`` 只是给本模块的单测留的口子（验证「k 变大时相邻名次差距被压平」这类
-    性质），**生产路径永远不传它**：``pipeline`` 调用时不带该参数，请求体里也没有
-    这个字段。换句话说，`k=60` 的写死是靠「没有调用方能覆盖它」保证的，不是靠签名。
+    ``rrf_k`` / ``vector_weight`` / ``bm25_weight`` 未显式传时读取运行时热配置
+    （``settings.RRF_K`` / ``settings.RRF_VECTOR_WEIGHT`` / ``settings.RRF_BM25_WEIGHT``，
+    缺省 ``k=60``、等权 ``1.0 : 1.0``）；公式为：
+    ``score(d) = w_vec/(k + 向量名次) + w_bm25/(k + 关键词名次)``。
 
     每路切片只需 ``kb_id`` / ``chunk_id`` / ``document_id`` / ``score``，其余字段
     （``title`` / ``content``）原样带给调用方。返回的每条都补齐五个分列字段
@@ -52,9 +55,28 @@ def fuse_by_rrf(
         # 分母必须为正：k 是「让靠后名次衰减得慢一点」的平滑量，不是业务参数。
         raise ValueError(f"rrf_k 必须为正数，当前是 {effective_k!r}")
 
+    effective_vec_w = (
+        float(settings.RRF_VECTOR_WEIGHT) if vector_weight is None else float(vector_weight)
+    )
+    effective_bm25_w = (
+        float(settings.RRF_BM25_WEIGHT) if bm25_weight is None else float(bm25_weight)
+    )
+    if (
+        effective_vec_w < 0.0
+        or effective_bm25_w < 0.0
+        or (effective_vec_w + effective_bm25_w) <= 0.0
+    ):
+        raise ValueError(
+            "RRF 两路权重必须非负且至少一路大于 0，"
+            f"当前 vector_weight={effective_vec_w!r}, bm25_weight={effective_bm25_w!r}"
+        )
+
     merged: dict[tuple[str | None, str], dict] = {}
 
-    for chunks, prefix in ((vector_chunks, "vector"), (bm25_chunks, "bm25")):
+    for chunks, prefix, weight in (
+        (vector_chunks, "vector", effective_vec_w),
+        (bm25_chunks, "bm25", effective_bm25_w),
+    ):
         for rank, chunk in enumerate(chunks, start=1):
             key: tuple[str | None, str] = (chunk.get("kb_id"), str(chunk["chunk_id"]))
             entry = merged.get(key)
@@ -73,7 +95,7 @@ def fuse_by_rrf(
                 merged[key] = entry
             entry[f"{prefix}_rank"] = rank
             entry[f"{prefix}_score"] = chunk.get("score")
-            entry["rrf_score"] += 1.0 / (effective_k + rank)
+            entry["rrf_score"] += weight / (effective_k + rank)
 
     ordered = sorted(merged.values(), key=_fusion_sort_key)
     return [{**entry, "score": entry["rrf_score"]} for entry in ordered[:top_n]]
