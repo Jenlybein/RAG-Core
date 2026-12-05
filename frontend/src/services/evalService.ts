@@ -491,6 +491,31 @@ export interface EvalCaseReturnedChunk {
   heading_path?: string
   start?: number
   end?: number
+  hit_status?: 'hit' | 'trap' | 'miss' | string
+  excerpt?: string | null
+}
+
+export interface EvalCaseExpectedSpan {
+  document?: string
+  heading_path?: string
+  start?: number | null
+  end?: number | null
+  preview?: string | null
+}
+
+export interface EvalCaseResearchSnapshot {
+  stop_reason?: string | null
+  evidence_state?: string | null
+  answered?: boolean
+  answer?: string | null
+  citations_count?: number
+  citations?: Array<number | string | Record<string, unknown>>
+  plan_points?: string[]
+  plan_queries?: string[]
+  gaps?: string[]
+  searches?: number
+  followup_rounds?: number
+  model_calls?: number
 }
 
 export interface EvalCaseItem {
@@ -517,6 +542,18 @@ export interface EvalCaseItem {
   error?: string | null
   error_code?: string | number | null
   matched_unit_indices?: number[]
+  expected?: EvalCaseExpectedSpan[]
+  query_optimization?: {
+    action?: string
+    rewritten_query?: string | null
+    recall_queries?: string[]
+  } | null
+  decomposition?: {
+    action?: string
+    rewritten_query?: string | null
+    queries?: string[]
+  } | null
+  research?: EvalCaseResearchSnapshot | null
   returned?: EvalCaseReturnedChunk[]
 }
 

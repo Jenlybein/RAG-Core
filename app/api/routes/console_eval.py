@@ -286,6 +286,53 @@ def read_side_evidence_report(
 
 
 @router.get(
+    "/eval/side-evidence/{run_id}/chunk-excerpts",
+    response_model=ApiResponse[dict],
+    summary="按需从评测知识库回表读取 RAGAS 跑批检出 chunk 的正文预览（不写 results.json）",
+)
+async def read_side_evidence_chunk_excerpts(
+    run_id: str = PathParam(..., description="触发时返回的 run_id"),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    if not _RUN_ID.match(run_id):
+        return ok({"run_id": run_id, "excerpts": {}})
+
+    run_dir = RUNS_ROOT / run_id
+    results = await asyncio.to_thread(_read_results_payload, run_dir)
+    chunk_ids: set[str] = set()
+
+    def _collect(cases_obj: Any) -> None:
+        if not isinstance(cases_obj, list):
+            return
+        for c in cases_obj:
+            if not isinstance(c, dict):
+                continue
+            for ch in c.get("retrieved_chunks") or []:
+                if isinstance(ch, dict) and ch.get("chunk_id"):
+                    chunk_ids.add(str(ch["chunk_id"]))
+
+    _collect(results.get("cases"))
+    for ep in results.get("endpoints_detail") or []:
+        if isinstance(ep, dict):
+            _collect(ep.get("cases"))
+
+    if not chunk_ids:
+        return ok({"run_id": run_id, "excerpts": {}})
+
+    from app.models.chunk import Chunk
+
+    excerpts: dict[str, str] = {}
+    rows = (
+        await db.execute(select(Chunk.id, Chunk.content).where(Chunk.id.in_(list(chunk_ids))))
+    ).all()
+    for cid, content in rows:
+        text = str(content or "").strip()
+        excerpts[str(cid)] = text[:600] + ("…" if len(text) > 600 else "")
+    return ok({"run_id": run_id, "excerpts": excerpts})
+
+
+@router.get(
     "/eval/side-evidence/{run_id}",
     response_model=ApiResponse[dict],
     summary="读一次 RAGAS 语义评测跑批的状态、四维汇总与逐题明细",
@@ -1577,10 +1624,37 @@ def _load_stage_cases_from_disk(
     return stages_cases
 
 
+def _spans_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
+    return a_end > b_start and b_end > a_start
+
+
+def _load_corpus_text_map(dataset_id: str | None) -> dict[str, str]:
+    """按评测集定位只读语料目录，返回 ``{doc_stem: 全文}``，用于动态切片预览（不落库、不进 results.json）。"""
+
+    corpus_dir: Path | None = None
+    if dataset_id:
+        spec = get_builtin_dataset(dataset_id)
+        if spec is not None and spec.corpus_dir.is_dir():
+            corpus_dir = spec.corpus_dir
+    if corpus_dir is None and DEFAULT_CORPUS_DIR.is_dir():
+        corpus_dir = DEFAULT_CORPUS_DIR
+    if corpus_dir is None:
+        return {}
+
+    texts: dict[str, str] = {}
+    for p in corpus_dir.iterdir():
+        if p.is_file() and p.suffix.lower() in (".md", ".txt"):
+            try:
+                texts[p.stem] = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    return texts
+
+
 @router.get(
     "/eval/runs/{run_id}/cases",
     response_model=ApiResponse[dict],
-    summary="读一次标准指标评测 Run 各阶段的逐题明细（含题干补全与跨阶段对比数据）",
+    summary="读一次标准指标评测 Run 各阶段的逐题明细（含题干、金标预期、召回正文预览与跨阶段对比）",
 )
 async def get_eval_run_cases(
     run_id: str = PathParam(..., description="评测跑批 ID"),
@@ -1592,31 +1666,37 @@ async def get_eval_run_cases(
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
 
-    # 1. 构建 question_id → {query, type, expected_count} 映射以补全题干文本
-    query_map: dict[str, dict[str, Any]] = {}
+    # 1. 构建 question_id → {query, relevant, trap} 映射以补全题干与金标预期位置
+    question_meta_map: dict[str, dict[str, Any]] = {}
+    raw_questions: list[dict[str, Any]] = []
     ds_row = await db.get(EvalDataset, row.dataset_id) if row.dataset_id else None
     if ds_row is not None and isinstance(ds_row.payload_json, dict):
-        for q in ds_row.payload_json.get("questions") or []:
-            if isinstance(q, dict) and q.get("id"):
-                query_map[str(q["id"])] = {
-                    "query": str(q.get("query") or q.get("question") or ""),
-                    "type": str(q.get("type") or ""),
-                }
-    if not query_map and row.dataset_id:
+        raw_questions = [
+            q for q in (ds_row.payload_json.get("questions") or []) if isinstance(q, dict)
+        ]
+    if not raw_questions and row.dataset_id:
         spec = get_builtin_dataset(row.dataset_id)
         if spec is not None and spec.questions_path.is_file():
             try:
                 raw = json.loads(spec.questions_path.read_text(encoding="utf-8"))
-                for q in raw.get("questions") or []:
-                    if isinstance(q, dict) and q.get("id"):
-                        query_map[str(q["id"])] = {
-                            "query": str(q.get("query") or q.get("question") or ""),
-                            "type": str(q.get("type") or ""),
-                        }
+                raw_questions = [q for q in (raw.get("questions") or []) if isinstance(q, dict)]
             except (ValueError, OSError):
-                pass
+                raw_questions = []
 
-    # 2. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
+    for q in raw_questions:
+        qid = str(q.get("id") or "")
+        if not qid:
+            continue
+        question_meta_map[qid] = {
+            "query": str(q.get("query") or q.get("question") or ""),
+            "relevant": list(q.get("relevant") or []),
+            "trap": list(q.get("trap") or []),
+        }
+
+    # 2. 读取只读语料全文用于动态切出 chunk 正文预览
+    corpus_texts = await asyncio.to_thread(_load_corpus_text_map, row.dataset_id)
+
+    # 3. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
     planned_stages = [str(s) for s in (row.stages or [])]
     run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
     stages_cases = await asyncio.to_thread(_load_stage_cases_from_disk, run_dir, planned_stages)
@@ -1631,12 +1711,82 @@ async def get_eval_run_cases(
             if st_name and isinstance(raw_cases, list) and raw_cases:
                 stages_cases[st_name] = [dict(c) for c in raw_cases if isinstance(c, dict)]
 
-    # 3. 补全每道题的 query 字段
+    # 4. 补全每道题的 query、expected 金标位置以及每个 returned chunk 的命中状态与正文预览
+    def _excerpt(doc_name: str, start: Any, end: Any, max_len: int = 600) -> str | None:
+        full = corpus_texts.get(doc_name)
+        if not full:
+            return None
+        try:
+            s_idx = max(0, int(start))
+            e_idx = min(len(full), int(end))
+        except (TypeError, ValueError):
+            return None
+        if e_idx <= s_idx:
+            return None
+        snippet = full[s_idx:e_idx].strip()
+        if len(snippet) > max_len:
+            return snippet[:max_len] + "…"
+        return snippet
+
     for st_cases in stages_cases.values():
         for case in st_cases:
             qid = str(case.get("id") or "")
-            if not case.get("query") and qid in query_map:
-                case["query"] = query_map[qid]["query"]
+            qmeta = question_meta_map.get(qid)
+            relevant_spans: list[dict[str, Any]] = []
+            trap_spans: list[dict[str, Any]] = []
+            if qmeta:
+                if not case.get("query"):
+                    case["query"] = qmeta["query"]
+                relevant_spans = [sp for sp in qmeta["relevant"] if isinstance(sp, dict)]
+                trap_spans = [sp for sp in qmeta["trap"] if isinstance(sp, dict)]
+                expected_view: list[dict[str, Any]] = []
+                for sp in relevant_spans:
+                    doc_name = str(sp.get("document") or "")
+                    expected_view.append(
+                        {
+                            "document": doc_name,
+                            "heading_path": sp.get("heading_path") or sp.get("section") or "",
+                            "start": sp.get("start"),
+                            "end": sp.get("end"),
+                            "preview": _excerpt(doc_name, sp.get("start"), sp.get("end"), 320),
+                        }
+                    )
+                if expected_view:
+                    case["expected"] = expected_view
+
+            returned_list = case.get("returned")
+            if isinstance(returned_list, list):
+                enriched_returned: list[dict[str, Any]] = []
+                for ch in returned_list:
+                    if not isinstance(ch, dict):
+                        continue
+                    item = dict(ch)
+                    doc_name = str(item.get("document") or "")
+                    c_start = item.get("start")
+                    c_end = item.get("end")
+                    hit_status = "miss"
+                    if isinstance(c_start, int) and isinstance(c_end, int):
+                        if any(
+                            str(sp.get("document") or "") == doc_name
+                            and isinstance(sp.get("start"), int)
+                            and isinstance(sp.get("end"), int)
+                            and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                            for sp in relevant_spans
+                        ):
+                            hit_status = "hit"
+                        elif any(
+                            str(sp.get("document") or "") == doc_name
+                            and isinstance(sp.get("start"), int)
+                            and isinstance(sp.get("end"), int)
+                            and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                            for sp in trap_spans
+                        ):
+                            hit_status = "trap"
+                    item["hit_status"] = hit_status
+                    if not item.get("excerpt"):
+                        item["excerpt"] = _excerpt(doc_name, c_start, c_end, 600)
+                    enriched_returned.append(item)
+                case["returned"] = enriched_returned
 
     available_stages = list(stages_cases.keys())
     active_stage: str | None

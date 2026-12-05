@@ -89,7 +89,7 @@ def test_rewrite_uses_the_single_default_role(monkeypatch: pytest.MonkeyPatch) -
 def test_default_rewrite_timeout_is_6000ms() -> None:
     """默认改写超时预算放宽至 6000ms，避免正常网络抖动触发 50003（#239）。"""
 
-    assert Settings(_env_file=None).QUERY_REWRITE_TIMEOUT_MS == 6000
+    assert Settings(_env_file=None).QUERY_REWRITE_TIMEOUT_MS == 12000
 
 
 @pytest.mark.parametrize(

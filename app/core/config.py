@@ -202,7 +202,7 @@ class Settings(BaseSettings):
     # 第 14 步起这一次调用**同时做意图判定**（`QueryRewrite.intent`）；#239 起同步产出
     # 去留判定与单句改写并放宽至 6000ms，为线上真实网络抖动与 P95 延迟留足安全余量，
     # 避免正常请求偶发超时返回 50003。
-    QUERY_REWRITE_TIMEOUT_MS: int = 6000
+    QUERY_REWRITE_TIMEOUT_MS: int = 12000
     # 问题分解规划器的独立超时（毫秒，#246/#299）。默认 8000ms，校验范围 500~60000；
     # 超时统一按模型调用失败（50003）处理，绝不静默降级。
     DECOMPOSE_TIMEOUT_MS: int = 8000
