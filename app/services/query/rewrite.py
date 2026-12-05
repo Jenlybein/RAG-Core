@@ -66,14 +66,16 @@ _SYSTEM_PROMPT = (
     '- denoise：仅当原句包含以下任一**明确会污染召回与重排**的情形时，才设 action="denoise"：\n'
     "  (a) 显式否定、排除或反向划界约束（如「不要看 X / 不是 Y / 排除 Z / 别查旧版只看新版」等），"
     "原句里的被排除对象会把无关干扰文档顶进前排；\n"
-    "  (b) 含有大量与问题本身无关的寒暄吐槽、聊天记录、工单模板或跨主题无关背景叙述，导致核心问点被噪音淹没。\n"
-    "  ⚠️ 严禁把「包含多个并列子问题、多个技术条件或较长专业描述的规范复合问句」误判为 denoise（此类问句一律用 keep 或 expand，绝不可丢弃原句中的任何子主题或实体）。\n"
+    "  (b) 含有大量与真正提问无关的寒暄吐槽、聊天记录、工单/会议纪要背景叙述"
+    "（例如前文罗列「刚处理完 / 正在迁 / 核对完毕 / 还在吵」等已完成或无关事件，仅在末尾或某一句通过「顺带问一句 / 最后帮问 / 真正想查的是……」提出单一核心问题）。\n"
+    "  ⚠️ 注意区分：若多个子主题**都在真正发问**（并列复合问句），应选 keep 或 expand 并保留全部发问子主题；"
+    '一旦判定为 action="denoise"，则**必须彻底删除**无关背景事件与被排除实体，绝不可把背景噪音压缩成多段分号关键词塞进改写句。\n'
     '3. 改写规范（仅 action="expand" 或 action="denoise" 时）：\n'
-    "- 产出一条精炼规范的书面中文检索短句（单要点 10~25 字，多要点复合问句可放宽至 40 字以保留全部子主题），避免堆砌冗长同义词。\n"
+    "- 产出一条精炼规范的书面中文检索短句（单要点或去噪后核心问句严格控制在 10~25 字；多要点并列发问的 expand 可放宽至 40 字），避免堆砌冗长同义词。\n"
     '- action="expand" 时：将口语现象、俗称或中英缩写转为规范书面工程/业务检索术语，'
-    "完整保留原句的全部关键实体、子主题、型号、版本、编号、错误码与时间/数值范围等限定条件。\n"
-    '- action="denoise" 时：彻底剔除无关背景叙述、寒暄吐槽以及所有被明确否定或排除的实体/对象，'
-    "仅保留正向、真正需要检索的核心目标对象与核心约束，严禁在改写句中出现被否定或排除的对象。\n"
+    "完整保留原句的全部关键实体、发问子主题、型号、版本、编号、错误码与时间/数值范围等限定条件。\n"
+    '- action="denoise" 时：彻底剔除无关背景事件（已处理完/无关工单/早会流水账）、寒暄吐槽以及所有被明确否定或排除的实体/对象，'
+    "只保留真正待检索的那一个核心提问目标与必要约束（严禁把无关背景总结成关键词串，严禁出现被否定或排除的对象）。\n"
     "- 知识库名称与描述仅作领域语境参考，切勿将其中的泛化大类词机械拼接到改写句中。\n"
     "- 只做改写，不回答用户的问题、不解释、不扩展无关话题、不编造用户未提供的信息。"
 )
@@ -155,6 +157,21 @@ def _build_user_prompt(query: str, hint: str | None) -> str:
     return "\n".join(lines)
 
 
+def _is_ineffective_denoise(original: str, rewritten: str) -> bool:
+    """判定 ``denoise`` 是否退化为「把无关背景压缩成多段分号关键词汤」的假去噪。
+
+    真正的去噪会把冗长噪声工单或否定排除句压缩成单一精炼的核心问句；若改写结果仍塞满
+    ``≥ 2`` 个分号且超长（> 45 字），或在长文本上几乎未缩减（> 60 字且占原句 ≥ 65%），
+    说明模型没有剥离背景噪音——此时切回 ``expand`` 保留原句进入双路召回与重排，避免单路假去噪反杀原句。
+    """
+
+    semi_count = rewritten.count("；") + rewritten.count(";")
+    if semi_count >= 2 and len(rewritten) > 45:
+        return True
+    orig_len = len(original.strip())
+    return orig_len >= 80 and len(rewritten) > 60 and len(rewritten) >= int(orig_len * 0.65)
+
+
 def _coerce(raw: Any) -> QueryRewrite:
     """把 ``LLMProvider`` 的返回值收敛成 schema 实例；不认识的形状直接抛错。"""
 
@@ -232,8 +249,18 @@ async def rewrite_query(
         )
         return RewriteOutcome(query=query, duration_ms=duration_ms, action=ACTION_KEEP)
 
-    logger.info("query rewrite applied", duration_ms=duration_ms, action=result.action)
-    return RewriteOutcome(query=rewritten, duration_ms=duration_ms, action=result.action)
+    effective_action: RewriteAction = result.action
+    if effective_action == ACTION_DENOISE and _is_ineffective_denoise(query, rewritten):
+        logger.warning(
+            "query rewrite ineffective denoise downgraded to expand",
+            duration_ms=duration_ms,
+            orig_len=len(query.strip()),
+            rewritten_len=len(rewritten),
+        )
+        effective_action = ACTION_EXPAND
+
+    logger.info("query rewrite applied", duration_ms=duration_ms, action=effective_action)
+    return RewriteOutcome(query=rewritten, duration_ms=duration_ms, action=effective_action)
 
 
 __all__ = [
