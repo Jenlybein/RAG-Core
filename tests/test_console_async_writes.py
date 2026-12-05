@@ -76,6 +76,8 @@ CONSOLE_WRITE_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/console/eval/runs"),
     ("POST", "/console/eval/runs/{run_id}/baseline"),
     ("POST", "/console/eval/runs/{run_id}/resume"),
+    ("POST", "/console/eval/runs/{run_id}/rerun-stages"),
+    ("DELETE", "/console/eval/runs/{run_id}"),
     ("POST", "/console/eval/runs/{run_id}/cancel"),
 )
 
@@ -87,6 +89,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 NON_DB_WRITE_ROUTES: frozenset[tuple[str, str]] = frozenset(
     {
         ("POST", "/console/eval/side-evidence"),
+        ("DELETE", "/console/eval/side-evidence/{run_id}"),
         ("POST", "/console/eval/datasets/export-feedback"),
         ("POST", "/console/eval/runs/estimate"),
     }
