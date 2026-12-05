@@ -16,6 +16,7 @@ export type SettingsSectionId =
   | 'rerank'
   | 'research'
   | 'indexing'
+  | 'evaluation'
   | 'runtime'
   | 'infra'
 
@@ -194,15 +195,39 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     ],
   },
   {
+    id: 'evaluation',
+    title: '评测配置',
+    subtitle: '调整标准指标评测与 RAGAS 语义评测的并发度、指标并行策略及裁判模型超时预算（全部热生效）',
+    cards: [
+      {
+        id: 'evaluation-standard',
+        title: '标准指标评测并发',
+        subtitle: '控制 S0–S7 阶梯评测单阶段内的题级并发度，每道题使用独立数据库会话并保持原顺序落盘',
+        keys: ['EVAL_CONCURRENCY'],
+      },
+      {
+        id: 'evaluation-ragas',
+        title: 'RAGAS 语义评测与裁判参数',
+        subtitle: '调节 RAGAS 题目并发数、单题内独立指标双波并行开关以及裁判模型超时与最大输出上限',
+        keys: [
+          'SIDE_EVIDENCE_CONCURRENCY',
+          'SIDE_EVIDENCE_METRICS_PARALLEL',
+          'SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS',
+          'SIDE_EVIDENCE_JUDGE_MAX_TOKENS',
+        ],
+      },
+    ],
+  },
+  {
     id: 'runtime',
     title: '调度与安全',
     subtitle: '管理 Hatchet 单 Worker 并发槽位、缓存有效期、用量告警与数据保留期',
     cards: [
       {
         id: 'runtime-concurrency',
-        title: 'Hatchet 公平调度与跑批并发',
-        subtitle: '调整单 Worker 并发槽位、单租户索引并发上限与旁证评测并发度',
-        keys: ['WORKER_SLOTS', 'TENANT_MAX_CONCURRENT_INDEX', 'SIDE_EVIDENCE_CONCURRENCY'],
+        title: 'Hatchet 公平调度与索引并发',
+        subtitle: '调整单 Worker 并发槽位与单租户索引并发上限',
+        keys: ['WORKER_SLOTS', 'TENANT_MAX_CONCURRENT_INDEX'],
       },
       {
         id: 'runtime-cache-session',
@@ -566,11 +591,38 @@ export const SETTING_FIELD_META: Readonly<Record<string, SettingFieldMeta>> = {
     description: '单个租户同时运行的文档索引任务上限（须 ≤ 并发槽位）',
     unit: '篇',
   },
+  EVAL_CONCURRENCY: {
+    key: 'EVAL_CONCURRENCY',
+    label: '标准评测并发题数',
+    description: '标准指标阶梯评测（S0–S7）单阶段同时执行的题目数量（建议 4~8，视模型 RPM 而定）',
+    unit: '题',
+    step: 1,
+  },
   SIDE_EVIDENCE_CONCURRENCY: {
     key: 'SIDE_EVIDENCE_CONCURRENCY',
-    label: '旁证评测并发题数',
-    description: '语义旁证评测跑批时的并发题目数',
+    label: 'RAGAS 并发题数',
+    description: 'RAGAS 语义评测跑批时同时评分的题目并发数（建议 4~8）',
     unit: '题',
+    step: 1,
+  },
+  SIDE_EVIDENCE_METRICS_PARALLEL: {
+    key: 'SIDE_EVIDENCE_METRICS_PARALLEL',
+    label: '单题指标并行评判',
+    description: '开启后每道题分两波并行计算独立指标（CP+CR+参考回答 → Faith+Relevancy）并并行评判逐切片',
+  },
+  SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS: {
+    key: 'SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS',
+    label: '裁判模型调用超时',
+    description: 'RAGAS 裁判模型与向量化单次请求的超时上限',
+    unit: 's',
+    step: 15,
+  },
+  SIDE_EVIDENCE_JUDGE_MAX_TOKENS: {
+    key: 'SIDE_EVIDENCE_JUDGE_MAX_TOKENS',
+    label: '裁判输出 Token 上限',
+    description: 'RAGAS 裁判模型单次响应允许的最大 token 数（长题建议 ≥ 4096）',
+    unit: 'tok',
+    step: 1024,
   },
   KEY_VERIFY_CACHE_TTL_SECONDS: {
     key: 'KEY_VERIFY_CACHE_TTL_SECONDS',

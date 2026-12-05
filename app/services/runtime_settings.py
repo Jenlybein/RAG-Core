@@ -543,12 +543,38 @@ SETTING_SPECS: Final[dict[str, SettingSpec]] = {
         minimum=0.1,
         maximum=30.0,
     ),
+    "EVAL_CONCURRENCY": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "标准指标评测单阶段内的题级并发数，每题独立数据库会话，改完下一轮评测生效",
+        minimum=1,
+        maximum=16,
+    ),
     "SIDE_EVIDENCE_CONCURRENCY": _spec(
         TIER_HOT,
         TARGET_SETTINGS,
         "语义旁证评测并发题数，改完下一批旁证任务生效",
         minimum=1,
         maximum=16,
+    ),
+    "SIDE_EVIDENCE_METRICS_PARALLEL": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "RAGAS 单题内是否并行评测独立指标与逐切片裁判，开启可大幅提速，限流严格时可关闭",
+    ),
+    "SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "RAGAS 裁判模型与向量化单次调用超时预算（秒），改完下一批旁证任务生效",
+        minimum=15,
+        maximum=300,
+    ),
+    "SIDE_EVIDENCE_JUDGE_MAX_TOKENS": _spec(
+        TIER_HOT,
+        TARGET_SETTINGS,
+        "RAGAS 裁判模型单次输出最大 token 上限，改完下一批旁证任务生效",
+        minimum=1024,
+        maximum=16384,
     ),
     # 第 11 步票 #127：``RETRIEVAL_POOL_SIZE`` / ``RETRIEVAL_QUEUE_BUDGET_MS`` 随执行池一起
     # 删除（见 ADR-0022「第五次修订」）。面板上不再有「改了也不生效」的两个键。

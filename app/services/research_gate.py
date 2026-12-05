@@ -102,7 +102,13 @@ from app.services.query.context import format_kb_context
 from app.services.query_content import ensure_query_has_content
 from app.services.quota_gate import llm_quota, rerank_quota
 from app.services.rerank_gate import degrade_rerank_if_exhausted
-from app.services.research import Clock, LLMFactory, SearchCallable, run_research
+from app.services.research import (
+    Clock,
+    LLMFactory,
+    ResearchOutcome,
+    SearchCallable,
+    run_research,
+)
 from app.services.research_limits import DEFAULT_RESEARCH_LIMITS, PLAN_NAME, ResearchLimits
 from app.services.retrieval.kernel import retrieve_kernel
 from app.services.retrieval_options import (
@@ -309,6 +315,7 @@ async def research_retrieve(
     clock: Clock | None = None,
     on_rerank: Callable[[], None] | None = None,
     on_fatal_upstream: Callable[[dict[str, Any]], None] | None = None,
+    on_outcome: Callable[[ResearchOutcome], None] | None = None,
     write_trace: bool = False,
     kb_context: str | None = None,
     tenant_policy: Mapping[str, Any] | None = None,
@@ -386,6 +393,8 @@ async def research_retrieve(
         limits=effective_limits,
         kb_context=resolved_kb_context,
     )
+    if on_outcome is not None:
+        on_outcome(outcome)
 
     if write_trace:
         generations = await delivered_generations(db, outcome.materials, tenant_id=tenant_id)

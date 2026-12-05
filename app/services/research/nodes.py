@@ -112,6 +112,69 @@ async def _search_batch(
     return list(await asyncio.gather(*(_one(item.query) for item in queries)))
 
 
+def _summarize_hop_chunk(idx: int, row: Mapping[str, Any]) -> dict[str, Any]:
+    """抽取单条检索切片的纯元数据摘要（不含正文，满足 ADR-0010 与纯数据状态契约）。"""
+
+    raw_meta = row.get("metadata")
+    meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+    content = str(row.get("content") or row.get("text") or "")
+    score_val = row.get("rerank_score")
+    if score_val is None:
+        score_val = row.get("score")
+    raw_start = row.get("start")
+    if not isinstance(raw_start, int):
+        cand_start = meta.get("char_start")
+        raw_start = cand_start if isinstance(cand_start, int) else None
+    raw_end = row.get("end")
+    if not isinstance(raw_end, int):
+        cand_end = meta.get("char_end")
+        raw_end = cand_end if isinstance(cand_end, int) else None
+    return {
+        "rank": idx + 1,
+        "chunk_id": str(row.get("chunk_id") or row.get("id") or ""),
+        "document_id": str(row.get("document_id") or ""),
+        "document": str(
+            row.get("document_title")
+            or row.get("title")
+            or row.get("document")
+            or row.get("document_id")
+            or ""
+        ),
+        "heading_path": str(
+            row.get("heading_path") or row.get("section") or meta.get("heading_path") or ""
+        ),
+        "chunk_type": str(row.get("chunk_type") or meta.get("chunk_type") or ""),
+        "start": raw_start,
+        "end": raw_end,
+        "score": round(float(score_val), 4) if isinstance(score_val, (int, float)) else None,
+        "char_len": len(content),
+    }
+
+
+def _coverage_snapshot(verdicts: Sequence[PointVerdict]) -> list[dict[str, Any]]:
+    return [
+        {
+            "point_id": v.point_id,
+            "status": v.status,
+            "evidence_ids": list(v.evidence_ids),
+            "bridge_fact": v.extracted_fact or None,
+        }
+        for v in verdicts
+    ]
+
+
+def _queries_snapshot(queries: Sequence[PlanQuery]) -> list[dict[str, Any]]:
+    return [
+        {
+            "point_id": q.point_id,
+            "query": q.query,
+            "round": q.round,
+            "reason": getattr(q, "reason", None),
+        }
+        for q in queries
+    ]
+
+
 # ─────────────────────────────────────────────────────────── 单步可复用判定/合成原语
 
 
@@ -294,9 +357,19 @@ async def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, A
         )
         raise AppError(ErrorCode.MODEL_CALL_FAILED) from exc
 
+    raw_rewritten = getattr(raw, "rewritten_query", None)
+    rewritten_q = (
+        raw_rewritten.strip() if isinstance(raw_rewritten, str) and raw_rewritten.strip() else None
+    )
+    raw_reason = getattr(raw, "reason", None)
+    plan_reason = (
+        raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
+    )
     return {
         "route": route,
         "is_direct_fast_path": route == ROUTE_DIRECT and len(points) == 1,
+        "rewritten_query": rewritten_q,
+        "plan_reason": plan_reason,
         "points": points,
         "queries": queries,
         "model_calls": model_calls,
@@ -322,12 +395,33 @@ async def direct_search_node(state: ResearchState, config: RunnableConfig) -> di
     else:
         batches = await _search_batch(runtime, queries)
         search_inc = len(queries)
-    materials, delivered_keys, material_rounds, _added = merge_batches(
+    materials, delivered_keys, material_rounds, added = merge_batches(
         materials=state.get("materials", []),
         delivered_keys=state.get("delivered_keys", []),
         material_rounds=state.get("material_rounds", []),
         batches=batches,
         round_no=1,
+    )
+    hop_entries = list(state.get("hop_trace", []))
+    hop_queries: list[dict[str, Any]] = []
+    for q_item, rows in zip(queries, batches, strict=False):
+        hop_queries.append(
+            {
+                "point_id": q_item.point_id,
+                "query": q_item.query,
+                "round": 1,
+                "reason": getattr(q_item, "reason", None),
+                "chunks": [_summarize_hop_chunk(i, r) for i, r in enumerate(rows)],
+            }
+        )
+    hop_entries.append(
+        {
+            "step": "search",
+            "round": 1,
+            "route": ROUTE_DIRECT,
+            "added_count": int(sum(added)),
+            "queries": hop_queries,
+        }
     )
     searches = state.get("searches", 0) + search_inc
     update: dict[str, Any] = {
@@ -336,6 +430,7 @@ async def direct_search_node(state: ResearchState, config: RunnableConfig) -> di
         "material_rounds": material_rounds,
         "latest_round": 1,
         "searches": searches,
+        "hop_trace": hop_entries,
     }
 
     gate = runtime.budget_stop(state.get("model_calls", 0))
@@ -360,12 +455,31 @@ async def initial_search_node(state: ResearchState, config: RunnableConfig) -> d
     runtime = _runtime_from_config(config)
     queries = state.get("queries", [])
     batches = await _search_batch(runtime, queries)
-    materials, delivered_keys, material_rounds, _added = merge_batches(
+    materials, delivered_keys, material_rounds, added = merge_batches(
         materials=state.get("materials", []),
         delivered_keys=state.get("delivered_keys", []),
         material_rounds=state.get("material_rounds", []),
         batches=batches,
         round_no=1,
+    )
+    hop_entries = list(state.get("hop_trace", []))
+    hop_entries.append(
+        {
+            "step": "search",
+            "round": 1,
+            "route": state.get("route", "parallel"),
+            "added_count": int(sum(added)),
+            "queries": [
+                {
+                    "point_id": q_item.point_id,
+                    "query": q_item.query,
+                    "round": 1,
+                    "reason": getattr(q_item, "reason", None),
+                    "chunks": [_summarize_hop_chunk(i, r) for i, r in enumerate(rows)],
+                }
+                for q_item, rows in zip(queries, batches, strict=False)
+            ],
+        }
     )
     searches = state.get("searches", 0) + len(queries)
     gate = runtime.budget_stop(state.get("model_calls", 0))
@@ -375,6 +489,7 @@ async def initial_search_node(state: ResearchState, config: RunnableConfig) -> d
         "material_rounds": material_rounds,
         "latest_round": 1,
         "searches": searches,
+        "hop_trace": hop_entries,
         "stop_reason": gate,
     }
 
@@ -397,10 +512,22 @@ async def judge_node(state: ResearchState, config: RunnableConfig) -> dict[str, 
     )
 
     stop_reason: StopReason | None = None
-    if not _gap_point_ids(verdicts):
+    gaps = list(_gap_point_ids(verdicts))
+    if not gaps:
         stop_reason = StopReason.EVIDENCE_COMPLETE
     elif runtime.limits.max_followup_rounds <= 0:
         stop_reason = StopReason.MAX_ROUNDS
+
+    hop_entries = list(state.get("hop_trace", []))
+    hop_entries.append(
+        {
+            "step": "judge",
+            "round": state.get("latest_round", 1),
+            "coverage": _coverage_snapshot(verdicts),
+            "gaps": gaps,
+            "proposed_queries": _queries_snapshot(proposed),
+        }
+    )
 
     return {
         "coverage": verdicts,
@@ -408,6 +535,7 @@ async def judge_node(state: ResearchState, config: RunnableConfig) -> dict[str, 
         "proposed_queries": proposed,
         "model_calls": model_calls,
         "next_hop_round": 2,
+        "hop_trace": hop_entries,
         "stop_reason": stop_reason,
     }
 
@@ -447,6 +575,25 @@ async def followup_node(state: ResearchState, config: RunnableConfig) -> dict[st
     )
     next_queries = list(executed_queries) + fresh
     next_coverage = settle_after_followup(coverage, added)
+    hop_entries = list(state.get("hop_trace", []))
+    hop_entries.append(
+        {
+            "step": "followup",
+            "round": round_no,
+            "route": "followup",
+            "added_count": int(sum(added)),
+            "queries": [
+                {
+                    "point_id": q_item.point_id,
+                    "query": q_item.query,
+                    "round": round_no,
+                    "reason": getattr(q_item, "reason", None),
+                    "chunks": [_summarize_hop_chunk(i, r) for i, r in enumerate(rows)],
+                }
+                for q_item, rows in zip(fresh, batches, strict=False)
+            ],
+        }
+    )
     update: dict[str, Any] = {
         "materials": materials,
         "delivered_keys": delivered_keys,
@@ -456,6 +603,7 @@ async def followup_node(state: ResearchState, config: RunnableConfig) -> dict[st
         "searches": state.get("searches", 0) + len(fresh),
         "followup_rounds": state.get("followup_rounds", 0) + 1,
         "coverage": next_coverage,
+        "hop_trace": hop_entries,
     }
 
     if not sum(added):
@@ -511,16 +659,29 @@ async def recheck_node(state: ResearchState, config: RunnableConfig) -> dict[str
         coverage = merge_rejudge_verdicts(coverage, verdicts)
 
     stop_reason: StopReason | None = None
-    if not _gap_point_ids(coverage):
+    gaps = list(_gap_point_ids(coverage))
+    if not gaps:
         stop_reason = StopReason.EVIDENCE_COMPLETE
     elif state.get("followup_rounds", 0) >= runtime.limits.max_followup_rounds:
         stop_reason = StopReason.MAX_ROUNDS
+
+    hop_entries = list(state.get("hop_trace", []))
+    hop_entries.append(
+        {
+            "step": "recheck",
+            "round": state.get("latest_round", 2),
+            "coverage": _coverage_snapshot(coverage),
+            "gaps": gaps,
+            "proposed_queries": _queries_snapshot(proposed),
+        }
+    )
 
     return {
         "coverage": coverage,
         "proposed_queries": proposed,
         "model_calls": model_calls,
         "next_hop_round": next_round_no,
+        "hop_trace": hop_entries,
         "stop_reason": stop_reason,
     }
 

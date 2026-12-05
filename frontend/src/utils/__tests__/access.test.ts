@@ -105,6 +105,7 @@ describe('navFor：入口按角色分流，未知身份一个入口都不给', (
       { to: '/admin/settings/rerank', label: '重排 Rerank' },
       { to: '/admin/settings/research', label: '受控研究 Research' },
       { to: '/admin/settings/indexing', label: '解析与切块' },
+      { to: '/admin/settings/evaluation', label: '评测配置' },
       { to: '/admin/settings/runtime', label: '调度与安全' },
       { to: '/admin/settings/infra', label: '基础环境' },
     ])

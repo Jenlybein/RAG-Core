@@ -288,7 +288,16 @@ class Settings(BaseSettings):
     # （纯等网络）。这里并发几题，等于把「等」叠起来，收益接近线性。
     #
     # 上限别开太大：额度与限流是共享的，4~8 已经能把半小时压到几分钟。
-    SIDE_EVIDENCE_CONCURRENCY: int = 4
+    SIDE_EVIDENCE_CONCURRENCY: int = Field(default=4, ge=1, le=16)
+    # RAGAS 单题内是否分两波并行执行独立指标（波次 1：CP+CR+参考回答；波次 2：Faithfulness+Relevancy），
+    # 同时并行评测 CP 逐切片与 Relevancy 多问句，显著缩短单题等待时长；遇到严格 RPM 限流时可关掉回退串行。
+    SIDE_EVIDENCE_METRICS_PARALLEL: bool = True
+    # RAGAS 裁判模型与向量化客户端的单次请求超时（秒，15~300，默认 120）。
+    SIDE_EVIDENCE_JUDGE_TIMEOUT_SECONDS: int = Field(default=120, ge=15, le=300)
+    # RAGAS 裁判模型单次响应最大 token 上限（1024~16384，默认 8192，防止长题截断）。
+    SIDE_EVIDENCE_JUDGE_MAX_TOKENS: int = Field(default=8192, ge=1024, le=16384)
+    # 标准指标评测单阶段内的题级并发数（1~16，默认 4）；每道并发题使用独立 AsyncSession 并保持原题顺序输出。
+    EVAL_CONCURRENCY: int = Field(default=4, ge=1, le=16)
     # 混合模式的**每路召回深度**。「召回宽、返回窄」：两路各找这么多条再融合，
     # 最后仍只返回 ``top_k`` 条。它和 ``top_k`` 是两件事——池子只有 top_k 时，
     # 在 5+5 里挑 5 条，融合几乎无事可做，混合检索的收益会被候选池的宽度吃掉。

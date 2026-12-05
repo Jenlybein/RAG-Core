@@ -311,6 +311,20 @@ async def read_side_evidence_chunk_excerpts(
             for ch in c.get("retrieved_chunks") or []:
                 if isinstance(ch, dict) and ch.get("chunk_id"):
                     chunk_ids.add(str(ch["chunk_id"]))
+            trace = c.get("retrieval_trace")
+            if isinstance(trace, dict):
+                for sr in trace.get("sub_results") or []:
+                    if isinstance(sr, dict):
+                        for ch in sr.get("chunks") or []:
+                            if isinstance(ch, dict) and ch.get("chunk_id"):
+                                chunk_ids.add(str(ch["chunk_id"]))
+                for hop in trace.get("hops") or []:
+                    if isinstance(hop, dict):
+                        for q_entry in hop.get("queries") or []:
+                            if isinstance(q_entry, dict):
+                                for ch in q_entry.get("chunks") or []:
+                                    if isinstance(ch, dict) and ch.get("chunk_id"):
+                                        chunk_ids.add(str(ch["chunk_id"]))
 
     _collect(results.get("cases"))
     for ep in results.get("endpoints_detail") or []:
@@ -1754,39 +1768,61 @@ async def get_eval_run_cases(
                 if expected_view:
                     case["expected"] = expected_view
 
+            def _enrich_chunk_item(ch: dict[str, Any]) -> dict[str, Any]:
+                item = dict(ch)
+                doc_name = str(item.get("document") or "")
+                c_start = item.get("start")
+                c_end = item.get("end")
+                hit_status = "miss"
+                if isinstance(c_start, int) and isinstance(c_end, int):
+                    if any(
+                        str(sp.get("document") or "") == doc_name
+                        and isinstance(sp.get("start"), int)
+                        and isinstance(sp.get("end"), int)
+                        and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                        for sp in relevant_spans
+                    ):
+                        hit_status = "hit"
+                    elif any(
+                        str(sp.get("document") or "") == doc_name
+                        and isinstance(sp.get("start"), int)
+                        and isinstance(sp.get("end"), int)
+                        and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                        for sp in trap_spans
+                    ):
+                        hit_status = "trap"
+                item["hit_status"] = hit_status
+                if not item.get("excerpt"):
+                    item["excerpt"] = _excerpt(doc_name, c_start, c_end, 600)
+                return item
+
             returned_list = case.get("returned")
             if isinstance(returned_list, list):
-                enriched_returned: list[dict[str, Any]] = []
-                for ch in returned_list:
-                    if not isinstance(ch, dict):
-                        continue
-                    item = dict(ch)
-                    doc_name = str(item.get("document") or "")
-                    c_start = item.get("start")
-                    c_end = item.get("end")
-                    hit_status = "miss"
-                    if isinstance(c_start, int) and isinstance(c_end, int):
-                        if any(
-                            str(sp.get("document") or "") == doc_name
-                            and isinstance(sp.get("start"), int)
-                            and isinstance(sp.get("end"), int)
-                            and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
-                            for sp in relevant_spans
-                        ):
-                            hit_status = "hit"
-                        elif any(
-                            str(sp.get("document") or "") == doc_name
-                            and isinstance(sp.get("start"), int)
-                            and isinstance(sp.get("end"), int)
-                            and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
-                            for sp in trap_spans
-                        ):
-                            hit_status = "trap"
-                    item["hit_status"] = hit_status
-                    if not item.get("excerpt"):
-                        item["excerpt"] = _excerpt(doc_name, c_start, c_end, 600)
-                    enriched_returned.append(item)
-                case["returned"] = enriched_returned
+                case["returned"] = [
+                    _enrich_chunk_item(ch) for ch in returned_list if isinstance(ch, dict)
+                ]
+
+            decomp_obj = case.get("decomposition")
+            if isinstance(decomp_obj, dict) and isinstance(decomp_obj.get("sub_results"), list):
+                for sr in decomp_obj["sub_results"]:
+                    if isinstance(sr, dict) and isinstance(sr.get("chunks"), list):
+                        sr["chunks"] = [
+                            _enrich_chunk_item(ch)
+                            for ch in sr["chunks"]
+                            if isinstance(ch, dict)
+                        ]
+
+            research_obj = case.get("research")
+            if isinstance(research_obj, dict) and isinstance(research_obj.get("hops"), list):
+                for hop in research_obj["hops"]:
+                    if isinstance(hop, dict) and isinstance(hop.get("queries"), list):
+                        for hq in hop["queries"]:
+                            if isinstance(hq, dict) and isinstance(hq.get("chunks"), list):
+                                hq["chunks"] = [
+                                    _enrich_chunk_item(ch)
+                                    for ch in hq["chunks"]
+                                    if isinstance(ch, dict)
+                                ]
 
     available_stages = list(stages_cases.keys())
     active_stage: str | None

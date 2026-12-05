@@ -485,12 +485,15 @@ export function cancelEvalRun(runId: string): Promise<EvalRunItem> {
 }
 
 export interface EvalCaseReturnedChunk {
+  rank?: number
   chunk_id?: string
   document?: string
   chunk_type?: string
   heading_path?: string
   start?: number
   end?: number
+  score?: number | null
+  char_len?: number
   hit_status?: 'hit' | 'trap' | 'miss' | string
   excerpt?: string | null
 }
@@ -503,15 +506,66 @@ export interface EvalCaseExpectedSpan {
   preview?: string | null
 }
 
+export interface EvalSubQueryResult {
+  sub_query: string
+  degraded_reason?: string | null
+  chunks: EvalCaseReturnedChunk[]
+}
+
+export interface EvalResearchPointDetail {
+  point_id: string
+  text: string
+  depends_on?: string[]
+}
+
+export interface EvalResearchQueryDetail {
+  point_id?: string
+  query: string
+  round?: number
+  reason?: string | null
+  chunks?: EvalCaseReturnedChunk[]
+}
+
+export interface EvalResearchCoveragePoint {
+  point_id: string
+  status: 'supported' | 'none' | 'unknown' | string
+  evidence_ids?: string[]
+  bridge_fact?: string | null
+}
+
+export interface EvalResearchHopStep {
+  step: 'search' | 'judge' | 'followup' | 'recheck' | string
+  round?: number
+  route?: string | null
+  added_count?: number
+  queries?: EvalResearchQueryDetail[]
+  coverage?: EvalResearchCoveragePoint[]
+  gaps?: string[]
+  proposed_queries?: EvalResearchQueryDetail[]
+}
+
+export interface EvalResearchCitationBlock {
+  text?: string
+  evidence_ids?: string[]
+  status?: 'supported' | 'insufficient' | string
+}
+
 export interface EvalCaseResearchSnapshot {
+  route?: string | null
+  plan_reason?: string | null
+  rewritten_query?: string | null
   stop_reason?: string | null
   evidence_state?: string | null
   answered?: boolean
   answer?: string | null
   citations_count?: number
-  citations?: Array<number | string | Record<string, unknown>>
+  citations?: Array<number | string | EvalResearchCitationBlock | Record<string, unknown>>
   plan_points?: string[]
+  plan_points_detail?: EvalResearchPointDetail[]
   plan_queries?: string[]
+  plan_queries_detail?: EvalResearchQueryDetail[]
+  coverage_points?: EvalResearchCoveragePoint[]
+  hops?: EvalResearchHopStep[]
   gaps?: string[]
   searches?: number
   followup_rounds?: number
@@ -552,6 +606,7 @@ export interface EvalCaseItem {
     action?: string
     rewritten_query?: string | null
     queries?: string[]
+    sub_results?: EvalSubQueryResult[]
   } | null
   research?: EvalCaseResearchSnapshot | null
   returned?: EvalCaseReturnedChunk[]

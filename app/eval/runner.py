@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
@@ -984,15 +985,22 @@ def _normalize_research_response(raw: Any) -> dict[str, Any]:
     if isinstance(raw_fatal, Mapping):
         retrieval_payload["fatal_upstream_error"] = dict(raw_fatal)
 
+    raw_plan = payload.get("plan")
+    plan = dict(raw_plan) if isinstance(raw_plan, Mapping) else {}
+    raw_outcome_trace = payload.get("_outcome_trace")
+    outcome_trace = dict(raw_outcome_trace) if isinstance(raw_outcome_trace, Mapping) else None
+
     return {
         "retrieved_chunks": materials,
         "materials": materials,
         "answer": payload.get("answer"),
         "citations": citations,
+        "plan": plan,
         "rounds": rounds,
         "coverage": coverage,
         "research_metadata": meta,
         "metadata": {"retrieval": retrieval_payload},
+        "_outcome_trace": outcome_trace,
     }
 
 
@@ -1084,6 +1092,8 @@ async def run_stage(
     decompose_fn: DecomposeCallable | None = None,
     research_fn: ResearchCallable | None = None,
     on_progress: Callable[[int, int], Awaitable[None] | None] | None = None,
+    concurrency: int = 1,
+    session_factory: Callable[[], Any] | None = None,
 ) -> StageRunResult:
     """执行单阶段端到端评测（Stage 0 ~ Stage 7）：准备隔离空间 → 检索 → 算分 → 归档。"""
     spec = get_stage_spec(stage)
@@ -1103,9 +1113,79 @@ async def run_stage(
 
     prepared = await prepare_eval_scope(backend, scope, corpus, rebuild=rebuild)
 
+    def _build_research_outcome_trace(outcome: Any) -> dict[str, Any]:
+        resolved_hops: list[dict[str, Any]] = []
+        for hop in getattr(outcome, "hop_trace", ()) or ():
+            if not isinstance(hop, Mapping):
+                continue
+            hop_copy = dict(hop)
+            if isinstance(hop_copy.get("queries"), list):
+                new_queries: list[dict[str, Any]] = []
+                for q_entry in hop_copy["queries"]:
+                    if not isinstance(q_entry, Mapping):
+                        continue
+                    q_copy = dict(q_entry)
+                    raw_q_chunks = q_copy.get("chunks")
+                    if isinstance(raw_q_chunks, list):
+                        norm_chunks: list[dict[str, Any]] = []
+                        for c_item in raw_q_chunks:
+                            if not isinstance(c_item, Mapping):
+                                continue
+                            c_dict = dict(c_item)
+                            doc_id = str(c_dict.get("document_id") or "")
+                            if doc_id and doc_id in prepared.doc_id_to_stem:
+                                c_dict["document"] = prepared.doc_id_to_stem[doc_id]
+                            norm_chunks.append(c_dict)
+                        q_copy["chunks"] = norm_chunks
+                    new_queries.append(q_copy)
+                hop_copy["queries"] = new_queries
+            resolved_hops.append(hop_copy)
+
+        return {
+            "route": getattr(outcome, "route", None),
+            "plan_reason": getattr(outcome, "plan_reason", None),
+            "rewritten_query": getattr(outcome, "rewritten_query", None),
+            "plan_points_detail": [
+                {
+                    "point_id": p.point_id,
+                    "text": p.text,
+                    "depends_on": list(getattr(p, "depends_on", ()) or ()),
+                }
+                for p in (getattr(outcome, "points", ()) or ())
+            ],
+            "plan_queries_detail": [
+                {
+                    "point_id": q.point_id,
+                    "query": q.query,
+                    "round": q.round,
+                    "reason": getattr(q, "reason", None),
+                }
+                for q in (getattr(outcome, "queries", ()) or ())
+            ],
+            "coverage_points": [
+                {
+                    "point_id": v.point_id,
+                    "status": v.status,
+                    "evidence_ids": list(getattr(v, "evidence_ids", ()) or ()),
+                    "bridge_fact": getattr(v, "extracted_fact", None) or None,
+                }
+                for v in (getattr(outcome, "coverage", ()) or ())
+            ],
+            "hops": resolved_hops,
+        }
+
+    use_per_task_session = (
+        session_factory is not None
+        and (
+            (spec.research and research_fn is None)
+            or (spec.decompose and decompose_fn is None)
+            or (not spec.research and not spec.decompose and retrieve_fn is None)
+        )
+    )
+
     if spec.research:
         if research_fn is None:
-            if db is None:
+            if db is None and session_factory is None:
                 raise ValueError("必须提供 db 会话或 research_fn 替身")
             from app.services import research_gate
             from app.services.research_limits import DEFAULT_RESEARCH_LIMITS
@@ -1121,30 +1201,49 @@ async def run_stage(
             ) -> Any:
                 ensure_query_has_content(query)
                 captured_fatal: list[dict[str, Any]] = []
+                captured_outcomes: list[Any] = []
                 with pinned_eval_index(index_name):
-                    data = await research_gate.research_retrieve(
-                        db,
-                        tenant_id=tenant_id,
-                        kb_ids=kb_ids,
-                        query=query,
-                        options=options,
-                        limits=DEFAULT_RESEARCH_LIMITS,
-                        on_rerank=on_rerank,
-                        on_fatal_upstream=captured_fatal.append,
-                        write_trace=False,
-                    )
+                    if use_per_task_session and session_factory is not None:
+                        async with session_factory() as task_db:
+                            data = await research_gate.research_retrieve(
+                                task_db,
+                                tenant_id=tenant_id,
+                                kb_ids=kb_ids,
+                                query=query,
+                                options=options,
+                                limits=DEFAULT_RESEARCH_LIMITS,
+                                on_rerank=on_rerank,
+                                on_fatal_upstream=captured_fatal.append,
+                                on_outcome=captured_outcomes.append,
+                                write_trace=False,
+                            )
+                    else:
+                        assert db is not None
+                        data = await research_gate.research_retrieve(
+                            db,
+                            tenant_id=tenant_id,
+                            kb_ids=kb_ids,
+                            query=query,
+                            options=options,
+                            limits=DEFAULT_RESEARCH_LIMITS,
+                            on_rerank=on_rerank,
+                            on_fatal_upstream=captured_fatal.append,
+                            on_outcome=captured_outcomes.append,
+                            write_trace=False,
+                        )
+                dumped = data.model_dump(mode="json")
                 if captured_fatal:
-                    dumped = data.model_dump(mode="json")
                     dumped.setdefault("metadata", {})["fatal_upstream_error"] = captured_fatal[0]
-                    return dumped
-                return data
+                if captured_outcomes:
+                    dumped["_outcome_trace"] = _build_research_outcome_trace(captured_outcomes[0])
+                return dumped
 
             active_research: ResearchCallable = _default_research
         else:
             active_research = research_fn
     elif spec.decompose:
         if decompose_fn is None:
-            if db is None:
+            if db is None and session_factory is None:
                 raise ValueError("必须提供 db 会话或 decompose_fn 替身")
             from app.services import decompose_gate
 
@@ -1159,6 +1258,18 @@ async def run_stage(
             ) -> dict[str, Any]:
                 ensure_query_has_content(query)
                 with pinned_eval_index(index_name):
+                    if use_per_task_session and session_factory is not None:
+                        async with session_factory() as task_db:
+                            return await decompose_gate.decompose_retrieve(
+                                task_db,
+                                tenant_id=tenant_id,
+                                kb_ids=kb_ids,
+                                query=query,
+                                options=options,
+                                on_rerank=on_rerank,
+                                write_trace=False,
+                            )
+                    assert db is not None
                     return await decompose_gate.decompose_retrieve(
                         db,
                         tenant_id=tenant_id,
@@ -1174,7 +1285,7 @@ async def run_stage(
             active_decompose = decompose_fn
     else:
         if retrieve_fn is None:
-            if db is None:
+            if db is None and session_factory is None:
                 raise ValueError("必须提供 db 会话或 retrieve_fn 替身")
             from app.services import rag_service
 
@@ -1190,6 +1301,27 @@ async def run_stage(
                 if query_variant == "rewrite":
                     ensure_query_has_content(query)
                 with pinned_eval_index(index_name):
+                    if use_per_task_session and session_factory is not None:
+                        async with session_factory() as task_db:
+                            resp = await rag_service.retrieve(
+                                task_db,
+                                tenant_id=tenant_id,
+                                kb_ids=kb_ids,
+                                query=query,
+                                options=options,
+                                query_variant=query_variant,  # type: ignore[arg-type]
+                                write_trace=False,
+                            )
+                            if not options.fold_to_sections and resp.get("retrieved_chunks"):
+                                enriched_chunks = await _enrich_non_folded_chunk_meta(
+                                    task_db,
+                                    tenant_id=tenant_id,
+                                    kb_ids=kb_ids,
+                                    chunks=resp["retrieved_chunks"],
+                                )
+                                resp = {**resp, "retrieved_chunks": enriched_chunks}
+                            return resp
+                    assert db is not None
                     resp = await rag_service.retrieve(
                         db,
                         tenant_id=tenant_id,
@@ -1255,7 +1387,11 @@ async def run_stage(
     from app.eval.scoring import EXCLUDED_QUESTION_TYPES
 
     total_questions = len(dataset.questions)
-    for q_idx, question in enumerate(dataset.questions, start=1):
+    effective_concurrency = max(1, int(concurrency))
+
+    async def _run_single_question(
+        q_idx: int, question: Any
+    ) -> dict[str, Any]:
         question_rerank_calls = 0
 
         def _on_rerank() -> None:
@@ -1266,6 +1402,8 @@ async def run_stage(
         case_error: str | None = None
         case_error_code: int | None = None
         intent_gate_blocked = False
+        fatal_app_exc: tuple[AppError, UpstreamErrorInfo] | None = None
+        resp: dict[str, Any]
         try:
             if spec.research:
                 raw_research = await active_research(
@@ -1299,52 +1437,132 @@ async def run_stage(
             case_error_code = int(exc.code)
             upstream = extract_upstream_error(exc)
             if upstream is not None and is_fatal_upstream_error(upstream):
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                latencies_ms.append(elapsed_ms)
-                error_count += 1
-                if upstream.capability == CAPABILITY_LLM:
-                    llm_calls += 1
-                elif upstream.capability == CAPABILITY_EMBEDDING:
-                    embedding_calls += 1
-                elif upstream.capability == CAPABILITY_RERANK:
-                    rerank_calls += 1
-                aborted = True
-                aborted_reason = _format_abort_reason(upstream)
-                fault_provider = upstream.provider
-                fault_capability = upstream.capability
-                fault_upstream_code = upstream.upstream_code
-                logger.warning(
-                    "eval stage aborted by fatal upstream error",
-                    stage=spec.stage,
-                    dataset_id=dataset_id,
-                    completed_questions=q_idx - 1,
-                    total_questions=total_questions,
-                    aborted_reason=aborted_reason,
-                    **upstream.log_fields(),
-                )
-                case_records.append(
-                    {
-                        "id": question.id,
-                        "type": question.type,
-                        "slice": question.slice,
-                        "latency_ms": round(elapsed_ms, 2),
-                        "degraded": False,
-                        "error": f"{exc.code}: {exc.msg}",
-                        "error_code": case_error_code,
-                        "intent_gate_blocked": False,
-                        "aborted": True,
-                        "upstream": upstream.to_dict(),
-                        "returned": [],
-                    }
-                )
-                break
-            if case_error_code == INTENT_GATE_ERROR_CODE and question.type == "no_content":
-                intent_gate_blocked = True
+                fatal_app_exc = (exc, upstream)
+                resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
             else:
-                error_count += 1
-                case_error = f"{exc.code}: {exc.msg}"
-            resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
+                if case_error_code == INTENT_GATE_ERROR_CODE and question.type == "no_content":
+                    intent_gate_blocked = True
+                else:
+                    case_error = f"{exc.code}: {exc.msg}"
+                resp = {"retrieved_chunks": [], "metadata": {"retrieval": {"degraded": False}}}
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "q_idx": q_idx,
+            "question": question,
+            "resp": resp,
+            "elapsed_ms": elapsed_ms,
+            "case_error": case_error,
+            "case_error_code": case_error_code,
+            "intent_gate_blocked": intent_gate_blocked,
+            "fatal_app_exc": fatal_app_exc,
+            "question_rerank_calls": question_rerank_calls,
+        }
+
+    raw_outcomes: list[dict[str, Any] | None] = []
+    if effective_concurrency <= 1:
+        for q_idx, question in enumerate(dataset.questions, start=1):
+            item = await _run_single_question(q_idx, question)
+            raw_outcomes.append(item)
+            if item["fatal_app_exc"] is not None:
+                break
+            rmeta = (item["resp"].get("metadata") or {}).get("retrieval") or {}
+            dfatal = extract_upstream_error(rmeta.get("fatal_upstream_error"))
+            if dfatal is not None and is_fatal_upstream_error(dfatal):
+                break
+            if on_progress is not None:
+                maybe_awaitable = on_progress(q_idx, total_questions)
+                if inspect.isawaitable(maybe_awaitable):
+                    await maybe_awaitable
+    else:
+        sem = asyncio.Semaphore(effective_concurrency)
+        abort_event = asyncio.Event()
+        progress_lock = asyncio.Lock()
+        completed_so_far = 0
+
+        async def _worker(q_idx: int, question: Any) -> dict[str, Any] | None:
+            nonlocal completed_so_far
+            async with sem:
+                if abort_event.is_set():
+                    return None
+                item = await _run_single_question(q_idx, question)
+                if item["fatal_app_exc"] is not None:
+                    abort_event.set()
+                    return item
+                rmeta = (item["resp"].get("metadata") or {}).get("retrieval") or {}
+                dfatal = extract_upstream_error(rmeta.get("fatal_upstream_error"))
+                if dfatal is not None and is_fatal_upstream_error(dfatal):
+                    abort_event.set()
+                    return item
+            if on_progress is not None:
+                async with progress_lock:
+                    completed_so_far += 1
+                    maybe_awaitable = on_progress(completed_so_far, total_questions)
+                    if inspect.isawaitable(maybe_awaitable):
+                        await maybe_awaitable
+            return item
+
+        raw_outcomes = list(
+            await asyncio.gather(
+                *(_worker(q_idx, q) for q_idx, q in enumerate(dataset.questions, start=1))
+            )
+        )
+
+    for outcome_item in raw_outcomes:
+        if outcome_item is None:
+            continue
+        q_idx = outcome_item["q_idx"]
+        question = outcome_item["question"]
+        resp = outcome_item["resp"]
+        elapsed_ms = outcome_item["elapsed_ms"]
+        case_error = outcome_item["case_error"]
+        case_error_code = outcome_item["case_error_code"]
+        intent_gate_blocked = outcome_item["intent_gate_blocked"]
+        fatal_app_exc = outcome_item["fatal_app_exc"]
+        question_rerank_calls = outcome_item["question_rerank_calls"]
+
+        if fatal_app_exc is not None:
+            exc, upstream = fatal_app_exc
+            latencies_ms.append(elapsed_ms)
+            error_count += 1
+            if upstream.capability == CAPABILITY_LLM:
+                llm_calls += 1
+            elif upstream.capability == CAPABILITY_EMBEDDING:
+                embedding_calls += 1
+            elif upstream.capability == CAPABILITY_RERANK:
+                rerank_calls += 1
+            aborted = True
+            aborted_reason = _format_abort_reason(upstream)
+            fault_provider = upstream.provider
+            fault_capability = upstream.capability
+            fault_upstream_code = upstream.upstream_code
+            logger.warning(
+                "eval stage aborted by fatal upstream error",
+                stage=spec.stage,
+                dataset_id=dataset_id,
+                completed_questions=len(cases),
+                total_questions=total_questions,
+                aborted_reason=aborted_reason,
+                **upstream.log_fields(),
+            )
+            case_records.append(
+                {
+                    "id": question.id,
+                    "type": question.type,
+                    "slice": question.slice,
+                    "latency_ms": round(elapsed_ms, 2),
+                    "degraded": False,
+                    "error": f"{exc.code}: {exc.msg}",
+                    "error_code": case_error_code,
+                    "intent_gate_blocked": False,
+                    "aborted": True,
+                    "upstream": upstream.to_dict(),
+                    "returned": [],
+                }
+            )
+            break
+
+        if case_error is not None:
+            error_count += 1
         latencies_ms.append(elapsed_ms)
 
         retrieval_meta = (resp.get("metadata") or {}).get("retrieval") or {}
@@ -1373,7 +1591,7 @@ async def run_stage(
                 "eval stage aborted by fatal upstream error",
                 stage=spec.stage,
                 dataset_id=dataset_id,
-                completed_questions=q_idx - 1,
+                completed_questions=len(cases),
                 total_questions=total_questions,
                 aborted_reason=aborted_reason,
                 **degraded_fatal.log_fields(),
@@ -1463,7 +1681,40 @@ async def run_stage(
                 plan_queries = [
                     str(q.get("query") or q) for q in (raw_plan.get("queries") or []) if q
                 ]
+                raw_ot = resp.get("_outcome_trace")
+                ot: Mapping[str, Any] = raw_ot if isinstance(raw_ot, Mapping) else {}
+                # 补齐 hop chunks 的语料起止偏移（兼容折叠后无 char_start 的节，借助 heading_spans_cache）
+                enriched_hops: list[dict[str, Any]] = []
+                for hop in ot.get("hops") or []:
+                    if not isinstance(hop, Mapping):
+                        continue
+                    h_copy = copy.deepcopy(dict(hop))
+                    if isinstance(h_copy.get("queries"), list):
+                        for hq in h_copy["queries"]:
+                            if not isinstance(hq, dict) or not isinstance(hq.get("chunks"), list):
+                                continue
+                            for hc in hq["chunks"]:
+                                if not isinstance(hc, dict):
+                                    continue
+                                doc_stem = str(hc.get("document") or "")
+                                if (
+                                    (hc.get("start") is None or hc.get("end") is None)
+                                    and doc_stem in corpus
+                                    and hc.get("heading_path")
+                                ):
+                                    hspans = heading_spans_cache.setdefault(
+                                        doc_stem, derive_heading_spans(corpus[doc_stem])
+                                    )
+                                    sp = hspans.get(str(hc["heading_path"]))
+                                    if sp is not None:
+                                        hc["start"] = sp.start
+                                        hc["end"] = sp.end
+                    enriched_hops.append(h_copy)
+
                 research_case_snapshot = {
+                    "route": ot.get("route"),
+                    "plan_reason": ot.get("plan_reason"),
+                    "rewritten_query": ot.get("rewritten_query"),
                     "stop_reason": res_stop_reason or None,
                     "evidence_state": res_evidence_state,
                     "answered": res_answer is not None,
@@ -1471,7 +1722,11 @@ async def run_stage(
                     "citations_count": len(res_citations),
                     "citations": list(res_citations),
                     "plan_points": plan_points,
+                    "plan_points_detail": list(ot.get("plan_points_detail") or []),
                     "plan_queries": plan_queries,
+                    "plan_queries_detail": list(ot.get("plan_queries_detail") or []),
+                    "coverage_points": list(ot.get("coverage_points") or []),
+                    "hops": enriched_hops,
                     "gaps": res_gaps,
                     "searches": res_searches,
                     "followup_rounds": res_followup,
@@ -1557,10 +1812,6 @@ async def run_stage(
         cases.append(eval_case)
         c_score = score_case(eval_case, k=resolved_top_k, min_overlap=min_overlap)
         case_scores.append(c_score)
-        if on_progress is not None:
-            maybe_awaitable = on_progress(q_idx, total_questions)
-            if inspect.isawaitable(maybe_awaitable):
-                await maybe_awaitable
         case_record: dict[str, Any] = {
             **asdict(c_score),
             "latency_ms": round(elapsed_ms, 2),
@@ -1586,7 +1837,54 @@ async def run_stage(
             case_record["query_optimization"] = copy.deepcopy(dict(q_opt_meta))
         decomp_meta_raw = retrieval_meta.get("decomposition")
         if isinstance(decomp_meta_raw, Mapping):
-            case_record["decomposition"] = copy.deepcopy(dict(decomp_meta_raw))
+            decomp_record = copy.deepcopy(dict(decomp_meta_raw))
+            raw_sub_results = resp.get("sub_results")
+            if isinstance(raw_sub_results, list) and raw_sub_results:
+                sub_results_saved: list[dict[str, Any]] = []
+                for sr in raw_sub_results:
+                    if not isinstance(sr, Mapping):
+                        continue
+                    sr_raw_chunks = sr.get("chunks") or []
+                    sr_converted = convert_retrieved_chunks(
+                        sr_raw_chunks,
+                        corpus=corpus,
+                        doc_id_to_stem=prepared.doc_id_to_stem,
+                        heading_spans_cache=heading_spans_cache,
+                    )
+                    sr_chunk_dicts: list[dict[str, Any]] = []
+                    for ci, ch in enumerate(sr_converted):
+                        raw_src = sr_raw_chunks[ci] if ci < len(sr_raw_chunks) else {}
+                        raw_score = (
+                            raw_src.get("rerank_score")
+                            if isinstance(raw_src, Mapping)
+                            and raw_src.get("rerank_score") is not None
+                            else (raw_src.get("score") if isinstance(raw_src, Mapping) else None)
+                        )
+                        sr_chunk_dicts.append(
+                            {
+                                "rank": ci + 1,
+                                "chunk_id": ch.chunk_id,
+                                "document": ch.document,
+                                "chunk_type": ch.chunk_type,
+                                "start": ch.start,
+                                "end": ch.end,
+                                "heading_path": ch.heading_path,
+                                "score": (
+                                    round(float(raw_score), 4)
+                                    if isinstance(raw_score, (int, float))
+                                    else None
+                                ),
+                            }
+                        )
+                    sub_results_saved.append(
+                        {
+                            "sub_query": str(sr.get("sub_query") or ""),
+                            "degraded_reason": sr.get("degraded_reason"),
+                            "chunks": sr_chunk_dicts,
+                        }
+                    )
+                decomp_record["sub_results"] = sub_results_saved
+            case_record["decomposition"] = decomp_record
         if research_case_snapshot is not None:
             case_record["research"] = research_case_snapshot
         case_records.append(case_record)

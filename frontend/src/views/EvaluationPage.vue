@@ -10,9 +10,11 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import EvalCharts from '../components/EvalCharts.vue'
+import EvalPipelineTrace from '../components/EvalPipelineTrace.vue'
 import InfoHint from '../components/InfoHint.vue'
 import PageHeader from '../components/PageHeader.vue'
 import RagasCharts from '../components/RagasCharts.vue'
+import RagasJudgeBreakdown from '../components/RagasJudgeBreakdown.vue'
 import {
   ALL_LADDER_STAGE_VALUES,
   EVAL_LADDER_PRESETS,
@@ -376,6 +378,13 @@ function applyRagasEndpointPreset(eps: RagasEndpoint[]): void {
   selectedRagasEndpoints.value = [...eps]
 }
 
+const RAGAS_ENDPOINT_SHORT_MAP: Record<string, string> = {
+  retrieve: '普通',
+  rewrite: '改写',
+  decompose: '拆解',
+  research: '研究',
+}
+
 function formatRagasEndpointsLabel(eps: string[] | null | undefined, fallbackVariant?: string | null): string {
   const list =
     eps && eps.length > 0
@@ -383,7 +392,7 @@ function formatRagasEndpointsLabel(eps: string[] | null | undefined, fallbackVar
       : [fallbackVariant === 'direct' ? 'retrieve' : 'rewrite']
   if (list.length === 4) return '全选 4 接口'
   if (list.length === 1) return RAGAS_ENDPOINT_LABEL_MAP[list[0]] ?? list[0]
-  return `${list.map((ep) => RAGAS_ENDPOINT_LABEL_MAP[ep] ?? ep).join(' + ')} (${list.length}路)`
+  return list.map((ep) => RAGAS_ENDPOINT_SHORT_MAP[ep] ?? RAGAS_ENDPOINT_LABEL_MAP[ep] ?? ep).join(' · ')
 }
 
 const activeRagasRoute = ref<{
@@ -835,7 +844,6 @@ const reportRunId = ref<string | null>(null)
 const reportText = ref<string | null>(null)
 const reportLoading = ref(false)
 const reportError = ref<string | null>(null)
-const copiedRepro = ref(false)
 
 const renderedReport = computed(() => renderMarkdown(reportText.value))
 
@@ -981,24 +989,6 @@ const parsedSideEvidenceJudgeFromReport = computed<string | null>(() => {
   const m = /裁判模型[：:]\s*`([^`]+)`/.exec(reportText.value)
   return m ? m[1] : null
 })
-
-const parsedSideEvidenceReproCmd = computed<string | null>(() => {
-  if (drawerSource.value !== 'side-evidence' || !reportText.value) return null
-  const m = /```[^\n]*\r?\n([\s\S]*?)```/.exec(reportText.value)
-  return m ? m[1].trim() : null
-})
-
-async function copyReproCmd(cmd: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(cmd)
-    copiedRepro.value = true
-    setTimeout(() => {
-      copiedRepro.value = false
-    }, 1800)
-  } catch {
-    copiedRepro.value = false
-  }
-}
 
 async function loadEvalReportInDrawer(runId: string): Promise<void> {
   if (reportRunId.value === runId && reportText.value !== null && reportError.value === null) {
@@ -1213,6 +1203,108 @@ const ragasCaseSort = ref<'default' | 'cp_asc' | 'cr_asc' | 'faith_asc' | 'rel_a
 const expandedRagasCaseIds = ref<string[]>([])
 const sideEvidenceChunkExcerpts = ref<Record<string, string>>({})
 const expandedChunkKeys = ref<string[]>([])
+const highlightedChunkKey = ref<string | null>(null)
+const ragasPerCaseEndpoint = ref<Record<string, string>>({})
+const ragasCaseSectionTab = ref<Record<string, 'all' | 'trace' | 'judge' | 'chunks' | 'answers'>>({})
+const evalPerCaseStage = ref<Record<string, string>>({})
+const evalCaseSectionTab = ref<Record<string, 'all' | 'trace' | 'expected' | 'chunks'>>({})
+
+function ragasCaseEndpointOf(caseId: string): string {
+  return ragasPerCaseEndpoint.value[caseId] || activeSideEvidenceEndpoint.value
+}
+
+function setRagasCaseEndpoint(caseId: string, ep: string): void {
+  ragasPerCaseEndpoint.value = { ...ragasPerCaseEndpoint.value, [caseId]: ep }
+}
+
+function ragasCaseVariantOf(caseId: string, fallback: SideEvidenceCaseResult): SideEvidenceCaseResult {
+  const targetEp = ragasCaseEndpointOf(caseId)
+  const foundEp = detailSideEvidenceEndpoints.value.find((e) => e.endpoint === targetEp)
+  const matched = (foundEp?.cases ?? []).find((item) => item.id === caseId)
+  return matched ?? fallback
+}
+
+function ragasCaseTabOf(caseId: string): 'all' | 'trace' | 'judge' | 'chunks' | 'answers' {
+  return ragasCaseSectionTab.value[caseId] ?? 'all'
+}
+
+function setRagasCaseTab(
+  caseId: string,
+  tab: 'all' | 'trace' | 'judge' | 'chunks' | 'answers',
+): void {
+  ragasCaseSectionTab.value = { ...ragasCaseSectionTab.value, [caseId]: tab }
+}
+
+function ragasTraceModeOf(
+  ep: string,
+  c: SideEvidenceCaseResult,
+): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
+  const raw = (c.retrieval_trace?.endpoint || ep || 'retrieve').toLowerCase()
+  if (raw === 'research' || raw === 'decompose' || raw === 'rewrite') return raw
+  return 'retrieve'
+}
+
+function cpVerdictForRank(c: SideEvidenceCaseResult, rank: number): 0 | 1 | null {
+  const items = c.judge_details?.context_precision
+  if (!items || items.length === 0) return null
+  const found = items.find((i) => i.rank === rank)
+  return found ? found.verdict : null
+}
+
+function evalCaseStageOf(caseId: string): string {
+  return evalPerCaseStage.value[caseId] || activeEvalCasesStage.value
+}
+
+function setEvalCaseStage(caseId: string, stage: string): void {
+  evalPerCaseStage.value = { ...evalPerCaseStage.value, [caseId]: stage }
+}
+
+function evalCaseVariantOf(caseId: string, fallback: EvalCaseItem): EvalCaseItem {
+  const targetStage = evalCaseStageOf(caseId)
+  const list = evalRunCasesByStage.value[targetStage] ?? []
+  return list.find((item) => item.id === caseId) ?? fallback
+}
+
+function evalCaseTabOf(caseId: string): 'all' | 'trace' | 'expected' | 'chunks' {
+  return evalCaseSectionTab.value[caseId] ?? 'all'
+}
+
+function setEvalCaseTab(caseId: string, tab: 'all' | 'trace' | 'expected' | 'chunks'): void {
+  evalCaseSectionTab.value = { ...evalCaseSectionTab.value, [caseId]: tab }
+}
+
+function evalTraceModeOf(
+  stage: string,
+  c: EvalCaseItem,
+): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
+  if (c.research || stage === 'stage7') return 'research'
+  if (c.decomposition || stage === 'stage6') return 'decompose'
+  if (c.query_optimization || stage === 'stage5') return 'rewrite'
+  return 'retrieve'
+}
+
+const EVAL_STAGE_SHORT_LABELS: Record<string, string> = {
+  stage0: 'S0 固定切块',
+  stage1: 'S1 结构切块',
+  stage2: 'S2 混合RRF',
+  stage3: 'S3 重排',
+  stage4: 'S4 父节折叠',
+  stage5: 'S5 查询改写',
+  stage6: 'S6 问题分解',
+  stage7: 'S7 受控研究',
+}
+
+function focusEvidenceChunk(key: string): void {
+  if (!expandedChunkKeys.value.includes(key)) {
+    expandedChunkKeys.value = [...expandedChunkKeys.value, key]
+  }
+  highlightedChunkKey.value = key
+  setTimeout(() => {
+    if (highlightedChunkKey.value === key) {
+      highlightedChunkKey.value = null
+    }
+  }, 1800)
+}
 
 function toggleChunkExpand(key: string): void {
   if (expandedChunkKeys.value.includes(key)) {
@@ -2122,7 +2214,7 @@ onUnmounted(() => {
               还没有跑批记录，请在上方选择数据集与阶段后点击「预估并运行」。
             </p>
 
-            <el-table v-else :data="evalRuns" size="small" class="w-full">
+            <el-table v-else :data="evalRuns" size="small" class="eval-history-table w-full">
               <el-table-column width="44" align="center">
                 <template #header>
                   <span class="sr-only">选择对比</span>
@@ -2137,19 +2229,19 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Run ID" min-width="190">
+              <el-table-column label="Run ID" min-width="196">
                 <template #default="{ row }">
-                  <div class="flex flex-wrap items-center gap-1.5">
+                  <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
                     <button
                       type="button"
-                      class="pressable font-mono text-xs text-ink hover:text-accent"
+                      class="pressable truncate font-mono text-xs text-ink hover:text-accent"
                       @click="openRunDrawer(row as EvalRunItem, 'metrics')"
                     >
                       {{ row.id }}
                     </button>
                     <span
                       v-if="row.is_baseline"
-                      class="inline-flex items-center rounded-pill border border-ok-border bg-ok-bg px-1.5 py-0.5 text-[11px] font-medium leading-none text-ok"
+                      class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border border-ok-border bg-ok-bg px-1.5 py-0.5 text-[10px] font-medium leading-none text-ok"
                     >
                       基线
                     </span>
@@ -2157,13 +2249,13 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column prop="dataset_id" label="评测集" min-width="175" show-overflow-tooltip>
+              <el-table-column prop="dataset_id" label="评测集" min-width="224">
                 <template #default="{ row }">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-mono text-xs text-ink">{{ row.dataset_id }}</span>
+                  <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
+                    <span class="truncate font-mono text-xs text-ink" :title="row.dataset_id">{{ row.dataset_id }}</span>
                     <span
                       v-if="row.dataset_version"
-                      class="font-mono text-[11px] text-muted"
+                      class="shrink-0 font-mono text-[11px] text-muted"
                     >
                       {{ row.dataset_version }}
                     </span>
@@ -2173,7 +2265,7 @@ onUnmounted(() => {
                       placement="top"
                     >
                       <span
-                        class="inline-flex items-center whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium text-indexing"
+                        class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium leading-none text-indexing"
                       >
                         旧版题库
                       </span>
@@ -2182,32 +2274,32 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="阶段" min-width="130">
+              <el-table-column label="阶段" min-width="136">
                 <template #default="{ row }">
                   <el-tooltip
                     :content="row.stages?.length ? row.stages.join(', ') : row.run_type"
                     placement="top"
                     :show-after="200"
                   >
-                    <span class="chip font-mono text-[11px]">
+                    <span class="chip inline-flex max-w-full items-center whitespace-nowrap truncate font-mono text-[11px]">
                       {{ formatStageSummary(row.stages, row.run_type) }}
                     </span>
                   </el-tooltip>
                 </template>
               </el-table-column>
 
-              <el-table-column label="状态" width="124">
+              <el-table-column label="状态" width="128">
                 <template #default="{ row }">
-                  <div class="flex items-center gap-1.5">
+                  <div class="flex flex-nowrap items-center gap-1.5">
                     <span
-                      class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
+                      class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
                       :class="statusPillMeta(row.status, row.summary_metrics?.partial).cls"
                     >
                       {{ statusPillMeta(row.status, row.summary_metrics?.partial).label }}
                     </span>
                     <span
                       v-if="row.progress && isRunActive(row.status)"
-                      class="font-mono text-[11px] tabular-nums text-muted"
+                      class="shrink-0 font-mono text-[11px] tabular-nums text-muted"
                     >
                       {{ row.progress.done }}/{{ row.progress.total }}
                     </span>
@@ -2215,9 +2307,9 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="操作" width="176" fixed="right" align="right">
+              <el-table-column label="操作" width="174" fixed="right" align="right">
                 <template #default="{ row }">
-                  <div class="inline-flex items-center justify-end gap-1.5">
+                  <div class="eval-row-actions inline-flex flex-nowrap items-center justify-end gap-1.5">
                     <el-button
                       size="small"
                       type="primary"
@@ -2946,8 +3038,8 @@ onUnmounted(() => {
               还没有旁证跑批记录，可点击上方「触发一次评测」发起一轮 LLM 裁判旁证。
             </p>
 
-            <el-table v-else :data="sideEvidenceRuns" size="small" class="w-full">
-              <el-table-column width="42" align="center">
+            <el-table v-else :data="sideEvidenceRuns" size="small" class="eval-history-table w-full">
+              <el-table-column width="40" align="center">
                 <template #default="{ row }">
                   <input
                     type="checkbox"
@@ -2959,11 +3051,11 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="Run ID" min-width="168">
+              <el-table-column label="Run ID" width="154">
                 <template #default="{ row }">
                   <button
                     type="button"
-                    class="pressable font-mono text-xs text-ink hover:text-accent"
+                    class="pressable whitespace-nowrap font-mono text-xs text-ink hover:text-accent"
                     @click="openSideEvidenceDrawer(row as SideEvidenceRun, 'metrics')"
                   >
                     {{ row.run_id }}
@@ -2971,13 +3063,13 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="题库与版本" min-width="175" show-overflow-tooltip>
+              <el-table-column label="题库与版本" min-width="224">
                 <template #default="{ row }">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-mono text-xs text-ink">
+                  <div class="flex flex-nowrap items-center gap-1.5 min-w-0">
+                    <span class="truncate font-mono text-xs text-ink" :title="row.dataset_id || 'answers_v1'">
                       {{ row.dataset_id || 'answers_v1' }}
                     </span>
-                    <span v-if="row.dataset_version" class="font-mono text-[11px] text-muted">
+                    <span v-if="row.dataset_version" class="shrink-0 font-mono text-[11px] text-muted">
                       {{ row.dataset_version }}
                     </span>
                     <el-tooltip
@@ -2986,7 +3078,7 @@ onUnmounted(() => {
                       placement="top"
                     >
                       <span
-                        class="inline-flex items-center whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium text-indexing"
+                        class="inline-flex shrink-0 items-center whitespace-nowrap rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium leading-none text-indexing"
                       >
                         旧版题库
                       </span>
@@ -2995,62 +3087,62 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="对比接口" min-width="136">
+              <el-table-column label="对比接口" width="136">
                 <template #default="{ row }">
                   <el-tooltip
                     :content="(row.endpoints && row.endpoints.length ? row.endpoints : [row.query_variant || 'rewrite']).map((e: string) => RAGAS_ENDPOINT_LABEL_MAP[e] || e).join(' · ')"
                     placement="top"
                   >
-                    <span class="chip font-mono text-[11px]">
+                    <span class="chip inline-flex max-w-full items-center whitespace-nowrap truncate font-mono text-[11px]">
                       {{ formatRagasEndpointsLabel(row.endpoints, row.query_variant) }}
                     </span>
                   </el-tooltip>
                 </template>
               </el-table-column>
 
-              <el-table-column label="裁判模型" min-width="156" show-overflow-tooltip>
+              <el-table-column label="裁判模型" min-width="148" show-overflow-tooltip>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
+                  <span class="whitespace-nowrap font-mono text-xs text-muted">{{ row.judge_model || '默认裁判' }}</span>
                 </template>
               </el-table-column>
 
-              <el-table-column width="86" align="right">
+              <el-table-column width="78" align="right">
                 <template #header>
-                  <span class="inline-flex items-center justify-end gap-1">
+                  <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>CP</span>
                     <InfoHint :text="RAGAS_METRIC_HINTS.context_precision" label="Context Precision 说明" />
                   </span>
                 </template>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs tabular-nums text-ink">
+                  <span class="whitespace-nowrap font-mono text-xs tabular-nums text-ink">
                     {{ row.summary ? formatPercent(row.summary.context_precision) : '—' }}
                   </span>
                 </template>
               </el-table-column>
 
-              <el-table-column width="86" align="right">
+              <el-table-column width="78" align="right">
                 <template #header>
-                  <span class="inline-flex items-center justify-end gap-1">
+                  <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                     <span>CR</span>
                     <InfoHint :text="RAGAS_METRIC_HINTS.context_recall" label="Context Recall 说明" />
                   </span>
                 </template>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs tabular-nums text-ink">
+                  <span class="whitespace-nowrap font-mono text-xs tabular-nums text-ink">
                     {{ row.summary ? formatPercent(row.summary.context_recall) : '—' }}
                   </span>
                 </template>
               </el-table-column>
 
-              <el-table-column width="108" align="right">
+              <el-table-column width="94" align="right">
                 <template #header>
-                  <span class="inline-flex items-center justify-end gap-1">
-                    <span>Faithfulness</span>
+                  <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <span>Faith</span>
                     <InfoHint :text="RAGAS_METRIC_HINTS.faithfulness" label="Faithfulness 说明" />
                   </span>
                 </template>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs tabular-nums text-ink">
+                  <span class="whitespace-nowrap font-mono text-xs tabular-nums text-ink">
                     {{
                       row.summary?.faithfulness != null
                         ? formatPercent(row.summary.faithfulness)
@@ -3060,15 +3152,15 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column width="104" align="right">
+              <el-table-column width="90" align="right">
                 <template #header>
-                  <span class="inline-flex items-center justify-end gap-1">
-                    <span>Relevancy</span>
+                  <span class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                    <span>Rel</span>
                     <InfoHint :text="RAGAS_METRIC_HINTS.answer_relevancy" label="Answer Relevancy 说明" />
                   </span>
                 </template>
                 <template #default="{ row }">
-                  <span class="font-mono text-xs tabular-nums text-ink">
+                  <span class="whitespace-nowrap font-mono text-xs tabular-nums text-ink">
                     {{
                       row.summary?.answer_relevancy != null
                         ? formatPercent(row.summary.answer_relevancy)
@@ -3078,7 +3170,7 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="状态" width="96">
+              <el-table-column label="状态" width="88">
                 <template #default="{ row }">
                   <span
                     class="inline-flex items-center whitespace-nowrap rounded-pill border px-2 py-0.5 text-[11px] font-medium leading-tight"
@@ -3089,9 +3181,9 @@ onUnmounted(() => {
                 </template>
               </el-table-column>
 
-              <el-table-column label="操作" width="176" fixed="right" align="right">
+              <el-table-column label="操作" width="174" fixed="right" align="right">
                 <template #default="{ row }">
-                  <div class="inline-flex items-center justify-end gap-1.5">
+                  <div class="eval-row-actions inline-flex flex-nowrap items-center justify-end gap-1.5">
                     <el-button
                       size="small"
                       type="primary"
@@ -3767,27 +3859,45 @@ onUnmounted(() => {
             本轮暂无分题型统计明细，可切换至「Markdown 报告」查看完整原始输出。
           </p>
         </div>
-
-        <!-- 复现命令 -->
-        <div v-if="parsedSideEvidenceReproCmd" class="space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <h3 class="text-xs font-semibold text-ink">复现命令</h3>
-            <el-button size="small" link type="primary" @click="copyReproCmd(parsedSideEvidenceReproCmd)">
-              {{ copiedRepro ? '已复制' : '复制命令' }}
-            </el-button>
-          </div>
-          <pre class="overflow-x-auto rounded-control border border-line bg-surface-sunken px-3.5 py-2.5 font-mono text-xs text-ink"><code>{{ parsedSideEvidenceReproCmd }}</code></pre>
-        </div>
       </div>
 
-      <!-- 视图 1A-2：RAGAS 题目明细工作台（搜索 + 多维分类筛选 + 排序 + 单题完整展开） -->
+      <!-- 视图 1A-2：RAGAS 题目明细工作台（毛玻璃吸顶筛选 + 单题原地跨接口对比 + 执行链路 + 四维裁判理由） -->
       <div
         v-else-if="drawerSource === 'side-evidence' && detailSideEvidenceRun && drawerMode === 'cases'"
         class="space-y-4"
       >
-        <!-- 搜索与多维筛选栏 -->
-        <div class="panel p-3.5 space-y-3">
-          <div class="flex flex-wrap items-center gap-2.5">
+        <!-- 半透明磨砂吸顶控制栏 -->
+        <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
+          <!-- 接口分段切换（多接口时直接显式露出，一步切换） -->
+          <div v-if="detailSideEvidenceEndpoints.length > 1" class="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="切换评测接口视角"
+              class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5"
+            >
+              <button
+                v-for="ep in detailSideEvidenceEndpoints"
+                :key="ep.endpoint"
+                type="button"
+                role="tab"
+                :aria-selected="activeSideEvidenceEndpoint === ep.endpoint"
+                class="wb-seg-btn rounded-[6px] px-3 py-1 text-xs font-medium"
+                :class="
+                  activeSideEvidenceEndpoint === ep.endpoint
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="activeSideEvidenceEndpoint = ep.endpoint"
+              >
+                {{ RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint }}
+              </button>
+            </div>
+            <span class="text-[11px] text-muted">
+              展开任意题目后，还可在题内一键原地对比各接口链路与裁判理由
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
             <el-input
               v-model="ragasCaseSearch"
               placeholder="搜索题号、问题、离线参考回答或标准答案…"
@@ -3795,21 +3905,6 @@ onUnmounted(() => {
               size="small"
               class="min-w-[220px] flex-1"
             />
-
-            <el-select
-              v-if="detailSideEvidenceEndpoints.length > 1"
-              v-model="activeSideEvidenceEndpoint"
-              size="small"
-              class="w-36"
-              aria-label="按接口筛选"
-            >
-              <el-option
-                v-for="ep in detailSideEvidenceEndpoints"
-                :key="ep.endpoint"
-                :label="RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint"
-                :value="ep.endpoint"
-              />
-            </el-select>
 
             <el-select
               v-model="ragasCaseTypeFilter"
@@ -3858,8 +3953,8 @@ onUnmounted(() => {
                 匹配 <strong class="font-mono text-ink">{{ filteredSideEvidenceCases.length }}</strong>
                 / {{ activeSideEvidenceCases.length }} 题
               </span>
-              <span v-if="detailSideEvidenceEndpoints.length > 1" class="chip font-mono text-[11px]">
-                当前视角：{{ RAGAS_ENDPOINT_LABEL_MAP[activeSideEvidenceEndpoint] ?? activeSideEvidenceEndpoint }}
+              <span class="chip font-mono text-[11px]">
+                列表视角：{{ RAGAS_ENDPOINT_LABEL_MAP[activeSideEvidenceEndpoint] ?? activeSideEvidenceEndpoint }}
               </span>
             </div>
             <el-button
@@ -3883,238 +3978,278 @@ onUnmounted(() => {
           没有符合当前搜索或分类条件的题目。
         </p>
 
-        <div v-else class="space-y-2.5">
+        <div v-else class="space-y-3">
           <div
             v-for="c in filteredSideEvidenceCases"
             :key="`${activeSideEvidenceEndpoint}-${c.id}`"
-            class="overflow-hidden rounded-control border border-line bg-surface transition-colors hover:border-line-strong"
+            class="wb-case-card overflow-hidden rounded-control border border-line/90 bg-surface"
           >
-            <!-- 紧凑单题摘要行（点击展开完整单题详情） -->
+            <!-- 紧凑单题摘要头 -->
             <button
               type="button"
-              class="flex w-full flex-col gap-2 px-3.5 py-3 text-left"
+              class="wb-case-header flex w-full flex-col gap-2 px-4 py-3.5 text-left"
               @click="toggleRagasCaseExpand(c.id)"
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span class="font-mono text-xs font-semibold text-ink">{{ c.id }}</span>
+                  <span class="font-mono text-xs font-semibold tracking-[-0.01em] text-ink">{{ c.id }}</span>
                   <span class="chip text-[11px]">
                     {{ RAGAS_TYPE_LABEL_MAP[c.type] ?? c.type }}
                   </span>
                   <span
                     v-if="c.error"
-                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-2 py-0.5 text-[10px] font-medium text-fail"
                   >
                     {{ c.error.startsWith('[retrieval]') ? '检索异常' : '裁判异常' }}
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.cp)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.cp)">
                     CP {{ c.cp != null ? formatPercent(c.cp) : '—' }}
                   </span>
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.cr)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.cr)">
                     CR {{ c.cr != null ? formatPercent(c.cr) : '—' }}
                   </span>
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.faithfulness)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.faithfulness)">
                     Faith {{ c.faithfulness != null ? formatPercent(c.faithfulness) : '—' }}
                   </span>
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.answer_relevancy)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.answer_relevancy)">
                     Rel {{ c.answer_relevancy != null ? formatPercent(c.answer_relevancy) : '—' }}
                   </span>
-                  <span class="ml-1 text-[11px] text-muted">
-                    {{ expandedRagasCaseIds.includes(c.id) ? '收起 ▲' : '详情 ▼' }}
+                  <span class="ml-1 inline-flex items-center gap-1 text-[11px] font-sans text-muted">
+                    <span>{{ expandedRagasCaseIds.includes(c.id) ? '收起' : '展开详情' }}</span>
+                    <svg
+                      class="h-3.5 w-3.5 transition-transform duration-150"
+                      :class="expandedRagasCaseIds.includes(c.id) ? 'rotate-180' : 'rotate-0'"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                    >
+                      <path d="M4 6l4 4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
                   </span>
                 </div>
               </div>
-              <p class="text-xs font-medium leading-relaxed text-ink">{{ c.question }}</p>
+              <p class="text-[13px] font-medium leading-relaxed text-ink">{{ c.question }}</p>
             </button>
 
-            <!-- 展开后的单题完整详情 -->
+            <!-- 展开后的单题全链路工作台 -->
             <div
               v-if="expandedRagasCaseIds.includes(c.id)"
-              class="space-y-3 border-t border-line bg-surface-muted/40 px-3.5 py-3"
+              class="space-y-4 border-t border-line/80 bg-surface-muted/45 px-4 py-4"
             >
-              <p v-if="c.error" class="callout callout--fail py-1.5 text-[11px]">
-                裁判失败（已排除分母）：{{ c.error }}
-              </p>
-
-              <!-- 多接口单题横向得分对比小表 -->
-              <div v-if="detailSideEvidenceEndpoints.length > 1" class="space-y-1.5">
-                <p class="text-[11px] font-semibold text-muted">该题在各接口下的四维得分对比</p>
-                <div class="overflow-x-auto rounded-small border border-line bg-surface">
+              <!-- 题内跨接口横向对比与原地切换（点击任一行直接切看该接口的链路、片段与裁判理由） -->
+              <div v-if="detailSideEvidenceEndpoints.length > 1" class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-[11px] font-semibold text-muted">
+                    同题四接口对比（点击任意行原地切换查看该接口的改写 / 分解 / 多跳与裁判理由）
+                  </p>
+                  <span class="chip font-mono text-[10px]">
+                    正在查看：{{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }}
+                  </span>
+                </div>
+                <div class="overflow-x-auto rounded-small border border-line/85 bg-surface">
                   <table class="w-full text-left text-[11px]">
-                    <thead class="border-b border-line bg-surface-muted/60 text-muted">
+                    <thead class="border-b border-line/80 bg-surface-muted/70 text-muted">
                       <tr>
-                        <th class="px-2.5 py-1.5 font-medium">接口</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">CP</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">CR</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Faithfulness</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Relevancy</th>
+                        <th class="px-3 py-2 font-medium">接口策略</th>
+                        <th class="px-3 py-2 text-right font-medium">CP</th>
+                        <th class="px-3 py-2 text-right font-medium">CR</th>
+                        <th class="px-3 py-2 text-right font-medium">Faithfulness</th>
+                        <th class="px-3 py-2 text-right font-medium">Relevancy</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-line/60 font-mono tabular-nums">
                       <tr
                         v-for="epRow in crossEndpointScoresForCase(c.id)"
                         :key="epRow.endpoint"
-                        :class="epRow.endpoint === activeSideEvidenceEndpoint ? 'bg-accent/5' : ''"
+                        class="wb-clickable-row cursor-pointer"
+                        :class="epRow.endpoint === ragasCaseEndpointOf(c.id) ? 'bg-accent-soft/45' : ''"
+                        @click="setRagasCaseEndpoint(c.id, epRow.endpoint)"
                       >
-                        <td class="px-2.5 py-1.5 font-sans text-ink">
-                          {{ epRow.label }}
-                          <span v-if="epRow.endpoint === activeSideEvidenceEndpoint" class="ml-1 text-[10px] text-accent">
-                            (当前)
+                        <td class="px-3 py-2 font-sans text-ink">
+                          <span class="font-medium">{{ epRow.label }}</span>
+                          <span
+                            v-if="epRow.endpoint === ragasCaseEndpointOf(c.id)"
+                            class="ml-1.5 rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
+                          >
+                            当前查看
                           </span>
                         </td>
-                        <td class="px-2.5 py-1.5 text-right">{{ epRow.cp != null ? formatPercent(epRow.cp) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ epRow.cr != null ? formatPercent(epRow.cr) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ epRow.faithfulness != null ? formatPercent(epRow.faithfulness) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ epRow.answer_relevancy != null ? formatPercent(epRow.answer_relevancy) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ epRow.cp != null ? formatPercent(epRow.cp) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ epRow.cr != null ? formatPercent(epRow.cr) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ epRow.faithfulness != null ? formatPercent(epRow.faithfulness) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ epRow.answer_relevancy != null ? formatPercent(epRow.answer_relevancy) : '—' }}</td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
               </div>
 
-              <!-- ① 模型检索与推理轨迹（改写句 / 拆解子查询 / Research 规划与原生回答） -->
-              <div
-                v-if="c.retrieval_trace"
-                class="rounded-small border border-line/80 bg-surface p-3 space-y-2 text-xs"
-              >
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                  <span class="text-[11px] font-semibold text-ink">模型检索与推理轨迹</span>
-                  <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted">
-                    <span class="chip text-[10px]">
-                      {{ RAGAS_ENDPOINT_LABEL_MAP[c.retrieval_trace.endpoint || activeSideEvidenceEndpoint] ?? (c.retrieval_trace.endpoint || activeSideEvidenceEndpoint) }}
-                    </span>
-                    <span v-if="c.retrieval_trace.action" class="chip text-[10px]">
-                      动作: {{ c.retrieval_trace.action }}
-                    </span>
-                    <span v-if="c.retrieval_trace.stop_reason" class="chip text-[10px]">
-                      停止: {{ c.retrieval_trace.stop_reason }}
-                    </span>
-                    <span v-if="c.retrieval_trace.followup_rounds != null" class="chip text-[10px]">
-                      补证 {{ c.retrieval_trace.followup_rounds }} 轮 · 检索 {{ c.retrieval_trace.searches ?? 0 }} 次
-                    </span>
-                    <span v-if="c.retrieval_trace.rerank != null" class="chip text-[10px]">
-                      重排: {{ c.retrieval_trace.rerank ? '开' : '关' }}
-                    </span>
-                    <span v-if="c.retrieval_trace.latency_ms != null">
-                      {{ Math.round(c.retrieval_trace.latency_ms) }}ms
-                    </span>
-                  </div>
-                </div>
-
-                <div v-if="c.retrieval_trace.rewritten_query" class="rounded bg-surface-muted/70 px-2.5 py-1.5">
-                  <span class="text-[11px] font-medium text-muted">改写后问句：</span>
-                  <span class="text-ink">{{ c.retrieval_trace.rewritten_query }}</span>
-                </div>
-
-                <div
-                  v-if="c.retrieval_trace.sub_queries && c.retrieval_trace.sub_queries.length > 0"
-                  class="space-y-1"
-                >
-                  <p class="text-[11px] font-medium text-muted">拆解子查询 ({{ c.retrieval_trace.sub_queries.length }} 条)：</p>
-                  <ol class="list-decimal space-y-0.5 pl-4 text-ink">
-                    <li v-for="(sq, si) in c.retrieval_trace.sub_queries" :key="`${c.id}-sq-${si}`">{{ sq }}</li>
-                  </ol>
-                </div>
-
-                <div
-                  v-if="c.retrieval_trace.plan_points && c.retrieval_trace.plan_points.length > 0"
-                  class="space-y-1"
-                >
-                  <p class="text-[11px] font-medium text-muted">Research 规划要点 ({{ c.retrieval_trace.plan_points.length }} 项)：</p>
-                  <ol class="list-decimal space-y-0.5 pl-4 text-ink">
-                    <li v-for="(pt, pi) in c.retrieval_trace.plan_points" :key="`${c.id}-pt-${pi}`">{{ pt }}</li>
-                  </ol>
-                </div>
-
-                <div
-                  v-if="c.retrieval_trace.plan_queries && c.retrieval_trace.plan_queries.length > 0"
-                  class="space-y-1"
-                >
-                  <p class="text-[11px] font-medium text-muted">执行子查询：</p>
-                  <div class="flex flex-wrap gap-1.5">
-                    <span
-                      v-for="(pq, qi) in c.retrieval_trace.plan_queries"
-                      :key="`${c.id}-pq-${qi}`"
-                      class="rounded border border-line bg-surface-muted px-2 py-0.5 text-[11px] text-ink"
-                    >
-                      {{ pq }}
-                    </span>
-                  </div>
-                </div>
-
-                <div
-                  v-if="c.retrieval_trace.gaps && c.retrieval_trace.gaps.length > 0"
-                  class="rounded border border-indexing-border bg-indexing-bg/40 px-2.5 py-1.5 text-[11px] text-indexing"
-                >
-                  未覆盖缺口：{{ c.retrieval_trace.gaps.join('；') }}
-                </div>
-
-                <div
-                  v-if="c.retrieval_trace.research_answer"
-                  class="rounded border border-accent/30 bg-accent/5 p-2.5"
-                >
-                  <p class="text-[11px] font-semibold text-accent">
-                    Research 接口原生合成回答
-                    <span v-if="c.retrieval_trace.citations && c.retrieval_trace.citations.length" class="ml-1 font-mono text-[10px] text-muted">
-                      (引用 {{ c.retrieval_trace.citations.length }} 处)
-                    </span>
-                  </p>
-                  <p class="mt-1 whitespace-pre-wrap leading-relaxed text-ink">
-                    {{ c.retrieval_trace.research_answer }}
-                  </p>
-                </div>
-              </div>
-
-              <!-- ② 离线参考回答 vs 金标参考答案 并排对照 -->
-              <div class="grid gap-2.5 sm:grid-cols-2 text-xs">
-                <div class="rounded-small border border-line/80 bg-surface p-3">
-                  <p class="text-[11px] font-semibold text-muted">离线参考回答 (RAGAS 打分用 Response)</p>
-                  <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.response || '（无生成内容）' }}</p>
-                </div>
-                <div class="rounded-small border border-line/80 bg-surface p-3">
-                  <p class="text-[11px] font-semibold text-muted">标准参考答案 (Reference)</p>
-                  <p class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink">{{ c.reference || '（未填写参考答案）' }}</p>
-                </div>
-              </div>
-
-              <!-- ③ 检出 Chunk 证据列表（含出处、分数与点击展开正文） -->
-              <div v-if="c.retrieved_chunks && c.retrieved_chunks.length > 0" class="space-y-1.5">
-                <p class="text-[11px] font-semibold text-muted">
-                  检出 Chunk 证据 ({{ c.retrieved_chunks.length }} 条 · 点击展开正文预览)
+              <!-- 绑定当前选定接口视角下的题目实例 -->
+              <template v-for="activeCase in [ragasCaseVariantOf(c.id, c)]" :key="`${c.id}-${ragasCaseEndpointOf(c.id)}`">
+                <p v-if="activeCase.error" class="callout callout--fail py-2 text-xs">
+                  异常详情：{{ activeCase.error }}
                 </p>
-                <div class="space-y-1.5">
+
+                <!-- 题内视角分段器：默认全景展开，也可聚焦某一板块 -->
+                <div class="flex flex-wrap items-center justify-between gap-2">
                   <div
-                    v-for="(ch, ci) in c.retrieved_chunks"
-                    :key="`${activeSideEvidenceEndpoint}-${c.id}-ch-${ci}`"
-                    class="overflow-hidden rounded-small border border-line/80 bg-surface"
+                    role="tablist"
+                    class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5"
                   >
                     <button
+                      v-for="tab in [
+                        { key: 'all', label: '全部全景' },
+                        { key: 'trace', label: '执行链路' },
+                        { key: 'judge', label: '裁判理由' },
+                        { key: 'chunks', label: `召回片段 (${activeCase.retrieved_chunks?.length ?? 0})` },
+                        { key: 'answers', label: '回答对照' },
+                      ] as const"
+                      :key="tab.key"
                       type="button"
-                      class="flex w-full flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-muted/50"
-                      @click="toggleChunkExpand(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`)"
+                      role="tab"
+                      :aria-selected="ragasCaseTabOf(c.id) === tab.key"
+                      class="wb-seg-btn rounded-[6px] px-2.5 py-1 text-[11px] font-medium"
+                      :class="
+                        ragasCaseTabOf(c.id) === tab.key
+                          ? 'bg-surface text-ink shadow-sm'
+                          : 'text-muted hover:text-ink'
+                      "
+                      @click="setRagasCaseTab(c.id, tab.key)"
                     >
-                      <div class="flex min-w-0 items-center gap-2">
-                        <span class="font-mono font-semibold text-accent">#{{ ch.rank ?? ci + 1 }}</span>
-                        <span class="font-mono font-medium text-ink">{{ ch.document || '未知文档' }}</span>
-                        <span v-if="ch.heading_path" class="truncate text-muted">{{ ch.heading_path }}</span>
-                      </div>
-                      <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] text-muted">
-                        <span v-if="ch.score != null">score {{ ch.score.toFixed(3) }}</span>
-                        <span v-if="ch.char_len != null">{{ ch.char_len }} 字</span>
-                        <span>{{ expandedChunkKeys.includes(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`) ? '收起 ▲' : '看正文 ▼' }}</span>
-                      </div>
+                      {{ tab.label }}
                     </button>
+                  </div>
+                </div>
+
+                <!-- ① 执行链路浏览器（改写对照 / 分解逐子问召回 / Research 多跳时间轴） -->
+                <EvalPipelineTrace
+                  v-if="ragasCaseTabOf(c.id) === 'all' || ragasCaseTabOf(c.id) === 'trace'"
+                  :mode="ragasTraceModeOf(ragasCaseEndpointOf(c.id), activeCase)"
+                  :original-query="activeCase.question"
+                  :stage-label="RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id)"
+                  :retrieve="activeCase.retrieval_trace"
+                  :rewrite="activeCase.retrieval_trace"
+                  :decompose="activeCase.retrieval_trace"
+                  :research="
+                    activeCase.retrieval_trace
+                      ? {
+                          ...activeCase.retrieval_trace,
+                          answer: activeCase.retrieval_trace.research_answer,
+                        }
+                      : null
+                  "
+                  :excerpts-map="sideEvidenceChunkExcerpts"
+                  @focus-evidence="
+                    (idx) => {
+                      if (ragasCaseTabOf(c.id) === 'trace') setRagasCaseTab(c.id, 'all')
+                      focusEvidenceChunk(`ragas-${ragasCaseEndpointOf(c.id)}-${c.id}-${idx}`)
+                    }
+                  "
+                />
+
+                <!-- ② 四维模型裁判判断理由（CP 逐片 / CR 逐句 / Faithfulness 逐论断 / Relevancy 反推问题） -->
+                <RagasJudgeBreakdown
+                  v-if="ragasCaseTabOf(c.id) === 'all' || ragasCaseTabOf(c.id) === 'judge'"
+                  :judge-details="activeCase.judge_details"
+                  :cp="activeCase.cp"
+                  :cr="activeCase.cr"
+                  :faithfulness="activeCase.faithfulness"
+                  :answer-relevancy="activeCase.answer_relevancy"
+                  :retrieved-chunks="activeCase.retrieved_chunks"
+                  :excerpts-map="sideEvidenceChunkExcerpts"
+                />
+
+                <!-- ③ 离线参考回答 vs 标准参考答案 并排对照 -->
+                <div
+                  v-if="ragasCaseTabOf(c.id) === 'all' || ragasCaseTabOf(c.id) === 'answers'"
+                  class="grid gap-3 sm:grid-cols-2 text-xs"
+                >
+                  <div class="rounded-control border border-line/85 bg-surface p-3.5">
+                    <p class="text-[11px] font-semibold text-muted">离线参考回答（RAGAS 打分用 Response）</p>
+                    <p class="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-ink">
+                      {{ activeCase.response || '（无生成内容）' }}
+                    </p>
+                  </div>
+                  <div class="rounded-control border border-line/85 bg-surface p-3.5">
+                    <p class="text-[11px] font-semibold text-muted">标准参考答案（Gold Reference）</p>
+                    <p class="mt-2 whitespace-pre-wrap text-[12px] leading-relaxed text-ink">
+                      {{ activeCase.reference || '（未填写参考答案）' }}
+                    </p>
+                  </div>
+                </div>
+
+                <!-- ④ 最终交付的召回 Chunk 证据池（E1..En，联动 CP 裁判结论与 [E1] 跳转高亮） -->
+                <div
+                  v-if="
+                    (ragasCaseTabOf(c.id) === 'all' || ragasCaseTabOf(c.id) === 'chunks') &&
+                    activeCase.retrieved_chunks &&
+                    activeCase.retrieved_chunks.length > 0
+                  "
+                  class="space-y-2 rounded-control border border-line/85 bg-surface p-4"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <p class="text-[12px] font-semibold tracking-[-0.01em] text-ink">
+                      最终交付召回片段（{{ activeCase.retrieved_chunks.length }} 条 · 点击展开全文预览）
+                    </p>
+                    <span class="text-[11px] text-muted">编号 E1..E{{ activeCase.retrieved_chunks.length }} 与引用块一一对应</span>
+                  </div>
+                  <div class="space-y-1.5">
                     <div
-                      v-if="expandedChunkKeys.includes(`ragas-${activeSideEvidenceEndpoint}-${c.id}-${ci}`)"
-                      class="border-t border-line/70 bg-surface-muted/50 px-3 py-2 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                      v-for="(ch, ci) in activeCase.retrieved_chunks"
+                      :key="`${ragasCaseEndpointOf(c.id)}-${c.id}-ch-${ci}`"
+                      class="wb-chunk-item overflow-hidden rounded-small border bg-surface-muted/30"
+                      :class="
+                        highlightedChunkKey === `ragas-${ragasCaseEndpointOf(c.id)}-${c.id}-${ci}`
+                          ? 'border-accent ring-2 ring-accent/25'
+                          : cpVerdictForRank(activeCase, ch.rank ?? ci + 1) === 1
+                            ? 'border-ok-border/80'
+                            : 'border-line/80'
+                      "
                     >
-                      {{ (ch.chunk_id && sideEvidenceChunkExcerpts[ch.chunk_id]) || '（该 chunk 正文暂不可用或已被重建替换）' }}
+                      <button
+                        type="button"
+                        class="wb-chunk-btn flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-[11px]"
+                        @click="toggleChunkExpand(`ragas-${ragasCaseEndpointOf(c.id)}-${c.id}-${ci}`)"
+                      >
+                        <div class="flex min-w-0 items-center gap-2">
+                          <span class="rounded-pill bg-accent-soft px-1.5 py-0.2 font-mono text-[10px] font-semibold text-accent">
+                            E{{ ch.rank ?? ci + 1 }}
+                          </span>
+                          <span
+                            v-if="cpVerdictForRank(activeCase, ch.rank ?? ci + 1) !== null"
+                            class="rounded-pill border px-1.5 py-0.2 text-[10px] font-medium"
+                            :class="
+                              cpVerdictForRank(activeCase, ch.rank ?? ci + 1) === 1
+                                ? 'border-ok-border bg-ok-bg text-ok'
+                                : 'border-fail-border bg-fail-bg text-fail'
+                            "
+                          >
+                            {{ cpVerdictForRank(activeCase, ch.rank ?? ci + 1) === 1 ? 'CP 有效' : 'CP 无关' }}
+                          </span>
+                          <span class="font-mono font-medium text-ink">{{ ch.document || '未知文档' }}</span>
+                          <span v-if="ch.heading_path" class="truncate text-muted">{{ ch.heading_path }}</span>
+                        </div>
+                        <div class="flex shrink-0 items-center gap-2 font-mono text-[10px] tabular-nums text-muted">
+                          <span v-if="ch.score != null">score {{ ch.score.toFixed(3) }}</span>
+                          <span v-if="ch.char_len != null">{{ ch.char_len }} 字</span>
+                          <span class="font-sans text-accent">
+                            {{ expandedChunkKeys.includes(`ragas-${ragasCaseEndpointOf(c.id)}-${c.id}-${ci}`) ? '收起' : '看正文' }}
+                          </span>
+                        </div>
+                      </button>
+                      <div
+                        v-if="expandedChunkKeys.includes(`ragas-${ragasCaseEndpointOf(c.id)}-${c.id}-${ci}`)"
+                        class="border-t border-line/70 bg-surface px-3.5 py-2.5 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                      >
+                        {{ (ch.chunk_id && sideEvidenceChunkExcerpts[ch.chunk_id]) || '（该 chunk 正文暂不可用或已被重建替换）' }}
+                      </div>
                     </div>
                   </div>
                 </div>
-              </div>
+              </template>
             </div>
           </div>
         </div>
@@ -4661,13 +4796,39 @@ onUnmounted(() => {
         </p>
       </div>
 
-      <!-- 视图 1B-2：标准指标评测题目明细工作台（阶段切换 + 搜索 + 分类筛选 + 排序 + 跨阶段展开） -->
+      <!-- 视图 1B-2：标准指标评测题目明细工作台（吸顶阶段分段切换 + 题内原地跨阶段对比 + 执行链路 + 金标与召回） -->
       <div
         v-else-if="drawerSource === 'eval' && detailRun && drawerMode === 'cases'"
         class="space-y-4"
       >
-        <div class="panel p-3.5 space-y-3">
-          <div class="flex flex-wrap items-center gap-2.5">
+        <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
+          <!-- 顶部阶段分段胶囊（一步直达 S5 改写 / S6 分解 / S7 研究） -->
+          <div v-if="evalRunCasesStages.length > 0" class="flex flex-wrap items-center justify-between gap-2">
+            <div
+              role="tablist"
+              aria-label="切换标准评测阶段"
+              class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5"
+            >
+              <button
+                v-for="st in evalRunCasesStages"
+                :key="st"
+                type="button"
+                role="tab"
+                :aria-selected="activeEvalCasesStage === st"
+                class="wb-seg-btn rounded-[6px] px-2.5 py-1 text-[11px] font-medium"
+                :class="
+                  activeEvalCasesStage === st
+                    ? 'bg-surface text-ink shadow-sm'
+                    : 'text-muted hover:text-ink'
+                "
+                @click="activeEvalCasesStage = st"
+              >
+                {{ EVAL_STAGE_SHORT_LABELS[st] ?? st }}
+              </button>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
             <el-input
               v-model="evalCaseSearch"
               placeholder="搜索题号、问句、题型或能力切片…"
@@ -4675,21 +4836,6 @@ onUnmounted(() => {
               size="small"
               class="min-w-[220px] flex-1"
             />
-
-            <el-select
-              v-if="evalRunCasesStages.length > 0"
-              v-model="activeEvalCasesStage"
-              size="small"
-              class="w-32"
-              aria-label="选择阶段"
-            >
-              <el-option
-                v-for="st in evalRunCasesStages"
-                :key="st"
-                :label="st"
-                :value="st"
-              />
-            </el-select>
 
             <el-select
               v-model="evalCaseTypeFilter"
@@ -4742,7 +4888,7 @@ onUnmounted(() => {
                 / {{ activeEvalCases.length }} 题
               </span>
               <span v-if="activeEvalCasesStage" class="chip font-mono text-[11px]">
-                当前阶段：{{ activeEvalCasesStage }}
+                列表视角：{{ EVAL_STAGE_SHORT_LABELS[activeEvalCasesStage] ?? activeEvalCasesStage }}
               </span>
             </div>
             <el-button
@@ -4770,283 +4916,313 @@ onUnmounted(() => {
           {{ activeEvalCases.length === 0 ? '该跑批暂无逐题落盘明细。' : '没有符合当前搜索或筛选条件的题目。' }}
         </p>
 
-        <div v-else class="space-y-2.5">
+        <div v-else class="space-y-3">
           <div
             v-for="c in filteredEvalCases"
             :key="`${activeEvalCasesStage}-${c.id}`"
-            class="overflow-hidden rounded-control border border-line bg-surface transition-colors hover:border-line-strong"
+            class="wb-case-card overflow-hidden rounded-control border border-line/90 bg-surface"
           >
             <button
               type="button"
-              class="flex w-full flex-col gap-2 px-3.5 py-3 text-left"
+              class="wb-case-header flex w-full flex-col gap-2 px-4 py-3.5 text-left"
               @click="toggleEvalCaseExpand(c.id)"
             >
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="font-mono text-xs font-semibold text-ink">{{ c.id }}</span>
+                  <span class="font-mono text-xs font-semibold tracking-[-0.01em] text-ink">{{ c.id }}</span>
                   <span v-if="c.type" class="chip font-mono text-[11px]">{{ c.type }}</span>
                   <span v-if="c.slice" class="chip text-[11px]">{{ c.slice }}</span>
                   <span
                     v-if="c.trap_at_1"
-                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-2 py-0.5 text-[10px] font-medium text-fail"
                   >
                     Top1 陷阱
                   </span>
                   <span
                     v-else-if="c.trap_in_top_k"
-                    class="rounded-pill border border-indexing-border bg-indexing-bg px-1.5 py-0.5 text-[10px] font-medium text-indexing"
+                    class="rounded-pill border border-indexing-border bg-indexing-bg px-2 py-0.5 text-[10px] font-medium text-indexing"
                   >
                     含陷阱
                   </span>
                   <span
                     v-if="c.degraded || c.error"
-                    class="rounded-pill border border-fail-border bg-fail-bg px-1.5 py-0.5 text-[10px] font-medium text-fail"
+                    class="rounded-pill border border-fail-border bg-fail-bg px-2 py-0.5 text-[10px] font-medium text-fail"
                   >
                     {{ c.error ? '执行异常' : '已降级' }}
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.hit_at_k)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.hit_at_k)">
                     Hit {{ c.hit_at_k != null ? formatPercent(c.hit_at_k) : '—' }}
                   </span>
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.full_hit_at_k)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.full_hit_at_k)">
                     Full {{ c.full_hit_at_k != null ? formatPercent(c.full_hit_at_k) : '—' }}
                   </span>
-                  <span class="rounded border px-1.5 py-0.5" :class="ragasScoreBadgeClass(c.reciprocal_rank)">
+                  <span class="rounded-[6px] border px-2 py-0.5" :class="ragasScoreBadgeClass(c.reciprocal_rank)">
                     RR {{ c.reciprocal_rank != null ? c.reciprocal_rank.toFixed(2) : '—' }}
                   </span>
-                  <span class="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-muted">
+                  <span class="rounded-[6px] border border-line bg-surface-muted px-2 py-0.5 text-muted">
                     {{ c.latency_ms != null ? `${Math.round(c.latency_ms)}ms` : '—' }}
                   </span>
-                  <span class="ml-1 text-[11px] text-muted">
-                    {{ expandedEvalCaseIds.includes(c.id) ? '收起 ▲' : '详情 ▼' }}
+                  <span class="ml-1 inline-flex items-center gap-1 font-sans text-[11px] text-muted">
+                    <span>{{ expandedEvalCaseIds.includes(c.id) ? '收起' : '展开详情' }}</span>
+                    <svg
+                      class="h-3.5 w-3.5 transition-transform duration-150"
+                      :class="expandedEvalCaseIds.includes(c.id) ? 'rotate-180' : 'rotate-0'"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.6"
+                    >
+                      <path d="M4 6l4 4 4-4" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
                   </span>
                 </div>
               </div>
-              <p v-if="c.query" class="text-xs font-medium leading-relaxed text-ink">{{ c.query }}</p>
+              <p v-if="c.query" class="text-[13px] font-medium leading-relaxed text-ink">{{ c.query }}</p>
             </button>
 
             <div
               v-if="expandedEvalCaseIds.includes(c.id)"
-              class="space-y-3 border-t border-line bg-surface-muted/40 px-3.5 py-3"
+              class="space-y-4 border-t border-line/80 bg-surface-muted/45 px-4 py-4"
             >
-              <p v-if="c.error" class="callout callout--fail py-1.5 text-[11px]">
-                执行异常：{{ c.error }}
-              </p>
-
-              <!-- 单题结构指标快照 -->
-              <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-muted">
-                <span>Hit@1: <strong class="text-ink">{{ c.hit_at_1 != null ? formatPercent(c.hit_at_1) : '—' }}</strong></span>
-                <span>R@{{ c.k ?? 5 }}: <strong class="text-ink">{{ c.recall_at_k != null ? formatPercent(c.recall_at_k) : '—' }}</strong></span>
-                <span>NDCG@{{ c.k ?? 5 }}: <strong class="text-ink">{{ c.ndcg_at_k != null ? formatPercent(c.ndcg_at_k) : '—' }}</strong></span>
-                <span>CP/CR: <strong class="text-ink">{{ c.cp_at_k != null ? formatPercent(c.cp_at_k) : '—' }} / {{ c.cr_at_k != null ? formatPercent(c.cr_at_k) : '—' }}</strong></span>
-                <span>交付: <strong class="text-ink">{{ c.delivered_tokens ?? '—' }} tok</strong></span>
-              </div>
-
-              <!-- 跨阶段演进小表（多阶段跑批时展示该题在 S0..S7 的变化） -->
-              <div v-if="evalRunCasesStages.length > 1" class="space-y-1.5">
-                <p class="text-[11px] font-semibold text-muted">该题跨阶段指标演进</p>
-                <div class="overflow-x-auto rounded-small border border-line bg-surface">
+              <!-- 跨阶段演进小表（点击任一阶段行即可原地查看 S5 改写 / S6 分解 / S7 多跳研究） -->
+              <div v-if="evalRunCasesStages.length > 1" class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <p class="text-[11px] font-semibold text-muted">
+                    该题跨阶段演进（点击任意阶段行原地切换查看 S5 改写 / S6 分解 / S7 研究详情）
+                  </p>
+                  <span class="chip font-mono text-[10px]">
+                    正在查看：{{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }}
+                  </span>
+                </div>
+                <div class="overflow-x-auto rounded-small border border-line/85 bg-surface">
                   <table class="w-full text-left text-[11px]">
-                    <thead class="border-b border-line bg-surface-muted/60 text-muted">
+                    <thead class="border-b border-line/80 bg-surface-muted/70 text-muted">
                       <tr>
-                        <th class="px-2.5 py-1.5 font-medium">阶段</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Hit@1</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Hit@K</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Full-Hit</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">RR</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">NDCG</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">Token</th>
-                        <th class="px-2.5 py-1.5 text-right font-medium">耗时</th>
+                        <th class="px-3 py-2 font-medium">阶段</th>
+                        <th class="px-3 py-2 text-right font-medium">Hit@1</th>
+                        <th class="px-3 py-2 text-right font-medium">Hit@K</th>
+                        <th class="px-3 py-2 text-right font-medium">Full-Hit</th>
+                        <th class="px-3 py-2 text-right font-medium">RR</th>
+                        <th class="px-3 py-2 text-right font-medium">NDCG</th>
+                        <th class="px-3 py-2 text-right font-medium">Token</th>
+                        <th class="px-3 py-2 text-right font-medium">耗时</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-line/60 font-mono tabular-nums">
                       <tr
                         v-for="stRow in crossStageScoresForEvalCase(c.id)"
                         :key="stRow.stage"
-                        :class="stRow.stage === activeEvalCasesStage ? 'bg-accent/5' : ''"
+                        class="wb-clickable-row cursor-pointer"
+                        :class="stRow.stage === evalCaseStageOf(c.id) ? 'bg-accent-soft/45' : ''"
+                        @click="setEvalCaseStage(c.id, stRow.stage)"
                       >
-                        <td class="px-2.5 py-1.5 text-ink">
-                          {{ stRow.stage }}
-                          <span v-if="stRow.stage === activeEvalCasesStage" class="ml-1 font-sans text-[10px] text-accent">
-                            (当前)
+                        <td class="px-3 py-2 font-sans text-ink">
+                          <span class="font-medium">{{ EVAL_STAGE_SHORT_LABELS[stRow.stage] ?? stRow.stage }}</span>
+                          <span
+                            v-if="stRow.stage === evalCaseStageOf(c.id)"
+                            class="ml-1.5 rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
+                          >
+                            当前查看
                           </span>
                         </td>
-                        <td class="px-2.5 py-1.5 text-right">{{ stRow.hit_at_1 != null ? formatPercent(stRow.hit_at_1) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ stRow.hit_at_k != null ? formatPercent(stRow.hit_at_k) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ stRow.full_hit_at_k != null ? formatPercent(stRow.full_hit_at_k) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ stRow.reciprocal_rank != null ? stRow.reciprocal_rank.toFixed(2) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right">{{ stRow.ndcg_at_k != null ? formatPercent(stRow.ndcg_at_k) : '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right text-muted">{{ stRow.delivered_tokens ?? '—' }}</td>
-                        <td class="px-2.5 py-1.5 text-right text-muted">{{ stRow.latency_ms != null ? `${Math.round(stRow.latency_ms)}ms` : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ stRow.hit_at_1 != null ? formatPercent(stRow.hit_at_1) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ stRow.hit_at_k != null ? formatPercent(stRow.hit_at_k) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ stRow.full_hit_at_k != null ? formatPercent(stRow.full_hit_at_k) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ stRow.reciprocal_rank != null ? stRow.reciprocal_rank.toFixed(2) : '—' }}</td>
+                        <td class="px-3 py-2 text-right">{{ stRow.ndcg_at_k != null ? formatPercent(stRow.ndcg_at_k) : '—' }}</td>
+                        <td class="px-3 py-2 text-right text-muted">{{ stRow.delivered_tokens ?? '—' }}</td>
+                        <td class="px-3 py-2 text-right text-muted">{{ stRow.latency_ms != null ? `${Math.round(stRow.latency_ms)}ms` : '—' }}</td>
                       </tr>
                     </tbody>
                   </table>
                 </div>
               </div>
 
-              <!-- ① 模型策略与作答过程（改写 / 拆解 / Stage 7 Research 回答与推理） -->
-              <div
-                v-if="c.query_optimization || c.decomposition || c.research"
-                class="rounded-small border border-line/80 bg-surface p-3 space-y-2 text-xs"
-              >
-                <p class="text-[11px] font-semibold text-ink">模型策略与作答过程（{{ activeEvalCasesStage }}）</p>
-
-                <div v-if="c.query_optimization" class="space-y-1">
-                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span class="chip font-mono text-[10px]">改写动作: {{ c.query_optimization.action || '—' }}</span>
-                    <span v-if="c.query_optimization.rewritten_query" class="text-ink">
-                      改写句：<strong>{{ c.query_optimization.rewritten_query }}</strong>
-                    </span>
-                  </div>
-                  <div
-                    v-if="c.query_optimization.recall_queries && c.query_optimization.recall_queries.length > 0"
-                    class="flex flex-wrap items-center gap-1 text-[11px] text-muted"
-                  >
-                    <span>召回查询：</span>
-                    <span
-                      v-for="(rq, rqi) in c.query_optimization.recall_queries"
-                      :key="`${c.id}-rq-${rqi}`"
-                      class="rounded border border-line bg-surface-muted px-1.5 py-0.5 text-ink"
-                    >
-                      {{ rq }}
-                    </span>
-                  </div>
-                </div>
-
-                <div v-if="c.decomposition" class="space-y-1">
-                  <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span class="chip font-mono text-[10px]">拆解路由: {{ c.decomposition.action || '—' }}</span>
-                    <span v-if="c.decomposition.rewritten_query" class="text-ink">
-                      去噪句：<strong>{{ c.decomposition.rewritten_query }}</strong>
-                    </span>
-                  </div>
-                  <ol
-                    v-if="c.decomposition.queries && c.decomposition.queries.length > 0"
-                    class="list-decimal space-y-0.5 pl-4 text-[11px] text-ink"
-                  >
-                    <li v-for="(dq, dqi) in c.decomposition.queries" :key="`${c.id}-dq-${dqi}`">{{ dq }}</li>
-                  </ol>
-                </div>
-
-                <div v-if="c.research" class="space-y-2">
-                  <div class="flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-muted">
-                    <span class="chip">停止: {{ c.research.stop_reason || '—' }}</span>
-                    <span class="chip">证据: {{ c.research.evidence_state || '—' }}</span>
-                    <span class="chip">补证 {{ c.research.followup_rounds ?? 0 }} 轮</span>
-                    <span class="chip">检索 {{ c.research.searches ?? 0 }} 次</span>
-                    <span class="chip">LLM {{ c.research.model_calls ?? 0 }} 次</span>
-                    <span class="chip">引用 {{ c.research.citations_count ?? 0 }} 处</span>
-                  </div>
-                  <div v-if="c.research.plan_points && c.research.plan_points.length > 0" class="space-y-1">
-                    <p class="text-[11px] font-medium text-muted">规划要点：</p>
-                    <ol class="list-decimal space-y-0.5 pl-4 text-[11px] text-ink">
-                      <li v-for="(pt, pi) in c.research.plan_points" :key="`${c.id}-rpt-${pi}`">{{ pt }}</li>
-                    </ol>
-                  </div>
-                  <div
-                    v-if="c.research.gaps && c.research.gaps.length > 0"
-                    class="rounded border border-indexing-border bg-indexing-bg/40 px-2.5 py-1.5 text-[11px] text-indexing"
-                  >
-                    缺口声明：{{ c.research.gaps.join('；') }}
-                  </div>
-                  <div
-                    v-if="c.research.answer"
-                    class="rounded border border-accent/30 bg-accent/5 p-2.5"
-                  >
-                    <p class="text-[11px] font-semibold text-accent">Stage 7 受控 Research 合成回答</p>
-                    <p class="mt-1 whitespace-pre-wrap leading-relaxed text-ink">{{ c.research.answer }}</p>
-                  </div>
-                  <p v-else-if="c.research.answered === false" class="text-[11px] text-muted">
-                    （本轮未通过答案硬校验或证据不足，未产出合成回答）
-                  </p>
-                </div>
-              </div>
-
-              <!-- ② 金标预期位置（Expected Gold Spans） -->
-              <div v-if="c.expected && c.expected.length > 0" class="space-y-1.5">
-                <p class="text-[11px] font-semibold text-muted">
-                  金标预期答案位置 ({{ c.expected.length }} 处)
+              <template v-for="activeEvalCase in [evalCaseVariantOf(c.id, c)]" :key="`${c.id}-${evalCaseStageOf(c.id)}`">
+                <p v-if="activeEvalCase.error" class="callout callout--fail py-2 text-xs">
+                  执行异常：{{ activeEvalCase.error }}
                 </p>
-                <div class="space-y-1.5">
-                  <div
-                    v-for="(exp, ei) in c.expected"
-                    :key="`${c.id}-exp-${ei}`"
-                    class="rounded-small border border-ok-border/70 bg-ok-bg/30 px-3 py-2 text-[11px]"
-                  >
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <div class="flex items-center gap-1.5">
-                        <span class="rounded-pill border border-ok-border bg-ok-bg px-1.5 py-0.2 text-[10px] font-medium text-ok">
-                          金标 #{{ ei + 1 }}
-                        </span>
-                        <span class="font-mono font-medium text-ink">{{ exp.document || '—' }}</span>
-                        <span v-if="exp.heading_path" class="text-muted">{{ exp.heading_path }}</span>
-                      </div>
-                      <span v-if="exp.start != null" class="font-mono text-[10px] text-muted">
-                        [{{ exp.start }}, {{ exp.end }}]
-                      </span>
-                    </div>
-                    <p v-if="exp.preview" class="mt-1.5 whitespace-pre-wrap leading-relaxed text-ink/90">
-                      {{ exp.preview }}
-                    </p>
-                  </div>
-                </div>
-              </div>
 
-              <!-- ③ 召回片段出处与正文预览（含命中/陷阱标注，可点击展开正文） -->
-              <div v-if="c.returned && c.returned.length > 0" class="space-y-1.5">
-                <p class="text-[11px] font-semibold text-muted">
-                  Top-{{ c.returned.length }} 检出 Chunk（点击展开正文预览）
-                </p>
-                <div class="space-y-1.5">
+                <!-- 指标胶囊行 + 内部分段切换 -->
+                <div class="flex flex-wrap items-center justify-between gap-2.5">
                   <div
-                    v-for="(chunk, idx) in c.returned"
-                    :key="`${activeEvalCasesStage}-${c.id}-ret-${idx}`"
-                    class="overflow-hidden rounded-small border bg-surface"
-                    :class="
-                      chunk.hit_status === 'hit'
-                        ? 'border-ok-border/80'
-                        : chunk.hit_status === 'trap'
-                          ? 'border-fail-border/80'
-                          : 'border-line/70'
-                    "
+                    role="tablist"
+                    class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5"
                   >
                     <button
+                      v-for="tab in [
+                        { key: 'all', label: '全部全景' },
+                        { key: 'trace', label: '执行链路' },
+                        { key: 'expected', label: `金标位置 (${activeEvalCase.expected?.length ?? 0})` },
+                        { key: 'chunks', label: `交付片段 (${activeEvalCase.returned?.length ?? 0})` },
+                      ] as const"
+                      :key="tab.key"
                       type="button"
-                      class="flex w-full flex-wrap items-center justify-between gap-2 px-2.5 py-2 text-left text-[11px] hover:bg-surface-muted/50"
-                      @click="toggleChunkExpand(`std-${activeEvalCasesStage}-${c.id}-${idx}`)"
+                      role="tab"
+                      :aria-selected="evalCaseTabOf(c.id) === tab.key"
+                      class="wb-seg-btn rounded-[6px] px-2.5 py-1 text-[11px] font-medium"
+                      :class="
+                        evalCaseTabOf(c.id) === tab.key
+                          ? 'bg-surface text-ink shadow-sm'
+                          : 'text-muted hover:text-ink'
+                      "
+                      @click="setEvalCaseTab(c.id, tab.key)"
                     >
-                      <div class="flex min-w-0 items-center gap-2">
-                        <span class="font-mono font-semibold text-muted">#{{ idx + 1 }}</span>
-                        <span
-                          class="rounded-pill border px-1.5 py-0.2 text-[10px] font-medium"
-                          :class="
-                            chunk.hit_status === 'hit'
-                              ? 'border-ok-border bg-ok-bg text-ok'
-                              : chunk.hit_status === 'trap'
-                                ? 'border-fail-border bg-fail-bg text-fail'
-                                : 'border-line bg-surface-muted text-muted'
-                          "
-                        >
-                          {{ chunk.hit_status === 'hit' ? '命中金标' : chunk.hit_status === 'trap' ? '干扰陷阱' : '未命中' }}
-                        </span>
-                        <span class="font-mono font-medium text-ink">{{ chunk.document || '—' }}</span>
-                        <span v-if="chunk.heading_path" class="truncate text-muted">{{ chunk.heading_path }}</span>
-                      </div>
-                      <span class="shrink-0 font-mono text-[10px] text-faint">
-                        {{ chunk.chunk_type || 'text' }} · [{{ chunk.start ?? 0 }}, {{ chunk.end ?? 0 }}] ·
-                        {{ expandedChunkKeys.includes(`std-${activeEvalCasesStage}-${c.id}-${idx}`) ? '收起 ▲' : '看正文 ▼' }}
-                      </span>
+                      {{ tab.label }}
                     </button>
+                  </div>
+
+                  <div class="flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-muted">
+                    <span>Hit@1 <strong class="text-ink">{{ activeEvalCase.hit_at_1 != null ? formatPercent(activeEvalCase.hit_at_1) : '—' }}</strong></span>
+                    <span>R@{{ activeEvalCase.k ?? 5 }} <strong class="text-ink">{{ activeEvalCase.recall_at_k != null ? formatPercent(activeEvalCase.recall_at_k) : '—' }}</strong></span>
+                    <span>NDCG <strong class="text-ink">{{ activeEvalCase.ndcg_at_k != null ? formatPercent(activeEvalCase.ndcg_at_k) : '—' }}</strong></span>
+                    <span>{{ activeEvalCase.delivered_tokens ?? '—' }} tok</span>
+                  </div>
+                </div>
+
+                <!-- ① 执行链路浏览器（S5 改写对照 / S6 逐子问题召回 / S7 多跳研究时间轴） -->
+                <EvalPipelineTrace
+                  v-if="evalCaseTabOf(c.id) === 'all' || evalCaseTabOf(c.id) === 'trace'"
+                  :mode="evalTraceModeOf(evalCaseStageOf(c.id), activeEvalCase)"
+                  :original-query="activeEvalCase.query || ''"
+                  :stage-label="EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id)"
+                  :retrieve="{ latency_ms: activeEvalCase.latency_ms }"
+                  :rewrite="
+                    activeEvalCase.query_optimization
+                      ? { ...activeEvalCase.query_optimization, latency_ms: activeEvalCase.latency_ms }
+                      : null
+                  "
+                  :decompose="
+                    activeEvalCase.decomposition
+                      ? {
+                          action: activeEvalCase.decomposition.action,
+                          rewritten_query: activeEvalCase.decomposition.rewritten_query,
+                          sub_queries: activeEvalCase.decomposition.queries,
+                          sub_results: activeEvalCase.decomposition.sub_results,
+                          latency_ms: activeEvalCase.latency_ms,
+                        }
+                      : null
+                  "
+                  :research="
+                    activeEvalCase.research
+                      ? { ...activeEvalCase.research, latency_ms: activeEvalCase.latency_ms }
+                      : null
+                  "
+                  @focus-evidence="
+                    (idx) => {
+                      if (evalCaseTabOf(c.id) === 'trace') setEvalCaseTab(c.id, 'all')
+                      focusEvidenceChunk(`std-${evalCaseStageOf(c.id)}-${c.id}-${idx}`)
+                    }
+                  "
+                />
+
+                <!-- ② 金标预期位置（Expected Gold Spans） -->
+                <div
+                  v-if="
+                    (evalCaseTabOf(c.id) === 'all' || evalCaseTabOf(c.id) === 'expected') &&
+                    activeEvalCase.expected &&
+                    activeEvalCase.expected.length > 0
+                  "
+                  class="space-y-2 rounded-control border border-line/85 bg-surface p-4"
+                >
+                  <p class="text-[12px] font-semibold tracking-[-0.01em] text-ink">
+                    金标预期答案位置（{{ activeEvalCase.expected.length }} 处）
+                  </p>
+                  <div class="space-y-2">
                     <div
-                      v-if="expandedChunkKeys.includes(`std-${activeEvalCasesStage}-${c.id}-${idx}`)"
-                      class="border-t border-line/70 bg-surface-muted/50 px-3 py-2 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                      v-for="(exp, ei) in activeEvalCase.expected"
+                      :key="`${c.id}-exp-${ei}`"
+                      class="rounded-small border border-ok-border/75 bg-ok-bg/25 px-3.5 py-2.5 text-[11px]"
                     >
-                      {{ chunk.excerpt || '（无法定位该区间语料正文）' }}
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center gap-2">
+                          <span class="rounded-pill border border-ok-border bg-ok-bg px-1.5 py-0.2 text-[10px] font-medium text-ok">
+                            金标 #{{ ei + 1 }}
+                          </span>
+                          <span class="font-mono font-medium text-ink">{{ exp.document || '—' }}</span>
+                          <span v-if="exp.heading_path" class="text-muted">{{ exp.heading_path }}</span>
+                        </div>
+                        <span v-if="exp.start != null" class="font-mono text-[10px] tabular-nums text-muted">
+                          [{{ exp.start }}, {{ exp.end }}]
+                        </span>
+                      </div>
+                      <p v-if="exp.preview" class="mt-2 whitespace-pre-wrap leading-relaxed text-ink/90">
+                        {{ exp.preview }}
+                      </p>
                     </div>
                   </div>
                 </div>
-              </div>
+
+                <!-- ③ Top-K 最终交付召回片段（带命中/陷阱标注与正文展开） -->
+                <div
+                  v-if="
+                    (evalCaseTabOf(c.id) === 'all' || evalCaseTabOf(c.id) === 'chunks') &&
+                    activeEvalCase.returned &&
+                    activeEvalCase.returned.length > 0
+                  "
+                  class="space-y-2 rounded-control border border-line/85 bg-surface p-4"
+                >
+                  <p class="text-[12px] font-semibold tracking-[-0.01em] text-ink">
+                    Top-{{ activeEvalCase.returned.length }} 最终交付 Chunk（点击展开语料正文）
+                  </p>
+                  <div class="space-y-1.5">
+                    <div
+                      v-for="(chunk, idx) in activeEvalCase.returned"
+                      :key="`${evalCaseStageOf(c.id)}-${c.id}-ret-${idx}`"
+                      class="wb-chunk-item overflow-hidden rounded-small border bg-surface-muted/30"
+                      :class="
+                        highlightedChunkKey === `std-${evalCaseStageOf(c.id)}-${c.id}-${idx}`
+                          ? 'border-accent ring-2 ring-accent/25'
+                          : chunk.hit_status === 'hit'
+                            ? 'border-ok-border/80'
+                            : chunk.hit_status === 'trap'
+                              ? 'border-fail-border/80'
+                              : 'border-line/75'
+                      "
+                    >
+                      <button
+                        type="button"
+                        class="wb-chunk-btn flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-[11px]"
+                        @click="toggleChunkExpand(`std-${evalCaseStageOf(c.id)}-${c.id}-${idx}`)"
+                      >
+                        <div class="flex min-w-0 items-center gap-2">
+                          <span class="rounded-pill bg-accent-soft px-1.5 py-0.2 font-mono text-[10px] font-semibold text-accent">
+                            E{{ idx + 1 }}
+                          </span>
+                          <span
+                            class="rounded-pill border px-1.5 py-0.2 text-[10px] font-medium"
+                            :class="
+                              chunk.hit_status === 'hit'
+                                ? 'border-ok-border bg-ok-bg text-ok'
+                                : chunk.hit_status === 'trap'
+                                  ? 'border-fail-border bg-fail-bg text-fail'
+                                  : 'border-line bg-surface-muted text-muted'
+                            "
+                          >
+                            {{ chunk.hit_status === 'hit' ? '命中金标' : chunk.hit_status === 'trap' ? '干扰陷阱' : '未命中' }}
+                          </span>
+                          <span class="font-mono font-medium text-ink">{{ chunk.document || '—' }}</span>
+                          <span v-if="chunk.heading_path" class="truncate text-muted">{{ chunk.heading_path }}</span>
+                        </div>
+                        <span class="shrink-0 font-mono text-[10px] tabular-nums text-faint">
+                          {{ chunk.chunk_type || 'text' }} · [{{ chunk.start ?? 0 }}, {{ chunk.end ?? 0 }}] ·
+                          <span class="font-sans text-accent">
+                            {{ expandedChunkKeys.includes(`std-${evalCaseStageOf(c.id)}-${c.id}-${idx}`) ? '收起' : '看正文' }}
+                          </span>
+                        </span>
+                      </button>
+                      <div
+                        v-if="expandedChunkKeys.includes(`std-${evalCaseStageOf(c.id)}-${c.id}-${idx}`)"
+                        class="border-t border-line/70 bg-surface px-3.5 py-2.5 text-[11px] leading-relaxed text-ink whitespace-pre-wrap"
+                      >
+                        {{ chunk.excerpt || '（无法定位该区间语料正文）' }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
             </div>
           </div>
         </div>
@@ -5312,3 +5488,105 @@ onUnmounted(() => {
     </el-dialog>
   </section>
 </template>
+
+<style scoped>
+/* 统一历史列表等高（46px 单行齐平）与右侧固定操作列纯色不透底（彻底杜绝滚动渗字） */
+.eval-history-table :deep(.el-table__body tr) {
+  height: 46px;
+}
+
+.eval-history-table :deep(.el-table__body td.el-table__cell) {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+
+.eval-history-table :deep(.el-table__body td.el-table__cell .cell) {
+  white-space: nowrap;
+}
+
+.eval-history-table :deep(.el-table-fixed-column--right) {
+  background-color: rgb(var(--c-surface)) !important;
+  z-index: 3;
+}
+
+.eval-history-table :deep(th.el-table-fixed-column--right) {
+  background-color: rgb(var(--c-surface-muted)) !important;
+}
+
+.eval-history-table :deep(.el-table__body tr.hover-row > td.el-table-fixed-column--right),
+.eval-history-table :deep(.el-table__body tr:hover > td.el-table-fixed-column--right) {
+  background-color: rgb(var(--c-surface-muted)) !important;
+}
+
+.eval-history-table :deep(.is-scrolling-left .el-table-fixed-column--right.is-first-column),
+.eval-history-table :deep(.is-scrolling-middle .el-table-fixed-column--right.is-first-column) {
+  box-shadow: -8px 0 14px -10px rgb(0 0 0 / 0.28);
+}
+
+.eval-row-actions :deep(.el-button + .el-button) {
+  margin-left: 0 !important;
+}
+
+/* Apple-style 磨砂吸顶筛选条（仅用于浮动 Chrome，严格 ≤20px GPU 模糊预算） */
+.workbench-sticky-bar {
+  position: sticky;
+  top: 0;
+  z-index: 12;
+  background: rgb(var(--glass-fill-nav) / var(--glass-alpha-nav));
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-highlight), var(--glass-shadow-nav);
+}
+
+.wb-seg-btn {
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-press) var(--ease-out);
+}
+
+.wb-seg-btn:active {
+  transform: scale(0.97);
+}
+
+.wb-case-card {
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.wb-case-header,
+.wb-chunk-btn,
+.wb-clickable-row {
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.wb-chunk-item {
+  transition:
+    border-color var(--dur-panel) var(--ease-out),
+    box-shadow var(--dur-panel) var(--ease-out);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .wb-case-card:hover {
+    border-color: rgb(var(--c-line-strong));
+  }
+  .wb-case-header:hover,
+  .wb-chunk-btn:hover,
+  .wb-clickable-row:hover {
+    background: rgb(var(--c-surface-muted) / 0.65);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wb-seg-btn,
+  .wb-case-card,
+  .wb-case-header,
+  .wb-chunk-btn,
+  .wb-clickable-row,
+  .wb-chunk-item {
+    transition: opacity 150ms ease;
+  }
+  .wb-seg-btn:active {
+    transform: none;
+  }
+}
+</style>

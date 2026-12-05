@@ -113,6 +113,7 @@ class CaseResult:
     error: str | None = None
     retrieval_trace: dict[str, Any] | None = None
     retrieved_chunks: list[dict[str, Any]] | None = None
+    judge_details: dict[str, Any] | None = None
 
     @property
     def scored(self) -> bool:
@@ -319,6 +320,19 @@ def _fmt(value: Any) -> str:
     return as_metric(value)
 
 
+def _json_default(obj: Any) -> Any:
+    """容错序列化：兼容 Pydantic 模型（如 ResearchCitation）、dataclass 与路径对象。"""
+
+    model_dump = getattr(obj, "model_dump", None)
+    if callable(model_dump):
+        return model_dump(mode="json")
+    if hasattr(obj, "__dataclass_fields__"):
+        from dataclasses import asdict
+
+        return asdict(obj)
+    return str(obj)
+
+
 def write_status(
     *,
     out_dir: Path,
@@ -359,7 +373,10 @@ def write_status(
 
     target = out_dir / "status.json"
     temporary = out_dir / ".status.json.tmp"
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default),
+        encoding="utf-8",
+    )
     os.replace(temporary, target)
 
 
@@ -413,7 +430,7 @@ def write_run(
     if endpoints_detail is not None:
         results_payload["endpoints_detail"] = [dict(entry) for entry in endpoints_detail]
     (out_dir / "results.json").write_text(
-        json.dumps(results_payload, ensure_ascii=False, indent=2),
+        json.dumps(results_payload, ensure_ascii=False, indent=2, default=_json_default),
         encoding="utf-8",
     )
     write_status(
@@ -584,6 +601,7 @@ async def run_multi_endpoint_side_evidence(
     limit: int | None = None,
     tenant_id: str | None = None,
     concurrency: int = 1,
+    metrics_parallel: bool = True,
     reference_generator: Callable[[str, Sequence[str]], Awaitable[str]] | None = None,
     dataset_id: str | None = None,
     dataset_version: str | None = None,
@@ -626,8 +644,55 @@ async def run_multi_endpoint_side_evidence(
     _progress()
 
     gen_fn = reference_generator or getattr(judge, "generate_reference_answer", None)
+    cp_detail_fn = getattr(judge, "context_precision_detailed", None)
+    cr_detail_fn = getattr(judge, "context_recall_detailed", None)
+    faith_detail_fn = getattr(judge, "faithfulness_detailed", None)
+    rel_detail_fn = getattr(judge, "answer_relevancy_detailed", None)
     faith_fn = getattr(judge, "faithfulness", None)
     rel_fn = getattr(judge, "answer_relevancy", None)
+
+    async def _eval_cp(
+        question: str, contexts: list[str], reference: str
+    ) -> tuple[float | None, Any]:
+        if callable(cp_detail_fn):
+            return await cp_detail_fn(question=question, contexts=contexts, reference=reference)
+        return (
+            await judge.context_precision(
+                question=question, contexts=contexts, reference=reference
+            ),
+            None,
+        )
+
+    async def _eval_cr(
+        question: str, contexts: list[str], reference: str
+    ) -> tuple[float | None, Any]:
+        if callable(cr_detail_fn):
+            return await cr_detail_fn(question=question, contexts=contexts, reference=reference)
+        return (
+            await judge.context_recall(question=question, contexts=contexts, reference=reference),
+            None,
+        )
+
+    async def _eval_faith(
+        question: str, contexts: list[str], response_text: str
+    ) -> tuple[float | None, Any]:
+        if callable(faith_detail_fn):
+            return await faith_detail_fn(
+                question=question, contexts=contexts, response=response_text
+            )
+        if callable(faith_fn):
+            return (
+                await faith_fn(question=question, contexts=contexts, response=response_text),
+                None,
+            )
+        return None, None
+
+    async def _eval_rel(question: str, response_text: str) -> tuple[float | None, Any]:
+        if callable(rel_detail_fn):
+            return await rel_detail_fn(question=question, response=response_text)
+        if callable(rel_fn):
+            return await rel_fn(question=question, response=response_text), None
+        return None, None
 
     endpoints_detail: list[dict[str, Any]] = []
     all_results: list[CaseResult] = []
@@ -650,6 +715,7 @@ async def run_multi_endpoint_side_evidence(
             reference = str(case.get("reference") or case.get("answer") or "")
             retrieval_trace: dict[str, Any] | None = None
             retrieved_chunks: list[dict[str, Any]] | None = None
+            judge_details: dict[str, Any] = {}
             try:
                 async with _sem:
                     try:
@@ -672,37 +738,116 @@ async def run_multi_endpoint_side_evidence(
                             reference=reference,
                             error=_format_case_error(ret_exc, stage="retrieval"),
                         )
-                    cp = await judge.context_precision(
-                        question=question, contexts=contexts, reference=reference
-                    )
-                    cr = await judge.context_recall(
-                        question=question, contexts=contexts, reference=reference
-                    )
+
+                    cp: float | None = None
+                    cr: float | None = None
                     response_text = ""
                     faith_score: float | None = None
                     rel_score: float | None = None
                     partial_errors: list[str] = []
-                    if callable(gen_fn):
-                        try:
-                            response_text = str(await gen_fn(question, contexts) or "")
-                        except Exception as sub_exc:  # noqa: BLE001
-                            partial_errors.append(f"ref_gen: {type(sub_exc).__name__}: {sub_exc}")
-                    if response_text and callable(faith_fn):
-                        try:
-                            faith_score = await faith_fn(
-                                question=question, contexts=contexts, response=response_text
-                            )
-                        except Exception as sub_exc:  # noqa: BLE001
+
+                    # 波次 1：CP + CR + 参考回答生成彼此独立，开启并行可缩短 50%~60% 单题延迟
+                    if metrics_parallel:
+                        async def _safe_gen() -> str:
+                            if not callable(gen_fn):
+                                return ""
+                            return str(await gen_fn(question, contexts) or "")
+
+                        w1 = await asyncio.gather(
+                            _eval_cp(question, contexts, reference),
+                            _eval_cr(question, contexts, reference),
+                            _safe_gen(),
+                            return_exceptions=True,
+                        )
+                        cp_res, cr_res, gen_res = w1
+                        if isinstance(cp_res, BaseException) and isinstance(cr_res, BaseException):
+                            raise cp_res
+                        if isinstance(cp_res, BaseException):
                             partial_errors.append(
-                                f"faithfulness: {type(sub_exc).__name__}: {sub_exc}"
+                                f"context_precision: {type(cp_res).__name__}: {cp_res}"
                             )
-                    if response_text and callable(rel_fn):
-                        try:
-                            rel_score = await rel_fn(question=question, response=response_text)
-                        except Exception as sub_exc:  # noqa: BLE001
+                        else:
+                            cp, cp_det = cp_res
+                            if cp_det is not None:
+                                judge_details["context_precision"] = cp_det
+                        if isinstance(cr_res, BaseException):
                             partial_errors.append(
-                                f"answer_relevancy: {type(sub_exc).__name__}: {sub_exc}"
+                                f"context_recall: {type(cr_res).__name__}: {cr_res}"
                             )
+                        else:
+                            cr, cr_det = cr_res
+                            if cr_det is not None:
+                                judge_details["context_recall"] = cr_det
+                        if isinstance(gen_res, BaseException):
+                            partial_errors.append(
+                                f"ref_gen: {type(gen_res).__name__}: {gen_res}"
+                            )
+                        else:
+                            response_text = gen_res
+
+                        # 波次 2：Faithfulness + AnswerRelevancy 彼此独立，并行评判
+                        if response_text and (
+                            callable(faith_detail_fn)
+                            or callable(faith_fn)
+                            or callable(rel_detail_fn)
+                            or callable(rel_fn)
+                        ):
+                            w2 = await asyncio.gather(
+                                _eval_faith(question, contexts, response_text),
+                                _eval_rel(question, response_text),
+                                return_exceptions=True,
+                            )
+                            faith_res, rel_res = w2
+                            if isinstance(faith_res, BaseException):
+                                partial_errors.append(
+                                    f"faithfulness: {type(faith_res).__name__}: {faith_res}"
+                                )
+                            else:
+                                faith_score, faith_det = faith_res
+                                if faith_det is not None:
+                                    judge_details["faithfulness"] = faith_det
+                            if isinstance(rel_res, BaseException):
+                                partial_errors.append(
+                                    f"answer_relevancy: {type(rel_res).__name__}: {rel_res}"
+                                )
+                            else:
+                                rel_score, rel_det = rel_res
+                                if rel_det is not None:
+                                    judge_details["answer_relevancy"] = rel_det
+                    else:
+                        cp, cp_det = await _eval_cp(question, contexts, reference)
+                        if cp_det is not None:
+                            judge_details["context_precision"] = cp_det
+                        cr, cr_det = await _eval_cr(question, contexts, reference)
+                        if cr_det is not None:
+                            judge_details["context_recall"] = cr_det
+                        if callable(gen_fn):
+                            try:
+                                response_text = str(await gen_fn(question, contexts) or "")
+                            except Exception as sub_exc:  # noqa: BLE001
+                                partial_errors.append(
+                                    f"ref_gen: {type(sub_exc).__name__}: {sub_exc}"
+                                )
+                        if response_text and (callable(faith_detail_fn) or callable(faith_fn)):
+                            try:
+                                faith_score, faith_det = await _eval_faith(
+                                    question, contexts, response_text
+                                )
+                                if faith_det is not None:
+                                    judge_details["faithfulness"] = faith_det
+                            except Exception as sub_exc:  # noqa: BLE001
+                                partial_errors.append(
+                                    f"faithfulness: {type(sub_exc).__name__}: {sub_exc}"
+                                )
+                        if response_text and (callable(rel_detail_fn) or callable(rel_fn)):
+                            try:
+                                rel_score, rel_det = await _eval_rel(question, response_text)
+                                if rel_det is not None:
+                                    judge_details["answer_relevancy"] = rel_det
+                            except Exception as sub_exc:  # noqa: BLE001
+                                partial_errors.append(
+                                    f"answer_relevancy: {type(sub_exc).__name__}: {sub_exc}"
+                                )
                 return CaseResult(
                     id=str(case.get("id") or ""),
                     type=str(case.get("type") or "unknown"),
@@ -716,6 +861,7 @@ async def run_multi_endpoint_side_evidence(
                     error="; ".join(partial_errors) if partial_errors else None,
                     retrieval_trace=retrieval_trace,
                     retrieved_chunks=retrieved_chunks,
+                    judge_details=judge_details or None,
                 )
             except Exception as exc:  # noqa: BLE001
                 return CaseResult(
