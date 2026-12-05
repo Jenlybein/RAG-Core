@@ -362,9 +362,7 @@ async def plan_node(state: ResearchState, config: RunnableConfig) -> dict[str, A
         raw_rewritten.strip() if isinstance(raw_rewritten, str) and raw_rewritten.strip() else None
     )
     raw_reason = getattr(raw, "reason", None)
-    plan_reason = (
-        raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
-    )
+    plan_reason = raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
     return {
         "route": route,
         "is_direct_fast_path": route == ROUTE_DIRECT and len(points) == 1,

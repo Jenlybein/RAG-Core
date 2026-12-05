@@ -168,7 +168,9 @@ async def test_side_evidence_captures_judge_details_and_serializes_research_cita
 
     out_dir = tmp_path / "run-1"
     result = await run_multi_endpoint_side_evidence(
-        cases=[{"id": "ragas-1", "type": "multi_hop", "question": "怎么退款", "reference": "7天内可退"}],
+        cases=[
+            {"id": "ragas-1", "type": "multi_hop", "question": "怎么退款", "reference": "7天内可退"}
+        ],
         judge=_DetailedJudge(),  # type: ignore[arg-type]
         retrievers={"research": fake_research_retriever},
         endpoints=["research"],

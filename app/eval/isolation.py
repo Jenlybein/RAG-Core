@@ -138,7 +138,9 @@ def pinned_eval_index(index_name: str) -> Iterator[None]:
     finally:
         _EVAL_INDEX_PIN_COUNT = max(0, _EVAL_INDEX_PIN_COUNT - 1)
         if _EVAL_INDEX_PIN_COUNT == 0:
-            settings.ELASTICSEARCH_INDEX = _EVAL_INDEX_BASE if _EVAL_INDEX_BASE is not None else previous
+            settings.ELASTICSEARCH_INDEX = (
+                _EVAL_INDEX_BASE if _EVAL_INDEX_BASE is not None else previous
+            )
             _EVAL_INDEX_BASE = None
 
 

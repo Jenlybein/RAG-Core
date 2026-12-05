@@ -136,9 +136,7 @@ class RagasJudge:
                 ), None
 
             async def _judge_chunk(idx: int, ctx: str) -> tuple[int, dict[str, Any]]:
-                input_data = ContextPrecisionInput(
-                    question=question, context=ctx, answer=reference
-                )
+                input_data = ContextPrecisionInput(question=question, context=ctx, answer=reference)
                 prompt_str = prompt_obj.to_string(input_data)
                 out = await llm_obj.agenerate(prompt_str, ContextPrecisionOutput)
                 verdict = 1 if int(getattr(out, "verdict", 0) or 0) else 0
@@ -421,9 +419,7 @@ async def build_judge() -> RagasJudge:
         emb_api_key = str(settings.MODEL_API_KEY or api_key or "")
         emb_base_url = str(settings.MODEL_BASE_URL or base_url or "")
         emb_model = settings.EMBEDDING_MODEL or "text-embedding-v3"
-        emb_client = AsyncOpenAI(
-            base_url=emb_base_url, api_key=emb_api_key, timeout=judge_timeout
-        )
+        emb_client = AsyncOpenAI(base_url=emb_base_url, api_key=emb_api_key, timeout=judge_timeout)
         ragas_embeddings = embedding_factory("openai", model=emb_model, client=emb_client)
         rel_metric = AnswerRelevancy(llm=llm, embeddings=ragas_embeddings)
     except Exception:  # noqa: BLE001

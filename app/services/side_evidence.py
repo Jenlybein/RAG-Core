@@ -748,6 +748,7 @@ async def run_multi_endpoint_side_evidence(
 
                     # 波次 1：CP + CR + 参考回答生成彼此独立，开启并行可缩短 50%~60% 单题延迟
                     if metrics_parallel:
+
                         async def _safe_gen() -> str:
                             if not callable(gen_fn):
                                 return ""
@@ -779,9 +780,7 @@ async def run_multi_endpoint_side_evidence(
                             if cr_det is not None:
                                 judge_details["context_recall"] = cr_det
                         if isinstance(gen_res, BaseException):
-                            partial_errors.append(
-                                f"ref_gen: {type(gen_res).__name__}: {gen_res}"
-                            )
+                            partial_errors.append(f"ref_gen: {type(gen_res).__name__}: {gen_res}")
                         else:
                             response_text = gen_res
 

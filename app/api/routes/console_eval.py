@@ -1807,9 +1807,7 @@ async def get_eval_run_cases(
                 for sr in decomp_obj["sub_results"]:
                     if isinstance(sr, dict) and isinstance(sr.get("chunks"), list):
                         sr["chunks"] = [
-                            _enrich_chunk_item(ch)
-                            for ch in sr["chunks"]
-                            if isinstance(ch, dict)
+                            _enrich_chunk_item(ch) for ch in sr["chunks"] if isinstance(ch, dict)
                         ]
 
             research_obj = case.get("research")

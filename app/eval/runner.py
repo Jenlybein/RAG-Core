@@ -1174,13 +1174,10 @@ async def run_stage(
             "hops": resolved_hops,
         }
 
-    use_per_task_session = (
-        session_factory is not None
-        and (
-            (spec.research and research_fn is None)
-            or (spec.decompose and decompose_fn is None)
-            or (not spec.research and not spec.decompose and retrieve_fn is None)
-        )
+    use_per_task_session = session_factory is not None and (
+        (spec.research and research_fn is None)
+        or (spec.decompose and decompose_fn is None)
+        or (not spec.research and not spec.decompose and retrieve_fn is None)
     )
 
     if spec.research:
@@ -1389,9 +1386,7 @@ async def run_stage(
     total_questions = len(dataset.questions)
     effective_concurrency = max(1, int(concurrency))
 
-    async def _run_single_question(
-        q_idx: int, question: Any
-    ) -> dict[str, Any]:
+    async def _run_single_question(q_idx: int, question: Any) -> dict[str, Any]:
         question_rerank_calls = 0
 
         def _on_rerank() -> None:
