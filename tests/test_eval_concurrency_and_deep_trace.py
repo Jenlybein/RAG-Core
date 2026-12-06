@@ -282,58 +282,111 @@ async def test_side_evidence_flushes_incremental_results_while_running(tmp_path:
 
 @pytest.mark.asyncio
 async def test_eval_run_cases_defaults_to_single_stage_with_cross_stage_scores(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """标准评测题目明细默认只返回最新单阶段正文，同时提供全阶段轻量 cross_stage_scores。"""
+    """标准评测明细 L1 分页默认返回最新已落库阶段轻量摘要，L2 返回单题详情、跨阶段分数与动态预览。"""
 
     from app.api.routes import console_eval as ce
+    from app.models.eval_run import EvalRunType
+    from app.models.eval_run_case import EvalRunCase
 
     run_id = "20261205T160001Z-abc123"
-    run_dir = tmp_path / run_id
-    for st, h1 in (("stage1", 0.0), ("stage2", 1.0)):
-        st_dir = run_dir / st
-        st_dir.mkdir(parents=True, exist_ok=True)
-        (st_dir / "results.json").write_text(
-            json.dumps(
-                {
-                    "cases": [
-                        {
-                            "id": "q1",
-                            "type": "factual",
-                            "hit_at_1": h1,
-                            "hit_at_k": 1.0,
-                            "full_hit_at_k": 1.0,
-                            "reciprocal_rank": 1.0 if h1 else 0.5,
-                            "ndcg_at_k": 1.0,
-                            "delivered_tokens": 100,
-                            "latency_ms": 50.0,
-                            "returned": [{"document": "doc_a", "start": 0, "end": 10}],
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
 
     class _FakeRun:
         id = run_id
         dataset_id = "fake-ds"
+        run_type = EvalRunType.LADDER
         stages = ["stage1", "stage2"]
         summary_metrics: dict[str, Any] = {}
 
     class _FakeDB:
-        async def get(self, model: Any, pk: Any) -> Any:
-            if pk == run_id:
-                return _FakeRun()
-            return None
+        async def get(self, _model: Any, pk: Any) -> Any:
+            return _FakeRun() if pk == run_id else None
 
-    monkeypatch.setattr(ce, "EVAL_SUBSYSTEM_RUNS_ROOT", tmp_path)
-    monkeypatch.setattr(ce, "_load_corpus_text_map", lambda _ds: {"doc_a": "0123456789abcdef"})
+    async def _fake_list_stages(_db: Any, _run_id: str) -> list[str]:
+        return ["stage1", "stage2"]
+
+    page_calls: list[dict[str, Any]] = []
+
+    async def _fake_list_page(_db: Any, _run_id: str, stage: str, **kwargs: Any) -> dict[str, Any]:
+        page_calls.append({"stage": stage, **kwargs})
+        return {
+            "items": [
+                {
+                    "id": "q1",
+                    "query": "测试问句",
+                    "type": "factual",
+                    "slice": "",
+                    "k": 5,
+                    "hit_at_1": 1.0 if stage == "stage2" else 0.0,
+                    "hit_at_k": 1.0,
+                    "full_hit_at_k": 1.0,
+                    "reciprocal_rank": 1.0 if stage == "stage2" else 0.5,
+                    "recall_at_k": 1.0,
+                    "ndcg_at_k": 1.0,
+                    "delivered_tokens": 100,
+                    "latency_ms": 50.0,
+                    "trap_at_1": False,
+                    "trap_in_top_k": False,
+                    "degraded": False,
+                    "error": None,
+                }
+            ],
+            "total": 1,
+            "filtered_total": 1,
+            "page": kwargs.get("page", 1),
+            "page_size": kwargs.get("page_size", 20),
+            "type_options": ["factual"],
+        }
+
+    async def _fake_get_detail(
+        _db: Any, _run_id: str, stage: str, case_id: str
+    ) -> EvalRunCase | None:
+        if case_id != "q1":
+            return None
+        return EvalRunCase(
+            run_id=run_id,
+            stage=stage,
+            case_id="q1",
+            case_order=0,
+            query="测试问句",
+            type="factual",
+            slice="",
+            k=5,
+            hit_at_1=1.0 if stage == "stage2" else 0.0,
+            hit_at_k=1.0,
+            full_hit_at_k=1.0,
+            reciprocal_rank=1.0 if stage == "stage2" else 0.5,
+            ndcg_at_k=1.0,
+            delivered_tokens=100,
+            latency_ms=50.0,
+            detail_json={"returned": [{"document": "doc_a", "start": 0, "end": 10}]},
+        )
+
+    async def _fake_cross(
+        _db: Any, _run_id: str, _case_id: str, *, planned_stages: Any = None
+    ) -> list[dict[str, Any]]:
+        return [{"stage": st, "executed": True, "hit_at_1": 1.0} for st in (planned_stages or [])]
+
+    monkeypatch.setattr(ce, "list_eval_case_stages", _fake_list_stages)
+    monkeypatch.setattr(ce, "list_eval_cases_page", _fake_list_page)
+    monkeypatch.setattr(ce, "get_eval_case_detail", _fake_get_detail)
+    monkeypatch.setattr(ce, "list_cross_stage_scores", _fake_cross)
+    monkeypatch.setattr(
+        ce,
+        "load_corpus_docs_for_case",
+        lambda _ds, stems: {"doc_a": "0123456789abcdef"} if "doc_a" in stems else {},
+    )
 
     resp_default = await ce.get_eval_run_cases(
         run_id=run_id,
         stage=None,
-        include_all=False,
+        page=1,
+        page_size=20,
+        q="",
+        type="all",
+        status="all",
+        sort="default",
         identity=None,  # type: ignore[arg-type]
         db=_FakeDB(),  # type: ignore[arg-type]
     )
@@ -341,19 +394,36 @@ async def test_eval_run_cases_defaults_to_single_stage_with_cross_stage_scores(
     assert data is not None
     assert data["stages"] == ["stage1", "stage2"]
     assert data["active_stage"] == "stage2"
-    assert list(data["stages_cases"].keys()) == ["stage2"]
-    assert [row["stage"] for row in data["cross_stage_scores"]["q1"]] == ["stage1", "stage2"]
+    assert len(data["items"]) == 1
+    assert "returned" not in data["items"][0]
 
     resp_s1 = await ce.get_eval_run_cases(
         run_id=run_id,
         stage="stage1",
-        include_all=False,
+        page=1,
+        page_size=20,
+        q="",
+        type="all",
+        status="all",
+        sort="default",
         identity=None,  # type: ignore[arg-type]
         db=_FakeDB(),  # type: ignore[arg-type]
     )
     assert resp_s1.data is not None
     assert resp_s1.data["active_stage"] == "stage1"
-    assert list(resp_s1.data["stages_cases"].keys()) == ["stage1"]
+    assert [c["stage"] for c in page_calls] == ["stage2", "stage1"]
+
+    detail_resp = await ce.get_eval_run_case_detail_route(
+        run_id=run_id,
+        case_id="q1",
+        stage="stage1",
+        include_cross_scores=True,
+        identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+    )
+    assert detail_resp.data is not None
+    assert [r["stage"] for r in detail_resp.data["cross_stage_scores"]] == ["stage1", "stage2"]
+    assert detail_resp.data["case"]["returned"][0]["excerpt"] == "0123456789"
 
 
 def test_compact_materials_by_support_prefers_multi_point_consensus() -> None:
@@ -517,10 +587,6 @@ async def test_rerun_eval_stages_and_delete_guards(
     from app.models.eval_run import EvalRunStatus, EvalRunType
 
     run_id = "20261205T170000Z-abc123"
-    run_dir = tmp_path / run_id
-    for st in ("stage6", "stage7"):
-        (run_dir / st).mkdir(parents=True, exist_ok=True)
-        (run_dir / st / "results.json").write_text("{}", encoding="utf-8")
 
     class _FakeRun:
         id = run_id
@@ -535,7 +601,12 @@ async def test_rerun_eval_stages_and_delete_guards(
         comparability_key: dict[str, Any] = {}
         budget_estimate: Any = None
         progress: Any = None
-        summary_metrics: Any = None
+        summary_metrics: Any = {
+            "stages_detail": [
+                {"stage": "stage6", "summary": {"mrr": 0.8}},
+                {"stage": "stage7", "summary": {"mrr": 0.9}},
+            ]
+        }
         is_baseline = False
         artifact_path: str | None = None
         created_by: str | None = "admin"
@@ -544,8 +615,9 @@ async def test_rerun_eval_stages_and_delete_guards(
 
     fake_run = _FakeRun()
     deleted_rows: list[Any] = []
+    deleted_stage_calls: list[tuple[str, list[str]]] = []
+    deleted_run_cases: list[str] = []
     dispatched: list[tuple[str, bool]] = []
-    after_commits: list[Any] = []
 
     class _FakeDB:
         async def get(self, _model: Any, pk: Any) -> Any:
@@ -555,8 +627,8 @@ async def test_rerun_eval_stages_and_delete_guards(
             deleted_rows.append(obj)
 
     class _FakeTx:
-        def after_commit(self, fn: Any) -> None:
-            after_commits.append(fn)
+        def after_commit(self, _fn: Any) -> None:
+            return None
 
     async def _fake_commit(_db: Any) -> None:
         return None
@@ -564,11 +636,20 @@ async def test_rerun_eval_stages_and_delete_guards(
     async def _fake_dispatch(_row: Any, *, run_id: str, resume: bool = False) -> None:
         dispatched.append((run_id, resume))
 
-    monkeypatch.setattr(ce, "EVAL_SUBSYSTEM_RUNS_ROOT", tmp_path)
+    async def _fake_del_stages(_db: Any, rid: str, stages: list[str]) -> int:
+        deleted_stage_calls.append((rid, list(stages)))
+        return len(stages)
+
+    async def _fake_del_run_cases(_db: Any, rid: str) -> int:
+        deleted_run_cases.append(rid)
+        return 2
+
     monkeypatch.setattr(ce, "async_commit_now", _fake_commit)
     monkeypatch.setattr(ce, "_dispatch_eval_run_and_persist_id", _fake_dispatch)
+    monkeypatch.setattr(ce, "delete_eval_cases_for_stages", _fake_del_stages)
+    monkeypatch.setattr(ce, "delete_eval_cases_for_run", _fake_del_run_cases)
 
-    # 1. 重跑 stage7：仅清除 stage7 目录，保留 stage6 缓存，并以 resume=True 投递
+    # 1. 重跑 stage7：仅删除 PG 中 stage7 逐题行并保留 stage6 汇总，以 resume=True 投递
     resp = await ce.rerun_eval_run_stages(
         body=ce.RerunStagesRequest(stages=["stage7"]),
         run_id=run_id,
@@ -577,8 +658,8 @@ async def test_rerun_eval_stages_and_delete_guards(
         tx=_FakeTx(),  # type: ignore[arg-type]
     )
     assert resp.data is not None
-    assert (run_dir / "stage6").is_dir()
-    assert not (run_dir / "stage7").exists()
+    assert deleted_stage_calls == [(run_id, ["stage7"])]
+    assert [e["stage"] for e in fake_run.summary_metrics["stages_detail"]] == ["stage6"]
     assert dispatched == [(run_id, True)]
     assert fake_run.status == EvalRunStatus.QUEUED
 
@@ -599,7 +680,7 @@ async def test_rerun_eval_stages_and_delete_guards(
             tx=_FakeTx(),  # type: ignore[arg-type]
         )
 
-    # 3. 终态可删除并清理磁盘产物
+    # 3. 终态可删除并同事务显式级联删除 eval_run_cases
     fake_run.status = EvalRunStatus.OK
     del_resp = await ce.delete_eval_run(
         run_id=run_id,
@@ -608,31 +689,44 @@ async def test_rerun_eval_stages_and_delete_guards(
         tx=_FakeTx(),  # type: ignore[arg-type]
     )
     assert del_resp.data == {"run_id": run_id, "deleted": True}
+    assert deleted_run_cases == [run_id]
     assert deleted_rows == [fake_run]
-    for cb in after_commits:
-        await cb()
-    assert not run_dir.exists()
 
-    # 4. RAGAS 删除守卫：running 拒绝、ok 删除目录
-    se_root = tmp_path / "se"
+    # 4. RAGAS 删除守卫：running 拒绝、ok 同事务级联删除 ragas_eval_runs + ragas_eval_cases
+    from app.models.ragas_eval import RagasEvalRun
+
     se_id = "20261205T170001Z"
-    se_dir = se_root / se_id
-    se_dir.mkdir(parents=True)
-    (se_dir / "status.json").write_text(json.dumps({"status": "running"}), encoding="utf-8")
-    monkeypatch.setattr(ce, "RUNS_ROOT", se_root)
+    se_row = RagasEvalRun(
+        run_id=se_id, status="running", endpoints=["rewrite"], endpoints_summary=[]
+    )
+    deleted_ragas: list[str] = []
+
+    async def _fake_get_ragas(_db: Any, rid: str) -> RagasEvalRun | None:
+        return se_row if rid == se_id else None
+
+    async def _fake_del_ragas(_db: Any, rid: str) -> int:
+        deleted_ragas.append(rid)
+        return 1
+
+    monkeypatch.setattr(ce, "get_ragas_run", _fake_get_ragas)
+    monkeypatch.setattr(ce, "delete_ragas_run_and_cases", _fake_del_ragas)
 
     with pytest.raises(AppError):
         await ce.delete_side_evidence_run(
             run_id=se_id,
             identity=None,  # type: ignore[arg-type]
+            db=_FakeDB(),  # type: ignore[arg-type]
+            tx=_FakeTx(),  # type: ignore[arg-type]
         )
-    (se_dir / "status.json").write_text(json.dumps({"status": "ok"}), encoding="utf-8")
+    se_row.status = "ok"
     se_del = await ce.delete_side_evidence_run(
         run_id=se_id,
         identity=None,  # type: ignore[arg-type]
+        db=_FakeDB(),  # type: ignore[arg-type]
+        tx=_FakeTx(),  # type: ignore[arg-type]
     )
     assert se_del.data == {"run_id": se_id, "deleted": True}
-    assert not se_dir.exists()
+    assert deleted_ragas == [se_id]
 
 
 def test_ragas_hard_v1_scope_routing_and_dataset_integrity() -> None:

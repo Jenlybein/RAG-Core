@@ -147,19 +147,29 @@ def _wire_eval_runtime() -> None:
 
 
 async def _run_stage_async(args: argparse.Namespace) -> int:
+    from uuid import uuid4
+
+    from app.db.base import now
     from app.db.session_factory import async_session_factory
+    from app.eval.runner import stage_result_to_detail_dict
+    from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+    from app.repositories.eval_case_repository import replace_stage_cases
 
     _wire_eval_runtime()
 
     questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
     corpus = load_corpus(corpus_dir)
     dataset = load_dataset(questions_path, corpus=corpus)
-    if args.output_dir:
-        out_dir = Path(args.output_dir)
-    else:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        out_dir = Path("eval/reports") / f"{args.dataset_id}_{args.stage}_{stamp}"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir: Path | None = None
+    if bool(getattr(args, "export_json", False)):
+        out_dir = (
+            Path(args.output_dir)
+            if args.output_dir
+            else Path("eval/reports") / f"{args.dataset_id}_{args.stage}_{stamp}"
+        )
 
+    run_id = f"{stamp}-{uuid4().hex[:6]}"
     factory = async_session_factory()
     async with factory() as db:
         result = await run_stage(
@@ -173,15 +183,50 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
             output_dir=out_dir,
             db=db,
         )
+        aborted = bool(result.operational.get("aborted"))
+        run_row = EvalRun(
+            id=run_id,
+            dataset_id=args.dataset_id,
+            run_type=EvalRunType.STAGE,
+            stages=[result.stage],
+            status=EvalRunStatus.FAILED if aborted else EvalRunStatus.OK,
+            config_snapshot={
+                "top_k": args.top_k or dataset.k,
+                "min_overlap": args.min_overlap,
+                "rebuild": bool(args.rebuild),
+                "source": "cli",
+            },
+            comparability_key=dict(result.environment.get("comparability") or {}),
+            progress={
+                "done": len(dataset.questions),
+                "total": len(dataset.questions),
+                "current_stage": None,
+            },
+            summary_metrics={"stages_detail": [stage_result_to_detail_dict(result)]},
+            artifact_path=str(out_dir) if out_dir is not None else None,
+            error=str(result.operational.get("aborted_reason")) if aborted else None,
+            started_at=now(),
+            finished_at=now(),
+        )
+        db.add(run_row)
+        await replace_stage_cases(
+            db,
+            run_id,
+            result.stage,
+            result.case_records,
+            query_map={q.id: q.query for q in dataset.questions},
+        )
+        await db.commit()
 
     print(
         json.dumps(
             {
+                "run_id": run_id,
                 "stage": result.stage,
                 "stage_name": result.stage_name,
                 "dataset_id": result.dataset_id,
                 "split_strategy": result.split_strategy,
-                "output_dir": str(out_dir),
+                "output_dir": str(out_dir) if out_dir is not None else None,
                 "reused_index": (
                     result.prepared_scope.reused if result.prepared_scope is not None else False
                 ),
@@ -236,19 +281,29 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
 
 
 async def _run_ladder_async(args: argparse.Namespace) -> int:
+    from uuid import uuid4
+
+    from app.db.base import now
     from app.db.session_factory import async_session_factory
+    from app.eval.runner import stage_result_to_detail_dict
+    from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+    from app.repositories.eval_case_repository import replace_stage_cases
 
     _wire_eval_runtime()
 
     questions_path, corpus_dir = _resolve_cli_paths(args.dataset_id, args.questions, args.corpus)
     corpus = load_corpus(corpus_dir)
     dataset = load_dataset(questions_path, corpus=corpus)
-    if args.output_dir:
-        out_dir = Path(args.output_dir)
-    else:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        out_dir = Path("eval/reports") / f"{args.dataset_id}_ladder_{stamp}"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir: Path | None = None
+    if bool(getattr(args, "export_json", False)):
+        out_dir = (
+            Path(args.output_dir)
+            if args.output_dir
+            else Path("eval/reports") / f"{args.dataset_id}_ladder_{stamp}"
+        )
 
+    run_id = f"{stamp}-{uuid4().hex[:6]}"
     factory = async_session_factory()
     async with factory() as db:
         result = await run_ladder(
@@ -265,14 +320,58 @@ async def _run_ladder_async(args: argparse.Namespace) -> int:
             thresholds=_build_thresholds(args),
             db=db,
         )
+        stages_detail = [stage_result_to_detail_dict(r) for r in result.stage_results]
+        aborted_stage = next(
+            (r for r in result.stage_results if r.operational.get("aborted")), None
+        )
+        total_steps = len(result.stages) * len(dataset.questions)
+        run_row = EvalRun(
+            id=run_id,
+            dataset_id=result.dataset_id,
+            run_type=EvalRunType.LADDER,
+            stages=list(result.stages),
+            status=EvalRunStatus.FAILED if aborted_stage else EvalRunStatus.OK,
+            config_snapshot={
+                "top_k": args.top_k or dataset.k,
+                "min_overlap": args.min_overlap,
+                "rebuild": bool(args.rebuild),
+                "source": "cli",
+            },
+            comparability_key={
+                "dataset_id": result.dataset_id,
+                "corpus_hash": result.corpus_hash,
+                "k": args.top_k or dataset.k,
+                "min_overlap": args.min_overlap,
+            },
+            budget_estimate=result.budget_estimate.to_dict(),
+            progress={"done": total_steps, "total": total_steps, "current_stage": None},
+            summary_metrics={
+                "stages_detail": stages_detail,
+                "small2big_delta": result.small2big_delta,
+            },
+            artifact_path=str(out_dir) if out_dir is not None else None,
+            error=(
+                str(aborted_stage.operational.get("aborted_reason"))
+                if aborted_stage is not None
+                else None
+            ),
+            started_at=now(),
+            finished_at=now(),
+        )
+        db.add(run_row)
+        qmap = {q.id: q.query for q in dataset.questions}
+        for sr in result.stage_results:
+            await replace_stage_cases(db, run_id, sr.stage, sr.case_records, query_map=qmap)
+        await db.commit()
 
     print(
         json.dumps(
             {
+                "run_id": run_id,
                 "dataset_id": result.dataset_id,
                 "corpus_hash": result.corpus_hash,
                 "stages": list(result.stages),
-                "output_dir": str(out_dir),
+                "output_dir": str(out_dir) if out_dir is not None else None,
                 "small2big_delta": result.small2big_delta,
                 "budget_estimate": result.budget_estimate.to_dict(),
             },
@@ -303,6 +402,8 @@ def _cmd_run_ladder(args: argparse.Namespace) -> int:
 
 
 async def _run_suite_r_async(args: argparse.Namespace) -> int:
+    from uuid import uuid4
+
     if not args.dry_run:
         _wire_eval_runtime()
     conditions = tuple(c.strip().upper() for c in str(args.conditions).split(",") if c.strip())
@@ -314,11 +415,14 @@ async def _run_suite_r_async(args: argparse.Namespace) -> int:
         corpus_dir,
         conditions=conditions,
     )
-    if args.output_dir:
-        out_dir = Path(args.output_dir)
-    else:
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        out_dir = Path("eval/reports") / f"{args.dataset_id}_suite_r_{stamp}"
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir: Path | None = None
+    if bool(getattr(args, "export_json", False)):
+        out_dir = (
+            Path(args.output_dir)
+            if args.output_dir
+            else Path("eval/reports") / f"{args.dataset_id}_suite_r_{stamp}"
+        )
 
     result = await run_suite_r(
         cases,
@@ -328,13 +432,50 @@ async def _run_suite_r_async(args: argparse.Namespace) -> int:
         output_dir=out_dir,
         dry_run=bool(args.dry_run),
     )
+    run_id: str | None = None
+    if not args.dry_run:
+        from app.db.base import now
+        from app.db.session_factory import async_session_factory
+        from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+        from app.repositories.eval_case_repository import replace_stage_cases
+
+        run_id = f"{stamp}-{uuid4().hex[:6]}"
+        aborted = bool(result.operational.get("aborted"))
+        factory = async_session_factory()
+        async with factory() as db:
+            db.add(
+                EvalRun(
+                    id=run_id,
+                    dataset_id=args.dataset_id,
+                    run_type=EvalRunType.SUITE_R,
+                    stages=list(result.conditions),
+                    status=EvalRunStatus.FAILED if aborted else EvalRunStatus.OK,
+                    config_snapshot={"conditions": list(result.conditions), "source": "cli"},
+                    comparability_key=dict(result.environment.get("comparability") or {}),
+                    progress={"done": len(cases), "total": max(1, len(cases)), "current_stage": None},
+                    summary_metrics={
+                        "suite": "suite_r",
+                        "conditions": list(result.conditions),
+                        "summary": result.summary.to_dict(),
+                        "operational": result.operational,
+                    },
+                    artifact_path=str(out_dir) if out_dir is not None else None,
+                    error=str(result.operational.get("aborted_reason")) if aborted else None,
+                    started_at=now(),
+                    finished_at=now(),
+                )
+            )
+            await replace_stage_cases(db, run_id, "suite_r", result.case_records)
+            await db.commit()
+
     print(
         json.dumps(
             {
+                "run_id": run_id,
                 "suite": result.suite,
                 "dataset_id": result.dataset_id,
                 "conditions": list(result.conditions),
-                "output_dir": str(out_dir),
+                "output_dir": str(out_dir) if out_dir is not None else None,
                 "summary": result.summary.to_dict(),
                 "operational": result.operational,
             },
@@ -343,6 +484,37 @@ async def _run_suite_r_async(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+async def _backfill_db_async(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+
+    from app.db.session_factory import async_session_factory
+    from app.eval.backfill import (
+        DEFAULT_RAGAS_RUNS_DIR,
+        DEFAULT_SUBSYSTEM_RUNS_DIR,
+        backfill_eval_runs_to_db,
+    )
+
+    subsystem_dir = Path(args.subsystem_dir) if args.subsystem_dir else DEFAULT_SUBSYSTEM_RUNS_DIR
+    ragas_dir = Path(args.ragas_dir) if args.ragas_dir else DEFAULT_RAGAS_RUNS_DIR
+    factory = async_session_factory()
+    async with factory() as db:
+        report = await backfill_eval_runs_to_db(
+            db,
+            subsystem_dir=subsystem_dir,
+            ragas_dir=ragas_dir,
+            dry_run=bool(args.dry_run),
+            include_orphan_standard=bool(args.include_orphan_standard),
+        )
+        if not args.dry_run:
+            await db.commit()
+    print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+    return 1 if report.mismatches else 0
+
+
+def _cmd_backfill_db(args: argparse.Namespace) -> int:
+    return int(asyncio.run(_backfill_db_async(args)))
 
 
 def _cmd_run_suite_r(args: argparse.Namespace) -> int:
@@ -411,6 +583,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--questions", default=None)
     p_run.add_argument("--corpus", default=None)
     p_run.add_argument("--output-dir", default=None)
+    p_run.add_argument(
+        "--export-json",
+        action="store_true",
+        help="显式导出 results.json / report.md 到磁盘（默认仅写入 PostgreSQL）",
+    )
     p_run.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
     p_run.add_argument("--top-k", type=int, default=None)
     p_run.add_argument("--min-overlap", type=float, default=0.3)
@@ -438,6 +615,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ladder.add_argument("--questions", default=None)
     p_ladder.add_argument("--corpus", default=None)
     p_ladder.add_argument("--output-dir", default=None)
+    p_ladder.add_argument(
+        "--export-json",
+        action="store_true",
+        help="显式导出 results.json / ladder_summary.json / report.md（默认仅写入 PostgreSQL）",
+    )
     p_ladder.add_argument("--rebuild", action="store_true", help="强制重建隔离知识库与索引")
     p_ladder.add_argument("--top-k", type=int, default=None)
     p_ladder.add_argument("--min-overlap", type=float, default=0.3)
@@ -456,8 +638,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_suite_r.add_argument("--corpus", default=None)
     p_suite_r.add_argument("--conditions", default="A,B,C", help="评测条件（如 A,B,C）")
     p_suite_r.add_argument("--output-dir", default=None)
-    p_suite_r.add_argument("--dry-run", action="store_true", help="离线空跑（零 LLM 调用）")
+    p_suite_r.add_argument(
+        "--export-json",
+        action="store_true",
+        help="显式导出 Suite R results.json / report.md（默认非 dry-run 写入 PostgreSQL）",
+    )
+    p_suite_r.add_argument("--dry-run", action="store_true", help="离线空跑（零 LLM 调用，不写库）")
     p_suite_r.set_defaults(func=_cmd_run_suite_r)
+
+    p_bf = sub.add_parser(
+        "backfill-db",
+        help="幂等回填历史磁盘评测产物（subsystem 与 side-evidence）到 PostgreSQL",
+    )
+    p_bf.add_argument("--subsystem-dir", default=None, help="标准评测磁盘产物目录")
+    p_bf.add_argument("--ragas-dir", default=None, help="RAGAS 语义评测磁盘产物目录")
+    p_bf.add_argument("--dry-run", action="store_true", help="仅统计不写库")
+    p_bf.add_argument(
+        "--include-orphan-standard",
+        action="store_true",
+        help="若磁盘目录在 eval_runs 中无对应行，是否补建最小主表记录",
+    )
+    p_bf.set_defaults(func=_cmd_backfill_db)
 
     p_check_hard = sub.add_parser(
         "check-hard-assets", help="校验 hard-distractor-v1 语料与题库独立 SHA-256 资产清单"

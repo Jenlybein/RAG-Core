@@ -614,6 +614,7 @@ export interface EvalCaseItem {
 
 export interface EvalCrossStageScoreRow {
   stage: string
+  executed?: boolean
   hit_at_1?: number | null
   hit_at_k?: number | null
   full_hit_at_k?: number | null
@@ -621,15 +622,40 @@ export interface EvalCrossStageScoreRow {
   ndcg_at_k?: number | null
   delivered_tokens?: number | null
   latency_ms?: number | null
+  error?: string | null
+}
+
+export interface EvalCasesQueryParams {
+  stage?: string
+  page?: number
+  page_size?: number
+  q?: string
+  type?: string
+  status?: 'all' | 'miss' | 'partial' | 'full' | 'trap' | 'error'
+  sort?: 'default' | 'rr_asc' | 'hit_asc' | 'ndcg_asc' | 'latency_desc' | 'tokens_desc'
 }
 
 export interface EvalRunCasesPayload {
   run_id: string
   dataset_id?: string | null
   stages: string[]
+  executed_stages?: string[]
   active_stage?: string | null
-  stages_cases: Record<string, EvalCaseItem[]>
-  cross_stage_scores?: Record<string, EvalCrossStageScoreRow[]>
+  items: EvalCaseItem[]
+  total: number
+  filtered_total: number
+  page: number
+  page_size: number
+  type_options: string[]
+}
+
+export interface EvalRunCaseDetailPayload {
+  run_id: string
+  dataset_id?: string | null
+  case_id: string
+  stage: string
+  case: EvalCaseItem
+  cross_stage_scores?: EvalCrossStageScoreRow[] | null
 }
 
 export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload> {
@@ -638,10 +664,42 @@ export function fetchEvalRunReport(runId: string): Promise<EvalRunReportPayload>
   )
 }
 
-export function fetchEvalRunCases(runId: string, stage?: string): Promise<EvalRunCasesPayload> {
+/** L1：分页查询标准阶梯评测轻量逐题摘要（不读 detail_json 与语料正文）。 */
+export function fetchEvalRunCases(
+  runId: string,
+  params?: EvalCasesQueryParams,
+  signal?: AbortSignal,
+): Promise<EvalRunCasesPayload> {
+  const query: Record<string, string | number> = {}
+  if (params?.stage) query.stage = params.stage
+  if (params?.page != null) query.page = params.page
+  if (params?.page_size != null) query.page_size = params.page_size
+  if (params?.q) query.q = params.q
+  if (params?.type && params.type !== 'all') query.type = params.type
+  if (params?.status && params.status !== 'all') query.status = params.status
+  if (params?.sort && params.sort !== 'default') query.sort = params.sort
   return consoleHttp.get<EvalRunCasesPayload>(
     `/console/eval/runs/${encodeURIComponent(runId)}/cases`,
-    stage ? { params: { stage } } : undefined,
+    { params: query, signal },
+  )
+}
+
+/** L2/L3：按需读取单道标准评测题在指定阶段的完整详情、跨阶段分数与动态正文预览。 */
+export function fetchEvalRunCaseDetail(
+  runId: string,
+  caseId: string,
+  stage: string,
+  options?: { includeCrossScores?: boolean; signal?: AbortSignal },
+): Promise<EvalRunCaseDetailPayload> {
+  return consoleHttp.get<EvalRunCaseDetailPayload>(
+    `/console/eval/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}`,
+    {
+      params: {
+        stage,
+        include_cross_scores: options?.includeCrossScores ?? true,
+      },
+      signal: options?.signal,
+    },
   )
 }
 

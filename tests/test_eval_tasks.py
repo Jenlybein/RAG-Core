@@ -184,7 +184,8 @@ async def test_execute_eval_run_updates_progress_and_summary(tmp_path: Path) -> 
     assert run_row.summary_metrics is not None
     assert len(run_row.summary_metrics["stages_detail"]) == 2
     assert run_row.summary_metrics["stages_detail"][0]["summary"]["ranking"]["hit_at_1"] == 1.0
-    assert (tmp_path / "run-1" / "ladder_summary.json").is_file()
+    assert not (tmp_path / "run-1" / "ladder_summary.json").exists()
+    assert run_row.artifact_path is None
     assert session.commits >= 2
 
 

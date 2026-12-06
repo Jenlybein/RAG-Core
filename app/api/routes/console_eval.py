@@ -1,36 +1,31 @@
-"""控制面「旁证跑批」接口（``/console/eval/side-evidence``，#109）。
+"""控制面双轨评测接口（标准阶梯评测 ``/console/eval/runs`` 与 RAGAS 语义评测 ``/console/eval/side-evidence``）。
 
-两条端点，一条启动、一条查状态。分开放是因为**触发成功不等于跑批成功**：一分钟级的
-跑批不该挂在 HTTP 请求上，所以这里只投递任务并立刻返回 ``run_id``，真正的结论写在
-run 目录的 ``status.json`` 里（由 Worker 落地，见 :mod:`app.tasks.side_evidence`）。
-
-三条边界与瀑布那条同源：
-
-- 走 ``get_console_admin``：第 13 步起语义评测是平台自检，只出现在管理员后台；
-  跑批身份固定为评测语料所属的开发租户，不引入「选择租户」的交互。
-- ``run_id`` 只接受本服务生成的形状（``YYYYMMDDTHHMMSSZ``），因为它会拼进文件路径：
-  放行任意字符串等于把「读哪个文件」交给调用方。
-- 状态文件不存在时回 ``queued`` 而不是 404：任务可能还在队列里，这既不是「没有这次跑
-  批」也不是「跑完了」。
+遵循 ADR-0012：
+- 所有跑批状态、汇总、Markdown 报告与逐题明细均持久化于 PostgreSQL
+  （``eval_runs`` / ``eval_run_cases`` / ``ragas_eval_runs`` / ``ragas_eval_cases``），
+  在线读写接口不再读写磁盘 ``results.json`` / ``status.json`` / ``report.md``；
+- 明细接口统一采用三层渐进式读取：L0 总览与轮询 → L1 轻量分页摘要（不查 ``detail_json``）→
+  L2/L3 单题展开与题内切视角按需加载；
+- 语料与切片正文片段（``excerpt``）永不落库，仅在 L2 读时动态截取/回表；
+- 既有 ``/console/eval/side-evidence/*`` 路径与 ``run-side-evidence`` 任务名保留作历史兼容标识。
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import re
-import shutil
 from datetime import timedelta
+import json
 from pathlib import Path
+import re
 from typing import Any
 from uuid import uuid4
 
-import structlog
 from fastapi import APIRouter, Body, Depends, Path as PathParam, Query, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+import structlog
 
 from app.api.console_deps import get_console_admin, require_console_admin_write
 from app.core.config import settings
@@ -41,7 +36,8 @@ from app.db.base import now
 from app.db.session_factory import async_session_factory
 from app.db.transaction import AsyncTransaction, async_commit_now, async_transaction
 from app.eval.budget import estimate_ladder_budget, estimate_suite_r_budget
-from app.eval.compare import compare_runs, load_stage_details_from_disk, render_run_report
+from app.eval.compare import compare_runs, render_run_report
+from app.eval.corpus_reader import load_corpus_docs_for_case, slice_text_excerpt
 from app.eval.dataset import (
     bump_dataset_version,
     compute_corpus_hash,
@@ -60,6 +56,27 @@ from app.eval.registry import (
 from app.eval.runner import get_stage_spec
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+from app.repositories.eval_case_repository import (
+    collect_ragas_chunk_ids,
+    delete_eval_cases_for_run,
+    delete_eval_cases_for_stages,
+    delete_ragas_run_and_cases,
+    get_eval_case_detail,
+    get_ragas_case_detail,
+    get_ragas_run,
+    list_all_ragas_cases_grouped,
+    list_cross_endpoint_scores,
+    list_cross_stage_scores,
+    list_eval_case_stages,
+    list_eval_cases_page,
+    list_ragas_case_endpoints,
+    list_ragas_cases_page,
+    list_ragas_runs_light,
+    load_stage_cases_for_compare,
+    serialize_eval_case_full,
+    serialize_ragas_case_full,
+    upsert_ragas_run,
+)
 from app.schemas.common import ApiResponse, ok
 from app.services.eval_dispatch import (
     cancel_eval_run as cancel_dispatched_eval_run,
@@ -68,8 +85,9 @@ from app.services.eval_dispatch import (
 from app.services.eval_manifest import REPO_ROOT
 from app.services.side_evidence import (
     RAGAS_ENDPOINTS,
+    CaseResult,
+    build_report as build_side_evidence_report,
     normalize_ragas_endpoints,
-    write_status as write_side_evidence_status,
 )
 from app.services.side_evidence_dispatch import enqueue_side_evidence
 from app.services.side_evidence_run import new_run_id
@@ -77,15 +95,10 @@ from app.services.side_evidence_run import new_run_id
 router = APIRouter(prefix="/console", tags=["console"])
 logger = structlog.get_logger(__name__)
 
-#: 服务自己生成的 run_id 形状。校验它不是洁癖：它会拼进 ``eval/runs/`` 的路径。
+#: 服务自己生成的 RAGAS run_id 形状（``YYYYMMDDTHHMMSSZ``）。
 _RUN_ID = re.compile(r"^\d{8}T\d{6}Z$")
 
-#: 跑批产物的根目录，**锚在仓库根**而不是进程 cwd。
-#:
-#: 这个路径不是只在本地用：触发端算出 ``out_dir`` 后随任务投递给 Worker，由**另一个进程**
-#: 去写 ``status.json``。如果两边都用相对路径，Worker 从别的目录启动时就会写到别处——而
-#: 触发端随后去读自己的相对路径，看到的是「任务一直 running」。锚死之后传给 Worker 的
-#: 是绝对路径，两边指的是同一个地方。
+#: 历史磁盘产物目录常量（仅保留给 ``python -m app.eval backfill-db`` 与兼容引用；在线接口不读盘）。
 RUNS_ROOT = REPO_ROOT / "eval" / "runs" / "side-evidence"
 
 
@@ -110,8 +123,10 @@ async def trigger_side_evidence(
     identity: ConsoleIdentity = Depends(get_console_admin),
     limit: int | None = None,
     body: RagasTriggerRequest | None = Body(default=None),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
-    """投递一次 RAGAS 语义评测并立刻返回 ``run_id``；结果以 ``status.json`` 为准。"""
+    """创建 ``queued`` 状态的 ``ragas_eval_runs`` 记录并投递 Hatchet 异步任务。"""
 
     req = body if isinstance(body, RagasTriggerRequest) else None
     dataset_id = req.dataset_id if req is not None else "ragas-complex-v1"
@@ -133,14 +148,12 @@ async def trigger_side_evidence(
     )
     effective_limit = req.limit if (req is not None and req.limit is not None) else limit
     run_id = new_run_id()
-    out_dir = RUNS_ROOT / run_id
-    # 投递前先原子落盘 queued 状态，确保历史列表立刻可见新任务且切页/刷新可自动挂接
-    await asyncio.to_thread(
-        write_side_evidence_status,
-        out_dir=out_dir,
-        run_id=run_id,
+
+    await upsert_ragas_run(
+        db,
+        run_id,
         status="queued",
-        error=None,
+        clear_error=True,
         judge_model=None,
         tenant_id=settings.DEV_TENANT_ID,
         progress={"done": 0, "total": 0, "current_endpoint": endpoints[0] if endpoints else None},
@@ -148,9 +161,10 @@ async def trigger_side_evidence(
         query_variant=effective_variant,
         endpoints=endpoints,
     )
+    await async_commit_now(db)
     await enqueue_side_evidence(
         run_id=run_id,
-        out_dir=str(out_dir),
+        out_dir=None,
         limit=effective_limit,
         tenant_id=settings.DEV_TENANT_ID,
         dataset_id=dataset_id,
@@ -164,7 +178,7 @@ async def trigger_side_evidence(
             "dataset_id": dataset_id,
             "query_variant": effective_variant,
             "endpoints": endpoints,
-            "note": "RAGAS 语义评测为非阻断体检；结果以 status.json 为准（Worker 繁忙时先排队）",
+            "note": "RAGAS 语义评测为非阻断体检；状态与明细实时持久化于 PostgreSQL（Worker 繁忙时先排队）",
         }
     )
 
@@ -179,6 +193,7 @@ def _queued(run_id: str) -> ApiResponse[dict]:
             "judge_model": None,
             "error": None,
             "summary": None,
+            "has_report": False,
             "report_path": None,
             "progress": None,
             "dataset_id": None,
@@ -192,31 +207,32 @@ def _queued(run_id: str) -> ApiResponse[dict]:
     )
 
 
-def _read_status(run_dir: Path) -> dict | None:
-    """读一个 run 目录的 ``status.json``；没有 / 读坏都返回 ``None``（按「还没落地」处理）。"""
+async def _fetch_chunk_excerpts_by_ids(
+    db: AsyncSession, chunk_ids: list[str], *, max_len: int = 600
+) -> dict[str, str]:
+    """按 ``chunk_id`` 批量从 ``chunks`` 表回表截取正文预览（不落库、不写 JSON）。"""
 
-    path = run_dir / "status.json"
-    if not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        return None
-
-
-def _read_results_payload(run_dir: Path) -> dict[str, Any]:
-    path = run_dir / "results.json"
-    if not path.is_file():
+    if not chunk_ids:
         return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (ValueError, OSError):
-        return {}
+    from app.models.chunk import Chunk
+
+    excerpts: dict[str, str] = {}
+    rows = (await db.execute(select(Chunk.id, Chunk.content).where(Chunk.id.in_(chunk_ids)))).all()
+    for cid, content in rows:
+        text = str(content or "").strip()
+        excerpts[str(cid)] = text[:max_len] + ("…" if len(text) > max_len else "")
+    return excerpts
 
 
-def _summary_of(run_dir: Path) -> dict | None:
-    return _read_results_payload(run_dir).get("summary")
+def _merge_ordered_ragas_endpoints(
+    planned: list[str], executed: list[str]
+) -> list[str]:
+    present = {ep for ep in (*planned, *executed) if ep}
+    ordered = [ep for ep in RAGAS_ENDPOINTS if ep in present]
+    for ep in (*planned, *executed):
+        if ep and ep not in ordered:
+            ordered.append(ep)
+    return ordered
 
 
 @router.get(
@@ -224,61 +240,49 @@ def _summary_of(run_dir: Path) -> dict | None:
     response_model=ApiResponse[dict],
     summary="最近若干次 RAGAS 语义评测跑批（含题库版本指纹与检索策略）",
 )
-def list_side_evidence_runs(
-    limit: int = 10,
+async def list_side_evidence_runs(
+    limit: int = Query(10, ge=1, le=100),
     identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
-    if not RUNS_ROOT.is_dir():
-        return ok({"items": [], "limit": limit})
-
+    rows = await list_ragas_runs_light(db, limit=limit)
     items: list[dict[str, Any]] = []
-    for run_dir in sorted(
-        (p for p in RUNS_ROOT.iterdir() if p.is_dir() and _RUN_ID.match(p.name)),
-        key=lambda p: p.name,
-        reverse=True,
-    ):
-        if len(items) >= limit:
-            break
-        status = _read_status(run_dir) or {}
-        results = _read_results_payload(run_dir)
-        raw_eps = status.get("endpoints") or results.get("endpoints")
-        qv = status.get("query_variant") or results.get("query_variant")
+    for r in rows:
         endpoints = normalize_ragas_endpoints(
-            endpoints=raw_eps if isinstance(raw_eps, list) else None,
-            query_variant=qv,
+            endpoints=r.endpoints if isinstance(r.endpoints, list) else None,
+            query_variant=r.query_variant,
         )
-        raw_detail = results.get("endpoints_detail")
+        raw_eps_sum = r.endpoints_summary if isinstance(r.endpoints_summary, list) else []
         endpoints_summary: list[dict[str, Any]] = []
-        if isinstance(raw_detail, list):
-            for entry in raw_detail:
-                if not isinstance(entry, dict):
-                    continue
-                ep_sum = entry.get("summary") or {}
-                endpoints_summary.append(
-                    {
-                        "endpoint": entry.get("endpoint"),
-                        "context_precision": ep_sum.get("context_precision"),
-                        "context_recall": ep_sum.get("context_recall"),
-                        "faithfulness": ep_sum.get("faithfulness"),
-                        "answer_relevancy": ep_sum.get("answer_relevancy"),
-                        "scored": ep_sum.get("scored"),
-                        "count": ep_sum.get("count"),
-                    }
-                )
+        for entry in raw_eps_sum:
+            if not isinstance(entry, dict):
+                continue
+            raw_ep_sum = entry.get("summary")
+            ep_sum: dict[str, Any] = raw_ep_sum if isinstance(raw_ep_sum, dict) else entry
+            endpoints_summary.append(
+                {
+                    "endpoint": entry.get("endpoint"),
+                    "context_precision": ep_sum.get("context_precision"),
+                    "context_recall": ep_sum.get("context_recall"),
+                    "faithfulness": ep_sum.get("faithfulness"),
+                    "answer_relevancy": ep_sum.get("answer_relevancy"),
+                    "scored": ep_sum.get("scored"),
+                    "count": ep_sum.get("count") or entry.get("case_count"),
+                }
+            )
         items.append(
             {
-                "run_id": run_dir.name,
-                "status": status.get("status", "queued"),
-                "judge_model": status.get("judge_model") or results.get("judge_model"),
-                "error": status.get("error"),
-                "progress": status.get("progress"),
-                "summary": results.get("summary"),
-                "has_report": (run_dir / "report.md").is_file(),
-                "dataset_id": status.get("dataset_id") or results.get("dataset_id"),
-                "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
-                "dataset_fingerprint": status.get("dataset_fingerprint")
-                or results.get("dataset_fingerprint"),
-                "query_variant": qv,
+                "run_id": r.run_id,
+                "status": r.status or "queued",
+                "judge_model": r.judge_model,
+                "error": r.error,
+                "progress": r.progress,
+                "summary": r.summary,
+                "has_report": bool(r.has_report) or (r.summary is not None),
+                "dataset_id": r.dataset_id,
+                "dataset_version": r.dataset_version,
+                "dataset_fingerprint": r.dataset_fingerprint,
+                "query_variant": r.query_variant,
                 "endpoints": endpoints,
                 "endpoints_summary": endpoints_summary,
             }
@@ -289,168 +293,349 @@ def list_side_evidence_runs(
 @router.get(
     "/eval/side-evidence/{run_id}/report",
     response_model=ApiResponse[dict],
-    summary="读一次 RAGAS 语义评测跑批的报告原文（Markdown 文本）",
+    summary="读一次 RAGAS 语义评测跑批的报告原文（Markdown 文本，来自 PostgreSQL 或按需渲染）",
 )
-def read_side_evidence_report(
+async def read_side_evidence_report(
     run_id: str = PathParam(..., description="触发时返回的 run_id"),
     identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
     if not _RUN_ID.match(run_id):
         return ok({"run_id": run_id, "report": None})
 
-    run_dir = RUNS_ROOT / run_id
-    path = run_dir / "report.md"
-    if not path.is_file():
+    row = await get_ragas_run(db, run_id)
+    if row is None:
         return ok({"run_id": run_id, "report": None})
-    return ok({"run_id": run_id, "report": path.read_text(encoding="utf-8")})
+    if row.report_markdown:
+        return ok({"run_id": run_id, "report": row.report_markdown})
+    if not row.summary:
+        return ok({"run_id": run_id, "report": None})
+
+    grouped = await list_all_ragas_cases_grouped(db, run_id)
+    raw_eps_sum = row.endpoints_summary if isinstance(row.endpoints_summary, list) else []
+    endpoints_detail = [
+        {
+            "endpoint": entry.get("endpoint"),
+            "summary": entry.get("summary") or {},
+            "cases": grouped.get(str(entry.get("endpoint") or ""), []),
+        }
+        for entry in raw_eps_sum
+        if isinstance(entry, dict) and entry.get("endpoint")
+    ]
+    last_ep = (
+        str(endpoints_detail[-1]["endpoint"])
+        if endpoints_detail
+        else (row.endpoints[-1] if row.endpoints else "rewrite")
+    )
+    last_case_objs = [
+        CaseResult(
+            id=str(c.get("id") or ""),
+            type=str(c.get("type") or "unknown"),
+            question=str(c.get("question") or ""),
+            cp=c.get("cp"),
+            cr=c.get("cr"),
+            faithfulness=c.get("faithfulness"),
+            answer_relevancy=c.get("answer_relevancy"),
+            response=str(c.get("response") or ""),
+            reference=str(c.get("reference") or ""),
+            error=c.get("error"),
+        )
+        for c in grouped.get(last_ep, [])
+    ]
+    md = build_side_evidence_report(
+        run_id=run_id,
+        judge_model=row.judge_model or "unknown",
+        summary=row.summary,
+        results=last_case_objs,
+        endpoints_detail=endpoints_detail or None,
+    )
+    return ok({"run_id": run_id, "report": md})
 
 
 @router.get(
     "/eval/side-evidence/{run_id}/chunk-excerpts",
     response_model=ApiResponse[dict],
-    summary="按需从评测知识库回表读取 RAGAS 跑批检出 chunk 的正文预览（不写 results.json）",
+    summary="按需从评测知识库回表读取 RAGAS 检出 chunk 的正文预览（支持 ?chunk_ids= 精确回表）",
 )
 async def read_side_evidence_chunk_excerpts(
     run_id: str = PathParam(..., description="触发时返回的 run_id"),
+    chunk_ids: str | None = Query(
+        None, description="可选：逗号分隔的 chunk_id 列表（为空时回表该跑批全部已落库 chunk）"
+    ),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
     if not _RUN_ID.match(run_id):
         return ok({"run_id": run_id, "excerpts": {}})
 
-    run_dir = RUNS_ROOT / run_id
-    results = await asyncio.to_thread(_read_results_payload, run_dir)
-    chunk_ids: set[str] = set()
+    target_ids: list[str] = []
+    if chunk_ids:
+        seen: set[str] = set()
+        for part in chunk_ids.split(","):
+            cid = part.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                target_ids.append(cid)
+    else:
+        grouped = await list_all_ragas_cases_grouped(db, run_id)
+        seen_all: set[str] = set()
+        for ep_cases in grouped.values():
+            for c in ep_cases:
+                for cid in collect_ragas_chunk_ids(c):
+                    if cid not in seen_all:
+                        seen_all.add(cid)
+                        target_ids.append(cid)
 
-    def _collect(cases_obj: Any) -> None:
-        if not isinstance(cases_obj, list):
-            return
-        for c in cases_obj:
-            if not isinstance(c, dict):
-                continue
-            for ch in c.get("retrieved_chunks") or []:
-                if isinstance(ch, dict) and ch.get("chunk_id"):
-                    chunk_ids.add(str(ch["chunk_id"]))
-            trace = c.get("retrieval_trace")
-            if isinstance(trace, dict):
-                for sr in trace.get("sub_results") or []:
-                    if isinstance(sr, dict):
-                        for ch in sr.get("chunks") or []:
-                            if isinstance(ch, dict) and ch.get("chunk_id"):
-                                chunk_ids.add(str(ch["chunk_id"]))
-                for hop in trace.get("hops") or []:
-                    if isinstance(hop, dict):
-                        for q_entry in hop.get("queries") or []:
-                            if isinstance(q_entry, dict):
-                                for ch in q_entry.get("chunks") or []:
-                                    if isinstance(ch, dict) and ch.get("chunk_id"):
-                                        chunk_ids.add(str(ch["chunk_id"]))
-
-    _collect(results.get("cases"))
-    for ep in results.get("endpoints_detail") or []:
-        if isinstance(ep, dict):
-            _collect(ep.get("cases"))
-
-    if not chunk_ids:
-        return ok({"run_id": run_id, "excerpts": {}})
-
-    from app.models.chunk import Chunk
-
-    excerpts: dict[str, str] = {}
-    rows = (
-        await db.execute(select(Chunk.id, Chunk.content).where(Chunk.id.in_(list(chunk_ids))))
-    ).all()
-    for cid, content in rows:
-        text = str(content or "").strip()
-        excerpts[str(cid)] = text[:600] + ("…" if len(text) > 600 else "")
+    excerpts = await _fetch_chunk_excerpts_by_ids(db, target_ids)
     return ok({"run_id": run_id, "excerpts": excerpts})
+
+
+@router.get(
+    "/eval/side-evidence/{run_id}/cases",
+    response_model=ApiResponse[dict],
+    summary="L1 分页查询 RAGAS 语义评测轻量逐题摘要（不读 detail_json）",
+)
+async def list_side_evidence_cases(
+    run_id: str = PathParam(..., description="RAGAS 评测跑批 ID"),
+    endpoint: str | None = Query(None, description="接口视角（默认取最后一个已执行接口）"),
+    page: int = Query(1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(20, ge=1, le=100, description="每页条数（默认 20，最大 100）"),
+    q: str = Query("", description="关键字（匹配题号、题型、问题）"),
+    type: str = Query("all", description="按题型筛选（all 表示全部）"),
+    score: str = Query(
+        "all",
+        pattern="^(all|low|high|error)$",
+        description="按得分状态筛选：all / low(<60%) / high(>=80%) / error",
+    ),
+    sort: str = Query(
+        "default",
+        pattern="^(default|cp_asc|cr_asc|faith_asc|rel_asc)$",
+        description="排序方式",
+    ),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    if not _RUN_ID.match(run_id):
+        raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
+    row = await get_ragas_run(db, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
+
+    planned = normalize_ragas_endpoints(
+        endpoints=row.endpoints if isinstance(row.endpoints, list) else None,
+        query_variant=row.query_variant,
+    )
+    executed_raw = await list_ragas_case_endpoints(db, run_id)
+    executed = _merge_ordered_ragas_endpoints([], executed_raw)
+    endpoints = _merge_ordered_ragas_endpoints(planned, executed)
+
+    if endpoint and endpoint.strip():
+        active_endpoint: str | None = endpoint.strip().lower()
+    elif executed:
+        active_endpoint = executed[-1]
+    elif endpoints:
+        active_endpoint = endpoints[-1]
+    else:
+        active_endpoint = None
+
+    if not active_endpoint:
+        page_data: dict[str, Any] = {
+            "items": [],
+            "total": 0,
+            "filtered_total": 0,
+            "page": page,
+            "page_size": page_size,
+            "type_options": [],
+        }
+    else:
+        page_data = await list_ragas_cases_page(
+            db,
+            run_id,
+            active_endpoint,
+            page=page,
+            page_size=page_size,
+            q=q,
+            case_type=type,
+            score=score,
+            sort=sort,
+        )
+
+    return ok(
+        {
+            "run_id": run_id,
+            "dataset_id": row.dataset_id,
+            "endpoints": endpoints,
+            "executed_endpoints": executed,
+            "active_endpoint": active_endpoint,
+            **page_data,
+        }
+    )
+
+
+@router.get(
+    "/eval/side-evidence/{run_id}/cases/{case_id}",
+    response_model=ApiResponse[dict],
+    summary="L2/L3 按需读取单道 RAGAS 题在指定接口下的完整详情、跨接口分数与内联正文预览",
+)
+async def get_side_evidence_case_detail_route(
+    run_id: str = PathParam(..., description="RAGAS 评测跑批 ID"),
+    case_id: str = PathParam(..., description="题目 ID"),
+    endpoint: str = Query(..., min_length=1, description="目标接口（retrieve/rewrite/decompose/research）"),
+    include_cross_scores: bool = Query(
+        True, description="是否附带该题跨接口轻量分数行（题内切换时传 false）"
+    ),
+    include_excerpts: bool = Query(
+        True, description="是否内联回表该题涉及 chunk 的正文预览（默认 true）"
+    ),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    if not _RUN_ID.match(run_id):
+        raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
+    row = await get_ragas_run(db, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
+
+    norm_ep = endpoint.strip().lower()
+    case_row = await get_ragas_case_detail(db, run_id, norm_ep, case_id)
+    if case_row is None:
+        raise AppError(
+            ErrorCode.NOT_FOUND,
+            f"该题在接口 {norm_ep} 下暂无落库明细：{case_id}",
+        )
+
+    case_dict = serialize_ragas_case_full(case_row)
+    planned = normalize_ragas_endpoints(
+        endpoints=row.endpoints if isinstance(row.endpoints, list) else None,
+        query_variant=row.query_variant,
+    )
+    cross_scores = (
+        await list_cross_endpoint_scores(db, run_id, case_id, planned_endpoints=planned)
+        if include_cross_scores
+        else None
+    )
+    excerpts = (
+        await _fetch_chunk_excerpts_by_ids(db, collect_ragas_chunk_ids(case_dict))
+        if include_excerpts
+        else {}
+    )
+    return ok(
+        {
+            "run_id": run_id,
+            "case_id": case_id,
+            "endpoint": norm_ep,
+            "case": case_dict,
+            "cross_endpoint_scores": cross_scores,
+            "excerpts": excerpts,
+        }
+    )
 
 
 @router.delete(
     "/eval/side-evidence/{run_id}",
     response_model=ApiResponse[dict],
-    summary="删除一条已完成/失败的 RAGAS 语义评测记录及其磁盘产物（运行中或排队中不可删）",
+    summary="删除一条已完成/失败的 RAGAS 语义评测记录及其逐题明细（运行中或排队中不可删）",
 )
 async def delete_side_evidence_run(
     run_id: str = PathParam(..., description="RAGAS 评测跑批 ID"),
     identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+    tx: AsyncTransaction = Depends(get_async_transaction),
 ) -> ApiResponse[dict]:
     if not _RUN_ID.match(run_id):
         raise AppError(ErrorCode.PARAM_ERROR, f"无效的 RAGAS 跑批 ID：{run_id}")
-    run_dir = RUNS_ROOT / run_id
-    if not run_dir.is_dir():
+    row = await get_ragas_run(db, run_id)
+    if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"RAGAS 评测记录不存在：{run_id}")
 
-    status_doc = await asyncio.to_thread(_read_status, run_dir) or {}
-    cur_status = str(status_doc.get("status") or "queued").lower()
+    cur_status = str(row.status or "queued").lower()
     if cur_status in ("queued", "running"):
         raise AppError(
             ErrorCode.PARAM_ERROR,
             "运行中或排队中的 RAGAS 评测任务不可删除，请等待执行完成",
         )
 
-    await asyncio.to_thread(shutil.rmtree, run_dir)
+    await delete_ragas_run_and_cases(db, run_id)
     return ok({"run_id": run_id, "deleted": True})
 
 
 @router.get(
     "/eval/side-evidence/{run_id}",
     response_model=ApiResponse[dict],
-    summary="读一次 RAGAS 语义评测跑批的状态、四维汇总与逐题明细",
+    summary="L0 读一次 RAGAS 语义评测跑批的状态、进度与四维汇总（默认不含逐题明细）",
 )
-def side_evidence_status(
+async def side_evidence_status(
     run_id: str = PathParam(..., description="触发时返回的 run_id"),
+    include_cases: bool = Query(
+        False,
+        description="兼容开关：为 true 时附带全量逐题明细（默认 false，请改用 /cases 分页接口）",
+    ),
     identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
 ) -> ApiResponse[dict]:
     if not _RUN_ID.match(run_id):
         return _queued(run_id)
 
-    run_dir = RUNS_ROOT / run_id
-    status = _read_status(run_dir)
-    if status is None:
+    row = await get_ragas_run(db, run_id)
+    if row is None:
         return _queued(run_id)
 
-    results = _read_results_payload(run_dir)
-    raw_eps = status.get("endpoints") or results.get("endpoints")
-    qv = status.get("query_variant") or results.get("query_variant")
     endpoints = normalize_ragas_endpoints(
-        endpoints=raw_eps if isinstance(raw_eps, list) else None,
-        query_variant=qv,
+        endpoints=row.endpoints if isinstance(row.endpoints, list) else None,
+        query_variant=row.query_variant,
     )
-    cases_list = results.get("cases") if isinstance(results.get("cases"), list) else []
-    raw_detail = results.get("endpoints_detail")
-    if isinstance(raw_detail, list) and raw_detail:
-        endpoints_detail = raw_detail
-    elif results.get("summary") is not None:
-        endpoints_detail = [
-            {
-                "endpoint": endpoints[0],
-                "summary": results.get("summary"),
-                "cases": cases_list,
-            }
-        ]
-    else:
-        endpoints_detail = []
+    raw_eps_sum = row.endpoints_summary if isinstance(row.endpoints_summary, list) else []
+    grouped_cases = await list_all_ragas_cases_grouped(db, run_id) if include_cases else {}
 
+    endpoints_detail: list[dict[str, Any]] = []
+    for entry in raw_eps_sum:
+        if not isinstance(entry, dict) or not entry.get("endpoint"):
+            continue
+        ep_name = str(entry["endpoint"])
+        raw_ep_sum2 = entry.get("summary")
+        ep_sum2: dict[str, Any] = raw_ep_sum2 if isinstance(raw_ep_sum2, dict) else {}
+        item: dict[str, Any] = {
+            "endpoint": ep_name,
+            "summary": ep_sum2,
+            "case_count": int(entry.get("case_count") or ep_sum2.get("count") or 0),
+        }
+        if include_cases:
+            item["cases"] = grouped_cases.get(ep_name, [])
+        endpoints_detail.append(item)
+
+    if not endpoints_detail and row.summary is not None:
+        fallback_ep = endpoints[0]
+        item_fb: dict[str, Any] = {
+            "endpoint": fallback_ep,
+            "summary": row.summary,
+            "case_count": int(row.summary.get("count") or 0),
+        }
+        if include_cases:
+            item_fb["cases"] = grouped_cases.get(fallback_ep, [])
+        endpoints_detail.append(item_fb)
+
+    top_cases: list[dict[str, Any]] = []
+    if include_cases and endpoints_detail:
+        top_cases = list(endpoints_detail[-1].get("cases") or [])
+
+    has_report = bool(row.report_markdown) or (row.summary is not None)
     return ok(
         {
             "run_id": run_id,
-            "status": status.get("status", "queued"),
-            "judge_model": status.get("judge_model") or results.get("judge_model"),
-            "error": status.get("error"),
-            "summary": results.get("summary"),
-            "report_path": str(run_dir / "report.md")
-            if (run_dir / "report.md").is_file()
-            else None,
-            "progress": status.get("progress"),
-            "dataset_id": status.get("dataset_id") or results.get("dataset_id"),
-            "dataset_version": status.get("dataset_version") or results.get("dataset_version"),
-            "dataset_fingerprint": status.get("dataset_fingerprint")
-            or results.get("dataset_fingerprint"),
-            "query_variant": qv,
+            "status": row.status or "queued",
+            "judge_model": row.judge_model,
+            "error": row.error,
+            "summary": row.summary,
+            "has_report": has_report,
+            "report_path": f"db://{run_id}/report.md" if has_report else None,
+            "progress": row.progress,
+            "dataset_id": row.dataset_id,
+            "dataset_version": row.dataset_version,
+            "dataset_fingerprint": row.dataset_fingerprint,
+            "query_variant": row.query_variant,
             "endpoints": endpoints,
             "endpoints_detail": endpoints_detail,
-            "cases": cases_list,
+            "cases": top_cases,
         }
     )
 
@@ -780,12 +965,6 @@ def _serialize_run(
     latest_dataset_meta: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     summary_metrics = row.summary_metrics
-    if summary_metrics is None and row.stages and row.run_type != EvalRunType.SUITE_R:
-        partial_details = load_stage_details_from_disk(
-            row.id, list(row.stages or ()), row.artifact_path
-        )
-        if partial_details:
-            summary_metrics = {"stages_detail": partial_details, "partial": True}
     comp = row.comparability_key if isinstance(row.comparability_key, dict) else {}
     run_ds_ver = str(comp.get("dataset_version") or "")
     run_ds_fp = str(comp.get("dataset_fingerprint") or "")
@@ -1538,11 +1717,15 @@ async def compare_eval_runs(
     target_row = await db.get(EvalRun, target_run_id)
     if target_row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"目标评测跑批不存在：{target_run_id}")
+    base_stage_cases = await load_stage_cases_for_compare(db, base_run_id)
+    target_stage_cases = await load_stage_cases_for_compare(db, target_run_id)
     result = await asyncio.to_thread(
         compare_runs,
         base_row,
         target_row,
         allow_cross_chunking=allow_cross_chunking,
+        base_stage_cases=base_stage_cases or None,
+        target_stage_cases=target_stage_cases or None,
     )
     return ok(result.to_dict())
 
@@ -1645,17 +1828,23 @@ async def rerun_eval_run_stages(
             f"阶段 {', '.join(invalid_stages)} 不在当前跑批计划内（已有：{', '.join(planned_stages)}）",
         )
 
-    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
-    for st in requested_stages:
-        stage_dir = run_dir / st
-        if stage_dir.is_dir():
-            await asyncio.to_thread(shutil.rmtree, stage_dir, True)
+    await delete_eval_cases_for_stages(db, run_id, requested_stages)
+    requested_set = set(requested_stages)
+    preserved_summary: dict[str, Any] | None = None
+    if isinstance(row.summary_metrics, dict):
+        kept_details = [
+            entry
+            for entry in (row.summary_metrics.get("stages_detail") or [])
+            if isinstance(entry, dict) and str(entry.get("stage") or "") not in requested_set
+        ]
+        if kept_details:
+            preserved_summary = {"stages_detail": kept_details, "partial": True}
 
     row.status = EvalRunStatus.QUEUED
     row.error = None
     row.finished_at = None
     row.hatchet_run_id = None
-    row.summary_metrics = None
+    row.summary_metrics = preserved_summary
     target_run_id = row.id
     await async_commit_now(db)
     await _dispatch_eval_run_and_persist_id(row, run_id=target_run_id, resume=True)
@@ -1665,7 +1854,7 @@ async def rerun_eval_run_stages(
 @router.delete(
     "/eval/runs/{run_id}",
     response_model=ApiResponse[dict],
-    summary="删除一条标准指标评测跑批记录及其落盘产物（运行中或排队中不可删）",
+    summary="删除一条标准指标评测跑批记录及其逐题明细（运行中或排队中不可删）",
 )
 async def delete_eval_run(
     run_id: str = PathParam(..., description="评测跑批 ID"),
@@ -1682,14 +1871,8 @@ async def delete_eval_run(
             "运行中或排队中的评测任务不可删除，请先中断后再删",
         )
 
+    await delete_eval_cases_for_run(db, run_id)
     await db.delete(row)
-    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
-
-    async def _purge_artifacts() -> None:
-        if run_dir.is_dir():
-            await asyncio.to_thread(shutil.rmtree, run_dir, True)
-
-    tx.after_commit(_purge_artifacts)
     return ok({"run_id": run_id, "deleted": True})
 
 
@@ -1745,77 +1928,203 @@ async def get_eval_run_report(
     return ok({"run_id": run_id, "filename": filename, "report": markdown, "content": markdown})
 
 
-def _load_stage_cases_from_disk(
-    run_dir: Path, stage_names: list[str]
-) -> dict[str, list[dict[str, Any]]]:
-    """从落盘产物 ``<run_dir>/<stage>/results.json`` 读取各阶段逐题明细（不含检索原文）。"""
-
-    stages_cases: dict[str, list[dict[str, Any]]] = {}
-    if not run_dir.is_dir():
-        return stages_cases
-
-    candidates = list(stage_names)
-    if not candidates:
-        candidates = sorted(
-            p.name for p in run_dir.iterdir() if p.is_dir() and (p / "results.json").is_file()
-        )
-    else:
-        for p in sorted(run_dir.iterdir()):
-            if p.is_dir() and (p / "results.json").is_file() and p.name not in candidates:
-                candidates.append(p.name)
-
-    for stage in candidates:
-        results_path = run_dir / stage / "results.json"
-        if not results_path.is_file():
-            continue
-        try:
-            payload = json.loads(results_path.read_text(encoding="utf-8"))
-        except (ValueError, OSError):
-            continue
-        raw_cases = payload.get("cases")
-        if isinstance(raw_cases, list):
-            stages_cases[stage] = [dict(c) for c in raw_cases if isinstance(c, dict)]
-    return stages_cases
-
-
 def _spans_overlap(a_start: int, a_end: int, b_start: int, b_end: int) -> bool:
     return a_end > b_start and b_end > a_start
 
 
-def _load_corpus_text_map(dataset_id: str | None) -> dict[str, str]:
-    """按评测集定位只读语料目录，返回 ``{doc_stem: 全文}``，用于动态切片预览（不落库、不进 results.json）。"""
+async def _load_single_question_meta(
+    db: AsyncSession, dataset_id: str | None, case_id: str
+) -> dict[str, Any] | None:
+    """仅查找单道题的 ``{query, relevant, trap}``，避免整套题库重复展开。"""
 
-    corpus_dir: Path | None = None
-    if dataset_id:
+    if not dataset_id:
+        return None
+    raw_questions: list[dict[str, Any]] = []
+    ds_row = await db.get(EvalDataset, dataset_id)
+    if ds_row is not None and isinstance(ds_row.payload_json, dict):
+        raw_questions = [
+            q for q in (ds_row.payload_json.get("questions") or []) if isinstance(q, dict)
+        ]
+    if not raw_questions:
         spec = get_builtin_dataset(dataset_id)
-        if spec is not None and spec.corpus_dir.is_dir():
-            corpus_dir = spec.corpus_dir
-    if corpus_dir is None and DEFAULT_CORPUS_DIR.is_dir():
-        corpus_dir = DEFAULT_CORPUS_DIR
-    if corpus_dir is None:
-        return {}
-
-    texts: dict[str, str] = {}
-    for p in corpus_dir.iterdir():
-        if p.is_file() and p.suffix.lower() in (".md", ".txt"):
+        if spec is not None and spec.questions_path.is_file():
             try:
-                texts[p.stem] = p.read_text(encoding="utf-8")
-            except OSError:
+                raw = json.loads(spec.questions_path.read_text(encoding="utf-8"))
+                raw_questions = [q for q in (raw.get("questions") or []) if isinstance(q, dict)]
+            except (ValueError, OSError):
+                raw_questions = []
+    for q in raw_questions:
+        if str(q.get("id") or "") == case_id:
+            return {
+                "query": str(q.get("query") or q.get("question") or ""),
+                "relevant": [sp for sp in (q.get("relevant") or []) if isinstance(sp, dict)],
+                "trap": [sp for sp in (q.get("trap") or []) if isinstance(sp, dict)],
+            }
+    return None
+
+
+def _collect_standard_case_doc_stems(
+    case: dict[str, Any], relevant_spans: list[dict[str, Any]]
+) -> set[str]:
+    """收集单道标准评测题涉及的全部源文档 stem（通常 1~5 篇）。"""
+
+    stems: set[str] = set()
+    for sp in relevant_spans:
+        doc = str(sp.get("document") or "").strip()
+        if doc:
+            stems.add(doc)
+    for sp in case.get("expected") or []:
+        if isinstance(sp, dict) and sp.get("document"):
+            stems.add(str(sp["document"]).strip())
+    for ch in case.get("returned") or []:
+        if isinstance(ch, dict) and ch.get("document"):
+            stems.add(str(ch["document"]).strip())
+    decomp = case.get("decomposition")
+    if isinstance(decomp, dict):
+        for sr in decomp.get("sub_results") or []:
+            if isinstance(sr, dict):
+                for ch in sr.get("chunks") or []:
+                    if isinstance(ch, dict) and ch.get("document"):
+                        stems.add(str(ch["document"]).strip())
+    research = case.get("research")
+    if isinstance(research, dict):
+        for hop in research.get("hops") or []:
+            if isinstance(hop, dict):
+                for hq in hop.get("queries") or []:
+                    if isinstance(hq, dict):
+                        for ch in hq.get("chunks") or []:
+                            if isinstance(ch, dict) and ch.get("document"):
+                                stems.add(str(ch["document"]).strip())
+    return stems
+
+
+def _enrich_single_standard_case(
+    case: dict[str, Any],
+    *,
+    qmeta: dict[str, Any] | None,
+    corpus_texts: dict[str, str],
+) -> dict[str, Any]:
+    """为 L2 单题详情动态注入 ``expected[*].preview``、``hit_status`` 与 chunk ``excerpt``。"""
+
+    relevant_spans: list[dict[str, Any]] = []
+    trap_spans: list[dict[str, Any]] = []
+    if qmeta:
+        if not case.get("query"):
+            case["query"] = qmeta["query"]
+        relevant_spans = list(qmeta.get("relevant") or [])
+        trap_spans = list(qmeta.get("trap") or [])
+        expected_view: list[dict[str, Any]] = []
+        for sp in relevant_spans:
+            doc_name = str(sp.get("document") or "")
+            expected_view.append(
+                {
+                    "document": doc_name,
+                    "heading_path": sp.get("heading_path") or sp.get("section") or "",
+                    "start": sp.get("start"),
+                    "end": sp.get("end"),
+                    "preview": slice_text_excerpt(
+                        corpus_texts.get(doc_name), sp.get("start"), sp.get("end"), max_len=320
+                    ),
+                }
+            )
+        if expected_view:
+            case["expected"] = expected_view
+    elif isinstance(case.get("expected"), list):
+        enriched_exp: list[dict[str, Any]] = []
+        for sp in case["expected"]:
+            if not isinstance(sp, dict):
                 continue
-    return texts
+            doc_name = str(sp.get("document") or "")
+            enriched_exp.append(
+                {
+                    **sp,
+                    "preview": slice_text_excerpt(
+                        corpus_texts.get(doc_name), sp.get("start"), sp.get("end"), max_len=320
+                    ),
+                }
+            )
+        case["expected"] = enriched_exp
+
+    def _enrich_chunk(ch: dict[str, Any]) -> dict[str, Any]:
+        item = dict(ch)
+        doc_name = str(item.get("document") or "")
+        c_start = item.get("start")
+        c_end = item.get("end")
+        hit_status = "miss"
+        if isinstance(c_start, int) and isinstance(c_end, int):
+            if any(
+                str(sp.get("document") or "") == doc_name
+                and isinstance(sp.get("start"), int)
+                and isinstance(sp.get("end"), int)
+                and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                for sp in relevant_spans
+            ):
+                hit_status = "hit"
+            elif any(
+                str(sp.get("document") or "") == doc_name
+                and isinstance(sp.get("start"), int)
+                and isinstance(sp.get("end"), int)
+                and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
+                for sp in trap_spans
+            ):
+                hit_status = "trap"
+        item["hit_status"] = hit_status
+        item["excerpt"] = slice_text_excerpt(
+            corpus_texts.get(doc_name), c_start, c_end, max_len=500
+        )
+        return item
+
+    if isinstance(case.get("returned"), list):
+        case["returned"] = [_enrich_chunk(ch) for ch in case["returned"] if isinstance(ch, dict)]
+
+    decomp_obj = case.get("decomposition")
+    if isinstance(decomp_obj, dict) and isinstance(decomp_obj.get("sub_results"), list):
+        for sr in decomp_obj["sub_results"]:
+            if isinstance(sr, dict) and isinstance(sr.get("chunks"), list):
+                sr["chunks"] = [_enrich_chunk(ch) for ch in sr["chunks"] if isinstance(ch, dict)]
+
+    research_obj = case.get("research")
+    if isinstance(research_obj, dict) and isinstance(research_obj.get("hops"), list):
+        for hop in research_obj["hops"]:
+            if isinstance(hop, dict) and isinstance(hop.get("queries"), list):
+                for hq in hop["queries"]:
+                    if isinstance(hq, dict) and isinstance(hq.get("chunks"), list):
+                        hq["chunks"] = [
+                            _enrich_chunk(ch) for ch in hq["chunks"] if isinstance(ch, dict)
+                        ]
+    return case
+
+
+def _merge_ordered_stages(planned: list[str], executed: list[str]) -> list[str]:
+    ordered: list[str] = []
+    for st in (*planned, *executed):
+        s_str = str(st).strip()
+        if s_str and s_str not in ordered:
+            ordered.append(s_str)
+    return ordered
 
 
 @router.get(
     "/eval/runs/{run_id}/cases",
     response_model=ApiResponse[dict],
-    summary="读一次标准指标评测 Run 指定阶段的逐题明细（默认单阶段按需加载 + 全阶段轻量分数矩阵）",
+    summary="L1 分页查询标准阶梯评测指定阶段的轻量逐题摘要（不读 detail_json 与语料正文）",
 )
 async def get_eval_run_cases(
     run_id: str = PathParam(..., description="评测跑批 ID"),
-    stage: str | None = Query(None, description="可选：指定返回哪一个阶段（默认返回最新阶段）"),
-    include_all: bool = Query(
-        False,
-        description="是否一次返回所有阶段完整明细（默认 false，仅返回单阶段以降低响应体积）",
+    stage: str | None = Query(None, description="可选：指定列表视角阶段（默认最新已落库阶段）"),
+    page: int = Query(1, ge=1, description="页码（从 1 开始）"),
+    page_size: int = Query(20, ge=1, le=100, description="每页条数（默认 20，最大 100）"),
+    q: str = Query("", description="关键字（匹配题号、问句、题型、能力切片）"),
+    type: str = Query("all", description="按题型筛选（all 表示全部）"),
+    status: str = Query(
+        "all",
+        pattern="^(all|miss|partial|full|trap|error)$",
+        description="按命中状态筛选：all / miss / partial / full / trap / error",
+    ),
+    sort: str = Query(
+        "default",
+        pattern="^(default|rr_asc|hit_asc|ndcg_asc|latency_desc|tokens_desc)$",
+        description="排序方式",
     ),
     identity: ConsoleIdentity = Depends(get_console_admin),
     db: AsyncSession = Depends(get_async_db),
@@ -1824,190 +2133,112 @@ async def get_eval_run_cases(
     if row is None:
         raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
 
-    # 1. 构建 question_id → {query, relevant, trap} 映射以补全题干与金标预期位置
-    question_meta_map: dict[str, dict[str, Any]] = {}
-    raw_questions: list[dict[str, Any]] = []
-    ds_row = await db.get(EvalDataset, row.dataset_id) if row.dataset_id else None
-    if ds_row is not None and isinstance(ds_row.payload_json, dict):
-        raw_questions = [
-            q for q in (ds_row.payload_json.get("questions") or []) if isinstance(q, dict)
-        ]
-    if not raw_questions and row.dataset_id:
-        spec = get_builtin_dataset(row.dataset_id)
-        if spec is not None and spec.questions_path.is_file():
-            try:
-                raw = json.loads(spec.questions_path.read_text(encoding="utf-8"))
-                raw_questions = [q for q in (raw.get("questions") or []) if isinstance(q, dict)]
-            except (ValueError, OSError):
-                raw_questions = []
-
-    for q in raw_questions:
-        qid = str(q.get("id") or "")
-        if not qid:
-            continue
-        question_meta_map[qid] = {
-            "query": str(q.get("query") or q.get("question") or ""),
-            "relevant": list(q.get("relevant") or []),
-            "trap": list(q.get("trap") or []),
-        }
-
-    # 2. 优先从磁盘产物目录读各阶段 results.json；回退到 summary_metrics.stages_detail[*].cases
-    planned_stages = [str(s) for s in (row.stages or [])]
-    run_dir = EVAL_SUBSYSTEM_RUNS_ROOT / run_id
-    stages_cases = await asyncio.to_thread(_load_stage_cases_from_disk, run_dir, planned_stages)
-
-    if not stages_cases:
-        sm = row.summary_metrics if isinstance(row.summary_metrics, dict) else {}
-        for item in sm.get("stages_detail") or []:
-            if not isinstance(item, dict):
-                continue
-            st_name = str(item.get("stage") or "")
-            raw_cases = item.get("cases")
-            if st_name and isinstance(raw_cases, list) and raw_cases:
-                stages_cases[st_name] = [dict(c) for c in raw_cases if isinstance(c, dict)]
-
-    # 3. 提取轻量全阶段分数矩阵（不带正文 excerpt，体积极小），供展开任意题目时立即渲染跨阶段对比表
-    available_stages = list(stages_cases.keys())
-    cross_stage_scores: dict[str, list[dict[str, Any]]] = {}
-    for st_name, st_cases in stages_cases.items():
-        for case in st_cases:
-            qid = str(case.get("id") or "")
-            if not qid:
-                continue
-            cross_stage_scores.setdefault(qid, []).append(
-                {
-                    "stage": st_name,
-                    "hit_at_1": case.get("hit_at_1"),
-                    "hit_at_k": case.get("hit_at_k"),
-                    "full_hit_at_k": case.get("full_hit_at_k"),
-                    "reciprocal_rank": case.get("reciprocal_rank"),
-                    "ndcg_at_k": case.get("ndcg_at_k"),
-                    "delivered_tokens": case.get("delivered_tokens"),
-                    "latency_ms": case.get("latency_ms"),
-                }
-            )
-
-    active_stage: str | None
-    if stage and stage in stages_cases:
-        target_stages = [stage]
-        active_stage = stage
-    elif include_all:
-        target_stages = list(available_stages)
-        active_stage = available_stages[-1] if available_stages else None
-    else:
-        active_stage = available_stages[-1] if available_stages else None
-        target_stages = [active_stage] if active_stage else []
-
-    filtered_cases = {st_name: stages_cases[st_name] for st_name in target_stages}
-
-    # 4. 读取只读语料全文，仅对本次返回的阶段补全 query、金标位置与 chunk 正文预览
-    corpus_texts = (
-        await asyncio.to_thread(_load_corpus_text_map, row.dataset_id) if filtered_cases else {}
+    planned = (
+        ["suite_r"]
+        if row.run_type == EvalRunType.SUITE_R
+        else [str(s) for s in (row.stages or []) if s]
     )
+    executed = await list_eval_case_stages(db, run_id)
+    stages = _merge_ordered_stages(planned, executed)
+    executed_ordered = [s for s in stages if s in set(executed)]
 
-    def _excerpt(doc_name: str, start: Any, end: Any, max_len: int = 500) -> str | None:
-        full = corpus_texts.get(doc_name)
-        if not full:
-            return None
-        try:
-            s_idx = max(0, int(start))
-            e_idx = min(len(full), int(end))
-        except (TypeError, ValueError):
-            return None
-        if e_idx <= s_idx:
-            return None
-        snippet = full[s_idx:e_idx].strip()
-        if len(snippet) > max_len:
-            return snippet[:max_len] + "…"
-        return snippet
+    if stage and stage.strip():
+        active_stage: str | None = stage.strip()
+    elif executed_ordered:
+        active_stage = executed_ordered[-1]
+    elif stages:
+        active_stage = stages[-1]
+    else:
+        active_stage = None
 
-    for st_cases in filtered_cases.values():
-        for case in st_cases:
-            qid = str(case.get("id") or "")
-            qmeta = question_meta_map.get(qid)
-            relevant_spans: list[dict[str, Any]] = []
-            trap_spans: list[dict[str, Any]] = []
-            if qmeta:
-                if not case.get("query"):
-                    case["query"] = qmeta["query"]
-                relevant_spans = [sp for sp in qmeta["relevant"] if isinstance(sp, dict)]
-                trap_spans = [sp for sp in qmeta["trap"] if isinstance(sp, dict)]
-                expected_view: list[dict[str, Any]] = []
-                for sp in relevant_spans:
-                    doc_name = str(sp.get("document") or "")
-                    expected_view.append(
-                        {
-                            "document": doc_name,
-                            "heading_path": sp.get("heading_path") or sp.get("section") or "",
-                            "start": sp.get("start"),
-                            "end": sp.get("end"),
-                            "preview": _excerpt(doc_name, sp.get("start"), sp.get("end"), 320),
-                        }
-                    )
-                if expected_view:
-                    case["expected"] = expected_view
-
-            def _enrich_chunk_item(ch: dict[str, Any]) -> dict[str, Any]:
-                item = dict(ch)
-                doc_name = str(item.get("document") or "")
-                c_start = item.get("start")
-                c_end = item.get("end")
-                hit_status = "miss"
-                if isinstance(c_start, int) and isinstance(c_end, int):
-                    if any(
-                        str(sp.get("document") or "") == doc_name
-                        and isinstance(sp.get("start"), int)
-                        and isinstance(sp.get("end"), int)
-                        and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
-                        for sp in relevant_spans
-                    ):
-                        hit_status = "hit"
-                    elif any(
-                        str(sp.get("document") or "") == doc_name
-                        and isinstance(sp.get("start"), int)
-                        and isinstance(sp.get("end"), int)
-                        and _spans_overlap(c_start, c_end, sp["start"], sp["end"])
-                        for sp in trap_spans
-                    ):
-                        hit_status = "trap"
-                item["hit_status"] = hit_status
-                if not item.get("excerpt"):
-                    item["excerpt"] = _excerpt(doc_name, c_start, c_end, 500)
-                return item
-
-            returned_list = case.get("returned")
-            if isinstance(returned_list, list):
-                case["returned"] = [
-                    _enrich_chunk_item(ch) for ch in returned_list if isinstance(ch, dict)
-                ]
-
-            decomp_obj = case.get("decomposition")
-            if isinstance(decomp_obj, dict) and isinstance(decomp_obj.get("sub_results"), list):
-                for sr in decomp_obj["sub_results"]:
-                    if isinstance(sr, dict) and isinstance(sr.get("chunks"), list):
-                        sr["chunks"] = [
-                            _enrich_chunk_item(ch) for ch in sr["chunks"] if isinstance(ch, dict)
-                        ]
-
-            research_obj = case.get("research")
-            if isinstance(research_obj, dict) and isinstance(research_obj.get("hops"), list):
-                for hop in research_obj["hops"]:
-                    if isinstance(hop, dict) and isinstance(hop.get("queries"), list):
-                        for hq in hop["queries"]:
-                            if isinstance(hq, dict) and isinstance(hq.get("chunks"), list):
-                                hq["chunks"] = [
-                                    _enrich_chunk_item(ch)
-                                    for ch in hq["chunks"]
-                                    if isinstance(ch, dict)
-                                ]
+    if not active_stage:
+        page_data: dict[str, Any] = {
+            "items": [],
+            "total": 0,
+            "filtered_total": 0,
+            "page": page,
+            "page_size": page_size,
+            "type_options": [],
+        }
+    else:
+        page_data = await list_eval_cases_page(
+            db,
+            run_id,
+            active_stage,
+            page=page,
+            page_size=page_size,
+            q=q,
+            case_type=type,
+            status=status,
+            sort=sort,
+        )
 
     return ok(
         {
             "run_id": run_id,
             "dataset_id": row.dataset_id,
-            "stages": available_stages,
+            "stages": stages,
+            "executed_stages": executed_ordered,
             "active_stage": active_stage,
-            "stages_cases": filtered_cases,
-            "cross_stage_scores": cross_stage_scores,
+            **page_data,
+        }
+    )
+
+
+@router.get(
+    "/eval/runs/{run_id}/cases/{case_id}",
+    response_model=ApiResponse[dict],
+    summary="L2/L3 按需读取单道标准评测题在指定阶段的完整详情、跨阶段分数与动态正文预览",
+)
+async def get_eval_run_case_detail_route(
+    run_id: str = PathParam(..., description="评测跑批 ID"),
+    case_id: str = PathParam(..., description="题目 ID"),
+    stage: str = Query(..., min_length=1, description="目标阶段（如 stage0 ~ stage7 / suite_r）"),
+    include_cross_scores: bool = Query(
+        True, description="是否附带该题跨阶段轻量分数行（题内切换阶段时传 false）"
+    ),
+    identity: ConsoleIdentity = Depends(get_console_admin),
+    db: AsyncSession = Depends(get_async_db),
+) -> ApiResponse[dict]:
+    row = await db.get(EvalRun, run_id)
+    if row is None:
+        raise AppError(ErrorCode.NOT_FOUND, f"评测跑批不存在：{run_id}")
+
+    target_stage = stage.strip()
+    case_row = await get_eval_case_detail(db, run_id, target_stage, case_id)
+    if case_row is None:
+        raise AppError(
+            ErrorCode.NOT_FOUND,
+            f"该题在阶段 {target_stage} 下暂无落库明细：{case_id}",
+        )
+
+    case_dict = serialize_eval_case_full(case_row)
+    qmeta = await _load_single_question_meta(db, row.dataset_id, case_id)
+    stems = _collect_standard_case_doc_stems(
+        case_dict, list(qmeta.get("relevant") or []) if qmeta else []
+    )
+    corpus_texts = (
+        await asyncio.to_thread(load_corpus_docs_for_case, row.dataset_id, stems) if stems else {}
+    )
+    enriched = _enrich_single_standard_case(case_dict, qmeta=qmeta, corpus_texts=corpus_texts)
+
+    planned = (
+        ["suite_r"]
+        if row.run_type == EvalRunType.SUITE_R
+        else [str(s) for s in (row.stages or []) if s]
+    )
+    cross_scores = (
+        await list_cross_stage_scores(db, run_id, case_id, planned_stages=planned)
+        if include_cross_scores
+        else None
+    )
+    return ok(
+        {
+            "run_id": run_id,
+            "dataset_id": row.dataset_id,
+            "case_id": case_id,
+            "stage": target_stage,
+            "case": enriched,
+            "cross_stage_scores": cross_scores,
         }
     )

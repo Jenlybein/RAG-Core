@@ -884,7 +884,7 @@ def build_retriever(
 async def run_once(
     *,
     cases: Sequence[dict[str, Any]],
-    out_dir: Path,
+    out_dir: Path | None = None,
     run_id: str,
     limit: int | None = None,
     tenant_id: str | None = None,
@@ -893,8 +893,10 @@ async def run_once(
     dataset_fingerprint: str | None = None,
     query_variant: str = "rewrite",
     endpoints: Sequence[str] | None = None,
+    on_progress: Any = None,
+    on_complete: Any = None,
 ) -> dict[str, Any]:
-    """一次完整跑批：装配裁判与多接口召回 → 跑 → 落盘。控制台触发与命令行共用这一条。"""
+    """一次完整跑批：装配裁判与多接口召回 → 跑 → 写库（或按需落盘）。控制台触发与命令行共用这一条。"""
 
     from app.core.config import settings
 
@@ -917,6 +919,8 @@ async def run_once(
         dataset_id=dataset_id,
         dataset_version=dataset_version,
         dataset_fingerprint=dataset_fingerprint,
+        on_progress=on_progress,
+        on_complete=on_complete,
     )
 
 

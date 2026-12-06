@@ -29,6 +29,7 @@ import {
   fetchEvalDatasetDetail,
   fetchEvalDatasets,
   fetchEvalRun,
+  fetchEvalRunCaseDetail,
   fetchEvalRunCases,
   fetchEvalRunReport,
   fetchEvalRuns,
@@ -56,12 +57,14 @@ import {
 import {
   deleteSideEvidenceRun,
   fetchSideEvidence,
-  fetchSideEvidenceChunkExcerpts,
+  fetchSideEvidenceCaseDetail,
+  fetchSideEvidenceCases,
   fetchSideEvidenceReport,
   fetchSideEvidenceRuns,
   triggerSideEvidence,
   type RagasEndpoint,
   type SideEvidenceCaseResult,
+  type SideEvidenceCrossEndpointScoreRow,
   type SideEvidenceEndpointDetail,
   type SideEvidenceRun,
   type SideEvidenceSummary,
@@ -503,7 +506,18 @@ async function pollEvalRun(runId: string): Promise<void> {
     if (activeRun.value && activeRun.value.id !== runId) return
     activeRun.value = state
     if (drawerSource.value === 'eval' && detailRun.value?.id === runId) {
+      const prevDone = detailRun.value.progress?.done ?? 0
+      const nextDone = state.progress?.done ?? 0
+      const prevStagesLen = detailRun.value.summary_metrics?.stages_detail?.length ?? 0
+      const nextStagesLen = state.summary_metrics?.stages_detail?.length ?? 0
       detailRun.value = state
+      if (
+        drawerOpen.value &&
+        drawerMode.value === 'cases' &&
+        (nextDone > prevDone || nextStagesLen > prevStagesLen || EVAL_RUN_TERMINAL.has(state.status))
+      ) {
+        void loadEvalCasesPage(runId, { silent: true })
+      }
     }
     if (EVAL_RUN_TERMINAL.has(state.status)) {
       stopEvalRunPolling()
@@ -869,9 +883,7 @@ async function handleRerunStages(
   try {
     const updated = await rerunEvalRunStages(run.id, ordered)
     if (evalRunCasesRunId.value === run.id) {
-      evalRunCasesRunId.value = null
-      evalRunCasesByStage.value = {}
-      evalRunCrossStageScores.value = {}
+      resetEvalCasesState()
     }
     if (reportRunId.value === run.id) {
       reportRunId.value = null
@@ -928,9 +940,7 @@ async function handleDeleteEvalRun(run: EvalRunItem): Promise<void> {
       detailRun.value = null
     }
     if (evalRunCasesRunId.value === run.id) {
-      evalRunCasesRunId.value = null
-      evalRunCasesByStage.value = {}
-      evalRunCrossStageScores.value = {}
+      resetEvalCasesState()
     }
     ElMessage.success('已删除评测记录')
   } catch (error) {
@@ -1174,12 +1184,26 @@ async function loadSideEvidenceReportInDrawer(runId: string): Promise<void> {
   }
 }
 
-// 标准指标评测「题目明细」工作台状态（按阶段按需加载 + 搜索 + 多维筛选 + 排序 + 展开对比）
+function isAbortRequestError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { name?: unknown; code?: unknown }
+  return rec.name === 'CanceledError' || rec.name === 'AbortError' || rec.code === 'ERR_CANCELED'
+}
+
+// 标准阶梯评测「题目明细」渐进式工作台状态（L1 分页摘要 → L2 单题展开 → L3 题内切阶段缓存）
 const evalRunCasesRunId = ref<string | null>(null)
 const evalRunCasesStages = ref<string[]>([])
-const evalRunCasesByStage = ref<Record<string, EvalCaseItem[]>>({})
+const evalRunExecutedStages = ref<string[]>([])
+const evalCasesItems = ref<EvalCaseItem[]>([])
+const evalCasesTotal = ref(0)
+const evalCasesFilteredTotal = ref(0)
+const evalCasesPage = ref(1)
+const evalCasesPageSize = ref(20)
+const evalCaseTypeOptions = ref<string[]>([])
+const evalCaseDetailCache = ref<Record<string, EvalCaseItem>>({})
+const evalCaseDetailLoading = ref<Record<string, boolean>>({})
+const evalCaseDetailError = ref<Record<string, string | null>>({})
 const evalRunCrossStageScores = ref<Record<string, EvalCrossStageScoreRow[]>>({})
-const evalStageLoading = ref<Record<string, boolean>>({})
 const activeEvalCasesStage = ref<string>('')
 const evalRunCasesLoading = ref(false)
 const evalRunCasesError = ref<string | null>(null)
@@ -1189,166 +1213,261 @@ const evalCaseStatusFilter = ref<'all' | 'miss' | 'partial' | 'full' | 'trap' | 
 const evalCaseSort = ref<'default' | 'rr_asc' | 'hit_asc' | 'ndcg_asc' | 'latency_desc' | 'tokens_desc'>('default')
 const expandedEvalCaseIds = ref<string[]>([])
 
-function toggleEvalCaseExpand(caseId: string): void {
-  if (expandedEvalCaseIds.value.includes(caseId)) {
-    expandedEvalCaseIds.value = expandedEvalCaseIds.value.filter((id) => id !== caseId)
-  } else {
-    expandedEvalCaseIds.value = [...expandedEvalCaseIds.value, caseId]
+let evalCasesAbort: AbortController | null = null
+let evalCasesReqSeq = 0
+let evalSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearEvalSearchDebounce(): void {
+  if (evalSearchDebounceTimer !== null) {
+    clearTimeout(evalSearchDebounceTimer)
+    evalSearchDebounceTimer = null
   }
 }
 
-function resetEvalCaseFilters(): void {
+function abortEvalCasesRequest(): void {
+  if (evalCasesAbort) {
+    evalCasesAbort.abort()
+    evalCasesAbort = null
+  }
+}
+
+function resetEvalCasesState(): void {
+  clearEvalSearchDebounce()
+  abortEvalCasesRequest()
+  evalCasesReqSeq += 1
+  evalRunCasesRunId.value = null
+  evalRunCasesStages.value = []
+  evalRunExecutedStages.value = []
+  evalCasesItems.value = []
+  evalCasesTotal.value = 0
+  evalCasesFilteredTotal.value = 0
+  evalCasesPage.value = 1
+  evalCaseTypeOptions.value = []
+  evalCaseDetailCache.value = {}
+  evalCaseDetailLoading.value = {}
+  evalCaseDetailError.value = {}
+  evalRunCrossStageScores.value = {}
+  activeEvalCasesStage.value = ''
+  evalRunCasesError.value = null
+  evalRunCasesLoading.value = false
+  expandedEvalCaseIds.value = []
+  evalPerCaseStage.value = {}
+}
+
+function evalDetailCacheKey(runId: string, caseId: string, stage: string): string {
+  return `${runId}:${caseId}:${stage}`
+}
+
+function evalCrossScoresKey(runId: string, caseId: string): string {
+  return `${runId}:${caseId}`
+}
+
+const activeEvalTotalCount = computed<number>(() => {
+  if (evalRunCasesRunId.value && evalRunCasesRunId.value === detailRun.value?.id && evalCasesTotal.value > 0) {
+    return evalCasesTotal.value
+  }
+  const stages = detailRun.value?.summary_metrics?.stages_detail ?? []
+  const last = stages.length ? stages[stages.length - 1]?.summary : null
+  return Number(last?.total_cases ?? last?.count ?? 0)
+})
+
+function toggleEvalCaseExpand(caseId: string): void {
+  if (expandedEvalCaseIds.value.includes(caseId)) {
+    expandedEvalCaseIds.value = expandedEvalCaseIds.value.filter((id) => id !== caseId)
+    return
+  }
+  expandedEvalCaseIds.value = [...expandedEvalCaseIds.value, caseId]
+  const targetStage = evalCaseStageOf(caseId)
+  if (targetStage) {
+    void ensureEvalCaseDetailLoaded(caseId, targetStage)
+  }
+}
+
+function resetEvalCaseFilters(reload = false): void {
+  clearEvalSearchDebounce()
   evalCaseSearch.value = ''
   evalCaseTypeFilter.value = 'all'
   evalCaseStatusFilter.value = 'all'
   evalCaseSort.value = 'default'
+  evalCasesPage.value = 1
+  if (reload && evalRunCasesRunId.value) {
+    void loadEvalCasesPage(evalRunCasesRunId.value)
+  }
 }
 
-const activeEvalCases = computed<EvalCaseItem[]>(() => {
-  if (!activeEvalCasesStage.value) return []
-  return evalRunCasesByStage.value[activeEvalCasesStage.value] ?? []
-})
+function onEvalCaseSearchInput(): void {
+  clearEvalSearchDebounce()
+  evalSearchDebounceTimer = setTimeout(() => {
+    evalCasesPage.value = 1
+    if (detailRun.value) {
+      void loadEvalCasesPage(detailRun.value.id)
+    }
+  }, 250)
+}
 
-const evalCaseTypeOptions = computed<string[]>(() => {
-  const set = new Set<string>()
-  for (const c of activeEvalCases.value) {
-    if (c.type) set.add(c.type)
+function onEvalCaseFilterChange(): void {
+  evalCasesPage.value = 1
+  if (detailRun.value) {
+    void loadEvalCasesPage(detailRun.value.id)
   }
-  return Array.from(set).sort()
-})
+}
 
-const filteredEvalCases = computed<EvalCaseItem[]>(() => {
-  const kw = evalCaseSearch.value.trim().toLowerCase()
-  const typeF = evalCaseTypeFilter.value
-  const statusF = evalCaseStatusFilter.value
+function onEvalCasesPageChange(nextPage: number): void {
+  evalCasesPage.value = nextPage
+  expandedEvalCaseIds.value = []
+  evalPerCaseStage.value = {}
+  if (detailRun.value) {
+    void loadEvalCasesPage(detailRun.value.id)
+  }
+}
 
-  const list = activeEvalCases.value.filter((c) => {
-    if (typeF !== 'all' && c.type !== typeF) return false
-    if (statusF === 'miss' && (c.hit_at_k ?? 1) > 0) return false
-    if (statusF === 'partial' && !((c.hit_at_k ?? 0) > 0 && (c.full_hit_at_k ?? 1) < 1)) return false
-    if (statusF === 'full' && (c.full_hit_at_k ?? 0) < 1) return false
-    if (statusF === 'trap' && !c.trap_at_1 && !c.trap_in_top_k) return false
-    if (statusF === 'error' && !c.degraded && !c.error) return false
-    if (kw) {
-      const hay = `${c.id} ${c.query ?? ''} ${c.type ?? ''} ${c.slice ?? ''}`.toLowerCase()
-      if (!hay.includes(kw)) return false
-    }
-    return true
-  })
-
-  if (evalCaseSort.value === 'default') return list
-  return [...list].sort((a, b) => {
-    if (evalCaseSort.value === 'rr_asc') {
-      return (a.reciprocal_rank ?? 9) - (b.reciprocal_rank ?? 9)
-    }
-    if (evalCaseSort.value === 'hit_asc') {
-      return (a.hit_at_k ?? 9) - (b.hit_at_k ?? 9)
-    }
-    if (evalCaseSort.value === 'ndcg_asc') {
-      return (a.ndcg_at_k ?? 9) - (b.ndcg_at_k ?? 9)
-    }
-    if (evalCaseSort.value === 'latency_desc') {
-      return (b.latency_ms ?? -1) - (a.latency_ms ?? -1)
-    }
-    return (b.delivered_tokens ?? -1) - (a.delivered_tokens ?? -1)
-  })
-})
+function onEvalCasesPageSizeChange(nextSize: number): void {
+  evalCasesPageSize.value = nextSize
+  evalCasesPage.value = 1
+  expandedEvalCaseIds.value = []
+  evalPerCaseStage.value = {}
+  if (detailRun.value) {
+    void loadEvalCasesPage(detailRun.value.id)
+  }
+}
 
 function crossStageScoresForEvalCase(caseId: string): EvalCrossStageScoreRow[] {
-  const precomputed = evalRunCrossStageScores.value[caseId]
-  if (precomputed && precomputed.length > 0) {
-    const byStage = new Map(precomputed.map((row) => [row.stage, row]))
-    return evalRunCasesStages.value.map(
-      (st) =>
-        byStage.get(st) ?? {
-          stage: st,
-          hit_at_1: null,
-          hit_at_k: null,
-          full_hit_at_k: null,
-          reciprocal_rank: null,
-          ndcg_at_k: null,
-          delivered_tokens: null,
-          latency_ms: null,
-        },
-    )
-  }
-  return evalRunCasesStages.value.map((st) => {
-    const found = (evalRunCasesByStage.value[st] ?? []).find((c) => c.id === caseId)
-    return {
-      stage: st,
-      hit_at_1: found?.hit_at_1 ?? null,
-      hit_at_k: found?.hit_at_k ?? null,
-      full_hit_at_k: found?.full_hit_at_k ?? null,
-      reciprocal_rank: found?.reciprocal_rank ?? null,
-      ndcg_at_k: found?.ndcg_at_k ?? null,
-      delivered_tokens: found?.delivered_tokens ?? null,
-      latency_ms: found?.latency_ms ?? null,
-    }
-  })
-}
-
-async function ensureEvalStageLoaded(stage: string): Promise<void> {
   const runId = evalRunCasesRunId.value
-  if (!runId || !stage) return
-  if (Array.isArray(evalRunCasesByStage.value[stage]) && evalRunCasesByStage.value[stage].length > 0) {
-    return
+  const precomputed = runId ? evalRunCrossStageScores.value[evalCrossScoresKey(runId, caseId)] : undefined
+  if (precomputed && precomputed.length > 0) {
+    return precomputed
   }
-  if (evalStageLoading.value[stage]) return
-  evalStageLoading.value = { ...evalStageLoading.value, [stage]: true }
-  evalRunCasesError.value = null
-  try {
-    const payload = await fetchEvalRunCases(runId, stage)
-    if (evalRunCasesRunId.value !== runId) return
-    evalRunCasesByStage.value = {
-      ...evalRunCasesByStage.value,
-      ...(payload.stages_cases ?? {}),
-    }
-    if (
-      payload.cross_stage_scores &&
-      Object.keys(evalRunCrossStageScores.value).length === 0
-    ) {
-      evalRunCrossStageScores.value = payload.cross_stage_scores
-    }
-  } catch (error) {
-    if (evalRunCasesRunId.value !== runId) return
-    evalRunCasesError.value = errorText(error)
-  } finally {
-    if (evalRunCasesRunId.value === runId) {
-      evalStageLoading.value = { ...evalStageLoading.value, [stage]: false }
-    }
-  }
+  const executedSet = new Set(evalRunExecutedStages.value)
+  return evalRunCasesStages.value.map((st) => ({
+    stage: st,
+    executed: executedSet.size > 0 ? executedSet.has(st) : st === activeEvalCasesStage.value,
+    hit_at_1: null,
+    hit_at_k: null,
+    full_hit_at_k: null,
+    reciprocal_rank: null,
+    ndcg_at_k: null,
+    delivered_tokens: null,
+    latency_ms: null,
+  }))
 }
 
-function selectActiveEvalCasesStage(stage: string): void {
-  activeEvalCasesStage.value = stage
-  void ensureEvalStageLoaded(stage)
-}
-
-async function loadEvalCasesInDrawer(runId: string): Promise<void> {
-  if (evalRunCasesRunId.value === runId && evalRunCasesStages.value.length > 0) return
+async function loadEvalCasesPage(
+  runId: string,
+  options: { silent?: boolean; stageOverride?: string } = {},
+): Promise<void> {
+  abortEvalCasesRequest()
+  const controller = new AbortController()
+  evalCasesAbort = controller
+  const seq = ++evalCasesReqSeq
   evalRunCasesRunId.value = runId
-  evalRunCasesLoading.value = true
+  if (!options.silent) {
+    evalRunCasesLoading.value = true
+  }
   evalRunCasesError.value = null
+  const requestedStage = options.stageOverride ?? (activeEvalCasesStage.value || undefined)
   try {
-    const payload = await fetchEvalRunCases(runId)
-    if (evalRunCasesRunId.value !== runId) return
+    const payload = await fetchEvalRunCases(
+      runId,
+      {
+        stage: requestedStage,
+        page: evalCasesPage.value,
+        page_size: evalCasesPageSize.value,
+        q: evalCaseSearch.value.trim() || undefined,
+        type: evalCaseTypeFilter.value,
+        status: evalCaseStatusFilter.value,
+        sort: evalCaseSort.value,
+      },
+      controller.signal,
+    )
+    if (seq !== evalCasesReqSeq || evalRunCasesRunId.value !== runId) return
     evalRunCasesStages.value = payload.stages ?? []
-    evalRunCasesByStage.value = payload.stages_cases ?? {}
-    evalRunCrossStageScores.value = payload.cross_stage_scores ?? {}
+    evalRunExecutedStages.value = payload.executed_stages ?? []
     activeEvalCasesStage.value =
       payload.active_stage ??
       (payload.stages?.length ? payload.stages[payload.stages.length - 1] : '')
+    evalCasesItems.value = payload.items ?? []
+    evalCasesTotal.value = payload.total ?? 0
+    evalCasesFilteredTotal.value = payload.filtered_total ?? 0
+    evalCasesPage.value = payload.page ?? evalCasesPage.value
+    evalCasesPageSize.value = payload.page_size ?? evalCasesPageSize.value
+    evalCaseTypeOptions.value = payload.type_options ?? []
   } catch (error) {
-    if (evalRunCasesRunId.value !== runId) return
+    if (isAbortRequestError(error)) return
+    if (seq !== evalCasesReqSeq || evalRunCasesRunId.value !== runId) return
     evalRunCasesError.value = errorText(error)
-    evalRunCasesStages.value = []
-    evalRunCasesByStage.value = {}
-    evalRunCrossStageScores.value = {}
+    if (!options.silent) {
+      evalCasesItems.value = []
+      evalCasesFilteredTotal.value = 0
+    }
   } finally {
-    if (evalRunCasesRunId.value === runId) {
+    if (seq === evalCasesReqSeq && evalRunCasesRunId.value === runId && !options.silent) {
       evalRunCasesLoading.value = false
     }
   }
+}
+
+async function ensureEvalCaseDetailLoaded(
+  caseId: string,
+  stage: string,
+  options: { force?: boolean } = {},
+): Promise<void> {
+  const runId = evalRunCasesRunId.value ?? detailRun.value?.id ?? null
+  if (!runId || !caseId || !stage) return
+  const key = evalDetailCacheKey(runId, caseId, stage)
+  if (!options.force && evalCaseDetailCache.value[key]) {
+    return
+  }
+  if (evalCaseDetailLoading.value[key]) return
+  evalCaseDetailLoading.value = { ...evalCaseDetailLoading.value, [key]: true }
+  evalCaseDetailError.value = { ...evalCaseDetailError.value, [key]: null }
+  const crossKey = evalCrossScoresKey(runId, caseId)
+  const hasCross = Boolean(evalRunCrossStageScores.value[crossKey]?.length)
+  try {
+    const payload = await fetchEvalRunCaseDetail(runId, caseId, stage, {
+      includeCrossScores: !hasCross || Boolean(options.force),
+    })
+    if (evalRunCasesRunId.value !== runId) return
+    evalCaseDetailCache.value = {
+      ...evalCaseDetailCache.value,
+      [key]: payload.case,
+    }
+    if (Array.isArray(payload.cross_stage_scores)) {
+      evalRunCrossStageScores.value = {
+        ...evalRunCrossStageScores.value,
+        [crossKey]: payload.cross_stage_scores,
+      }
+    }
+  } catch (error) {
+    if (evalRunCasesRunId.value !== runId) return
+    evalCaseDetailError.value = {
+      ...evalCaseDetailError.value,
+      [key]: errorText(error),
+    }
+  } finally {
+    if (evalRunCasesRunId.value === runId) {
+      evalCaseDetailLoading.value = { ...evalCaseDetailLoading.value, [key]: false }
+    }
+  }
+}
+
+/** 切换顶部列表视角：清空题内局部覆写、自动收起已展开卡片并重置第 1 页（ADR-0012）。 */
+function selectActiveEvalCasesStage(stage: string): void {
+  if (!stage) return
+  activeEvalCasesStage.value = stage
+  evalPerCaseStage.value = {}
+  expandedEvalCaseIds.value = []
+  evalCasesPage.value = 1
+  const runId = evalRunCasesRunId.value ?? detailRun.value?.id
+  if (runId) {
+    void loadEvalCasesPage(runId, { stageOverride: stage })
+  }
+}
+
+async function loadEvalCasesInDrawer(runId: string): Promise<void> {
+  if (evalRunCasesRunId.value === runId && evalRunCasesStages.value.length > 0 && !evalRunCasesError.value) {
+    return
+  }
+  await loadEvalCasesPage(runId)
 }
 
 async function openRunDrawer(
@@ -1371,16 +1490,8 @@ async function openRunDrawer(
     reportError.value = null
   }
   if (evalRunCasesRunId.value !== run.id) {
-    evalRunCasesRunId.value = null
-    evalRunCasesStages.value = []
-    evalRunCasesByStage.value = {}
-    evalRunCrossStageScores.value = {}
-    evalStageLoading.value = {}
-    activeEvalCasesStage.value = ''
-    evalRunCasesError.value = null
-    expandedEvalCaseIds.value = []
-    evalPerCaseStage.value = {}
-    resetEvalCaseFilters()
+    resetEvalCasesState()
+    resetEvalCaseFilters(false)
   }
   drawerOpen.value = true
   if (initialMode === 'report') {
@@ -1390,11 +1501,67 @@ async function openRunDrawer(
   }
 }
 
-const detailSideEvidenceCases = ref<SideEvidenceCaseResult[]>([])
+// RAGAS 语义评测「题目明细」渐进式工作台状态（L0 总览/轮询 → L1 分页摘要 → L2/L3 单题详情+内联正文）
 const detailSideEvidenceEndpoints = ref<SideEvidenceEndpointDetail[]>([])
+const ragasCasesRunId = ref<string | null>(null)
+const ragasCasesEndpoints = ref<string[]>([])
+const ragasExecutedEndpoints = ref<string[]>([])
+const ragasCasesItems = ref<SideEvidenceCaseResult[]>([])
+const ragasCasesTotal = ref(0)
+const ragasCasesFilteredTotal = ref(0)
+const ragasCasesPage = ref(1)
+const ragasCasesPageSize = ref(20)
+const ragasCaseTypeOptions = ref<string[]>([])
+const ragasCasesError = ref<string | null>(null)
 const activeSideEvidenceEndpoint = ref<string>('rewrite')
 const detailSideEvidenceCasesLoading = ref(false)
+const ragasCaseDetailCache = ref<Record<string, SideEvidenceCaseResult>>({})
+const ragasCaseDetailLoading = ref<Record<string, boolean>>({})
+const ragasCaseDetailError = ref<Record<string, string | null>>({})
+const ragasCrossEndpointScores = ref<Record<string, SideEvidenceCrossEndpointScoreRow[]>>({})
 const ragasSelectedRunIds = ref<string[]>([])
+
+let ragasCasesAbort: AbortController | null = null
+let ragasCasesReqSeq = 0
+let ragasSearchDebounceTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearRagasSearchDebounce(): void {
+  if (ragasSearchDebounceTimer !== null) {
+    clearTimeout(ragasSearchDebounceTimer)
+    ragasSearchDebounceTimer = null
+  }
+}
+
+function abortRagasCasesRequest(): void {
+  if (ragasCasesAbort) {
+    ragasCasesAbort.abort()
+    ragasCasesAbort = null
+  }
+}
+
+function resetRagasCasesState(): void {
+  clearRagasSearchDebounce()
+  abortRagasCasesRequest()
+  ragasCasesReqSeq += 1
+  ragasCasesRunId.value = null
+  ragasCasesEndpoints.value = []
+  ragasExecutedEndpoints.value = []
+  ragasCasesItems.value = []
+  ragasCasesTotal.value = 0
+  ragasCasesFilteredTotal.value = 0
+  ragasCasesPage.value = 1
+  ragasCaseTypeOptions.value = []
+  ragasCasesError.value = null
+  detailSideEvidenceCasesLoading.value = false
+  ragasCaseDetailCache.value = {}
+  ragasCaseDetailLoading.value = {}
+  ragasCaseDetailError.value = {}
+  ragasCrossEndpointScores.value = {}
+  sideEvidenceChunkExcerpts.value = {}
+  expandedRagasCaseIds.value = []
+  expandedChunkKeys.value = []
+  ragasPerCaseEndpoint.value = {}
+}
 
 // 题目明细工作台：搜索 / 分类 / 分数桶 / 排序 / 展开状态
 const ragasCaseSearch = ref('')
@@ -1410,19 +1577,62 @@ const ragasCaseSectionTab = ref<Record<string, 'all' | 'trace' | 'judge' | 'chun
 const evalPerCaseStage = ref<Record<string, string>>({})
 const evalCaseSectionTab = ref<Record<string, 'all' | 'trace' | 'expected' | 'chunks'>>({})
 
+function ragasDetailCacheKey(runId: string, caseId: string, ep: string): string {
+  return `${runId}:${caseId}:${ep}`
+}
+
+function ragasCrossScoresKey(runId: string, caseId: string): string {
+  return `${runId}:${caseId}`
+}
+
 function ragasCaseEndpointOf(caseId: string): string {
   return ragasPerCaseEndpoint.value[caseId] || activeSideEvidenceEndpoint.value
 }
 
-function setRagasCaseEndpoint(caseId: string, ep: string): void {
-  ragasPerCaseEndpoint.value = { ...ragasPerCaseEndpoint.value, [caseId]: ep }
+function isRagasCaseOverridden(caseId: string): boolean {
+  const custom = ragasPerCaseEndpoint.value[caseId]
+  return Boolean(custom && custom !== activeSideEvidenceEndpoint.value)
 }
 
-function ragasCaseVariantOf(caseId: string, fallback: SideEvidenceCaseResult): SideEvidenceCaseResult {
-  const targetEp = ragasCaseEndpointOf(caseId)
-  const foundEp = detailSideEvidenceEndpoints.value.find((e) => e.endpoint === targetEp)
-  const matched = (foundEp?.cases ?? []).find((item) => item.id === caseId)
-  return matched ?? fallback
+function setRagasCaseEndpoint(caseId: string, ep: string, executed = true): void {
+  if (!executed || !ep) return
+  if (ep === activeSideEvidenceEndpoint.value) {
+    const next = { ...ragasPerCaseEndpoint.value }
+    delete next[caseId]
+    ragasPerCaseEndpoint.value = next
+  } else {
+    ragasPerCaseEndpoint.value = { ...ragasPerCaseEndpoint.value, [caseId]: ep }
+  }
+  void ensureRagasCaseDetailLoaded(caseId, ep)
+}
+
+function resetRagasCaseEndpoint(caseId: string): void {
+  const next = { ...ragasPerCaseEndpoint.value }
+  delete next[caseId]
+  ragasPerCaseEndpoint.value = next
+  if (activeSideEvidenceEndpoint.value) {
+    void ensureRagasCaseDetailLoaded(caseId, activeSideEvidenceEndpoint.value)
+  }
+}
+
+/** 严格按 (runId, caseId, targetEndpoint) 读缓存；未加载/失败返回 null，绝不静默回退到其他接口。 */
+function ragasCaseDetailOf(caseId: string): SideEvidenceCaseResult | null {
+  const runId = ragasCasesRunId.value ?? detailSideEvidenceRun.value?.run_id
+  if (!runId) return null
+  const key = ragasDetailCacheKey(runId, caseId, ragasCaseEndpointOf(caseId))
+  return ragasCaseDetailCache.value[key] ?? null
+}
+
+function isRagasCaseDetailLoading(caseId: string): boolean {
+  const runId = ragasCasesRunId.value ?? detailSideEvidenceRun.value?.run_id
+  if (!runId) return false
+  return Boolean(ragasCaseDetailLoading.value[ragasDetailCacheKey(runId, caseId, ragasCaseEndpointOf(caseId))])
+}
+
+function ragasCaseDetailErrorOf(caseId: string): string | null {
+  const runId = ragasCasesRunId.value ?? detailSideEvidenceRun.value?.run_id
+  if (!runId) return null
+  return ragasCaseDetailError.value[ragasDetailCacheKey(runId, caseId, ragasCaseEndpointOf(caseId))] ?? null
 }
 
 function ragasCaseTabOf(caseId: string): 'all' | 'trace' | 'judge' | 'chunks' | 'answers' {
@@ -1436,11 +1646,9 @@ function setRagasCaseTab(
   ragasCaseSectionTab.value = { ...ragasCaseSectionTab.value, [caseId]: tab }
 }
 
-function ragasTraceModeOf(
-  ep: string,
-  c: SideEvidenceCaseResult,
-): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
-  const raw = (c.retrieval_trace?.endpoint || ep || 'retrieve').toLowerCase()
+/** 严格依据选定 endpoint 决定链路渲染模式，绝不被残留字段劫持。 */
+function ragasTraceModeOf(ep: string): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
+  const raw = (ep || 'retrieve').toLowerCase()
   if (raw === 'research' || raw === 'decompose' || raw === 'rewrite') return raw
   return 'retrieve'
 }
@@ -1456,15 +1664,50 @@ function evalCaseStageOf(caseId: string): string {
   return evalPerCaseStage.value[caseId] || activeEvalCasesStage.value
 }
 
-function setEvalCaseStage(caseId: string, stage: string): void {
-  evalPerCaseStage.value = { ...evalPerCaseStage.value, [caseId]: stage }
-  void ensureEvalStageLoaded(stage)
+function isEvalCaseOverridden(caseId: string): boolean {
+  const custom = evalPerCaseStage.value[caseId]
+  return Boolean(custom && custom !== activeEvalCasesStage.value)
 }
 
-function evalCaseVariantOf(caseId: string, fallback: EvalCaseItem): EvalCaseItem {
-  const targetStage = evalCaseStageOf(caseId)
-  const list = evalRunCasesByStage.value[targetStage] ?? []
-  return list.find((item) => item.id === caseId) ?? fallback
+function setEvalCaseStage(caseId: string, stage: string, executed = true): void {
+  if (!executed || !stage) return
+  if (stage === activeEvalCasesStage.value) {
+    const next = { ...evalPerCaseStage.value }
+    delete next[caseId]
+    evalPerCaseStage.value = next
+  } else {
+    evalPerCaseStage.value = { ...evalPerCaseStage.value, [caseId]: stage }
+  }
+  void ensureEvalCaseDetailLoaded(caseId, stage)
+}
+
+function resetEvalCaseStage(caseId: string): void {
+  const next = { ...evalPerCaseStage.value }
+  delete next[caseId]
+  evalPerCaseStage.value = next
+  if (activeEvalCasesStage.value) {
+    void ensureEvalCaseDetailLoaded(caseId, activeEvalCasesStage.value)
+  }
+}
+
+/** 严格按 (runId, caseId, targetStage) 读缓存；未加载/失败返回 null，绝不静默回退到 stage7。 */
+function evalCaseDetailOf(caseId: string): EvalCaseItem | null {
+  const runId = evalRunCasesRunId.value ?? detailRun.value?.id
+  if (!runId) return null
+  const key = evalDetailCacheKey(runId, caseId, evalCaseStageOf(caseId))
+  return evalCaseDetailCache.value[key] ?? null
+}
+
+function isEvalCaseDetailLoading(caseId: string): boolean {
+  const runId = evalRunCasesRunId.value ?? detailRun.value?.id
+  if (!runId) return false
+  return Boolean(evalCaseDetailLoading.value[evalDetailCacheKey(runId, caseId, evalCaseStageOf(caseId))])
+}
+
+function evalCaseDetailErrorOf(caseId: string): string | null {
+  const runId = evalRunCasesRunId.value ?? detailRun.value?.id
+  if (!runId) return null
+  return evalCaseDetailError.value[evalDetailCacheKey(runId, caseId, evalCaseStageOf(caseId))] ?? null
 }
 
 function evalCaseTabOf(caseId: string): 'all' | 'trace' | 'expected' | 'chunks' {
@@ -1475,13 +1718,12 @@ function setEvalCaseTab(caseId: string, tab: 'all' | 'trace' | 'expected' | 'chu
   evalCaseSectionTab.value = { ...evalCaseSectionTab.value, [caseId]: tab }
 }
 
-function evalTraceModeOf(
-  stage: string,
-  c: EvalCaseItem,
-): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
-  if (c.research || stage === 'stage7') return 'research'
-  if (c.decomposition || stage === 'stage6') return 'decompose'
-  if (c.query_optimization || stage === 'stage5') return 'rewrite'
+/** 严格按选定 stage 决定执行链路模式（不再因残留 research 字段误判）。 */
+function evalTraceModeOf(stage: string): 'retrieve' | 'rewrite' | 'decompose' | 'research' {
+  const norm = (stage || '').toLowerCase()
+  if (norm === 'stage7') return 'research'
+  if (norm === 'stage6') return 'decompose'
+  if (norm === 'stage5') return 'rewrite'
   return 'retrieve'
 }
 
@@ -1519,16 +1761,77 @@ function toggleChunkExpand(key: string): void {
 function toggleRagasCaseExpand(caseId: string): void {
   if (expandedRagasCaseIds.value.includes(caseId)) {
     expandedRagasCaseIds.value = expandedRagasCaseIds.value.filter((id) => id !== caseId)
-  } else {
-    expandedRagasCaseIds.value = [...expandedRagasCaseIds.value, caseId]
+    return
+  }
+  expandedRagasCaseIds.value = [...expandedRagasCaseIds.value, caseId]
+  const targetEp = ragasCaseEndpointOf(caseId)
+  if (targetEp) {
+    void ensureRagasCaseDetailLoaded(caseId, targetEp)
   }
 }
 
-function resetRagasCaseFilters(): void {
+function resetRagasCaseFilters(reload = false): void {
+  clearRagasSearchDebounce()
   ragasCaseSearch.value = ''
   ragasCaseTypeFilter.value = 'all'
   ragasCaseScoreFilter.value = 'all'
   ragasCaseSort.value = 'default'
+  ragasCasesPage.value = 1
+  if (reload && detailSideEvidenceRun.value) {
+    void loadRagasCasesPage(detailSideEvidenceRun.value.run_id)
+  }
+}
+
+function onRagasCaseSearchInput(): void {
+  clearRagasSearchDebounce()
+  ragasSearchDebounceTimer = setTimeout(() => {
+    ragasCasesPage.value = 1
+    if (detailSideEvidenceRun.value) {
+      void loadRagasCasesPage(detailSideEvidenceRun.value.run_id)
+    }
+  }, 250)
+}
+
+function onRagasCaseFilterChange(): void {
+  ragasCasesPage.value = 1
+  if (detailSideEvidenceRun.value) {
+    void loadRagasCasesPage(detailSideEvidenceRun.value.run_id)
+  }
+}
+
+function onRagasCasesPageChange(nextPage: number): void {
+  ragasCasesPage.value = nextPage
+  expandedRagasCaseIds.value = []
+  ragasPerCaseEndpoint.value = {}
+  if (detailSideEvidenceRun.value) {
+    void loadRagasCasesPage(detailSideEvidenceRun.value.run_id)
+  }
+}
+
+function onRagasCasesPageSizeChange(nextSize: number): void {
+  ragasCasesPageSize.value = nextSize
+  ragasCasesPage.value = 1
+  expandedRagasCaseIds.value = []
+  ragasPerCaseEndpoint.value = {}
+  if (detailSideEvidenceRun.value) {
+    void loadRagasCasesPage(detailSideEvidenceRun.value.run_id)
+  }
+}
+
+/** 切换 RAGAS 顶部列表视角：清空题内局部覆写、自动收起已展开卡片并重置第 1 页（ADR-0012）。 */
+function selectActiveSideEvidenceEndpoint(ep: string): void {
+  if (!ep) return
+  activeSideEvidenceEndpoint.value = ep
+  ragasPerCaseEndpoint.value = {}
+  expandedRagasCaseIds.value = []
+  ragasCasesPage.value = 1
+  const runId = detailSideEvidenceRun.value?.run_id
+  if (runId && drawerMode.value === 'cases') {
+    void loadRagasCasesPage(runId, { endpointOverride: ep })
+  } else if (runId && ragasCasesRunId.value === runId) {
+    // 若在总览切了接口，标记明细页需在切回明细 Tab 时按新接口拉取
+    ragasCasesRunId.value = null
+  }
 }
 
 const activeSideEvidenceEndpointDetail = computed<SideEvidenceEndpointDetail | null>(() => {
@@ -1544,11 +1847,27 @@ const activeSideEvidenceSummary = computed<SideEvidenceSummary | null>(() => {
   return activeSideEvidenceEndpointDetail.value?.summary ?? detailSideEvidenceRun.value?.summary ?? null
 })
 
-const activeSideEvidenceCases = computed<SideEvidenceCaseResult[]>(() => {
-  if (activeSideEvidenceEndpointDetail.value?.cases) {
-    return activeSideEvidenceEndpointDetail.value.cases
+const ragasEndpointTabList = computed<string[]>(() => {
+  if (ragasCasesEndpoints.value.length > 0) return ragasCasesEndpoints.value
+  if (detailSideEvidenceEndpoints.value.length > 0) {
+    return detailSideEvidenceEndpoints.value.map((e) => String(e.endpoint))
   }
-  return detailSideEvidenceCases.value
+  return detailSideEvidenceRun.value?.endpoints ?? []
+})
+
+const activeSideEvidenceTotalCount = computed<number>(() => {
+  if (
+    ragasCasesRunId.value &&
+    ragasCasesRunId.value === detailSideEvidenceRun.value?.run_id &&
+    ragasCasesTotal.value > 0
+  ) {
+    return ragasCasesTotal.value
+  }
+  return Number(
+    activeSideEvidenceEndpointDetail.value?.case_count ??
+      activeSideEvidenceSummary.value?.count ??
+      0,
+  )
 })
 
 const structuredSideEvidenceByType = computed(() => {
@@ -1570,83 +1889,138 @@ const structuredSideEvidenceByType = computed(() => {
   return []
 })
 
-const ragasCaseTypeOptions = computed(() => {
-  const types = new Set<string>()
-  for (const c of activeSideEvidenceCases.value) {
-    if (c.type) types.add(c.type)
+async function loadRagasCasesPage(
+  runId: string,
+  options: { silent?: boolean; endpointOverride?: string } = {},
+): Promise<void> {
+  abortRagasCasesRequest()
+  const controller = new AbortController()
+  ragasCasesAbort = controller
+  const seq = ++ragasCasesReqSeq
+  ragasCasesRunId.value = runId
+  if (!options.silent) {
+    detailSideEvidenceCasesLoading.value = true
   }
-  return Array.from(types).sort()
-})
-
-function ragasCaseMinScore(c: SideEvidenceCaseResult): number | null {
-  const vals = [c.cp, c.cr, c.faithfulness, c.answer_relevancy].filter(
-    (v): v is number => typeof v === 'number' && !Number.isNaN(v),
-  )
-  if (vals.length === 0) return null
-  return Math.min(...vals)
+  ragasCasesError.value = null
+  const requestedEp = options.endpointOverride ?? (activeSideEvidenceEndpoint.value || undefined)
+  try {
+    const payload = await fetchSideEvidenceCases(
+      runId,
+      {
+        endpoint: requestedEp,
+        page: ragasCasesPage.value,
+        page_size: ragasCasesPageSize.value,
+        q: ragasCaseSearch.value.trim() || undefined,
+        type: ragasCaseTypeFilter.value,
+        score: ragasCaseScoreFilter.value,
+        sort: ragasCaseSort.value,
+      },
+      controller.signal,
+    )
+    if (seq !== ragasCasesReqSeq || detailSideEvidenceRun.value?.run_id !== runId) return
+    ragasCasesEndpoints.value = payload.endpoints ?? []
+    ragasExecutedEndpoints.value = payload.executed_endpoints ?? []
+    if (payload.active_endpoint) {
+      activeSideEvidenceEndpoint.value = payload.active_endpoint
+    }
+    ragasCasesItems.value = payload.items ?? []
+    ragasCasesTotal.value = payload.total ?? 0
+    ragasCasesFilteredTotal.value = payload.filtered_total ?? 0
+    ragasCasesPage.value = payload.page ?? ragasCasesPage.value
+    ragasCasesPageSize.value = payload.page_size ?? ragasCasesPageSize.value
+    ragasCaseTypeOptions.value = payload.type_options ?? []
+  } catch (error) {
+    if (isAbortRequestError(error)) return
+    if (seq !== ragasCasesReqSeq || detailSideEvidenceRun.value?.run_id !== runId) return
+    ragasCasesError.value = errorText(error)
+    if (!options.silent) {
+      ragasCasesItems.value = []
+      ragasCasesFilteredTotal.value = 0
+    }
+  } finally {
+    if (seq === ragasCasesReqSeq && detailSideEvidenceRun.value?.run_id === runId && !options.silent) {
+      detailSideEvidenceCasesLoading.value = false
+    }
+  }
 }
 
-function ragasCaseAvgScore(c: SideEvidenceCaseResult): number | null {
-  const vals = [c.cp, c.cr, c.faithfulness, c.answer_relevancy].filter(
-    (v): v is number => typeof v === 'number' && !Number.isNaN(v),
-  )
-  if (vals.length === 0) return null
-  return vals.reduce((a, b) => a + b, 0) / vals.length
+async function ensureRagasCaseDetailLoaded(
+  caseId: string,
+  endpoint: string,
+  options: { force?: boolean } = {},
+): Promise<void> {
+  const runId = detailSideEvidenceRun.value?.run_id ?? ragasCasesRunId.value
+  if (!runId || !caseId || !endpoint) return
+  const key = ragasDetailCacheKey(runId, caseId, endpoint)
+  if (!options.force && ragasCaseDetailCache.value[key]) {
+    return
+  }
+  if (ragasCaseDetailLoading.value[key]) return
+  ragasCaseDetailLoading.value = { ...ragasCaseDetailLoading.value, [key]: true }
+  ragasCaseDetailError.value = { ...ragasCaseDetailError.value, [key]: null }
+  const crossKey = ragasCrossScoresKey(runId, caseId)
+  const hasCross = Boolean(ragasCrossEndpointScores.value[crossKey]?.length)
+  try {
+    const payload = await fetchSideEvidenceCaseDetail(runId, caseId, endpoint, {
+      includeCrossScores: !hasCross || Boolean(options.force),
+      includeExcerpts: true,
+    })
+    if (detailSideEvidenceRun.value?.run_id !== runId) return
+    ragasCaseDetailCache.value = {
+      ...ragasCaseDetailCache.value,
+      [key]: payload.case,
+    }
+    if (Array.isArray(payload.cross_endpoint_scores)) {
+      ragasCrossEndpointScores.value = {
+        ...ragasCrossEndpointScores.value,
+        [crossKey]: payload.cross_endpoint_scores,
+      }
+    }
+    if (payload.excerpts && Object.keys(payload.excerpts).length > 0) {
+      sideEvidenceChunkExcerpts.value = {
+        ...sideEvidenceChunkExcerpts.value,
+        ...payload.excerpts,
+      }
+    }
+  } catch (error) {
+    if (detailSideEvidenceRun.value?.run_id !== runId) return
+    ragasCaseDetailError.value = {
+      ...ragasCaseDetailError.value,
+      [key]: errorText(error),
+    }
+  } finally {
+    if (detailSideEvidenceRun.value?.run_id === runId) {
+      ragasCaseDetailLoading.value = { ...ragasCaseDetailLoading.value, [key]: false }
+    }
+  }
 }
-
-const filteredSideEvidenceCases = computed<SideEvidenceCaseResult[]>(() => {
-  const kw = ragasCaseSearch.value.trim().toLowerCase()
-  const typeF = ragasCaseTypeFilter.value
-  const scoreF = ragasCaseScoreFilter.value
-
-  const list = activeSideEvidenceCases.value.filter((c) => {
-    if (typeF !== 'all' && c.type !== typeF) return false
-    if (scoreF === 'error') {
-      if (!c.error) return false
-    } else if (scoreF === 'low') {
-      const minS = ragasCaseMinScore(c)
-      if (minS === null || minS >= 0.6) return false
-    } else if (scoreF === 'high') {
-      const avgS = ragasCaseAvgScore(c)
-      if (avgS === null || avgS < 0.8) return false
-    }
-    if (kw) {
-      const haystack = `${c.id} ${c.type} ${c.question} ${c.response ?? ''} ${c.reference ?? ''}`.toLowerCase()
-      if (!haystack.includes(kw)) return false
-    }
-    return true
-  })
-
-  if (ragasCaseSort.value === 'default') return list
-  const keyMap = {
-    cp_asc: 'cp',
-    cr_asc: 'cr',
-    faith_asc: 'faithfulness',
-    rel_asc: 'answer_relevancy',
-  } as const
-  const field = keyMap[ragasCaseSort.value]
-  return [...list].sort((a, b) => {
-    const av = a[field]
-    const bv = b[field]
-    const na = typeof av === 'number' ? av : Number.POSITIVE_INFINITY
-    const nb = typeof bv === 'number' ? bv : Number.POSITIVE_INFINITY
-    return na - nb
-  })
-})
 
 function crossEndpointScoresForCase(caseId: string) {
-  return detailSideEvidenceEndpoints.value.map((ep) => {
-    const found = (ep.cases ?? []).find((c) => c.id === caseId)
-    return {
-      endpoint: ep.endpoint,
-      label: RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint,
-      cp: found?.cp ?? null,
-      cr: found?.cr ?? null,
-      faithfulness: found?.faithfulness ?? null,
-      answer_relevancy: found?.answer_relevancy ?? null,
-      error: found?.error ?? null,
-    }
-  })
+  const runId = detailSideEvidenceRun.value?.run_id ?? ragasCasesRunId.value
+  const precomputed = runId ? ragasCrossEndpointScores.value[ragasCrossScoresKey(runId, caseId)] : undefined
+  if (precomputed && precomputed.length > 0) {
+    return precomputed.map((row) => ({
+      endpoint: String(row.endpoint),
+      label: RAGAS_ENDPOINT_LABEL_MAP[String(row.endpoint)] ?? String(row.endpoint),
+      executed: row.executed !== false,
+      cp: row.cp ?? null,
+      cr: row.cr ?? null,
+      faithfulness: row.faithfulness ?? null,
+      answer_relevancy: row.answer_relevancy ?? null,
+      error: row.error ?? null,
+    }))
+  }
+  const executedSet = new Set(ragasExecutedEndpoints.value)
+  return ragasEndpointTabList.value.map((ep) => ({
+    endpoint: ep,
+    label: RAGAS_ENDPOINT_LABEL_MAP[ep] ?? ep,
+    executed: executedSet.size > 0 ? executedSet.has(ep) : ep === activeSideEvidenceEndpoint.value,
+    cp: null,
+    cr: null,
+    faithfulness: null,
+    answer_relevancy: null,
+    error: null,
+  }))
 }
 
 function ragasScoreBadgeClass(val: number | null | undefined): string {
@@ -1725,7 +2099,7 @@ const ragasComparePair = computed(() => {
 })
 
 let sideEvidenceDrawerTimer: ReturnType<typeof setTimeout> | null = null
-let sideEvidenceDrawerExcerptCount = 0
+let sideEvidenceLastDoneCount = -1
 
 function stopSideEvidenceDrawerPolling(): void {
   if (sideEvidenceDrawerTimer !== null) {
@@ -1735,24 +2109,21 @@ function stopSideEvidenceDrawerPolling(): void {
 }
 
 async function refreshSideEvidenceDrawer(runId: string, initial = false): Promise<void> {
-  if (initial) {
-    detailSideEvidenceCasesLoading.value = true
-  }
   try {
     const detail = await fetchSideEvidence(runId)
     if (detailSideEvidenceRun.value?.run_id !== runId) return
     const prevRun = detailSideEvidenceRun.value
-    detailSideEvidenceCases.value = detail.cases ?? []
     const epDetail = detail.endpoints_detail ?? []
     detailSideEvidenceEndpoints.value = epDetail
-    const epNames = epDetail.map((e) => e.endpoint)
+    const epNames = epDetail.map((e) => String(e.endpoint))
     if (epDetail.length > 0) {
       if (!activeSideEvidenceEndpoint.value || !epNames.includes(activeSideEvidenceEndpoint.value)) {
-        activeSideEvidenceEndpoint.value = epDetail[epDetail.length - 1].endpoint
+        activeSideEvidenceEndpoint.value = String(epDetail[epDetail.length - 1].endpoint)
       }
-    } else {
+    } else if (!activeSideEvidenceEndpoint.value) {
       activeSideEvidenceEndpoint.value =
-        detail.endpoints?.[0] ?? (detail.query_variant === 'direct' ? 'retrieve' : 'rewrite')
+        detail.endpoints?.[detail.endpoints.length - 1] ??
+        (detail.query_variant === 'direct' ? 'retrieve' : 'rewrite')
     }
     const nextRun: SideEvidenceRun = {
       ...prevRun,
@@ -1762,42 +2133,39 @@ async function refreshSideEvidenceDrawer(runId: string, initial = false): Promis
       progress: detail.progress ?? prevRun.progress,
       summary: detail.summary ?? prevRun.summary,
       endpoints: detail.endpoints?.length ? detail.endpoints : prevRun.endpoints,
-      has_report: Boolean(detail.report_path) || prevRun.has_report,
+      has_report: Boolean(detail.has_report ?? detail.report_path) || prevRun.has_report,
     }
     detailSideEvidenceRun.value = nextRun
 
-    const totalCasesNow = epDetail.reduce((acc, ep) => acc + (ep.cases?.length ?? 0), 0) || (detail.cases?.length ?? 0)
-    if (totalCasesNow > sideEvidenceDrawerExcerptCount) {
-      sideEvidenceDrawerExcerptCount = totalCasesNow
-      void fetchSideEvidenceChunkExcerpts(runId)
-        .then((res) => {
-          if (detailSideEvidenceRun.value?.run_id === runId) {
-            sideEvidenceChunkExcerpts.value = res.excerpts ?? {}
-          }
-        })
-        .catch(() => {
-          // 正文回表失败不阻断明细查看
-        })
+    const nextDone = Number(detail.progress?.done ?? 0)
+    const progressed = !initial && sideEvidenceLastDoneCount >= 0 && nextDone > sideEvidenceLastDoneCount
+    const becameTerminal = !initial && !SIDE_EVIDENCE_TERMINAL.has(prevRun.status) && SIDE_EVIDENCE_TERMINAL.has(nextRun.status)
+    sideEvidenceLastDoneCount = nextDone
+
+    if (
+      drawerOpen.value &&
+      drawerSource.value === 'side-evidence' &&
+      drawerMode.value === 'cases' &&
+      (progressed || becameTerminal)
+    ) {
+      void loadRagasCasesPage(runId, { silent: true })
     }
 
     if (SIDE_EVIDENCE_TERMINAL.has(nextRun.status)) {
       stopSideEvidenceDrawerPolling()
-      if (nextRun.has_report && reportText.value === null) {
+      if (drawerMode.value === 'report' && nextRun.has_report && reportText.value === null) {
         void loadSideEvidenceReportInDrawer(runId)
       }
-      void loadSideEvidenceRuns()
+      if (!initial) {
+        void loadSideEvidenceRuns()
+      }
     } else if (drawerOpen.value && drawerSource.value === 'side-evidence') {
       stopSideEvidenceDrawerPolling()
       sideEvidenceDrawerTimer = setTimeout(() => void refreshSideEvidenceDrawer(runId, false), 3000)
     }
   } catch {
     if (initial) {
-      detailSideEvidenceCases.value = []
       detailSideEvidenceEndpoints.value = []
-    }
-  } finally {
-    if (initial) {
-      detailSideEvidenceCasesLoading.value = false
     }
   }
 }
@@ -1807,17 +2175,14 @@ async function openSideEvidenceDrawer(
   initialMode: 'metrics' | 'cases' | 'report' = 'metrics',
 ): Promise<void> {
   stopSideEvidenceDrawerPolling()
-  sideEvidenceDrawerExcerptCount = 0
+  sideEvidenceLastDoneCount = -1
   drawerSource.value = 'side-evidence'
   detailRun.value = null
   detailSideEvidenceRun.value = { ...run }
-  detailSideEvidenceCases.value = []
   detailSideEvidenceEndpoints.value = []
-  sideEvidenceChunkExcerpts.value = {}
   activeSideEvidenceEndpoint.value = ''
-  expandedRagasCaseIds.value = []
-  expandedChunkKeys.value = []
-  resetRagasCaseFilters()
+  resetRagasCasesState()
+  resetRagasCaseFilters(false)
   drawerMode.value = initialMode
   if (reportRunId.value !== run.run_id) {
     reportRunId.value = null
@@ -1826,7 +2191,10 @@ async function openSideEvidenceDrawer(
   }
   drawerOpen.value = true
   await refreshSideEvidenceDrawer(run.run_id, true)
-  if (detailSideEvidenceRun.value?.has_report && reportText.value === null) {
+  if (detailSideEvidenceRun.value?.run_id !== run.run_id) return
+  if (initialMode === 'cases') {
+    await loadRagasCasesPage(run.run_id)
+  } else if (initialMode === 'report' && detailSideEvidenceRun.value?.has_report && reportText.value === null) {
     await loadSideEvidenceReportInDrawer(run.run_id)
   }
 }
@@ -1837,6 +2205,11 @@ function switchDrawerMode(mode: 'metrics' | 'cases' | 'report'): void {
     void loadEvalReportInDrawer(detailRun.value.id)
   } else if (mode === 'cases' && drawerSource.value === 'eval' && detailRun.value) {
     void loadEvalCasesInDrawer(detailRun.value.id)
+  } else if (mode === 'cases' && drawerSource.value === 'side-evidence' && detailSideEvidenceRun.value) {
+    const rid = detailSideEvidenceRun.value.run_id
+    if (ragasCasesRunId.value !== rid || ragasCasesError.value) {
+      void loadRagasCasesPage(rid)
+    }
   } else if (
     mode === 'report' &&
     drawerSource.value === 'side-evidence' &&
@@ -2220,6 +2593,10 @@ onUnmounted(() => {
   stopEvalRunPolling()
   stopSideEvidencePolling()
   stopSideEvidenceDrawerPolling()
+  clearEvalSearchDebounce()
+  clearRagasSearchDebounce()
+  abortEvalCasesRequest()
+  abortRagasCasesRequest()
   if (sideEvidenceClock !== null) {
     clearInterval(sideEvidenceClock)
     sideEvidenceClock = null
@@ -3759,10 +4136,10 @@ onUnmounted(() => {
               >
                 <span>题目明细</span>
                 <span
-                  v-if="activeEvalCases.length > 0"
+                  v-if="activeEvalTotalCount > 0"
                   class="rounded-pill bg-surface-muted px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-muted"
                 >
-                  {{ activeEvalCases.length }}
+                  {{ activeEvalTotalCount }}
                 </span>
               </button>
               <button
@@ -3841,10 +4218,10 @@ onUnmounted(() => {
               >
                 <span>题目明细</span>
                 <span
-                  v-if="activeSideEvidenceCases.length > 0"
+                  v-if="activeSideEvidenceTotalCount > 0"
                   class="rounded-pill bg-surface-muted px-1.5 py-0.2 font-mono text-[10px] tabular-nums text-muted"
                 >
-                  {{ activeSideEvidenceCases.length }}
+                  {{ activeSideEvidenceTotalCount }}
                 </span>
               </button>
               <button
@@ -3956,7 +4333,7 @@ onUnmounted(() => {
                   ? 'border-accent bg-accent text-white shadow-sm'
                   : 'border-line bg-surface text-muted hover:border-line-strong hover:text-ink'
               "
-              @click="activeSideEvidenceEndpoint = ep.endpoint"
+              @click="selectActiveSideEvidenceEndpoint(String(ep.endpoint))"
             >
               {{ RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint }}
             </button>
@@ -4056,7 +4433,7 @@ onUnmounted(() => {
             link
             @click="switchDrawerMode('cases')"
           >
-            查看 {{ activeSideEvidenceCases.length }} 道题目明细 →
+            查看 {{ activeSideEvidenceTotalCount }} 道题目明细 →
           </el-button>
         </div>
 
@@ -4293,42 +4670,44 @@ onUnmounted(() => {
 
         <!-- 半透明磨砂吸顶控制栏 -->
         <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
-          <!-- 接口分段切换（多接口时直接显式露出，一步切换） -->
-          <div v-if="detailSideEvidenceEndpoints.length > 1" class="flex flex-wrap items-center justify-between gap-2">
+          <!-- 接口分段切换（多接口时直接显式露出，一步切换列表视角） -->
+          <div v-if="ragasEndpointTabList.length > 1" class="flex flex-wrap items-center justify-between gap-2">
             <div
               role="tablist"
               aria-label="切换评测接口视角"
               class="inline-flex flex-wrap items-center gap-0.5 rounded-small border border-line/80 bg-surface-sunken p-0.5"
             >
               <button
-                v-for="ep in detailSideEvidenceEndpoints"
-                :key="ep.endpoint"
+                v-for="epName in ragasEndpointTabList"
+                :key="epName"
                 type="button"
                 role="tab"
-                :aria-selected="activeSideEvidenceEndpoint === ep.endpoint"
+                :aria-selected="activeSideEvidenceEndpoint === epName"
                 class="wb-seg-btn rounded-[6px] px-3 py-1 text-xs font-medium"
                 :class="
-                  activeSideEvidenceEndpoint === ep.endpoint
+                  activeSideEvidenceEndpoint === epName
                     ? 'bg-surface text-ink shadow-sm'
                     : 'text-muted hover:text-ink'
                 "
-                @click="activeSideEvidenceEndpoint = ep.endpoint"
+                @click="selectActiveSideEvidenceEndpoint(epName)"
               >
-                {{ RAGAS_ENDPOINT_LABEL_MAP[ep.endpoint] ?? ep.endpoint }}
+                {{ RAGAS_ENDPOINT_LABEL_MAP[epName] ?? epName }}
               </button>
             </div>
             <span class="text-[11px] text-muted">
-              展开任意题目后，还可在题内一键原地对比各接口链路与裁判理由
+              切换顶部接口将收起已展开卡片并复位题内对照视角
             </span>
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
             <el-input
               v-model="ragasCaseSearch"
-              placeholder="搜索题号、问题、离线参考回答或标准答案…"
+              placeholder="搜索题号、题型或问题…"
               clearable
               size="small"
               class="min-w-[220px] flex-1"
+              @input="onRagasCaseSearchInput"
+              @clear="onRagasCaseFilterChange"
             />
 
             <el-select
@@ -4336,6 +4715,7 @@ onUnmounted(() => {
               size="small"
               class="w-36"
               aria-label="按题型筛选"
+              @change="onRagasCaseFilterChange"
             >
               <el-option label="全部题型" value="all" />
               <el-option
@@ -4351,6 +4731,7 @@ onUnmounted(() => {
               size="small"
               class="w-40"
               aria-label="按得分状态筛选"
+              @change="onRagasCaseFilterChange"
             >
               <el-option label="全部得分状态" value="all" />
               <el-option label="低分待优化 (<60%)" value="low" />
@@ -4363,6 +4744,7 @@ onUnmounted(() => {
               size="small"
               class="w-44"
               aria-label="排序方式"
+              @change="onRagasCaseFilterChange"
             >
               <el-option label="默认题号顺序" value="default" />
               <el-option label="CP 从低到高" value="cp_asc" />
@@ -4375,8 +4757,8 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
             <div class="flex items-center gap-2">
               <span class="tabular-nums">
-                匹配 <strong class="font-mono text-ink">{{ filteredSideEvidenceCases.length }}</strong>
-                / {{ activeSideEvidenceCases.length }} 题
+                匹配 <strong class="font-mono text-ink">{{ ragasCasesFilteredTotal }}</strong>
+                / {{ ragasCasesTotal }} 题
               </span>
               <span class="chip font-mono text-[11px]">
                 列表视角：{{ RAGAS_ENDPOINT_LABEL_MAP[activeSideEvidenceEndpoint] ?? activeSideEvidenceEndpoint }}
@@ -4387,33 +4769,42 @@ onUnmounted(() => {
               link
               size="small"
               type="primary"
-              @click="resetRagasCaseFilters"
+              @click="resetRagasCaseFilters(true)"
             >
               重置筛选
             </el-button>
           </div>
         </div>
 
-        <el-skeleton v-if="detailSideEvidenceCasesLoading" :rows="5" animated />
+        <p v-if="ragasCasesError" class="callout callout--fail flex items-center justify-between gap-2 text-xs">
+          <span>{{ ragasCasesError }}</span>
+          <el-button size="small" link type="primary" @click="loadRagasCasesPage(detailSideEvidenceRun.run_id)">
+            重试
+          </el-button>
+        </p>
+
+        <el-skeleton v-else-if="detailSideEvidenceCasesLoading" :rows="5" animated />
 
         <p
-          v-else-if="filteredSideEvidenceCases.length === 0"
+          v-else-if="ragasCasesItems.length === 0"
           class="rounded-control border border-dashed border-line py-10 text-center text-xs text-muted"
         >
           {{
-            activeSideEvidenceCases.length === 0 && !SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)
+            ragasCasesTotal === 0 && !SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)
               ? '评测任务正在执行中，首个题目评分完成后将自动出现在下方列表…'
-              : '没有符合当前搜索或分类条件的题目。'
+              : ragasCasesTotal === 0
+                ? '该跑批在当前接口下暂无已入库的逐题明细。'
+                : '没有符合当前搜索或分类条件的题目。'
           }}
         </p>
 
         <div v-else class="space-y-3">
           <div
-            v-for="c in filteredSideEvidenceCases"
+            v-for="c in ragasCasesItems"
             :key="`${activeSideEvidenceEndpoint}-${c.id}`"
             class="wb-case-card overflow-hidden rounded-control border border-line/90 bg-surface"
           >
-            <!-- 紧凑单题摘要头 -->
+            <!-- 紧凑单题摘要头（分数始终保持顶部列表视角口径） -->
             <button
               type="button"
               class="wb-case-header flex w-full flex-col gap-2 px-4 py-3.5 text-left"
@@ -4424,6 +4815,18 @@ onUnmounted(() => {
                   <span class="font-mono text-xs font-semibold tracking-[-0.01em] text-ink">{{ c.id }}</span>
                   <span class="chip text-[11px]">
                     {{ RAGAS_TYPE_LABEL_MAP[c.type] ?? c.type }}
+                  </span>
+                  <span
+                    v-if="isRagasCaseOverridden(c.id)"
+                    role="button"
+                    tabindex="0"
+                    title="点击复位到当前列表视角"
+                    class="inline-flex cursor-pointer items-center gap-1 rounded-pill border border-accent/35 bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/20"
+                    @click.stop="resetRagasCaseEndpoint(c.id)"
+                    @keydown.enter.stop.prevent="resetRagasCaseEndpoint(c.id)"
+                  >
+                    <span>正对照 {{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }}</span>
+                    <span aria-hidden="true">×</span>
                   </span>
                   <span
                     v-if="c.error"
@@ -4468,15 +4871,26 @@ onUnmounted(() => {
               v-if="expandedRagasCaseIds.includes(c.id)"
               class="space-y-4 border-t border-line/80 bg-surface-muted/45 px-4 py-4"
             >
-              <!-- 题内跨接口横向对比与原地切换（点击任一行直接切看该接口的链路、片段与裁判理由） -->
-              <div v-if="detailSideEvidenceEndpoints.length > 1" class="space-y-2">
+              <!-- 题内跨接口横向对比与原地切换（未执行接口置灰不可点；绝不静默回退） -->
+              <div v-if="ragasEndpointTabList.length > 1" class="space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <p class="text-[11px] font-semibold text-muted">
-                    同题四接口对比（点击任意行原地切换查看该接口的改写 / 分解 / 多跳与裁判理由）
+                    同题多接口对比（点击已执行行按需加载并切换该接口的链路、片段与裁判理由）
                   </p>
-                  <span class="chip font-mono text-[10px]">
-                    正在查看：{{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }}
-                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <span class="chip font-mono text-[10px]">
+                      正在查看：{{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }}
+                    </span>
+                    <el-button
+                      v-if="isRagasCaseOverridden(c.id)"
+                      size="small"
+                      link
+                      type="primary"
+                      @click="resetRagasCaseEndpoint(c.id)"
+                    >
+                      回到列表视角
+                    </el-button>
+                  </div>
                 </div>
                 <div class="overflow-x-auto rounded-small border border-line/85 bg-surface">
                   <table class="w-full text-left text-[11px]">
@@ -4493,14 +4907,23 @@ onUnmounted(() => {
                       <tr
                         v-for="epRow in crossEndpointScoresForCase(c.id)"
                         :key="epRow.endpoint"
-                        class="wb-clickable-row cursor-pointer"
-                        :class="epRow.endpoint === ragasCaseEndpointOf(c.id) ? 'bg-accent-soft/45' : ''"
-                        @click="setRagasCaseEndpoint(c.id, epRow.endpoint)"
+                        :aria-disabled="!epRow.executed"
+                        :class="[
+                          epRow.executed ? 'wb-clickable-row cursor-pointer' : 'cursor-not-allowed opacity-55',
+                          epRow.endpoint === ragasCaseEndpointOf(c.id) ? 'bg-accent-soft/45' : '',
+                        ]"
+                        @click="setRagasCaseEndpoint(c.id, epRow.endpoint, epRow.executed)"
                       >
                         <td class="px-3 py-2 font-sans text-ink">
                           <span class="font-medium">{{ epRow.label }}</span>
                           <span
-                            v-if="epRow.endpoint === ragasCaseEndpointOf(c.id)"
+                            v-if="!epRow.executed"
+                            class="ml-1.5 rounded-pill border border-line bg-surface-muted px-1.5 py-0.2 text-[10px] text-muted"
+                          >
+                            未执行
+                          </span>
+                          <span
+                            v-else-if="epRow.endpoint === ragasCaseEndpointOf(c.id)"
                             class="ml-1.5 rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
                           >
                             当前查看
@@ -4516,8 +4939,54 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <!-- 绑定当前选定接口视角下的题目实例 -->
-              <template v-for="activeCase in [ragasCaseVariantOf(c.id, c)]" :key="`${c.id}-${ragasCaseEndpointOf(c.id)}`">
+              <div
+                v-if="isRagasCaseDetailLoading(c.id)"
+                class="rounded-control border border-line/80 bg-surface p-4"
+              >
+                <p class="mb-2 text-xs text-muted">
+                  正在按需加载 {{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }} 单题详情与正文预览…
+                </p>
+                <el-skeleton :rows="3" animated />
+              </div>
+
+              <div
+                v-else-if="ragasCaseDetailErrorOf(c.id)"
+                class="callout callout--fail flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+              >
+                <span>
+                  {{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }} 详情加载失败：{{ ragasCaseDetailErrorOf(c.id) }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  @click="ensureRagasCaseDetailLoaded(c.id, ragasCaseEndpointOf(c.id), { force: true })"
+                >
+                  重试
+                </el-button>
+              </div>
+
+              <div
+                v-else-if="!ragasCaseDetailOf(c.id)"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-control border border-dashed border-line bg-surface px-4 py-3 text-xs text-muted"
+              >
+                <span>该题在 {{ RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id) }} 下暂无已加载明细。</span>
+                <el-button
+                  size="small"
+                  link
+                  type="primary"
+                  @click="ensureRagasCaseDetailLoaded(c.id, ragasCaseEndpointOf(c.id), { force: true })"
+                >
+                  重新加载
+                </el-button>
+              </div>
+
+              <!-- 绑定当前选定接口视角下的题目实例（严禁静默回退到其他接口） -->
+              <template v-else>
+                <template
+                  v-for="activeCase in [ragasCaseDetailOf(c.id)!]"
+                  :key="`${c.id}-${ragasCaseEndpointOf(c.id)}`"
+                >
                 <p v-if="activeCase.error" class="callout callout--fail py-2 text-xs">
                   异常详情：{{ activeCase.error }}
                 </p>
@@ -4556,7 +5025,7 @@ onUnmounted(() => {
                 <!-- ① 执行链路浏览器（改写对照 / 分解逐子问召回 / Research 多跳时间轴） -->
                 <EvalPipelineTrace
                   v-if="ragasCaseTabOf(c.id) === 'all' || ragasCaseTabOf(c.id) === 'trace'"
-                  :mode="ragasTraceModeOf(ragasCaseEndpointOf(c.id), activeCase)"
+                  :mode="ragasTraceModeOf(ragasCaseEndpointOf(c.id))"
                   :original-query="activeCase.question"
                   :stage-label="RAGAS_ENDPOINT_LABEL_MAP[ragasCaseEndpointOf(c.id)] ?? ragasCaseEndpointOf(c.id)"
                   :retrieve="activeCase.retrieval_trace"
@@ -4678,8 +5147,26 @@ onUnmounted(() => {
                     </div>
                   </div>
                 </div>
+                </template>
               </template>
             </div>
+          </div>
+
+          <div
+            v-if="ragasCasesFilteredTotal > 0"
+            class="flex flex-wrap items-center justify-end pt-2"
+          >
+            <el-pagination
+              :current-page="ragasCasesPage"
+              :page-size="ragasCasesPageSize"
+              :page-sizes="[10, 20, 50]"
+              :total="ragasCasesFilteredTotal"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+              background
+              @current-change="onRagasCasesPageChange"
+              @size-change="onRagasCasesPageSizeChange"
+            />
           </div>
         </div>
       </div>
@@ -5273,10 +5760,6 @@ onUnmounted(() => {
                 @click="selectActiveEvalCasesStage(st)"
               >
                 <span>{{ EVAL_STAGE_SHORT_LABELS[st] ?? st }}</span>
-                <span
-                  v-if="evalStageLoading[st]"
-                  class="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
-                />
               </button>
             </div>
           </div>
@@ -5288,6 +5771,8 @@ onUnmounted(() => {
               clearable
               size="small"
               class="min-w-[220px] flex-1"
+              @input="onEvalCaseSearchInput"
+              @clear="onEvalCaseFilterChange"
             />
 
             <el-select
@@ -5295,6 +5780,7 @@ onUnmounted(() => {
               size="small"
               class="w-36"
               aria-label="按题型筛选"
+              @change="onEvalCaseFilterChange"
             >
               <el-option label="全部题型" value="all" />
               <el-option
@@ -5310,6 +5796,7 @@ onUnmounted(() => {
               size="small"
               class="w-40"
               aria-label="按命中状态筛选"
+              @change="onEvalCaseFilterChange"
             >
               <el-option label="全部命中状态" value="all" />
               <el-option label="未命中 (Hit=0)" value="miss" />
@@ -5324,6 +5811,7 @@ onUnmounted(() => {
               size="small"
               class="w-40"
               aria-label="排序方式"
+              @change="onEvalCaseFilterChange"
             >
               <el-option label="默认题号顺序" value="default" />
               <el-option label="RR 从低到高" value="rr_asc" />
@@ -5337,8 +5825,8 @@ onUnmounted(() => {
           <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
             <div class="flex items-center gap-2">
               <span class="tabular-nums">
-                匹配 <strong class="font-mono text-ink">{{ filteredEvalCases.length }}</strong>
-                / {{ activeEvalCases.length }} 题
+                匹配 <strong class="font-mono text-ink">{{ evalCasesFilteredTotal }}</strong>
+                / {{ evalCasesTotal }} 题
               </span>
               <span v-if="activeEvalCasesStage" class="chip font-mono text-[11px]">
                 列表视角：{{ EVAL_STAGE_SHORT_LABELS[activeEvalCasesStage] ?? activeEvalCasesStage }}
@@ -5349,29 +5837,32 @@ onUnmounted(() => {
               link
               size="small"
               type="primary"
-              @click="resetEvalCaseFilters"
+              @click="resetEvalCaseFilters(true)"
             >
               重置筛选
             </el-button>
           </div>
         </div>
 
-        <p v-if="evalRunCasesError" class="callout callout--fail text-xs">
-          {{ evalRunCasesError }}
+        <p v-if="evalRunCasesError" class="callout callout--fail flex items-center justify-between gap-2 text-xs">
+          <span>{{ evalRunCasesError }}</span>
+          <el-button v-if="detailRun" size="small" link type="primary" @click="loadEvalCasesPage(detailRun.id)">
+            重试
+          </el-button>
         </p>
 
-        <el-skeleton v-else-if="evalRunCasesLoading || evalStageLoading[activeEvalCasesStage]" :rows="6" animated />
+        <el-skeleton v-else-if="evalRunCasesLoading" :rows="6" animated />
 
         <p
-          v-else-if="filteredEvalCases.length === 0"
+          v-else-if="evalCasesItems.length === 0"
           class="rounded-control border border-dashed border-line py-10 text-center text-xs text-muted"
         >
-          {{ activeEvalCases.length === 0 ? '该跑批暂无逐题落盘明细。' : '没有符合当前搜索或筛选条件的题目。' }}
+          {{ evalCasesTotal === 0 ? '该跑批在当前阶段暂无已入库的逐题明细。' : '没有符合当前搜索或筛选条件的题目。' }}
         </p>
 
         <div v-else class="space-y-3">
           <div
-            v-for="c in filteredEvalCases"
+            v-for="c in evalCasesItems"
             :key="`${activeEvalCasesStage}-${c.id}`"
             class="wb-case-card overflow-hidden rounded-control border border-line/90 bg-surface"
           >
@@ -5385,6 +5876,18 @@ onUnmounted(() => {
                   <span class="font-mono text-xs font-semibold tracking-[-0.01em] text-ink">{{ c.id }}</span>
                   <span v-if="c.type" class="chip font-mono text-[11px]">{{ c.type }}</span>
                   <span v-if="c.slice" class="chip text-[11px]">{{ c.slice }}</span>
+                  <span
+                    v-if="isEvalCaseOverridden(c.id)"
+                    role="button"
+                    tabindex="0"
+                    title="点击复位到当前列表视角"
+                    class="inline-flex cursor-pointer items-center gap-1 rounded-pill border border-accent/35 bg-accent-soft px-2 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/20"
+                    @click.stop="resetEvalCaseStage(c.id)"
+                    @keydown.enter.stop.prevent="resetEvalCaseStage(c.id)"
+                  >
+                    <span>正对照 {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }}</span>
+                    <span aria-hidden="true">×</span>
+                  </span>
                   <span
                     v-if="c.trap_at_1"
                     class="rounded-pill border border-fail-border bg-fail-bg px-2 py-0.5 text-[10px] font-medium text-fail"
@@ -5439,15 +5942,26 @@ onUnmounted(() => {
               v-if="expandedEvalCaseIds.includes(c.id)"
               class="space-y-4 border-t border-line/80 bg-surface-muted/45 px-4 py-4"
             >
-              <!-- 跨阶段演进小表（点击任一阶段行即可原地查看 S5 改写 / S6 分解 / S7 多跳研究） -->
+              <!-- 跨阶段演进小表（未执行阶段置灰不可点；点击已执行行按需拉取该阶段详情） -->
               <div v-if="evalRunCasesStages.length > 1" class="space-y-2">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <p class="text-[11px] font-semibold text-muted">
-                    该题跨阶段演进（点击任意阶段行原地切换查看 S5 改写 / S6 分解 / S7 研究详情）
+                    该题跨阶段演进（点击已执行阶段行按需加载并切换 S0~S7 详情）
                   </p>
-                  <span class="chip font-mono text-[10px]">
-                    正在查看：{{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }}
-                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <span class="chip font-mono text-[10px]">
+                      正在查看：{{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }}
+                    </span>
+                    <el-button
+                      v-if="isEvalCaseOverridden(c.id)"
+                      size="small"
+                      link
+                      type="primary"
+                      @click="resetEvalCaseStage(c.id)"
+                    >
+                      回到列表视角
+                    </el-button>
+                  </div>
                 </div>
                 <div class="overflow-x-auto rounded-small border border-line/85 bg-surface">
                   <table class="w-full text-left text-[11px]">
@@ -5467,14 +5981,23 @@ onUnmounted(() => {
                       <tr
                         v-for="stRow in crossStageScoresForEvalCase(c.id)"
                         :key="stRow.stage"
-                        class="wb-clickable-row cursor-pointer"
-                        :class="stRow.stage === evalCaseStageOf(c.id) ? 'bg-accent-soft/45' : ''"
-                        @click="setEvalCaseStage(c.id, stRow.stage)"
+                        :aria-disabled="stRow.executed === false"
+                        :class="[
+                          stRow.executed !== false ? 'wb-clickable-row cursor-pointer' : 'cursor-not-allowed opacity-55',
+                          stRow.stage === evalCaseStageOf(c.id) ? 'bg-accent-soft/45' : '',
+                        ]"
+                        @click="setEvalCaseStage(c.id, stRow.stage, stRow.executed !== false)"
                       >
                         <td class="px-3 py-2 font-sans text-ink whitespace-nowrap">
                           <span class="font-medium">{{ EVAL_STAGE_SHORT_LABELS[stRow.stage] ?? stRow.stage }}</span>
                           <span
-                            v-if="stRow.stage === evalCaseStageOf(c.id)"
+                            v-if="stRow.executed === false"
+                            class="ml-1.5 inline-flex items-center whitespace-nowrap rounded-pill border border-line bg-surface-muted px-1.5 py-0.2 text-[10px] text-muted"
+                          >
+                            未执行
+                          </span>
+                          <span
+                            v-else-if="stRow.stage === evalCaseStageOf(c.id)"
                             class="ml-1.5 inline-flex items-center whitespace-nowrap rounded-pill bg-accent/15 px-1.5 py-0.2 text-[10px] font-medium text-accent"
                           >
                             当前查看
@@ -5494,14 +6017,49 @@ onUnmounted(() => {
               </div>
 
               <div
-                v-if="evalStageLoading[evalCaseStageOf(c.id)] && !(evalRunCasesByStage[evalCaseStageOf(c.id)]?.length)"
-                class="rounded-control border border-line/80 bg-surface px-4 py-3 text-xs text-muted"
+                v-if="isEvalCaseDetailLoading(c.id)"
+                class="rounded-control border border-line/80 bg-surface p-4"
               >
-                正在按需加载 {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }} 阶段明细…
+                <p class="mb-2 text-xs text-muted">
+                  正在按需加载 {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }} 单题详情与动态正文预览…
+                </p>
+                <el-skeleton :rows="3" animated />
+              </div>
+
+              <div
+                v-else-if="evalCaseDetailErrorOf(c.id)"
+                class="callout callout--fail flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
+              >
+                <span>
+                  {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }} 详情加载失败：{{ evalCaseDetailErrorOf(c.id) }}
+                </span>
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  @click="ensureEvalCaseDetailLoaded(c.id, evalCaseStageOf(c.id), { force: true })"
+                >
+                  重试
+                </el-button>
+              </div>
+
+              <div
+                v-else-if="!evalCaseDetailOf(c.id)"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-control border border-dashed border-line bg-surface px-4 py-3 text-xs text-muted"
+              >
+                <span>该题在 {{ EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id) }} 下暂无已加载明细。</span>
+                <el-button
+                  size="small"
+                  link
+                  type="primary"
+                  @click="ensureEvalCaseDetailLoaded(c.id, evalCaseStageOf(c.id), { force: true })"
+                >
+                  重新加载
+                </el-button>
               </div>
 
               <template v-else>
-                <template v-for="activeEvalCase in [evalCaseVariantOf(c.id, c)]" :key="`${c.id}-${evalCaseStageOf(c.id)}`">
+                <template v-for="activeEvalCase in [evalCaseDetailOf(c.id)!]" :key="`${c.id}-${evalCaseStageOf(c.id)}`">
                 <p v-if="activeEvalCase.error" class="callout callout--fail py-2 text-xs">
                   执行异常：{{ activeEvalCase.error }}
                 </p>
@@ -5546,7 +6104,7 @@ onUnmounted(() => {
                 <!-- ① 执行链路浏览器（S5 改写对照 / S6 逐子问题召回 / S7 多跳研究时间轴） -->
                 <EvalPipelineTrace
                   v-if="evalCaseTabOf(c.id) === 'all' || evalCaseTabOf(c.id) === 'trace'"
-                  :mode="evalTraceModeOf(evalCaseStageOf(c.id), activeEvalCase)"
+                  :mode="evalTraceModeOf(evalCaseStageOf(c.id))"
                   :original-query="activeEvalCase.query || ''"
                   :stage-label="EVAL_STAGE_SHORT_LABELS[evalCaseStageOf(c.id)] ?? evalCaseStageOf(c.id)"
                   :retrieve="{ latency_ms: activeEvalCase.latency_ms }"
@@ -5686,6 +6244,23 @@ onUnmounted(() => {
                 </template>
               </template>
             </div>
+          </div>
+
+          <div
+            v-if="evalCasesFilteredTotal > 0"
+            class="flex flex-wrap items-center justify-end pt-2"
+          >
+            <el-pagination
+              :current-page="evalCasesPage"
+              :page-size="evalCasesPageSize"
+              :page-sizes="[10, 20, 50]"
+              :total="evalCasesFilteredTotal"
+              layout="total, sizes, prev, pager, next"
+              size="small"
+              background
+              @current-change="onEvalCasesPageChange"
+              @size-change="onEvalCasesPageSizeChange"
+            />
           </div>
         </div>
       </div>

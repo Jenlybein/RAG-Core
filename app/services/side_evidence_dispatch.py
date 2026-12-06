@@ -46,7 +46,7 @@ def side_evidence_publisher_is_injected() -> bool:
 async def enqueue_side_evidence(
     *,
     run_id: str,
-    out_dir: str,
+    out_dir: str | None = None,
     limit: int | None = None,
     tenant_id: str | None = None,
     dataset_id: str | None = None,

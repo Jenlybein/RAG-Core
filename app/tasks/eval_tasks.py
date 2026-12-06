@@ -18,9 +18,9 @@ from app.db.async_session import AsyncSessionLocal
 from app.db.base import now
 from app.db.transaction import async_commit_now
 from app.hatchet_app import hatchet
-from app.eval.dataset import EvalDataset, EvalQuestion, compute_corpus_hash, load_corpus
+from app.eval.dataset import EvalDataset, EvalQuestion, load_corpus
 from app.eval.isolation import EvalIsolationBackend
-from app.eval.ladder import compute_small2big_delta, render_ladder_report
+from app.eval.ladder import compute_small2big_delta
 from app.eval.registry import get_builtin_dataset, resolve_corpus_dir
 from app.eval.runner import (
     DecomposeCallable,
@@ -35,6 +35,7 @@ from app.eval.scoring import AnswerUnit, ScoreSummary
 from app.eval.suite_r import JudgeCallable, build_suite_r_cases_from_payload, run_suite_r
 from app.models.eval_dataset import EvalDataset as EvalDatasetModel
 from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
+from app.repositories.eval_case_repository import replace_stage_cases
 from app.services.eval_manifest import REPO_ROOT
 
 logger = structlog.get_logger(__name__)
@@ -123,6 +124,57 @@ def _score_summary_from_dict(summary_raw: Mapping[str, Any]) -> ScoreSummary:
         trap_report=dict(summary_raw.get("trap_report") or {}),
         intent_gate_report=dict(summary_raw.get("intent_gate_report") or {}),
     )
+
+
+def _stage_result_from_detail_dict(
+    entry: Mapping[str, Any], *, dataset_id: str
+) -> StageRunResult | None:
+    """续跑/单阶段重跑时从 ``eval_runs.summary_metrics.stages_detail`` 恢复已完成阶段（零读盘）。"""
+
+    stage_key = str(entry.get("stage") or "").strip()
+    if not stage_key:
+        return None
+    try:
+        spec = get_stage_spec(stage_key)
+        summary_raw = entry.get("summary") or {}
+        if not isinstance(summary_raw, Mapping):
+            return None
+        summary = _score_summary_from_dict(summary_raw)
+        delivered_raw = entry.get("delivered_summary")
+        delivered_summary = (
+            _score_summary_from_dict(delivered_raw) if isinstance(delivered_raw, Mapping) else None
+        )
+        delivered_metrics = (
+            dict(entry["delivered_metrics"])
+            if isinstance(entry.get("delivered_metrics"), Mapping)
+            else None
+        )
+        operational = dict(entry.get("operational") or {})
+        raw_rm = entry.get("research_metrics") or operational.get("research_metrics")
+        research_metrics = dict(raw_rm) if isinstance(raw_rm, Mapping) else None
+        env_data = dict(entry.get("environment") or {})
+        return StageRunResult(
+            stage=spec.stage,
+            stage_name=str(entry.get("stage_name") or spec.name),
+            dataset_id=dataset_id,
+            split_strategy=str(entry.get("split_strategy") or spec.split_strategy),
+            prepared_scope=None,
+            summary=summary,
+            case_scores=(),
+            operational=operational,
+            environment=env_data,
+            output_dir=None,
+            delivered_summary=delivered_summary,
+            delivered_metrics=delivered_metrics,
+            research_metrics=research_metrics,
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        logger.warning(
+            "failed to restore stage result from db summary_metrics",
+            stage=stage_key,
+            error=str(exc),
+        )
+        return None
 
 
 def _load_completed_stage_result(
@@ -215,11 +267,10 @@ async def execute_eval_run(
     corpus: Mapping[str, str] | None = None,
     output_root: Path | None = None,
 ) -> dict[str, Any]:
-    """在 Worker 异步会话中执行单阶段、阶梯或 Suite R 评测并回写状态、进度与汇总指标。"""
+    """在 Worker 异步会话中执行单阶段、阶梯或 Suite R 评测并直写 PostgreSQL（ADR-0012，不写磁盘 JSON）。"""
 
     factory = session_factory or AsyncSessionLocal
-    root_dir = output_root or EVAL_RUNS_ROOT
-    run_dir = root_dir / run_id
+    export_run_dir = (output_root / run_id) if output_root is not None else None
 
     async with factory() as db:
         run_row = await db.get(EvalRun, run_id)
@@ -290,7 +341,6 @@ async def execute_eval_run(
                     validation_stats=dataset_row.validation_stats or {},
                 )
                 resolved_corpus = await asyncio.to_thread(load_corpus, corpus_dir)
-            corpus_hash = dataset.corpus_hash or compute_corpus_hash(resolved_corpus)
 
             if is_suite_r:
                 dry_run = bool(cfg.get("dry_run", False))
@@ -305,10 +355,12 @@ async def execute_eval_run(
                     resolved_corpus,
                     dataset_id=run_row.dataset_id,
                     conditions=conditions,
-                    output_dir=run_dir,
+                    output_dir=export_run_dir,
                     judge_fn=judge_fn,
                     dry_run=dry_run,
                 )
+                if callable(getattr(db, "execute", None)):
+                    await replace_stage_cases(db, run_id, "suite_r", sr_res.case_records)
                 sr_summary_metrics: dict[str, Any] = {
                     "suite": "suite_r",
                     "conditions": list(sr_res.conditions),
@@ -332,7 +384,7 @@ async def execute_eval_run(
                         "current_stage": "suite_r",
                     }
                     run_row.summary_metrics = sr_summary_metrics
-                    run_row.artifact_path = str(run_dir)
+                    run_row.artifact_path = None
                     run_row.finished_at = now()
                     await async_commit_now(db)
                     return {
@@ -348,7 +400,7 @@ async def execute_eval_run(
                     "current_stage": None,
                 }
                 run_row.summary_metrics = sr_summary_metrics
-                run_row.artifact_path = str(run_dir)
+                run_row.artifact_path = None
                 run_row.finished_at = now()
                 await async_commit_now(db)
                 return {"status": EvalRunStatus.OK, "run_id": run_id}
@@ -357,15 +409,29 @@ async def execute_eval_run(
             min_overlap = float(cfg.get("min_overlap", 0.3))
             rebuild = bool(cfg.get("rebuild", False))
 
+            query_map = {q.id: q.query for q in dataset.questions}
+            prior_details_by_stage: dict[str, Mapping[str, Any]] = {}
+            if resume and isinstance(run_row.summary_metrics, Mapping):
+                for entry in run_row.summary_metrics.get("stages_detail") or ():
+                    if isinstance(entry, Mapping) and entry.get("stage"):
+                        prior_details_by_stage[str(entry["stage"])] = entry
+
             stage_results: list[StageRunResult] = []
             aborted_stage_res: StageRunResult | None = None
             for stage_idx, stage_key in enumerate(stages):
                 base_done = stage_idx * total_q
-                stage_dir = run_dir / stage_key
+                stage_dir = (export_run_dir / stage_key) if export_run_dir is not None else None
                 if resume:
-                    cached_res = _load_completed_stage_result(
-                        stage_dir, stage_key, dataset_id=run_row.dataset_id
-                    )
+                    cached_res: StageRunResult | None = None
+                    prior_entry = prior_details_by_stage.get(stage_key)
+                    if prior_entry is not None:
+                        cached_res = _stage_result_from_detail_dict(
+                            prior_entry, dataset_id=run_row.dataset_id
+                        )
+                    elif stage_dir is not None:
+                        cached_res = _load_completed_stage_result(
+                            stage_dir, stage_key, dataset_id=run_row.dataset_id
+                        )
                     if cached_res is not None and not cached_res.operational.get("aborted"):
                         stage_results.append(cached_res)
                         run_row.progress = {
@@ -436,7 +502,28 @@ async def execute_eval_run(
                     concurrency=stage_concurrency,
                     session_factory=AsyncSessionLocal if use_eval_concurrency else None,
                 )
+                if callable(getattr(db, "execute", None)):
+                    await replace_stage_cases(
+                        db,
+                        run_id,
+                        stage_key,
+                        res.case_records,
+                        query_map=query_map,
+                    )
                 stage_results.append(res)
+                # 每完成一阶段即增量写入 summary_metrics，保障单阶段重跑与中途崩溃续跑完全脱离磁盘。
+                merged_by_stage = {r.stage: stage_result_to_detail_dict(r) for r in stage_results}
+                for p_key, p_entry in prior_details_by_stage.items():
+                    if p_key not in merged_by_stage and p_key in stages:
+                        merged_by_stage[p_key] = dict(p_entry)
+                ordered_partial_details = [
+                    merged_by_stage[s] for s in stages if s in merged_by_stage
+                ]
+                run_row.summary_metrics = {
+                    "stages_detail": ordered_partial_details,
+                    "small2big_delta": compute_small2big_delta(stage_results),
+                }
+                await async_commit_now(db)
                 if res.operational.get("aborted"):
                     aborted_stage_res = res
                     break
@@ -456,29 +543,13 @@ async def execute_eval_run(
                 summary_metrics["fault_capability"] = ab_op.get("fault_capability")
                 summary_metrics["upstream_code"] = ab_op.get("upstream_code")
 
-            if len(stages) > 1 or run_row.run_type == EvalRunType.LADDER:
-                run_dir.mkdir(parents=True, exist_ok=True)
-                report_md = render_ladder_report(
-                    dataset_id=run_row.dataset_id,
-                    corpus_hash=corpus_hash,
-                    stages=tuple(stages),
-                    stage_results=stage_results,
-                    comparability=run_row.comparability_key or {},
-                    small2big_delta=small2big_delta,
-                )
-                (run_dir / "ladder_summary.json").write_text(
-                    json.dumps(summary_metrics, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
-                )
-                (run_dir / "report.md").write_text(report_md, encoding="utf-8")
-
             if aborted_stage_res is not None:
                 run_row.status = EvalRunStatus.FAILED
                 run_row.error = _format_eval_abort_error(
                     aborted_stage_res.operational, stage=aborted_stage_res.stage
                 )
                 run_row.summary_metrics = summary_metrics
-                run_row.artifact_path = str(run_dir)
+                run_row.artifact_path = None
                 run_row.finished_at = now()
                 await async_commit_now(db)
                 return {"status": EvalRunStatus.FAILED, "run_id": run_id, "error": run_row.error}
@@ -490,7 +561,7 @@ async def execute_eval_run(
                 "current_stage": None,
             }
             run_row.summary_metrics = summary_metrics
-            run_row.artifact_path = str(run_dir)
+            run_row.artifact_path = None
             run_row.finished_at = now()
             await async_commit_now(db)
             return {"status": EvalRunStatus.OK, "run_id": run_id}
