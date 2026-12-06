@@ -151,6 +151,7 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
 
     from app.db.base import now
     from app.db.session_factory import async_session_factory
+    from app.db.transaction import async_commit_now
     from app.eval.runner import stage_result_to_detail_dict
     from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
     from app.repositories.eval_case_repository import replace_stage_cases
@@ -216,7 +217,7 @@ async def _run_stage_async(args: argparse.Namespace) -> int:
             result.case_records,
             query_map={q.id: q.query for q in dataset.questions},
         )
-        await db.commit()
+        await async_commit_now(db)
 
     print(
         json.dumps(
@@ -285,6 +286,7 @@ async def _run_ladder_async(args: argparse.Namespace) -> int:
 
     from app.db.base import now
     from app.db.session_factory import async_session_factory
+    from app.db.transaction import async_commit_now
     from app.eval.runner import stage_result_to_detail_dict
     from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
     from app.repositories.eval_case_repository import replace_stage_cases
@@ -362,7 +364,7 @@ async def _run_ladder_async(args: argparse.Namespace) -> int:
         qmap = {q.id: q.query for q in dataset.questions}
         for sr in result.stage_results:
             await replace_stage_cases(db, run_id, sr.stage, sr.case_records, query_map=qmap)
-        await db.commit()
+        await async_commit_now(db)
 
     print(
         json.dumps(
@@ -436,6 +438,7 @@ async def _run_suite_r_async(args: argparse.Namespace) -> int:
     if not args.dry_run:
         from app.db.base import now
         from app.db.session_factory import async_session_factory
+        from app.db.transaction import async_commit_now
         from app.models.eval_run import EvalRun, EvalRunStatus, EvalRunType
         from app.repositories.eval_case_repository import replace_stage_cases
 
@@ -466,7 +469,7 @@ async def _run_suite_r_async(args: argparse.Namespace) -> int:
                 )
             )
             await replace_stage_cases(db, run_id, "suite_r", result.case_records)
-            await db.commit()
+            await async_commit_now(db)
 
     print(
         json.dumps(
@@ -490,6 +493,7 @@ async def _backfill_db_async(args: argparse.Namespace) -> int:
     from dataclasses import asdict
 
     from app.db.session_factory import async_session_factory
+    from app.db.transaction import async_commit_now
     from app.eval.backfill import (
         DEFAULT_RAGAS_RUNS_DIR,
         DEFAULT_SUBSYSTEM_RUNS_DIR,
@@ -508,7 +512,7 @@ async def _backfill_db_async(args: argparse.Namespace) -> int:
             include_orphan_standard=bool(args.include_orphan_standard),
         )
         if not args.dry_run:
-            await db.commit()
+            await async_commit_now(db)
     print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
     return 1 if report.mismatches else 0
 
