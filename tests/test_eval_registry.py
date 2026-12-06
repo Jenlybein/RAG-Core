@@ -345,6 +345,25 @@ def test_cli_run_suite_r_wires_runtime_only_when_not_dry_run(
             output_dir=kwargs.get("output_dir"),
         )
 
+    from contextlib import asynccontextmanager
+
+    from app.db import session_factory as sf_mod
+
+    class _FakeCLISession:
+        def add(self, _obj: object) -> None:
+            return None
+
+        async def execute(self, _stmt: object) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield _FakeCLISession()
+
+    monkeypatch.setattr(sf_mod, "async_session_factory", lambda: _fake_session)
     monkeypatch.setattr(cli, "_wire_eval_runtime", _fake_wire)
     monkeypatch.setattr(cli, "run_suite_r", _fake_run_suite_r)
 

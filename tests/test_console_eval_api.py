@@ -1134,5 +1134,5 @@ def test_trigger_side_evidence_endpoint_dispatches_via_async_hatchet_slot(
     dispatched_payload = _offline_dispatch.side_evidence.calls[0]["payload"]
     assert dispatched_payload["run_id"] == run_id
     assert dispatched_payload["limit"] == 5
-    assert dispatched_payload["out_dir"].endswith(run_id)
+    assert dispatched_payload["out_dir"] is None
     assert dispatched_payload["tenant_id"] == settings.DEV_TENANT_ID

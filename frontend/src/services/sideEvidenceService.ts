@@ -161,6 +161,7 @@ export interface SideEvidenceSummary {
 export interface SideEvidenceEndpointDetail {
   endpoint: RagasEndpoint | string
   summary?: SideEvidenceSummary | null
+  case_count?: number
   cases?: SideEvidenceCaseResult[]
 }
 
@@ -188,8 +189,53 @@ export interface SideEvidenceStatus {
   endpoints?: string[]
   endpoints_detail?: SideEvidenceEndpointDetail[]
   cases?: SideEvidenceCaseResult[]
+  has_report?: boolean
   report_path?: string | null
   progress?: { done?: number; total?: number; current_endpoint?: string } | null
+}
+
+export interface SideEvidenceCrossEndpointScoreRow {
+  endpoint: RagasEndpoint | string
+  executed?: boolean
+  cp?: number | null
+  cr?: number | null
+  faithfulness?: number | null
+  answer_relevancy?: number | null
+  latency_ms?: number | null
+  error?: string | null
+}
+
+export interface SideEvidenceCasesQueryParams {
+  endpoint?: string
+  page?: number
+  page_size?: number
+  q?: string
+  type?: string
+  score?: 'all' | 'low' | 'high' | 'error'
+  sort?: 'default' | 'cp_asc' | 'cr_asc' | 'faith_asc' | 'rel_asc'
+}
+
+export interface SideEvidenceCasesPagePayload {
+  run_id: string
+  dataset_id?: string | null
+  endpoints: string[]
+  executed_endpoints?: string[]
+  active_endpoint?: string | null
+  items: SideEvidenceCaseResult[]
+  total: number
+  filtered_total: number
+  page: number
+  page_size: number
+  type_options: string[]
+}
+
+export interface SideEvidenceCaseDetailPayload {
+  run_id: string
+  case_id: string
+  endpoint: string
+  case: SideEvidenceCaseResult
+  cross_endpoint_scores?: SideEvidenceCrossEndpointScoreRow[] | null
+  excerpts?: Record<string, string>
 }
 
 export interface SideEvidenceTriggerRequest {
@@ -280,12 +326,54 @@ export interface SideEvidenceChunkExcerptsPayload {
   excerpts: Record<string, string>
 }
 
-/** 按需回表读取 RAGAS 跑批检出 chunk 的正文预览（不落盘 results.json）。 */
+/** L1：分页查询 RAGAS 语义评测轻量逐题摘要（不读 detail_json）。 */
+export function fetchSideEvidenceCases(
+  runId: string,
+  params?: SideEvidenceCasesQueryParams,
+  signal?: AbortSignal,
+): Promise<SideEvidenceCasesPagePayload> {
+  const query: Record<string, string | number> = {}
+  if (params?.endpoint) query.endpoint = params.endpoint
+  if (params?.page != null) query.page = params.page
+  if (params?.page_size != null) query.page_size = params.page_size
+  if (params?.q) query.q = params.q
+  if (params?.type && params.type !== 'all') query.type = params.type
+  if (params?.score && params.score !== 'all') query.score = params.score
+  if (params?.sort && params.sort !== 'default') query.sort = params.sort
+  return consoleHttp.get<SideEvidenceCasesPagePayload>(
+    `/console/eval/side-evidence/${encodeURIComponent(runId)}/cases`,
+    { params: query, signal },
+  )
+}
+
+/** L2/L3：按需读取单道 RAGAS 题在指定接口下的完整详情、跨接口分数与内联正文预览。 */
+export function fetchSideEvidenceCaseDetail(
+  runId: string,
+  caseId: string,
+  endpoint: string,
+  options?: { includeCrossScores?: boolean; includeExcerpts?: boolean; signal?: AbortSignal },
+): Promise<SideEvidenceCaseDetailPayload> {
+  return consoleHttp.get<SideEvidenceCaseDetailPayload>(
+    `/console/eval/side-evidence/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}`,
+    {
+      params: {
+        endpoint,
+        include_cross_scores: options?.includeCrossScores ?? true,
+        include_excerpts: options?.includeExcerpts ?? true,
+      },
+      signal: options?.signal,
+    },
+  )
+}
+
+/** 按需回表读取 RAGAS 跑批检出 chunk 的正文预览（支持精确 chunk_ids）。 */
 export function fetchSideEvidenceChunkExcerpts(
   runId: string,
+  chunkIds?: string[],
 ): Promise<SideEvidenceChunkExcerptsPayload> {
   return consoleHttp.get<SideEvidenceChunkExcerptsPayload>(
     `/console/eval/side-evidence/${encodeURIComponent(runId)}/chunk-excerpts`,
+    chunkIds && chunkIds.length > 0 ? { params: { chunk_ids: chunkIds.join(',') } } : undefined,
   )
 }
 

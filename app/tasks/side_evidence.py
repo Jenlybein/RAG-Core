@@ -1,38 +1,33 @@
-"""Hatchet 原生异步旁证任务（#109 / #296）：Worker 里跑一遍 50 题语义旁证。
+"""Hatchet 原生异步 RAGAS 语义评测任务（#109 / #296 / ADR-0012）。
 
-为什么放在 Worker 而不是请求线程里：一次 50 题，每题要跑检索 + 两个 ragas 指标，而 ragas
-的 ContextPrecision / ContextRecall **不是每题一次调用**——它把每个片段拆成陈述句逐句
-判相关性，实测粗算每题 20~30 次请求、单次 1.5 秒。50 题串行就是半小时量级（CPU 全程
-不到 1%），所以跑批是异步的并且并发几题（``SIDE_EVIDENCE_CONCURRENCY``）。
-
-任务**先写 ``running`` 状态再开跑**：控制台轮询靠这个文件区分「排队中」与「在跑」，
-而不是靠「文件还没出现」去猜。跑的过程中每完成一题就原子更新一次 ``progress``，
-界面因此能画进度条；跑完（无论成败）都会再写一次终态，所以状态文件永远是最后落地的
-那个事实——请求成功不等于跑批成功。
-
-本任务以 Hatchet 原生 ``async def`` 协程直接运行在单一 Worker 事件循环中，不创建临时
-事件循环，也绝不在任务体内关闭进程级共享 HTTP 客户端（其释放由 ``app.hatchet_app.worker_lifespan``
-在 Worker 优雅停机阶段统一收口）。
+所有跑批状态、进度、汇总、Markdown 报告与逐题明细直接持久化到 PostgreSQL
+（``ragas_eval_runs`` 与 ``ragas_eval_cases``），不再向磁盘写 ``status.json`` /
+``results.json`` / ``report.md``，彻底解耦 API 与 Worker 的共享磁盘卷。
 """
 
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import json
 import os
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 # 在 Worker 导入 ragas 前即禁用其内置遥测上报，防止同步 requests.post 阻塞事件循环。
 os.environ.setdefault("RAGAS_DO_NOT_TRACK", "true")
 
-import structlog
 from hatchet_sdk import Context
 from pydantic import BaseModel
+import structlog
 
+from app.db.async_session import AsyncSessionLocal
+from app.db.base import now
+from app.db.transaction import async_commit_now
 from app.hatchet_app import hatchet
+from app.repositories.eval_case_repository import upsert_ragas_cases_batch, upsert_ragas_run
 from app.services.eval_manifest import REPO_ROOT
+from app.services.side_evidence import normalize_ragas_endpoints
 
 logger = structlog.get_logger(__name__)
 
@@ -45,7 +40,7 @@ class SideEvidenceInput(BaseModel):
     """Hatchet RAGAS 语义评测跑批任务入参契约。"""
 
     run_id: str
-    out_dir: str
+    out_dir: str | None = None
     limit: int | None = None
     answers_path: str | None = None
     dataset_id: str = "ragas-complex-v1"
@@ -57,7 +52,7 @@ class SideEvidenceInput(BaseModel):
 async def _run_side_evidence(
     *,
     cases: list[dict[str, Any]],
-    out_dir: Path,
+    out_dir: Path | None = None,
     run_id: str,
     limit: int | None,
     tenant_id: str | None,
@@ -66,6 +61,8 @@ async def _run_side_evidence(
     dataset_fingerprint: str | None = None,
     query_variant: str = "rewrite",
     endpoints: list[str] | None = None,
+    on_progress: Any = None,
+    on_complete: Any = None,
 ) -> dict[str, Any]:
     """在 Hatchet Worker 原生事件循环中跑一轮 RAGAS 语义评测。**不关共享客户端**——归 Worker lifespan。"""
 
@@ -82,7 +79,15 @@ async def _run_side_evidence(
         dataset_fingerprint=dataset_fingerprint,
         query_variant=query_variant,
         endpoints=endpoints,
+        on_progress=on_progress,
+        on_complete=on_complete,
     )
+
+
+async def _persist_ragas_run_state(run_id: str, **fields: Any) -> None:
+    async with AsyncSessionLocal() as db:
+        await upsert_ragas_run(db, run_id, **fields)
+        await async_commit_now(db)
 
 
 @hatchet.task(
@@ -93,36 +98,35 @@ async def _run_side_evidence(
     schedule_timeout=timedelta(hours=24),
 )
 async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict[str, Any]:
-    """Hatchet 原生异步任务入口：执行语义旁证跑批并原子落盘状态与结果（不自动重试）。"""
+    """Hatchet 原生异步任务入口：执行 RAGAS 语义评测并增量写入 PostgreSQL（不自动重试）。"""
 
     from app.providers.llm import set_role_resolver
     from app.services import model_config_service, runtime_settings
-    from app.services.side_evidence import write_run, write_status
 
     # 确保 RAGAS 多接口（rewrite / decompose / research）在 Worker 进程内同样走数据库三层模型治理
     # 与运行期热配置（RERANK_ENABLED / QUERY_REWRITE_TIMEOUT_MS 等），绝不静默回落 .env 旧值。
     set_role_resolver(model_config_service.role_endpoint)
     await asyncio.to_thread(runtime_settings.ensure_runtime_overrides)
 
-    target = Path(input.out_dir)
-    await asyncio.to_thread(target.mkdir, parents=True, exist_ok=True)
-    await asyncio.to_thread(
-        write_status,
-        out_dir=target,
-        run_id=input.run_id,
+    ordered_endpoints = normalize_ragas_endpoints(
+        endpoints=input.endpoints, query_variant=input.query_variant
+    )
+    dataset_id = input.dataset_id or "ragas-complex-v1"
+    await _persist_ragas_run_state(
+        input.run_id,
         status="running",
-        error=None,
+        clear_error=True,
         judge_model="unknown",
         tenant_id=input.tenant_id,
-        dataset_id=input.dataset_id or "ragas-complex-v1",
+        dataset_id=dataset_id,
         query_variant=input.query_variant,
-        endpoints=input.endpoints,
+        endpoints=ordered_endpoints,
+        started_at=now(),
     )
 
     try:
         from app.eval.dataset import compute_dataset_fingerprint
 
-        dataset_id = input.dataset_id or "ragas-complex-v1"
         dataset_version: str | None = None
         dataset_fingerprint: str | None = None
         cases: list[dict[str, Any]] = []
@@ -135,7 +139,6 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
         else:
             # 优先读取数据库中的 RAGAS 复杂题库（含管理员在线增删改的最新版本），回落仓库内置 JSON
             try:
-                from app.db.async_session import AsyncSessionLocal
                 from app.models.eval_dataset import EvalDataset
 
                 async with AsyncSessionLocal() as db:
@@ -176,22 +179,60 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
                 cases = [case for case in payload.get("cases", []) if case.get("status") == "ok"]
 
         if not cases:
-            await asyncio.to_thread(
-                write_run,
-                out_dir=target,
-                run_id=input.run_id,
-                judge_model="unknown",
-                summary={},
-                results=[],
+            await _persist_ragas_run_state(
+                input.run_id,
                 status="failed",
                 error="没有可用的答案集或 RAGAS 评测题库：请检查 ragas-complex-v1 题库配置",
-                tenant_id=input.tenant_id,
+                finished_at=now(),
             )
             return {"status": "failed", "run_id": input.run_id}
 
+        async def _on_progress(event: dict[str, Any]) -> None:
+            completed = event.get("completed_case")
+            async with AsyncSessionLocal() as db:
+                if completed is not None:
+                    ep_name, order_idx, case_dict = completed
+                    await upsert_ragas_cases_batch(
+                        db, input.run_id, str(ep_name), [(int(order_idx), case_dict)]
+                    )
+                await upsert_ragas_run(
+                    db,
+                    input.run_id,
+                    status="running",
+                    judge_model=event.get("judge_model"),
+                    progress=event.get("progress"),
+                    summary=event.get("summary"),
+                    endpoints=event.get("endpoints"),
+                    endpoints_summary=event.get("endpoints_summary"),
+                    query_variant=event.get("query_variant"),
+                    dataset_id=dataset_id,
+                    dataset_version=dataset_version,
+                    dataset_fingerprint=dataset_fingerprint,
+                )
+                await async_commit_now(db)
+
+        async def _on_complete(event: dict[str, Any]) -> None:
+            await _persist_ragas_run_state(
+                input.run_id,
+                status=str(event.get("status") or "ok"),
+                error=event.get("error"),
+                clear_error=event.get("error") is None,
+                judge_model=event.get("judge_model"),
+                progress=event.get("progress"),
+                summary=event.get("summary"),
+                endpoints=event.get("endpoints"),
+                endpoints_summary=event.get("endpoints_summary"),
+                query_variant=event.get("query_variant"),
+                dataset_id=dataset_id,
+                dataset_version=dataset_version,
+                dataset_fingerprint=dataset_fingerprint,
+                report_markdown=event.get("report_markdown"),
+                finished_at=now(),
+            )
+
         result = await _run_side_evidence(
             cases=cases,
-            out_dir=target,
+            out_dir=None,
             run_id=input.run_id,
             limit=input.limit,
             tenant_id=input.tenant_id,
@@ -200,25 +241,22 @@ async def run_side_evidence_task(input: SideEvidenceInput, ctx: Context) -> dict
             dataset_fingerprint=dataset_fingerprint,
             query_variant=input.query_variant or "rewrite",
             endpoints=input.endpoints,
+            on_progress=_on_progress,
+            on_complete=_on_complete,
         )
         logger.info(
             "side evidence finished",
             run_id=input.run_id,
             status=result["status"],
-            scored=result["summary"].get("scored"),
+            scored=(result.get("summary") or {}).get("scored"),
         )
         return {"status": result["status"], "run_id": input.run_id}
     except Exception as exc:  # noqa: BLE001 - 任务失败要落成状态，而不是只在 Worker 日志里
         logger.exception("side evidence crashed", run_id=input.run_id)
-        await asyncio.to_thread(
-            write_run,
-            out_dir=target,
-            run_id=input.run_id,
-            judge_model="unknown",
-            summary={},
-            results=[],
+        await _persist_ragas_run_state(
+            input.run_id,
             status="failed",
             error=f"{type(exc).__name__}: {exc}",
-            tenant_id=input.tenant_id,
+            finished_at=now(),
         )
         return {"status": "failed", "run_id": input.run_id}

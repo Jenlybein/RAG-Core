@@ -225,6 +225,7 @@ class StageRunResult:
     delivered_summary: ScoreSummary | None = None
     delivered_metrics: dict[str, Any] | None = None
     research_metrics: dict[str, Any] | None = None
+    case_records: tuple[dict[str, Any], ...] = ()
 
 
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$")
@@ -2041,4 +2042,5 @@ async def run_stage(
         delivered_summary=delivered_summary,
         delivered_metrics=delivered_metrics,
         research_metrics=research_metrics,
+        case_records=tuple(case_records),
     )

@@ -249,122 +249,179 @@ def _identity() -> Any:
 
 @pytest.mark.asyncio
 async def test_trigger_returns_a_run_id_and_queues_exactly_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, _offline_dispatch: Any
+    monkeypatch: pytest.MonkeyPatch, _offline_dispatch: Any
 ) -> None:
     from app.api.routes import console_eval
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
+    persisted: list[dict[str, Any]] = []
 
-    body = await console_eval.trigger_side_evidence(identity=_identity())
+    async def _fake_upsert(_db: Any, run_id: str, **fields: Any) -> Any:
+        persisted.append({"run_id": run_id, **fields})
+        return None
+
+    async def _fake_commit(_db: Any) -> None:
+        return None
+
+    monkeypatch.setattr(console_eval, "upsert_ragas_run", _fake_upsert)
+    monkeypatch.setattr(console_eval, "async_commit_now", _fake_commit)
+
+    body = await console_eval.trigger_side_evidence(
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+        tx=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "queued"
+    assert len(persisted) == 1
+    assert persisted[0]["run_id"] == body.data["run_id"]
     assert len(_offline_dispatch.side_evidence.calls) == 1
     payload = _offline_dispatch.side_evidence.calls[0]["payload"]
-    assert payload["out_dir"] == str(tmp_path / body.data["run_id"])
+    assert payload["out_dir"] is None
     assert re.match(r"^\d{8}T\d{6}Z$", body.data["run_id"])
 
 
-def test_status_of_unknown_run_is_queued_not_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_status_of_unknown_run_is_queued_not_absent(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """任务还在队列里时既不是「没有这次跑」也不是「跑完了」。"""
 
     from app.api.routes import console_eval
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
+    async def _none_run(_db: Any, _run_id: str) -> None:
+        return None
 
-    body = console_eval.side_evidence_status(run_id="20260101T000000Z", identity=_identity())
+    monkeypatch.setattr(console_eval, "get_ragas_run", _none_run)
+
+    body = await console_eval.side_evidence_status(
+        run_id="20260101T000000Z",
+        include_cases=False,
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "queued"
     assert body.data["summary"] is None
 
 
-def test_status_reads_the_facts_the_worker_wrote(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_status_reads_the_facts_the_worker_wrote(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from app.api.routes import console_eval
+    from app.models.ragas_eval import RagasEvalRun
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
-    run_dir = tmp_path / "20260101T000000Z"
-    run_dir.mkdir()
-    (run_dir / "status.json").write_text(
-        json.dumps({"status": "ok", "error": None, "judge_model": "fake-judge-v1"}),
-        encoding="utf-8",
+    row = RagasEvalRun(
+        run_id="20260101T000000Z",
+        status="ok",
+        error=None,
+        judge_model="fake-judge-v1",
+        summary={"context_precision": 0.7, "scored": 50},
+        report_markdown="# 报告",
+        endpoints=["rewrite"],
+        endpoints_summary=[],
     )
-    (run_dir / "results.json").write_text(
-        json.dumps({"summary": {"context_precision": 0.7, "scored": 50}}), encoding="utf-8"
-    )
-    (run_dir / "report.md").write_text("# 报告", encoding="utf-8")
 
-    body = console_eval.side_evidence_status(run_id="20260101T000000Z", identity=_identity())
+    async def _fake_get(_db: Any, rid: str) -> RagasEvalRun | None:
+        return row if rid == "20260101T000000Z" else None
+
+    monkeypatch.setattr(console_eval, "get_ragas_run", _fake_get)
+
+    body = await console_eval.side_evidence_status(
+        run_id="20260101T000000Z",
+        include_cases=False,
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "ok"
     assert body.data["judge_model"] == "fake-judge-v1"
     assert body.data["summary"]["context_precision"] == 0.7
+    assert body.data["has_report"] is True
     assert body.data["report_path"].endswith("report.md")
 
 
-def test_a_traversal_shaped_run_id_is_treated_as_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """run_id 会拼进路径：只放行本服务自己生成的形状。"""
+@pytest.mark.asyncio
+async def test_a_traversal_shaped_run_id_is_treated_as_absent() -> None:
+    """run_id 只放行本服务自己生成的形状。"""
 
     from app.api.routes import console_eval
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
-
-    body = console_eval.side_evidence_status(run_id="../../etc", identity=_identity())
+    body = await console_eval.side_evidence_status(
+        run_id="../../etc",
+        include_cases=False,
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "queued"
 
 
-def test_admin_can_read_a_run_from_any_tenant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_admin_can_read_a_run_from_any_tenant(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """第 13 步：语义评测搬进管理员后台，平台自检产物对所有管理员可读。
-
-    归属隔离是租户面板时代的规则；管理员不属于任何租户，看的是平台全量跑批。
-    """
+    """语义评测是平台自检产物，对所有管理员可读。"""
 
     from app.api.routes import console_eval
+    from app.models.ragas_eval import RagasEvalRun
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
-    run_dir = tmp_path / "20260101T000000Z"
-    run_dir.mkdir()
-    (run_dir / "status.json").write_text(
-        json.dumps(
-            {
-                "status": "ok",
-                "error": None,
-                "judge_model": "fake-judge-v1",
-                "tenant_id": "tenant_somebody_else",
-            }
-        ),
-        encoding="utf-8",
+    row = RagasEvalRun(
+        run_id="20260101T000000Z",
+        status="ok",
+        error=None,
+        judge_model="fake-judge-v1",
+        tenant_id="tenant_somebody_else",
+        endpoints=["rewrite"],
+        endpoints_summary=[],
     )
 
-    body = console_eval.side_evidence_status(run_id="20260101T000000Z", identity=_identity())
+    async def _fake_get(_db: Any, _rid: str) -> RagasEvalRun:
+        return row
+
+    monkeypatch.setattr(console_eval, "get_ragas_run", _fake_get)
+
+    body = await console_eval.side_evidence_status(
+        run_id="20260101T000000Z",
+        include_cases=False,
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "ok"
     assert body.data["judge_model"] == "fake-judge-v1"
 
 
-def test_a_run_without_a_tenant_record_is_still_readable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.asyncio
+async def test_a_run_without_a_tenant_record_is_still_readable(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """早期跑批（或命令行跑的）没有 `tenant_id`：不因此把历史产物判成别人的。"""
+    """早期回填跑批没有 `tenant_id`：照常可读。"""
 
     from app.api.routes import console_eval
+    from app.models.ragas_eval import RagasEvalRun
 
-    monkeypatch.setattr(console_eval, "RUNS_ROOT", tmp_path)
-    run_dir = tmp_path / "20260101T000000Z"
-    run_dir.mkdir()
-    (run_dir / "status.json").write_text(
-        json.dumps({"status": "ok", "error": None, "judge_model": "fake-judge-v1"}),
-        encoding="utf-8",
+    row = RagasEvalRun(
+        run_id="20260101T000000Z",
+        status="ok",
+        error=None,
+        judge_model="fake-judge-v1",
+        tenant_id=None,
+        endpoints=["rewrite"],
+        endpoints_summary=[],
     )
 
-    body = console_eval.side_evidence_status(run_id="20260101T000000Z", identity=_identity())
+    async def _fake_get(_db: Any, _rid: str) -> RagasEvalRun:
+        return row
+
+    monkeypatch.setattr(console_eval, "get_ragas_run", _fake_get)
+
+    body = await console_eval.side_evidence_status(
+        run_id="20260101T000000Z",
+        include_cases=False,
+        identity=_identity(),
+        db=None,  # type: ignore[arg-type]
+    )
 
     assert body.data["status"] == "ok"
 
@@ -579,18 +636,22 @@ async def test_side_evidence_task_is_native_async_hatchet_task_and_never_closes_
     answers.write_text(json.dumps({"cases": [{"status": "ok", "id": "q1"}]}), encoding="utf-8")
 
     observed: list[dict[str, Any]] = []
+    persisted_states: list[dict[str, Any]] = []
+
+    async def _fake_persist(run_id: str, **fields: Any) -> None:
+        persisted_states.append({"run_id": run_id, **fields})
 
     async def _fake_run(**kwargs: Any) -> dict[str, Any]:
         observed.append(kwargs)
         return {"status": "ok", "summary": {"scored": 1}}
 
+    monkeypatch.setattr(task_mod, "_persist_ragas_run_state", _fake_persist)
     monkeypatch.setattr(task_mod, "_run_side_evidence", _fake_run)
 
-    out_dir = tmp_path / "out"
     result = await task_mod.run_side_evidence_task.aio_mock_run(
         task_mod.SideEvidenceInput(
             run_id="unit-run",
-            out_dir=str(out_dir),
+            out_dir=None,
             limit=5,
             answers_path=str(answers),
             tenant_id="tenant-demo",
@@ -600,12 +661,12 @@ async def test_side_evidence_task_is_native_async_hatchet_task_and_never_closes_
     assert result == {"status": "ok", "run_id": "unit-run"}
     assert len(observed) == 1
     assert observed[0]["run_id"] == "unit-run"
+    assert observed[0]["out_dir"] is None
     assert observed[0]["limit"] == 5
     assert observed[0]["tenant_id"] == "tenant-demo"
-    # 启动前已写入 running 状态文件
-    status_data = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
-    assert status_data["status"] == "running"
-    assert status_data["tenant_id"] == "tenant-demo"
+    # 启动前已写入 PG running 状态，且零磁盘落盘
+    assert persisted_states[0]["status"] == "running"
+    assert persisted_states[0]["tenant_id"] == "tenant-demo"
 
     source = Path(task_mod.__file__).read_text(encoding="utf-8")
     assert "celery_app" not in source
@@ -618,32 +679,37 @@ async def test_side_evidence_task_is_native_async_hatchet_task_and_never_closes_
 async def test_side_evidence_task_writes_failed_status_on_empty_cases_or_crash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """答案集为空或跑批抛异常时，Hatchet 任务必须落盘 failed 状态与原因而非裸崩。"""
+    """答案集为空或跑批抛异常时，Hatchet 任务必须向 PostgreSQL 写入 failed 状态与原因而非裸崩。"""
 
     from app.tasks import side_evidence as task_mod
+
+    persisted_by_run: dict[str, list[dict[str, Any]]] = {}
+
+    async def _fake_persist(run_id: str, **fields: Any) -> None:
+        persisted_by_run.setdefault(run_id, []).append(fields)
+
+    monkeypatch.setattr(task_mod, "_persist_ragas_run_state", _fake_persist)
 
     # 1) 空答案集
     empty_answers = tmp_path / "empty_answers.json"
     empty_answers.write_text(json.dumps({"cases": []}), encoding="utf-8")
-    out_empty = tmp_path / "out-empty"
 
     res_empty = await task_mod.run_side_evidence_task.aio_mock_run(
         task_mod.SideEvidenceInput(
             run_id="empty-run",
-            out_dir=str(out_empty),
+            out_dir=None,
             answers_path=str(empty_answers),
             tenant_id="tenant-demo",
         )
     )
     assert res_empty == {"status": "failed", "run_id": "empty-run"}
-    empty_status = json.loads((out_empty / "status.json").read_text(encoding="utf-8"))
+    empty_status = persisted_by_run["empty-run"][-1]
     assert empty_status["status"] == "failed"
     assert "没有可用的答案集" in empty_status["error"]
 
     # 2) 运行时异常兜底落终态
     ok_answers = tmp_path / "ok_answers.json"
     ok_answers.write_text(json.dumps({"cases": [{"status": "ok", "id": "q1"}]}), encoding="utf-8")
-    out_crash = tmp_path / "out-crash"
 
     async def _boom(**_kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("judge gateway down")
@@ -653,12 +719,12 @@ async def test_side_evidence_task_writes_failed_status_on_empty_cases_or_crash(
     res_crash = await task_mod.run_side_evidence_task.aio_mock_run(
         task_mod.SideEvidenceInput(
             run_id="crash-run",
-            out_dir=str(out_crash),
+            out_dir=None,
             answers_path=str(ok_answers),
             tenant_id="tenant-demo",
         )
     )
     assert res_crash == {"status": "failed", "run_id": "crash-run"}
-    crash_status = json.loads((out_crash / "status.json").read_text(encoding="utf-8"))
+    crash_status = persisted_by_run["crash-run"][-1]
     assert crash_status["status"] == "failed"
     assert "RuntimeError: judge gateway down" in crash_status["error"]

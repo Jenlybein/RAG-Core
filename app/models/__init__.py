@@ -22,10 +22,12 @@ from app.models.document import Document
 from app.models.document_version import DocumentVersion
 from app.models.eval_dataset import EvalDataset
 from app.models.eval_run import EvalRun
+from app.models.eval_run_case import EvalRunCase
 from app.models.key_policy import KeyPolicy
 from app.models.knowledge_base import KnowledgeBase
 from app.models.model_config import ModelConfig
 from app.models.plan import Plan
+from app.models.ragas_eval import RagasEvalCase, RagasEvalRun
 from app.models.retrieval_feedback import RetrievalFeedback
 from app.models.runtime_setting import RuntimeSetting
 from app.models.usage_daily import UsageDaily
@@ -42,10 +44,13 @@ __all__ = [
     "DocumentVersion",
     "EvalDataset",
     "EvalRun",
+    "EvalRunCase",
     "KeyPolicy",
     "KnowledgeBase",
     "ModelConfig",
     "Plan",
+    "RagasEvalCase",
+    "RagasEvalRun",
     "RetrievalFeedback",
     "RuntimeSetting",
     "Tenant",

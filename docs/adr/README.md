@@ -15,3 +15,4 @@
 | [ADR-0009](0009-plans-capacity-and-usage-ledgers.md) | 套餐存库、容量上限与四本用量账 | 已采纳 | 套餐存库热更新 + `dry_run` 预览；检索/重排/大模型/切块四本独立账；先判后记账 |
 | [ADR-0010](0010-observability-data-boundary.md) | 可观测性数据边界 | 已采纳 | 业务库归属索引不存问句与切片原文；观测全旁路 Fail-Open |
 | [ADR-0011](0011-eval-subsystem-and-span-overlap.md) | 独立评测子系统与跨粒度区间重叠判据 | 已采纳 | 评测租户物理隔离 + 阶梯评测；以文本区间重叠（Span Overlap）与 Token 效率统一横向对比 |
+| [ADR-0012](0012-eval-postgres-read-model-and-progressive-cases.md) | 评测逐题明细 PostgreSQL 持久化与三层渐进式读取 | 已采纳 | 双轨拆表直写 PG（停写控制台/CLI 默认 `results.json`）；L0/L1/L2 三层按需读取；正文片段动态回读不落库 |

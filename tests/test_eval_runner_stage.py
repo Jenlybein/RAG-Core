@@ -726,9 +726,25 @@ def test_cli_run_stage_and_run_ladder_wire_eval_runtime_before_execution(
     assert override_calls == []
     assert llm_module._role_resolver is None
 
+    class _FakeCLISession:
+        def __init__(self) -> None:
+            self.added: list[Any] = []
+            self.committed = 0
+
+        def add(self, obj: Any) -> None:
+            self.added.append(obj)
+
+        async def execute(self, _stmt: Any) -> Any:
+            return None
+
+        async def commit(self) -> None:
+            self.committed += 1
+
+    fake_cli_db = _FakeCLISession()
+
     @asynccontextmanager
     async def _fake_session():
-        yield object()
+        yield fake_cli_db
 
     monkeypatch.setattr(sf_mod, "async_session_factory", lambda: _fake_session)
 

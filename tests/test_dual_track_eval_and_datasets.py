@@ -427,8 +427,8 @@ def test_multi_endpoint_ragas_pipeline_writes_comparison_and_preserves_back_comp
 def test_ragas_retrieval_error_preserves_upstream_diagnostics_and_stage_cases_loader(
     tmp_path: Path,
 ) -> None:
-    from app.api.routes.console_eval import _load_stage_cases_from_disk
     from app.core.exceptions import AppError, ErrorCode
+    from app.repositories.eval_case_repository import build_eval_case_row_values
 
     async def _failing_retrieve(_q: str) -> Sequence[str]:
         raise AppError(
@@ -459,16 +459,21 @@ def test_ragas_retrieval_error_preserves_upstream_diagnostics_and_stage_cases_lo
     assert "AccountOverdueError" in err
     assert "status_code=403" in err
 
-    # 标准指标评测磁盘逐题读取
-    run_dir = tmp_path / "std_run"
-    (run_dir / "stage0").mkdir(parents=True)
-    (run_dir / "stage0" / "results.json").write_text(
-        json.dumps({"cases": [{"id": "q01", "hit_at_k": 1.0, "reciprocal_rank": 1.0}]}),
-        encoding="utf-8",
+    # 标准阶梯评测行规范化并剥离 excerpt（ADR-0012）
+    row = build_eval_case_row_values(
+        "std_run",
+        "stage0",
+        {
+            "id": "q01",
+            "hit_at_k": 1.0,
+            "reciprocal_rank": 1.0,
+            "returned": [{"document": "doc_a", "start": 0, "end": 5, "excerpt": "secret"}],
+        },
+        case_order=0,
     )
-    loaded = _load_stage_cases_from_disk(run_dir, ["stage0"])
-    assert list(loaded.keys()) == ["stage0"]
-    assert loaded["stage0"][0]["id"] == "q01"
+    assert row is not None
+    assert row["case_id"] == "q01"
+    assert "excerpt" not in row["detail_json"]["returned"][0]
 
 
 def test_research_direct_fast_path_passes_raw_and_rewritten_queries() -> None:

@@ -600,7 +600,7 @@ async def run_multi_endpoint_side_evidence(
     judge: Judge,
     retrievers: Mapping[str, Callable[[str], Awaitable[Sequence[str] | RetrievalBundle]]],
     endpoints: Sequence[str],
-    out_dir: Path,
+    out_dir: Path | None = None,
     run_id: str,
     limit: int | None = None,
     tenant_id: str | None = None,
@@ -610,6 +610,8 @@ async def run_multi_endpoint_side_evidence(
     dataset_id: str | None = None,
     dataset_version: str | None = None,
     dataset_fingerprint: str | None = None,
+    on_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    on_complete: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """按选定的多个数据面接口（retrieve/rewrite/decompose/research）逐接口跑四维 RAGAS 语义评测。
 
@@ -640,6 +642,8 @@ async def run_multi_endpoint_side_evidence(
         live_cases: list[CaseResult] | None = None,
         live_summary: dict[str, Any] | None = None,
     ) -> None:
+        if out_dir is None:
+            return
         if live_endpoints_detail:
             out_dir.mkdir(parents=True, exist_ok=True)
             partial_payload: dict[str, Any] = {
@@ -679,7 +683,11 @@ async def run_multi_endpoint_side_evidence(
             endpoints=ordered_endpoints,
         )
 
-    async def _flush_progress(ep_slots: Sequence[CaseResult | None] | None = None) -> None:
+    async def _flush_progress(
+        ep_slots: Sequence[CaseResult | None] | None = None,
+        *,
+        completed_item: tuple[str, int, CaseResult] | None = None,
+    ) -> None:
         async with flush_lock:
             live_detail: list[dict[str, Any]] = [dict(entry) for entry in endpoints_detail]
             live_cases_list: list[CaseResult] = list(last_results)
@@ -697,12 +705,43 @@ async def run_multi_endpoint_side_evidence(
                     )
                     live_cases_list = completed_cur
                     live_summary_dict = cur_summary
-            await asyncio.to_thread(
-                _write_progress_sync,
-                live_detail if live_detail else None,
-                live_cases_list if live_detail else None,
-                live_summary_dict if live_detail else None,
-            )
+            if out_dir is not None:
+                await asyncio.to_thread(
+                    _write_progress_sync,
+                    live_detail if live_detail else None,
+                    live_cases_list if live_detail else None,
+                    live_summary_dict if live_detail else None,
+                )
+            if on_progress is not None:
+                ep_summaries = [
+                    {
+                        "endpoint": entry["endpoint"],
+                        "summary": dict(entry.get("summary") or {}),
+                        "case_count": len(entry.get("cases") or []),
+                    }
+                    for entry in live_detail
+                ]
+                await on_progress(
+                    {
+                        "run_id": run_id,
+                        "status": "running",
+                        "judge_model": judge.model,
+                        "progress": {
+                            "done": done,
+                            "total": total,
+                            "current_endpoint": current_endpoint,
+                        },
+                        "summary": live_summary_dict if live_detail else None,
+                        "endpoints": list(ordered_endpoints),
+                        "endpoints_summary": ep_summaries,
+                        "query_variant": query_variant,
+                        "completed_case": (
+                            (completed_item[0], completed_item[1], dict(completed_item[2].__dict__))
+                            if completed_item is not None
+                            else None
+                        ),
+                    }
+                )
 
     await _flush_progress()
 
@@ -945,7 +984,10 @@ async def run_multi_endpoint_side_evidence(
                 if outcome_case is not None:
                     _slots[idx] = outcome_case
                 done += 1
-                await _flush_progress(_slots)
+                await _flush_progress(
+                    _slots,
+                    completed_item=(ep, idx, outcome_case) if outcome_case is not None else None,
+                )
 
         ep_results = list(await asyncio.gather(*(_score_one(i, c) for i, c in enumerate(selected))))
         ep_summary = aggregate(ep_results)
@@ -981,28 +1023,62 @@ async def run_multi_endpoint_side_evidence(
         status = "ok"
         error = None
 
-    await asyncio.to_thread(
-        write_run,
-        out_dir=out_dir,
+    report_markdown = build_report(
         run_id=run_id,
         judge_model=judge.model,
         summary=last_summary,
         results=last_results,
-        status=status,
-        error=error,
-        tenant_id=tenant_id,
-        progress={"done": total, "total": total, "current_endpoint": ordered_endpoints[-1]},
-        dataset_id=dataset_id,
-        dataset_version=dataset_version,
-        dataset_fingerprint=dataset_fingerprint,
-        query_variant=query_variant,
-        endpoints=ordered_endpoints,
         endpoints_detail=endpoints_detail,
     )
+    final_progress = {"done": total, "total": total, "current_endpoint": ordered_endpoints[-1]}
+    final_ep_summaries = [
+        {
+            "endpoint": entry["endpoint"],
+            "summary": dict(entry.get("summary") or {}),
+            "case_count": len(entry.get("cases") or []),
+        }
+        for entry in endpoints_detail
+    ]
+    if out_dir is not None:
+        await asyncio.to_thread(
+            write_run,
+            out_dir=out_dir,
+            run_id=run_id,
+            judge_model=judge.model,
+            summary=last_summary,
+            results=last_results,
+            status=status,
+            error=error,
+            tenant_id=tenant_id,
+            progress=final_progress,
+            dataset_id=dataset_id,
+            dataset_version=dataset_version,
+            dataset_fingerprint=dataset_fingerprint,
+            query_variant=query_variant,
+            endpoints=ordered_endpoints,
+            endpoints_detail=endpoints_detail,
+        )
+    if on_complete is not None:
+        await on_complete(
+            {
+                "run_id": run_id,
+                "status": status,
+                "error": error,
+                "judge_model": judge.model,
+                "progress": final_progress,
+                "summary": last_summary,
+                "endpoints": list(ordered_endpoints),
+                "endpoints_summary": final_ep_summaries,
+                "query_variant": query_variant,
+                "report_markdown": report_markdown,
+            }
+        )
     return {
         "summary": last_summary,
         "endpoints": ordered_endpoints,
         "endpoints_detail": endpoints_detail,
+        "endpoints_summary": final_ep_summaries,
+        "report_markdown": report_markdown,
         "status": status,
         "error": error,
     }

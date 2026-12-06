@@ -152,6 +152,7 @@ class SuiteRRunResult:
     environment: dict[str, Any]
     report_markdown: str
     output_dir: Path | None = None
+    case_records: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -985,6 +986,26 @@ async def run_suite_r(
         environment=environment,
     )
 
+    suite_r_case_records = tuple(
+        {
+            "id": v.case_id,
+            "case_id": v.case_id,
+            "type": f"condition_{v.condition}",
+            "slice": v.condition,
+            "condition": v.condition,
+            "statuses": list(v.statuses) if v.statuses is not None else None,
+            "invalid_reason": v.invalid_reason,
+            "citations": list(v.citations),
+            "gaps": list(v.gaps),
+            "answer": v.answer,
+            "answer_rejected_reason": v.answer_rejected_reason,
+            "insufficient_blocks": v.insufficient_blocks,
+            "model_calls": v.model_calls,
+            "latency_ms": v.latency_ms,
+        }
+        for v in verdicts
+    )
+
     if output_dir is not None:
         results_payload: dict[str, Any] = {
             "suite": "suite_r",
@@ -1025,4 +1046,5 @@ async def run_suite_r(
         environment=environment,
         report_markdown=report_md,
         output_dir=output_dir,
+        case_records=suite_r_case_records,
     )

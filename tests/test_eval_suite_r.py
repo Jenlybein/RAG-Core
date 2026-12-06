@@ -216,6 +216,7 @@ def test_cli_run_suite_r_and_reexports(tmp_path: Path, capsys: pytest.CaptureFix
             str(corpus_dir),
             "--output-dir",
             str(out_dir),
+            "--export-json",
             "--conditions",
             "A",
             "--dry-run",
