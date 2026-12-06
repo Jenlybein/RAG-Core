@@ -4051,6 +4051,7 @@ onUnmounted(() => {
       v-model="drawerOpen"
       direction="rtl"
       size="min(1180px, 94vw)"
+      :body-class="drawerMode === 'cases' ? '!pt-0' : ''"
       append-to-body
       :show-close="true"
       @closed="handleDrawerClosed"
@@ -4638,7 +4639,7 @@ onUnmounted(() => {
       >
         <div
           v-if="!SIDE_EVIDENCE_TERMINAL.has(detailSideEvidenceRun.status)"
-          class="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-control border border-indexing-border bg-indexing-bg/50 px-3.5 py-2.5 text-xs"
+          class="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 rounded-control border border-indexing-border bg-indexing-bg/50 px-3.5 py-2.5 text-xs"
         >
           <div class="flex flex-wrap items-center gap-2">
             <span
@@ -4668,8 +4669,9 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <!-- 半透明磨砂吸顶控制栏 -->
-        <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
+        <!-- 不透明实色吸顶控制栏（外层托盘贴齐抽屉标题栏底边，避免顶部留缝透字） -->
+        <div class="workbench-sticky-shell">
+          <div class="workbench-sticky-bar space-y-3 rounded-control border border-line px-4 py-3">
           <!-- 接口分段切换（多接口时直接显式露出，一步切换列表视角） -->
           <div v-if="ragasEndpointTabList.length > 1" class="flex flex-wrap items-center justify-between gap-2">
             <div
@@ -4773,6 +4775,7 @@ onUnmounted(() => {
             >
               重置筛选
             </el-button>
+          </div>
           </div>
         </div>
 
@@ -5737,7 +5740,9 @@ onUnmounted(() => {
         v-else-if="drawerSource === 'eval' && detailRun && drawerMode === 'cases'"
         class="space-y-4"
       >
-        <div class="workbench-sticky-bar space-y-3 rounded-control border border-line/85 px-4 py-3">
+        <!-- 不透明实色吸顶控制栏（外层托盘贴齐抽屉标题栏底边，避免顶部留缝透字） -->
+        <div class="workbench-sticky-shell">
+          <div class="workbench-sticky-bar space-y-3 rounded-control border border-line px-4 py-3">
           <!-- 顶部阶段分段胶囊（一步直达 S5 改写 / S6 分解 / S7 研究） -->
           <div v-if="evalRunCasesStages.length > 0" class="flex flex-wrap items-center justify-between gap-2">
             <div
@@ -5841,6 +5846,7 @@ onUnmounted(() => {
             >
               重置筛选
             </el-button>
+          </div>
           </div>
         </div>
 
@@ -6609,15 +6615,21 @@ onUnmounted(() => {
   margin-left: 0 !important;
 }
 
-/* Apple-style 磨砂吸顶筛选条（仅用于浮动 Chrome，严格 ≤20px GPU 模糊预算） */
-.workbench-sticky-bar {
+/* 吸顶筛选条外层实色托盘：配合抽屉 `!pt-0` 贴齐标题栏底边，遮挡滚动卡片与圆角外缘 */
+.workbench-sticky-shell {
   position: sticky;
   top: 0;
   z-index: 12;
-  background: rgb(var(--glass-fill-nav) / var(--glass-alpha-nav));
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-highlight), var(--glass-shadow-nav);
+  margin-top: 0;
+  margin-inline: -2px;
+  padding: 16px 2px 6px;
+  background: rgb(var(--glass-fill-strong));
+}
+
+/* 不透明实色吸顶筛选条：高对比度题目正文滚动经过时不透字（明暗双模跟随设计令牌） */
+.workbench-sticky-bar {
+  background: rgb(var(--c-surface));
+  box-shadow: var(--glass-shadow-nav);
 }
 
 .wb-seg-btn {
